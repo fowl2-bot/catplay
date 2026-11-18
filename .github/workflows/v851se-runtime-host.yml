@@ -33,10 +33,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native host test dependencies
-        # From the upstream Dockerfile.ci, without its unrelated Docker cross-toolchains.
+        # From upstream Dockerfile.ci; noninteractive and bounded to avoid hung apt prompts.
+        timeout-minutes: 12
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential cmake nasm pkg-config clang \
             libopus-dev libsdl2-dev libssl-dev libdbus-1-dev \
             libusb-1.0-0-dev libasound2-dev libx264-dev libyuv-dev \
