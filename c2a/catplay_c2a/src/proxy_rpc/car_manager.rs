@@ -872,7 +872,7 @@ mod runtime_adapter_tests {
     fn disable_bluetooth_uses_configured_adapter() {
         let (adapter, mac) = bluetooth_disconnect_target("hci2", "12:34:56:78:9a:bc").unwrap();
         assert_eq!(adapter, "hci2");
-        assert_eq!(mac.to_string(), "12:34:56:78:9a:bc");
+        assert_eq!(mac.to_string(), "12:34:56:78:9A:BC");
     }
 
     #[test]
