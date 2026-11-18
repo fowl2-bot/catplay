@@ -121,3 +121,46 @@ impl MfiDeviceServer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MfiResult, server::MfiDeviceRemoteClient};
+
+    // A synthetic signer proves loopback RPC works without any Apple identity,
+    // I2C hardware, dongle, or production secrets.
+    struct FakeSigner;
+
+    impl MfiDevice for FakeSigner {
+        fn read_certificate(&self) -> MfiResult<Vec<u8>> {
+            Ok(vec![0x01, 0x02, 0x03])
+        }
+
+        fn generate_challenge_response(&self, challenge: &[u8]) -> MfiResult<Vec<u8>> {
+            Ok(challenge.iter().rev().copied().collect())
+        }
+    }
+
+    #[test]
+    fn loopback_listener_accepts_local_mfi_rpc_clients() {
+        let signer: Arc<dyn MfiDevice> = Arc::new(FakeSigner);
+        let mut server = MfiDeviceServer::new("127.0.0.1:0".into(), signer.clone());
+        server.bind().expect("bind loopback listener");
+        let listener = server.listener.take().unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+
+        let worker = thread::spawn(move || {
+            // The reference client opens one connection per uncached command.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("receive loopback client");
+                handle_mfi_server_client(stream, signer.clone());
+            }
+        });
+
+        let client = MfiDeviceRemoteClient::new(addr.to_string()).unwrap();
+        assert_eq!(client.read_certificate().unwrap(), vec![0x01, 0x02, 0x03]);
+        assert_eq!(client.generate_challenge_response(&[4, 5, 6]).unwrap(), vec![6, 5, 4]);
+        worker.join().unwrap();
+    }
+}

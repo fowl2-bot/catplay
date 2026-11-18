@@ -23,6 +23,8 @@ jobs:
         run: cargo test --locked -p catplay_iap2_link --lib
       - name: Run plist protocol fixtures
         run: cargo test --locked -p catplay_plist --tests
+      - name: Test loopback MFi RPC with synthetic signer
+        run: cargo test --locked -p catplay_mfi --lib
 
   app:
     name: Compile runtime adapter paths and run unit tests
