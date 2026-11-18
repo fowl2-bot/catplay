@@ -36,8 +36,18 @@ jobs:
         # From upstream Dockerfile.ci; noninteractive and bounded to avoid hung apt prompts.
         timeout-minutes: 12
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          # GitHub EC2 runners occasionally use a severely throttled region-local
+          # mirror (12-minute timeout while fetching ~80 packages, before Cargo).
+          # Azure's public Ubuntu mirror completed the same dependencies in ~1 min
+          # on an earlier runner; use it only when the EC2 mirror is selected.
+          for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$sources" ]; then
+              sudo sed -i -E 's#https?://[[:alnum:].-]+\.ec2\.archive\.ubuntu\.com/ubuntu#http://azure.archive.ubuntu.com/ubuntu#g' "$sources"
+            fi
+          done
+          grep -E 'URIs:|^deb ' /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Retries=2
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=2 \
             build-essential cmake nasm pkg-config clang \
             libopus-dev libsdl2-dev libssl-dev libdbus-1-dev \
             libusb-1.0-0-dev libasound2-dev libx264-dev libyuv-dev \
