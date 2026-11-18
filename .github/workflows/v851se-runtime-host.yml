@@ -49,11 +49,11 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Retries=2
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=2 \
             build-essential cmake nasm pkg-config clang \
-            libopus-dev libsdl2-dev libssl-dev libdbus-1-dev \
-            libusb-1.0-0-dev libasound2-dev libx264-dev libyuv-dev \
-            libturbojpeg0-dev libpixman-1-dev \
-            libavcodec-dev libavformat-dev libavfilter-dev \
-            libavutil-dev libswscale-dev libswresample-dev libavdevice-dev
+            libopus-dev libssl-dev libdbus-1-dev libusb-1.0-0-dev \
+            libx264-dev libyuv-dev libpixman-1-dev
+          # The runtime's Rust dependency graph does not link SDL2, ALSA, or
+          # libav*/FFmpeg in this no-default-features unit-test configuration.
+          # Avoid bringing in their huge transitive apt dependency trees.
       - name: Build TurboJPEG 3.0 (Ubuntu 24.04 packages 2.1)
         # Reuse the existing engine Dockerfile.ci dependency version and build flags.
         run: |
