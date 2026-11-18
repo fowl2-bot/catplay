@@ -43,5 +43,18 @@ jobs:
             libturbojpeg0-dev libpixman-1-dev \
             libavcodec-dev libavformat-dev libavfilter-dev \
             libavutil-dev libswscale-dev libswresample-dev libavdevice-dev
+      - name: Build TurboJPEG 3.0 (Ubuntu 24.04 packages 2.1)
+        # Reuse the existing engine Dockerfile.ci dependency version and build flags.
+        run: |
+          curl -fsSL --retry 3 https://downloads.sourceforge.net/libjpeg-turbo/libjpeg-turbo-3.0.1.tar.gz -o /tmp/libjpeg-turbo.tar.gz
+          tar -xzf /tmp/libjpeg-turbo.tar.gz -C /tmp
+          cmake -S /tmp/libjpeg-turbo-3.0.1 -B /tmp/libjpeg-turbo-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DENABLE_SHARED=ON -DENABLE_STATIC=OFF
+          cmake --build /tmp/libjpeg-turbo-build --parallel 2
+          sudo cmake --install /tmp/libjpeg-turbo-build
+          sudo ldconfig
+          echo 'PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig' >> "$GITHUB_ENV"
       - name: Compile and test Bluetooth adapter propagation
         run: cargo test --locked -p catplay_c2a --lib --no-default-features runtime_adapter_tests
