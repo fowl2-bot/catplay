@@ -261,7 +261,7 @@ impl Reconcilable for ProdGadget {
             let proxy_chan = mpsc::unbounded();
             let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
 
-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone());
+            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone(), self.cfg.hci.clone());
             transmitter2.await.expect("TODO").background();
             self.last_tx.lock().unwrap().replace(car_state);
         }

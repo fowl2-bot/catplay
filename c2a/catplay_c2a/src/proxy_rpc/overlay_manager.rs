@@ -44,7 +44,7 @@ pub struct OverlayManager {
 }
 
 impl OverlayManager {
-    pub fn new(width: u32, height: u32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> Self {
+    pub fn new(width: u32, height: u32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>, hci: &str) -> Self {
         Self {
             width,
             height,
@@ -63,7 +63,7 @@ impl OverlayManager {
 
             renderer: None,
 
-            policy: OverlayPolicyDefault::new(),
+            policy: OverlayPolicyDefault::new(hci),
             lazy_screen: None,
         }
     }

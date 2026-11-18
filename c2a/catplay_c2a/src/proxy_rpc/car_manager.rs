@@ -46,6 +46,7 @@ pub struct CarManager {
     tx_closed: Option<AirPlayTransmitterSessionError>,
 
     overlay: OverlayManager,
+    bluetooth_adapter: String,
     alt_screen: AltScreenManager,
 
     modes: ModesArbiter,
@@ -86,6 +87,7 @@ impl CarManager {
         car: TeardownGuard<AirPlayTransmitterProxyRef>,
         proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
         persist_dir: Option<PathBuf>,
+        bluetooth_adapter: String,
     ) -> RtspResult<Self> {
         let info = car.info_cached();
         let car_media_clock = car.media_clock();
@@ -97,7 +99,7 @@ impl CarManager {
             screen.max_fps.unwrap_or(30),
             screen.dpi(),
         );
-        let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir);
+        let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
 
         Ok(Self {
             car_media_clock,
@@ -106,6 +108,7 @@ impl CarManager {
             iphone_features: Default::default(),
             cmd_next: None,
             overlay,
+            bluetooth_adapter,
             alt_screen: Default::default(),
             tx_closed: None,
 
@@ -532,15 +535,15 @@ impl CarManager {
         let proxy = match command.get_type() {
             CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
             CommandType::DisableBluetooth => {
-                let command = command.clone();
+                let adapter = self.bluetooth_adapter.clone();
                 let task = spawn(async move {
                     let Command::DisableBluetooth(cmd) = command else {
                         return;
                     };
 
-                    if let Ok(id) = MacAddr6::from_str(&cmd.device_id) {
-                        warn!("Disconnecting BT peer: {id}");
-                        let _ = BluezManager::new().disconnect_peer("hci0", id).await;
+                    if let Some((adapter, id)) = bluetooth_disconnect_target(&adapter, &cmd.device_id) {
+                        warn!("Disconnecting BT peer {id} on {adapter}");
+                        let _ = BluezManager::new().disconnect_peer(&adapter, id).await;
                     }
                 });
                 task.detach();
@@ -849,5 +852,30 @@ mod tests {
 
         assert_eq!(displays, vec![display(MAIN_UUID)]);
         assert_eq!(hid_devices.len(), 2);
+    }
+}
+
+/// Translate a CarPlay DisableBluetooth request into a BlueZ target without touching BlueZ.
+/// The adapter is supplied by the platform config, not assumed to be hci0.
+fn bluetooth_disconnect_target(adapter: &str, device_id: &str) -> Option<(String, MacAddr6)> {
+    MacAddr6::from_str(device_id)
+        .ok()
+        .map(|mac| (adapter.to_owned(), mac))
+}
+
+#[cfg(test)]
+mod runtime_adapter_tests {
+    use super::bluetooth_disconnect_target;
+
+    #[test]
+    fn disable_bluetooth_uses_configured_adapter() {
+        let (adapter, mac) = bluetooth_disconnect_target("hci2", "12:34:56:78:9a:bc").unwrap();
+        assert_eq!(adapter, "hci2");
+        assert_eq!(mac.to_string(), "12:34:56:78:9a:bc");
+    }
+
+    #[test]
+    fn invalid_bluetooth_peer_is_not_disconnected() {
+        assert!(bluetooth_disconnect_target("hci2", "not a mac").is_none());
     }
 }

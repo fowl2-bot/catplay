@@ -14,24 +14,25 @@ pub struct OverlayPolicyDefault {
 }
 
 impl OverlayPolicyDefault {
-    pub fn new() -> Self {
+    pub fn new(hci: &str) -> Self {
+        let hci = hci.to_owned();
         Self {
-            bluez: LazyAsync::new(Self::start_pin_agent),
+            bluez: LazyAsync::new(move || Self::start_pin_agent(hci)),
             peer: OverlayPeerState::Unconnected,
             overlay: None,
         }
     }
-    async fn start_pin_agent() -> BluezManager {
+    async fn start_pin_agent(hci: String) -> BluezManager {
         loop {
             let mut mgr = BluezManager::new();
             match mgr.register_pin_agent().await {
                 Ok(()) => {
-                    if let Err(err) = mgr.set_discoverable("hci0", true).await {
+                    if let Err(err) = mgr.set_discoverable(&hci, true).await {
                         warn!("Failed to set BlueZ adapter discoverable: {err}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
-                    if let Err(err) = mgr.set_pairable("hci0", true).await {
+                    if let Err(err) = mgr.set_pairable(&hci, true).await {
                         warn!("Failed to set BlueZ adapter pairable: {err}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;

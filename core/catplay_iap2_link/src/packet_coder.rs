@@ -398,6 +398,41 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_streaming_transport_reassembles_every_packet_split() {
+        // The same iAP2 packet may arrive in one USB transfer or several BT stream reads.
+        // A partial frame must be retained until complete; no gadget or phone is needed.
+        let packet = PacketOrDetect::Packet(Packet::new_ack(ModSeq(21), ModSeq(20), 1, Some((0..=63).collect())));
+        let wire = encode(packet.clone());
+
+        for split in 0..wire.len() {
+            let mut coder = iap2_coder(false);
+            let mut buffer = BytesMut::from(&wire[..split]);
+            assert_eq!(coder.decode(&mut buffer), Ok(None), "split={split}");
+            assert_eq!(&buffer[..], &wire[..split], "partial frame consumed at split={split}");
+            buffer.extend_from_slice(&wire[split..]);
+            assert_eq!(coder.decode(&mut buffer), Ok(Some(packet.clone())), "split={split}");
+            assert!(buffer.is_empty(), "split={split}");
+        }
+    }
+
+    #[test]
+    fn strict_usb_transport_rejects_partial_payload_without_losing_buffer() {
+        let packet = PacketOrDetect::Packet(Packet::new_ack(ModSeq(21), ModSeq(20), 1, Some(vec![1, 2, 3, 4])));
+        let wire = encode(packet.clone());
+        let split = crate::IAP2_HEADER_SIZE + 2;
+        let mut buffer = BytesMut::from(&wire[..split]);
+        let mut coder = iap2_coder(true);
+
+        assert!(matches!(coder.decode(&mut buffer), Err(PacketCoderError::PayloadTooShort { .. })));
+        assert_eq!(&buffer[..], &wire[..split]);
+
+        // Retry with the remaining bytes to prove the error was non-destructive.
+        buffer.extend_from_slice(&wire[split..]);
+        assert_eq!(coder.decode(&mut buffer), Ok(Some(packet)));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
     fn decodes_maximum_length_packet_with_trailing_hid_padding() {
         let payload = vec![0xa5; u16::MAX as usize - crate::IAP2_HEADER_SIZE - 1];
         let packet = PacketOrDetect::Packet(Packet::new_ack(ModSeq(7), ModSeq(6), 1, Some(payload)));

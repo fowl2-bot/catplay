@@ -1,0 +1,47 @@
+name: V851SE runtime host tests (no device)
+
+on:
+  push:
+    branches: [work/v851se-runtime]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    name: Synthetic iAP2 and plist fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustc --version && cargo --version
+      - name: Run iAP2 streaming/USB packet and link tests
+        run: cargo test --locked -p catplay_iap2_link --lib
+      - name: Run plist protocol fixtures
+        run: cargo test --locked -p catplay_plist --tests
+
+  app:
+    name: Compile runtime adapter paths and run unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native host test dependencies
+        # From the upstream Dockerfile.ci, without its unrelated Docker cross-toolchains.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake nasm pkg-config clang \
+            libopus-dev libsdl2-dev libssl-dev libdbus-1-dev \
+            libusb-1.0-0-dev libasound2-dev libx264-dev libyuv-dev \
+            libturbojpeg0-dev libpixman-1-dev \
+            libavcodec-dev libavformat-dev libavfilter-dev \
+            libavutil-dev libswscale-dev libswresample-dev libavdevice-dev
+      - name: Compile and test Bluetooth adapter propagation
+        run: cargo test --locked -p catplay_c2a --lib --no-default-features runtime_adapter_tests
