@@ -535,6 +535,7 @@ impl CarManager {
         let proxy = match command.get_type() {
             CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
             CommandType::DisableBluetooth => {
+                let command = command.clone();
                 let adapter = self.bluetooth_adapter.clone();
                 let task = spawn(async move {
                     let Command::DisableBluetooth(cmd) = command else {
