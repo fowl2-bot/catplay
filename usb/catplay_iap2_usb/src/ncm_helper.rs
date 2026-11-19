@@ -31,6 +31,26 @@ fn link_is_operational(flags: libc::c_int) -> bool {
     flags & (libc::IFF_UP | libc::IFF_RUNNING) == (libc::IFF_UP | libc::IFF_RUNNING)
 }
 
+/// Linux /proc/net/if_inet6 format: address, index, prefix, scope, flags,
+/// name. A merely UP interface (or a tentative/DAD-failed IPv6 address) does
+/// not yet provide a usable link-local source for CarPlay multicast.
+fn has_ready_ipv6_link_local(proc_if_inet6: &str, iface: &str) -> bool {
+    proc_if_inet6.lines().any(|line| {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.len() != 6 || fields[5] != iface || fields[0].len() != 32 {
+            return false;
+        }
+        // /proc uses packed hex IPv6 and hexadecimal scope/flags values.
+        let link_local = fields[0].get(..4) == Some("fe80")
+            && fields[0].bytes().all(|c| c.is_ascii_hexdigit());
+        let scope = u32::from_str_radix(fields[3], 16).ok();
+        let flags = u32::from_str_radix(fields[4], 16).ok();
+        // 0x40 IFA_F_TENTATIVE; 0x08 IFA_F_DADFAILED.
+        link_local && scope == Some(0x20)
+            && flags.is_some_and(|flags| flags & (0x40 | 0x08) == 0)
+    })
+}
+
 fn retry<T, E, F: Fn() -> Result<T, E>>(interval: Duration, retries: usize, callback: F) -> Result<T, E> {
     let mut tried = 0;
     let mut ret = callback();
@@ -226,6 +246,15 @@ impl NcmHelper {
 
     /// Check if link-local IPv6 address was marked as stable and Linux started allowing multicast traffic.
     pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
+        validate_interface_name(iface)?;
+        let ipv6_addresses = fs::read_to_string("/proc/net/if_inet6")?;
+        if !has_ready_ipv6_link_local(&ipv6_addresses, iface) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no usable non-tentative IPv6 link-local address for multicast",
+            ));
+        }
+
         fn if_nametoindex(name: &str) -> io::Result<u32> {
             validate_interface_name(name)?;
             let c = CString::new(name).map_err(|_| {
@@ -300,6 +329,23 @@ mod runtime_ncm_readiness_tests {
         }
         assert!(validate_interface_name("wlan0").is_ok());
         assert!(validate_interface_name("wlan-1").is_ok());
+    }
+
+    #[test]
+    fn ipv6_readiness_requires_link_local_on_correct_interface_without_dad_pending() {
+        let rows = [
+            "fe800000000000000000000000000001 03 40 20 80 wlan0",
+            "fe800000000000000000000000000002 04 40 20 c0 wlan1",
+            "fe800000000000000000000000000003 04 40 20 88 wlan2",
+            "20010db8000000000000000000000004 05 40 00 80 wlan3",
+        ].join("\n");
+        assert!(has_ready_ipv6_link_local(&rows, "wlan0"));
+        assert!(!has_ready_ipv6_link_local(&rows, "wlan1")); // Tentative
+        assert!(!has_ready_ipv6_link_local(&rows, "wlan2")); // DAD failed
+        assert!(!has_ready_ipv6_link_local(&rows, "wlan3")); // Global only
+        assert!(!has_ready_ipv6_link_local(&rows, "wlan4")); // Missing
+        assert!(!has_ready_ipv6_link_local("bogus 03 40 20 80 wlan0", "wlan0"));
+        assert!(!has_ready_ipv6_link_local("", "wlan0"));
     }
 
     #[test]
