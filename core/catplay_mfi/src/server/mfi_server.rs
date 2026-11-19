@@ -2,13 +2,53 @@ use log::{debug, warn};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::MfiDevice;
 
+// Even a localhost-only signing service must not allow an unbounded number
+// of idle connections to exhaust threads or file descriptors.
+const MAX_MFI_CLIENTS: usize = 16;
+const MFI_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct MfiClientSlot(Arc<AtomicUsize>);
+
+impl MfiClientSlot {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_MFI_CLIENTS).then_some(count + 1)
+        }).ok().map(|_| Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for MfiClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn write_mfi_response(mut stream: impl Write, status: u8, data: &[u8]) -> io::Result<()> {
+    let size = u16::try_from(data.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "signer response exceeds 16-bit wire length")
+    })?;
+    stream.write_all(&[status])?;
+    stream.write_all(&size.to_be_bytes())?;
+    stream.write_all(data)
+}
+
 fn handle_mfi_server_client(mut stream: TcpStream, mfi_device: Arc<dyn MfiDevice>) {
+    // Read and write calls should not hold a worker indefinitely when a
+    // peer stalls after connecting, or disappears partway through a frame.
+    if let Err(err) = stream.set_read_timeout(Some(MFI_CLIENT_IO_TIMEOUT)) {
+        warn!("Could not set MFi client receive timeout: {err}");
+        return;
+    }
+    if let Err(err) = stream.set_write_timeout(Some(MFI_CLIENT_IO_TIMEOUT)) {
+        warn!("Could not set MFi client send timeout: {err}");
+        return;
+    }
     let mut buffer = [0; 1024];
 
     loop {
@@ -43,21 +83,22 @@ fn handle_mfi_server_client(mut stream: TcpStream, mfi_device: Arc<dyn MfiDevice
             _ => Err("Unknown command".into()),
         };
 
-        match response {
-            Ok(data) => {
-                let resp_len = (data.len() as u16).to_be_bytes();
-                let _ = stream.write_all(&[0u8]);
-                let _ = stream.write_all(&resp_len);
-                let _ = stream.write_all(&data);
-            }
+        let (status, data) = match response {
+            Ok(data) => (0u8, data),
             Err(e) => {
                 warn!("Failed to process MFI command: {}", e);
-                let e = e.to_string();
-                let resp_len = (e.len() as u16).to_be_bytes();
-                let _ = stream.write_all(&[1u8]);
-                let _ = stream.write_all(&resp_len);
-                let _ = stream.write_all(e.as_bytes());
+                (1u8, e.to_string().into_bytes())
             }
+        };
+        let (status, data) = if data.len() > u16::MAX as usize {
+            warn!("MFI response exceeds protocol limit");
+            (1u8, b"signer response too large".as_slice())
+        } else {
+            (status, data.as_slice())
+        };
+        if let Err(err) = write_mfi_response(&mut stream, status, data) {
+            debug!("MFI client response write failed: {err}");
+            break;
         }
     }
 }
@@ -103,12 +144,18 @@ impl MfiDeviceServer {
     pub fn listen(&mut self) -> Result<(), io::Error> {
         let listener = self.listener.take().unwrap();
         debug!("Server listening on {}", self.addr);
+        let active = Arc::new(AtomicUsize::new(0));
 
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    let Some(_slot) = MfiClientSlot::acquire(&active) else {
+                        warn!("MFI signer client limit reached, rejecting connection");
+                        continue;
+                    };
                     let mfi_clone = self.device.clone();
                     thread::spawn(move || {
+                        let _slot = _slot;
                         handle_mfi_server_client(stream, mfi_clone);
                     });
                 }
@@ -139,6 +186,47 @@ mod tests {
         fn generate_challenge_response(&self, challenge: &[u8]) -> MfiResult<Vec<u8>> {
             Ok(challenge.iter().rev().copied().collect())
         }
+    }
+
+    #[test]
+    fn client_limit_is_bounded_and_released_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_MFI_CLIENTS).map(|_| MfiClientSlot::acquire(&active).unwrap()).collect();
+        assert_eq!(active.load(Ordering::Acquire), MAX_MFI_CLIENTS);
+        assert!(MfiClientSlot::acquire(&active).is_none());
+        drop(slots);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        let _one = MfiClientSlot::acquire(&active).unwrap();
+        assert_eq!(active.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn response_framing_rejects_oversize_before_writing() {
+        let mut output = Vec::new();
+        write_mfi_response(&mut output, 0, b"abc").unwrap();
+        assert_eq!(output, [0, 0, 3, b'a', b'b', b'c']);
+        output.clear();
+        let err = write_mfi_response(&mut output, 0, &vec![0xff; 65536]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn oversized_signer_certificate_returns_protocol_error_not_truncated_length() {
+        struct Oversize;
+        impl MfiDevice for Oversize {
+            fn read_certificate(&self) -> MfiResult<Vec<u8>> { Ok(vec![0; 65536]) }
+            fn generate_challenge_response(&self, _: &[u8]) -> MfiResult<Vec<u8>> { Ok(Vec::new()) }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_mfi_server_client(stream, Arc::new(Oversize));
+        });
+        let client = MfiDeviceRemoteClient::new(addr.to_string()).unwrap();
+        assert!(matches!(client.read_certificate(), Err(crate::MfiI2cError::Remote(_))));
+        worker.join().unwrap();
     }
 
     #[test]
