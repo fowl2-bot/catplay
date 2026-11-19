@@ -15,6 +15,7 @@ catplay_bt = { path = "../../bluetooth/catplay_bt" }
 
 tokio = { version = "1.48.0", features = ["rt", "macros", "time", "io-util"] }
 log = "0.4.27"
+libc = "0.2.183"
 thiserror = "2.0.17"
 macaddr = "1.0.1"
 futures = { version = "0.3.31" }

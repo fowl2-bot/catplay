@@ -1,5 +1,5 @@
 use std::{io, str::FromStr};
-use std::{net::TcpStream, sync::Mutex};
+use std::{net::TcpStream, os::fd::OwnedFd, sync::Mutex};
 use std::{sync::Arc, time::Duration};
 
 use catplay_bt::{BluezError, BluezManager, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, HciSocket};
@@ -24,6 +24,16 @@ pub enum BluetoothError {
 }
 
 pub type BluetoothResult<T> = Result<T, BluetoothError>;
+
+/// BlueZ supplies an RFCOMM socket as an owned Unix fd. Tokio assumes
+/// sockets passed to `from_std` are already nonblocking; otherwise an idle
+/// peer may block the runtime's executor and prevent service recovery.
+fn prepare_rfcomm_socket(fd: OwnedFd) -> io::Result<tokio::net::TcpStream> {
+    let socket = TcpStream::from(fd);
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpStream::from_std(socket)
+}
+
 
 pub struct BluetoothManager {
     hcihacks: bool,
@@ -191,15 +201,17 @@ impl BluetoothManager {
             .register_iap2(server, move |conn| {
                 info!("New Bluetooth iAP2 conn from peer: {}", conn.peer);
 
-                last_connect.lock().unwrap().replace(conn.peer);
-                let socket = tokio::net::TcpStream::from_std(TcpStream::from(conn.socket));
-                let session = (csm)();
+                let socket = prepare_rfcomm_socket(conn.socket);
 
                 match socket {
                     Err(err) => {
                         error!("Failed to wrap Bluetooth socket: {}", err);
                     }
                     Ok(socket) => {
+                        // Do not persist a failed NewConnection as the last
+                        // successful peer, or reconnect will page a broken fd.
+                        last_connect.lock().unwrap().replace(conn.peer);
+                        let session = (csm)();
                         handle.spawn(async move {
                             let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
                             let mut t = AsyncClientStream::new(task.0, task.1, socket);
@@ -220,5 +232,23 @@ impl BluetoothManager {
 
         info!("Started iAP2 Bluetooth server");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_rfcomm_socket_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    #[tokio::test]
+    async fn bluez_owned_fd_is_nonblocking_before_tokio_handoff() {
+        // A local socketpair exercises the exact ownership/flags path without
+        // opening any radio, HCI device, or D-Bus service.
+        let (left, _right) = UnixStream::pair().unwrap();
+        left.set_nonblocking(false).unwrap();
+        let stream = prepare_rfcomm_socket(OwnedFd::from(left)).unwrap();
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
     }
 }
