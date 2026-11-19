@@ -162,14 +162,18 @@ impl CarPlayServerSession {
         match ev {
             CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => {
                 if self.gps_sub {
-                    _handle.send(&packet);
+                    if let Err(err) = _handle.send(&packet) {
+                        warn!("Failed to forward GPRMC iAP2 GPS update: {err}");
+                    }
                 } else {
                     warn!("Ignoring GPRMC because GPS sub is inactive");
                 }
             }
             CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
                 if self.gps_sub {
-                    _handle.send(&packet);
+                    if let Err(err) = _handle.send(&packet) {
+                        warn!("Failed to forward NMEA iAP2 GPS update: {err}");
+                    }
                 } else {
                     warn!("Ignoring NMEA because GPS sub is inactive");
                 }
