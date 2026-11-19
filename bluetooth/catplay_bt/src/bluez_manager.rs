@@ -25,6 +25,7 @@ pub type BluezValue = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
 struct DbusConnection {
     conn: Arc<SyncConnection>,
     resource_task: AbortOnDropHandle<()>,
+    registration: Option<(Arc<AtomicU32>, u32)>,
 }
 
 impl DbusConnection {
@@ -34,18 +35,59 @@ impl DbusConnection {
             let _ = resource.await;
         });
 
-        Ok(Self { conn, resource_task })
+        Ok(Self { conn, resource_task, registration: None })
     }
 
-    async fn new_async() -> BluezResult<Self> {
+    async fn new_async(registration: Option<(Arc<AtomicU32>, u32)>) -> BluezResult<Self> {
         let (resource, conn) = spawn_blocking(dbus_tokio::connection::new_system_sync)
             .await
             .map_err(|err| BluezError::Task(err.to_string()))??;
+        // BlueZ may die/restart without invoking Profile1.Release or
+        // Agent1.Release. Retire the matching registration generation when
+        // the D-Bus resource ends; never clear a newer registration.
+        let on_disconnect = registration.clone();
         let resource_task = spawn(async move {
             let _ = resource.await;
+            if let Some((state, token)) = on_disconnect {
+                retire_registration(&state, token);
+            }
         });
 
-        Ok(Self { conn, resource_task })
+        if let Some((state, token)) = registration.as_ref() {
+            // A restarted bluetoothd can keep the system bus connection alive
+            // while losing all registered Profile1/Agent1 objects. Monitor the
+            // BlueZ well-known-name owner, not only D-Bus transport closure.
+            let owner_rule = MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged");
+            conn.add_match_no_cb(&owner_rule.match_str()).await?;
+            let state = state.clone();
+            let token = *token;
+            conn.start_receive(owner_rule, Box::new(move |msg, _| {
+                if let Ok((name, old_owner, new_owner)) = msg.read3::<String, String, String>()
+                    && bluez_owner_changed(&name, &old_owner, &new_owner)
+                {
+                    retire_registration(&state, token);
+                }
+                true
+            }));
+        }
+
+        Ok(Self { conn, resource_task, registration })
+    }
+}
+
+fn bluez_owner_changed(name: &str, old_owner: &str, new_owner: &str) -> bool {
+    name == "org.bluez" && !old_owner.is_empty() && old_owner != new_owner
+}
+
+fn retire_registration(state: &AtomicU32, token: u32) {
+    let _ = state.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+impl Drop for DbusConnection {
+    fn drop(&mut self) {
+        if let Some((state, token)) = &self.registration {
+            retire_registration(state, *token);
+        }
     }
 }
 
@@ -115,7 +157,7 @@ impl BluezManager {
     }
 
     async fn open_client_connection() -> BluezResult<DbusConnection> {
-        DbusConnection::new_async().await
+        DbusConnection::new_async(None).await
     }
 
     /// Returns false if iAP2 was not registered or was released by BlueZ since.
@@ -165,7 +207,7 @@ impl BluezManager {
         self.iap2_conn = None;
         self.iap2_registered.store(token, Ordering::Release);
 
-        let conn = DbusConnection::new_async()
+        let conn = DbusConnection::new_async(Some((self.iap2_registered.clone(), token)))
             .await
             .inspect_err(|_| self.unregister_iap2())?;
 
@@ -301,7 +343,7 @@ impl BluezManager {
         let agent_path = "/org/bluez/Agent";
         self.agent_registred.store(token, Ordering::Release);
 
-        let conn = DbusConnection::new_async()
+        let conn = DbusConnection::new_async(Some((self.agent_registred.clone(), token)))
             .await
             .inspect_err(|_| self.unregister_pin_agent())?;
 
@@ -447,5 +489,36 @@ impl BluezManager {
         disconnect?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod registration_recovery_tests {
+    use super::{bluez_owner_changed, retire_registration, AtomicU32, Ordering};
+
+    #[test]
+    fn bluez_service_loss_or_restart_invalidates_registration_only() {
+        assert!(bluez_owner_changed("org.bluez", ":1.20", ""));
+        assert!(bluez_owner_changed("org.bluez", ":1.20", ":1.24"));
+        assert!(!bluez_owner_changed("org.bluez", "", ":1.24"));
+        assert!(!bluez_owner_changed("org.bluez", ":1.24", ":1.24"));
+        assert!(!bluez_owner_changed("org.other", ":1.20", ""));
+    }
+
+    #[test]
+    fn bus_loss_invalidates_current_registration() {
+        let registration = AtomicU32::new(10);
+        retire_registration(&registration, 10);
+        assert_eq!(registration.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn late_release_of_old_connection_does_not_invalidate_replacement() {
+        let registration = AtomicU32::new(10);
+        registration.store(11, Ordering::Release);
+        retire_registration(&registration, 10);
+        assert_eq!(registration.load(Ordering::Acquire), 11);
+        retire_registration(&registration, 11);
+        assert_eq!(registration.load(Ordering::Acquire), 0);
     }
 }

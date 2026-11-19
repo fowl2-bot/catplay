@@ -21,6 +21,8 @@ jobs:
         run: rustc --version && cargo --version
       - name: Run iAP2 streaming/USB packet and link tests
         run: cargo test --locked -p catplay_iap2_link --lib
+      - name: Test USB interface/UDC validation and AP flag logic
+        run: cargo test --locked -p catplay_iap2_usb --lib runtime_
       - name: Run plist protocol fixtures
         run: cargo test --locked -p catplay_plist --tests
       - name: Test loopback MFi RPC with synthetic signer
@@ -69,5 +71,9 @@ jobs:
           sudo cmake --install /tmp/libjpeg-turbo-build
           sudo ldconfig
           echo 'PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig' >> "$GITHUB_ENV"
-      - name: Compile and test Bluetooth adapter propagation
-        run: cargo test --locked -p catplay_c2a --lib --no-default-features runtime_adapter_tests
+      - name: Test BlueZ loss detection and registration generations
+        run: cargo test --locked -p catplay_bt --lib registration_recovery_tests
+      - name: Test wireless AP/carrier/multicast loss and recovery decisions
+        run: cargo test --locked -p catplay_carplay_rx_gadget --lib runtime_readiness_recovery_tests
+      - name: Compile and test Bluetooth adapter and pairing recovery paths
+        run: cargo test --locked -p catplay_c2a --lib --no-default-features runtime_

@@ -55,6 +55,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     bt_last_connect_cache_loaded: bool,
 
     burst_wakeups: bool,
+    last_multicast_check: Option<Instant>,
 }
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
@@ -98,6 +99,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
                 burst_wakeups: false,
+                last_multicast_check: None,
             },
             Ok(LocalState::Initial),
         )
@@ -117,6 +119,10 @@ pub enum CarPlayWirelessGadgetError {
     MacAddressChanged { prev: MacAddr6, current: MacAddr6 },
     #[error("InterfaceGone: {0}")]
     InterfaceGone(GadgetError),
+    #[error("Interface link is not RUNNING: {iface}")]
+    InterfaceNotRunning { iface: String },
+    #[error("IPv6 multicast readiness was lost: {iface}: {reason}")]
+    MulticastLost { iface: String, reason: String },
     #[error("Unexpected state")]
     UnexpectedState,
 }
@@ -139,6 +145,24 @@ pub enum CarPlayWirelessGadgetState {
     Passive,
 }
 
+// Status evaluation separated from syscalls for hardware-free fixtures.
+fn check_network_health(
+    iface: &str,
+    running: io::Result<bool>,
+    multicast: io::Result<()>,
+) -> Result<(), CarPlayWirelessGadgetError> {
+    let is_running = running.map_err(|_| CarPlayWirelessGadgetError::InterfaceNotRunning {
+        iface: iface.into(),
+    })?;
+    if !is_running {
+        return Err(CarPlayWirelessGadgetError::InterfaceNotRunning { iface: iface.into() });
+    }
+    multicast.map_err(|err| CarPlayWirelessGadgetError::MulticastLost {
+        iface: iface.into(),
+        reason: err.to_string(),
+    })
+}
+
 type LocalResult<T> = Result<T, LocalError>;
 type LocalStatus = LocalResult<LocalState>;
 type LocalError = CarPlayWirelessGadgetError;
@@ -158,6 +182,7 @@ impl From<LocalState> for LocalStatus {
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
+    const MULTICAST_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 
     pub fn get_bt_last_connect(&mut self) -> Option<MacAddr6> {
         if let Some(bt) = self.bluetooth.as_mut() {
@@ -267,6 +292,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 server.shutdown().await;
             }
             self.bluetooth.take();
+            self.last_bt_peer_task.take();
+            self.last_multicast_check = None;
             self.last_mac.take();
         }
 
@@ -293,9 +320,28 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
         self.load_bt_last_connect();
         self.sync_bt_last_connect();
 
-        // Healthcheck - AirPlay server
-        if let Some(_server) = self.server.as_ref() {
-            // TODO - detect accept() failures
+        // BlueZ may exit without Profile1.Release. Recover the registered
+        // iAP2 profile rather than leaving a stale advertisement/session.
+        if self.bluetooth.as_ref().is_some_and(|bt| !bt.is_iap2_registered()) {
+            return LocalError::Bluetooth(ArcBox::new(BluetoothError::ProfileLost)).into();
+        }
+
+        // A stable MAC is not sufficient: AP carrier and IPv6 multicast can
+        // disappear without renumbering. Probe link on each steady tick and
+        // multicast at a bounded interval.
+        if self.server.is_some() {
+            let should_probe_multicast = self.last_multicast_check
+                .is_none_or(|last| last.elapsed() >= Self::MULTICAST_HEALTH_INTERVAL);
+            let running = NcmHelper::is_iface_running(&self.iface);
+            let multicast = if should_probe_multicast {
+                NcmHelper::is_mdns_v6_stable(&self.iface)
+            } else {
+                Ok(())
+            };
+            check_network_health(&self.iface, running, multicast)?;
+            if should_probe_multicast {
+                self.last_multicast_check = Some(Instant::now());
+            }
         }
 
         if let Some(last_mac) = self.last_mac {
@@ -407,6 +453,12 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
 
             LocalState::WaitingForStableMulticast { iface, mac } => {
+                if !matches!(NcmHelper::is_iface_running(iface), Ok(true)) {
+                    return LocalState::WaitingForInterfaceRunning {
+                        iface: iface.clone(),
+                        mac: *mac,
+                    }.into();
+                }
                 let stable = NcmHelper::is_mdns_v6_stable(iface);
 
                 match stable {
@@ -563,5 +615,39 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_readiness_recovery_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn running_and_multicast_are_both_required() {
+        assert!(check_network_health("wlan0", Ok(true), Ok(())).is_ok());
+        assert!(matches!(
+            check_network_health("wlan0", Ok(false), Ok(())),
+            Err(CarPlayWirelessGadgetError::InterfaceNotRunning { .. })
+        ));
+        assert!(matches!(
+            check_network_health("wlan0", Err(io::Error::from(ErrorKind::NotFound)), Ok(())),
+            Err(CarPlayWirelessGadgetError::InterfaceNotRunning { .. })
+        ));
+        assert!(matches!(
+            check_network_health("wlan0", Ok(true), Err(io::Error::from(ErrorKind::AddrNotAvailable))),
+            Err(CarPlayWirelessGadgetError::MulticastLost { .. })
+        ));
+    }
+
+    #[test]
+    fn readiness_recovers_after_interface_and_multicast_return() {
+        for result in [
+            check_network_health("wlan0", Ok(false), Ok(())),
+            check_network_health("wlan0", Ok(true), Err(io::Error::from(ErrorKind::AddrNotAvailable))),
+        ] {
+            assert!(result.is_err());
+        }
+        assert!(check_network_health("wlan0", Ok(true), Ok(())).is_ok());
     }
 }

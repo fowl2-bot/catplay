@@ -15,6 +15,8 @@ use macaddr::MacAddr6;
 pub enum BluetoothError {
     #[error("Invalid adapter name: {0}")]
     InvalidAdapter(String),
+    #[error("BlueZ iAP2 profile registration lost")]
+    ProfileLost,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("BlueZ error: {0}")]
@@ -59,6 +61,12 @@ impl BluetoothManager {
             csm,
             last_connect: Default::default(),
         }
+    }
+
+    /// Registration validity includes D-Bus connection loss, even if BlueZ
+    /// never had a chance to send Profile1.Release.
+    pub fn is_iap2_registered(&self) -> bool {
+        self.bluez.as_ref().is_some_and(BluezManager::is_iap2_active)
     }
 
     /// Sets Powered = true on Bluetooth adapter.

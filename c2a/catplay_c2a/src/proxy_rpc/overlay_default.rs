@@ -3,11 +3,12 @@ use crate::{
     ui::UiState,
 };
 use catplay_bt::BluezManager;
-use catplay_util::{EventReconciler, EventSleeper, EventToken, LazyAsync};
+use catplay_util::{EventReconciler, EventSleeper, EventToken, LazyAsync, deadline_after, event_select};
 use log::{debug, warn};
 use std::time::Duration;
 
 pub struct OverlayPolicyDefault {
+    hci: String,
     bluez: LazyAsync<BluezManager>,
     peer: OverlayPeerState,
     overlay: Option<UiState>,
@@ -17,6 +18,7 @@ impl OverlayPolicyDefault {
     pub fn new(hci: &str) -> Self {
         let hci = hci.to_owned();
         Self {
+            hci: hci.clone(),
             bluez: LazyAsync::new(move || Self::start_pin_agent(hci)),
             peer: OverlayPeerState::Unconnected,
             overlay: None,
@@ -97,6 +99,12 @@ impl EventReconciler for OverlayPolicyDefault {
     type Error = ();
 
     async fn reconcile(&mut self) -> Result<(), Self::Error> {
+        // A resolved LazyAsync never recreates its manager unless reset.
+        if self.bluez.as_ref().as_ref().is_some_and(|mgr| !mgr.is_pin_agent_active()) {
+            warn!("BlueZ pairing agent was lost; re-registering");
+            let hci = self.hci.clone();
+            self.bluez.reset(move || Self::start_pin_agent(hci));
+        }
         self.overlay = self.overlay();
         Ok(())
     }
@@ -104,6 +112,6 @@ impl EventReconciler for OverlayPolicyDefault {
 
 impl EventSleeper for OverlayPolicyDefault {
     async fn sleep(&mut self) -> Option<EventToken> {
-        self.bluez.sleep().await
+        event_select!(self.bluez, deadline_after(Duration::from_secs(1)))
     }
 }
