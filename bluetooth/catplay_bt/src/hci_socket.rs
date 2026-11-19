@@ -4,7 +4,39 @@ use std::os::unix::io::RawFd;
 
 use crate::{AF_BLUETOOTH, BTPROTO_HCI, HCI_CHANNEL_CONTROL, MGMT_INDEX_NONE, MgmtEv, MgmtOp, MgmtStatus, SockAddrHci};
 
+fn mgmt_reply_matches(request_opcode: u16, request_adapter: u16, reply_opcode: u16, reply_adapter: u16) -> bool {
+    request_opcode == reply_opcode && request_adapter == reply_adapter
+}
+
+fn check_written_bytes(actual: usize, expected: usize) -> io::Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::WriteZero, "incomplete Bluetooth MGMT command write"))
+    }
+}
+
+fn configure_mgmt_timeout(fd: RawFd) -> io::Result<()> {
+    // A halted controller/BlueZ transition must not block runtime startup
+    // indefinitely in a synchronous kernel MGMT read. Bound both directions.
+    let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    for direction in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        let result = unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, direction,
+                &timeout as *const _ as *const libc::c_void,
+                mem::size_of::<libc::timeval>() as libc::socklen_t)
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > u16::MAX as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Bluetooth MGMT payload too long"));
+    }
     let mut packet = Vec::with_capacity(6 + payload.len());
     packet.extend_from_slice(&opcode.to_le_bytes());
     packet.extend_from_slice(&index.to_le_bytes());
@@ -15,12 +47,16 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
     if written < 0 {
         return Err(io::Error::last_os_error());
     }
+    check_written_bytes(written as usize, packet.len())?;
 
     let mut buf = [0u8; 1024];
     loop {
         let len = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
-        if len <= 0 {
+        if len < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if len == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Bluetooth MGMT socket closed"));
         }
 
         if len < 6 {
@@ -28,7 +64,7 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
         }
 
         let evt_opcode = u16::from_le_bytes([buf[0], buf[1]]);
-        let _evt_index = u16::from_le_bytes([buf[2], buf[3]]);
+        let evt_index = u16::from_le_bytes([buf[2], buf[3]]);
         let evt_len = u16::from_le_bytes([buf[4], buf[5]]) as usize;
         if (len as usize) < 6 + evt_len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "mgmt payload too short"));
@@ -42,7 +78,7 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
 
                 let rsp_opcode = u16::from_le_bytes([buf[6], buf[7]]);
                 let status = buf[8];
-                if rsp_opcode != opcode {
+                if !mgmt_reply_matches(opcode, index, rsp_opcode, evt_index) {
                     continue;
                 }
                 if status != 0x00 {
@@ -58,7 +94,7 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
 
                 let rsp_opcode = u16::from_le_bytes([buf[6], buf[7]]);
                 let status = buf[8];
-                if rsp_opcode != opcode {
+                if !mgmt_reply_matches(opcode, index, rsp_opcode, evt_index) {
                     continue;
                 }
                 if status == 0x00 {
@@ -73,8 +109,8 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
 
 pub fn uuid_string_to_mgmt_le_bytes(uuid: &str) -> Result<[u8; 16], String> {
     let hex: String = uuid.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
-        return Err("UUID must be 32 hex digits".into());
+    if hex.len() != 32 || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return Err("UUID must be 32 ASCII hex digits".into());
     }
 
     let mut bytes = [0u8; 16];
@@ -120,6 +156,11 @@ impl HciSocket {
             return Err(err);
         }
 
+        if let Err(err) = configure_mgmt_timeout(fd) {
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+
         Ok(Self { fd, adapter })
     }
 
@@ -141,5 +182,41 @@ impl HciSocket {
 impl Drop for HciSocket {
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
+    }
+}
+
+#[cfg(test)]
+mod runtime_mgmt_error_tests {
+    use super::*;
+
+    #[test]
+    fn reply_must_match_command_and_adapter() {
+        assert!(mgmt_reply_matches(0x10, 2, 0x10, 2));
+        assert!(!mgmt_reply_matches(0x10, 2, 0x10, 1));
+        assert!(!mgmt_reply_matches(0x10, 2, 0x0e, 2));
+    }
+
+    #[test]
+    fn short_writes_are_errors_not_accepted_partial_commands() {
+        assert!(check_written_bytes(25, 25).is_ok());
+        assert_eq!(check_written_bytes(24, 25).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn bad_multibyte_uuid_never_panics_at_byte_boundary() {
+        for uuid in ["🔐🔐🔐🔐🔐🔐🔐🔐", "xx000000000000000000000000000000"] {
+            assert!(uuid_string_to_mgmt_le_bytes(uuid).is_err());
+        }
+        let valid = uuid_string_to_mgmt_le_bytes("00000000-0000-1000-8000-00805f9b34fb").unwrap();
+        assert_eq!(valid.len(), 16);
+    }
+
+    #[test]
+    fn mgmt_timeout_is_installed_on_regular_local_socket() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        let result = configure_mgmt_timeout(fds[0]);
+        unsafe { libc::close(fds[0]); libc::close(fds[1]) };
+        assert!(result.is_ok());
     }
 }

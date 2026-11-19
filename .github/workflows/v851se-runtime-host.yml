@@ -71,8 +71,8 @@ jobs:
           sudo cmake --install /tmp/libjpeg-turbo-build
           sudo ldconfig
           echo 'PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig' >> "$GITHUB_ENV"
-      - name: Test BlueZ loss detection and registration generations
-        run: cargo test --locked -p catplay_bt --lib registration_recovery_tests
+      - name: Test BlueZ registration, adapter MGMT failure paths and timeouts
+        run: cargo test --locked -p catplay_bt --lib
       - name: Test wireless AP/carrier/multicast loss and recovery decisions
         run: cargo test --locked -p catplay_carplay_rx_gadget --lib runtime_readiness_recovery_tests
       - name: Compile and test Bluetooth adapter and pairing recovery paths
