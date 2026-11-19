@@ -127,6 +127,16 @@ impl PacketCoder {
                 Ok(())
             }
             PacketOrDetect::Packet(item) => {
+                // The packet fields are public. A caller can alter payload
+                // after constructing a header, or supply a frame > u16::MAX.
+                // Reject before writing anything to the transport buffer.
+                let actual_length = item.payload.as_ref()
+                    .map_or(IAP2_HEADER_SIZE, |bytes| IAP2_HEADER_SIZE + bytes.len() + 1);
+                if actual_length > u16::MAX as usize
+                    || item.header.length as usize != actual_length
+                {
+                    return Err(PacketCoderError::InvalidLength { length: actual_length });
+                }
                 let header = item.header.to_bytes();
                 let payload = item.payload;
 
@@ -240,6 +250,54 @@ mod tests {
 
     fn iap2_coder(strict: bool) -> PacketCoder {
         PacketCoder::new(strict)
+    }
+
+    #[test]
+    fn rejects_stale_header_after_payload_mutation_without_writing_partial_frame() {
+        let mut packet = Packet::new_ack(ModSeq(7), ModSeq(6), 1, Some(vec![1, 2]));
+        packet.payload.as_mut().unwrap().extend_from_slice(&[3, 4]);
+        let mut dst = BytesMut::from(&b"existing"[..]);
+        let mut coder = iap2_coder(true);
+
+        assert!(matches!(
+            coder.encode(PacketOrDetect::Packet(packet), &mut dst),
+            Err(PacketCoderError::InvalidLength { .. })
+        ));
+        assert_eq!(&dst[..], b"existing");
+    }
+
+    #[test]
+    fn rejects_overlength_usb_packet_before_encoding_or_truncating() {
+        let mut packet = Packet::new_ack(ModSeq(7), ModSeq(6), 1, None);
+        packet.payload = Some(vec![0; u16::MAX as usize]);
+        let mut dst = BytesMut::new();
+        let mut coder = iap2_coder(true);
+
+        assert!(matches!(
+            coder.encode(PacketOrDetect::Packet(packet), &mut dst),
+            Err(PacketCoderError::InvalidLength { .. })
+        ));
+        assert!(dst.is_empty());
+    }
+
+    #[test]
+    fn reconnect_uses_new_decoder_and_does_not_reuse_failed_usb_transfer() {
+        let packet = PacketOrDetect::Packet(
+            Packet::new_ack(ModSeq(11), ModSeq(10), 1, Some(vec![1, 2, 3]))
+        );
+        let mut wire = BytesMut::new();
+        iap2_coder(true).encode(packet.clone(), &mut wire).unwrap();
+        let mut damaged = wire.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        assert!(matches!(
+            iap2_coder(true).decode(&mut damaged),
+            Err(PacketCoderError::PayloadChecksumInvalid { .. })
+        ));
+        // Do not resume on the corrupt buffer. A freshly opened USB iAP2
+        // session starts with an empty decoder buffer.
+        assert_eq!(iap2_coder(true).decode(&mut wire), Ok(Some(packet)));
+        assert!(wire.is_empty());
     }
 
     #[test]

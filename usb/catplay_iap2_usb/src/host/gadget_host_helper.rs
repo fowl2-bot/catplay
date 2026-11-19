@@ -54,8 +54,7 @@ impl GadgetHostHelper {
         let context = rusb::Context::new()?;
 
         let phones: Vec<Device<Context>> = context
-            .devices()
-            .unwrap()
+            .devices()?
             .iter()
             .filter(|d| {
                 d.device_descriptor()

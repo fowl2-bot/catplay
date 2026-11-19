@@ -18,6 +18,19 @@ use crate::{GadgetError, GadgetResult};
 
 pub struct NcmHelper(());
 
+// All SIOCGIF* ioctls take an IFNAMSIZ-sized NUL-terminated name. Avoid
+// out-of-bounds writes, accidental prefix truncation and CString panics.
+fn validate_interface_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid network interface name"));
+    }
+    Ok(())
+}
+
+fn link_is_operational(flags: libc::c_int) -> bool {
+    flags & (libc::IFF_UP | libc::IFF_RUNNING) == (libc::IFF_UP | libc::IFF_RUNNING)
+}
+
 fn retry<T, E, F: Fn() -> Result<T, E>>(interval: Duration, retries: usize, callback: F) -> Result<T, E> {
     let mut tried = 0;
     let mut ret = callback();
@@ -160,6 +173,7 @@ impl NcmHelper {
     pub fn find_mac_address(ifname: &str) -> GadgetResult<MacAddr6> {
         use libc::{AF_INET, SIOCGIFHWADDR, SOCK_DGRAM, close, ifreq, ioctl, socket};
 
+        validate_interface_name(ifname)?;
         // Use ioctl SIOCGIFHWADDR
         let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
         if fd < 0 {
@@ -189,6 +203,7 @@ impl NcmHelper {
 
     /// Checks for `RUNNING` flag on the interface - allows filtering out interface on which `hostapd`/`wpa_supplicant` hasn't fully started yet.
     pub fn is_iface_running(name: &str) -> io::Result<bool> {
+        validate_interface_name(name)?;
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -206,13 +221,16 @@ impl NcmHelper {
         }
 
         let flags = unsafe { ifr.ifr_ifru.ifru_flags } as libc::c_int;
-        Ok(flags & libc::IFF_RUNNING != 0)
+        Ok(link_is_operational(flags))
     }
 
     /// Check if link-local IPv6 address was marked as stable and Linux started allowing multicast traffic.
     pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
         fn if_nametoindex(name: &str) -> io::Result<u32> {
-            let c = CString::new(name).unwrap();
+            validate_interface_name(name)?;
+            let c = CString::new(name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name")
+            })?;
             let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
             if idx == 0 { Err(io::Error::last_os_error()) } else { Ok(idx) }
         }
@@ -266,5 +284,29 @@ impl NcmHelper {
 
             if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_ncm_readiness_tests {
+    use super::*;
+    #[test]
+    fn invalid_interface_names_fail_before_ioctl_or_socket_creation() {
+        for name in ["", "x0123456789abcdef", "wlan0\0bad"] {
+            assert_eq!(validate_interface_name(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+            assert!(NcmHelper::find_mac_address(name).is_err());
+            assert_eq!(NcmHelper::is_iface_running(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+            assert_eq!(NcmHelper::is_mdns_v6_stable(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        assert!(validate_interface_name("wlan0").is_ok());
+        assert!(validate_interface_name("wlan-1").is_ok());
+    }
+
+    #[test]
+    fn ap_requires_both_administrative_up_and_carrier_running() {
+        assert!(!link_is_operational(0));
+        assert!(!link_is_operational(libc::IFF_UP));
+        assert!(!link_is_operational(libc::IFF_RUNNING));
+        assert!(link_is_operational(libc::IFF_UP | libc::IFF_RUNNING));
     }
 }
