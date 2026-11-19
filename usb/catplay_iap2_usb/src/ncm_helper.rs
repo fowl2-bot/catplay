@@ -51,17 +51,27 @@ fn has_ready_ipv6_link_local(proc_if_inet6: &str, iface: &str) -> bool {
     })
 }
 
-fn retry<T, E, F: Fn() -> Result<T, E>>(interval: Duration, retries: usize, callback: F) -> Result<T, E> {
-    let mut tried = 0;
-    let mut ret = callback();
-
-    while ret.is_err() && tried < retries {
-        tried += 1;
-        ret = callback();
-        sleep(interval);
+/// One initial attempt plus `retries` subsequent attempts. Only wait
+/// *between* failed attempts, never after success or the final failure.
+fn retry_with_sleep<T, E, F: FnMut() -> Result<T, E>>(
+    interval: Duration,
+    retries: usize,
+    mut callback: F,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, E> {
+    let mut result = callback();
+    for _ in 0..retries {
+        if result.is_ok() {
+            break;
+        }
+        pause(interval);
+        result = callback();
     }
+    result
+}
 
-    ret
+fn retry<T, E, F: Fn() -> Result<T, E>>(interval: Duration, retries: usize, callback: F) -> Result<T, E> {
+    retry_with_sleep(interval, retries, callback, sleep)
 }
 
 impl NcmHelper {
@@ -319,6 +329,37 @@ impl NcmHelper {
 #[cfg(test)]
 mod runtime_ncm_readiness_tests {
     use super::*;
+    #[test]
+    fn usb_retry_never_delays_after_success_or_exhaustion() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let pauses = Cell::new(0);
+        let attempt = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 3 { Ok(42) } else { Err("no device") }
+        };
+        assert_eq!(retry_with_sleep(Duration::from_secs(1), 10, attempt, |_| {
+            pauses.set(pauses.get() + 1);
+        }), Ok(42));
+        assert_eq!((calls.get(), pauses.get()), (3, 2));
+
+        calls.set(0);
+        pauses.set(0);
+        assert_eq!(retry_with_sleep(Duration::from_secs(1), 2, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>("still missing")
+        }, |_| pauses.set(pauses.get() + 1)), Err("still missing"));
+        assert_eq!((calls.get(), pauses.get()), (3, 2));
+
+        calls.set(0);
+        pauses.set(0);
+        assert_eq!(retry_with_sleep(Duration::from_secs(1), 0, || {
+            calls.set(calls.get() + 1);
+            Ok::<_, &str>(())
+        }, |_| pauses.set(pauses.get() + 1)), Ok(()));
+        assert_eq!((calls.get(), pauses.get()), (1, 0));
+    }
+
     #[test]
     fn invalid_interface_names_fail_before_ioctl_or_socket_creation() {
         for name in ["", "x0123456789abcdef", "wlan0\0bad"] {

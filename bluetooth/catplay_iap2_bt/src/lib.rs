@@ -28,6 +28,18 @@ pub type BluetoothResult<T> = Result<T, BluetoothError>;
 /// Only BlueZ/controller settling statuses are worth retrying. In particular,
 /// an HCI socket timeout now takes up to five seconds; repeating that forty
 /// times would stall startup for minutes before silently accepting failure.
+/// HCI management uses synchronous kernel read/write calls and can wait
+/// up to the configured socket timeout when a controller disappears. Never
+/// execute those calls on a Tokio executor thread, including current-thread
+/// runtimes used by the headless receiver.
+async fn run_blocking_hci<T: Send + 'static>(
+    task: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| io::Error::other(format!("Bluetooth HCI worker failed: {err}")))?
+}
+
 fn transient_hci_error(err: &io::Error) -> bool {
     let description = err.to_string();
     err.kind() == io::ErrorKind::Interrupted
@@ -183,23 +195,23 @@ impl BluetoothManager {
     }
 
     async fn do_hcihacks(&self, adapter_index: u16) -> io::Result<()> {
-        let hci = HciSocket::new(adapter_index)?;
-
-        if self.hcihacks && self.carplay && !self.server {
-            hci.add_uuid(CARPLAY_EIR_ACCESSORY)
-                .map_err(|err| io::Error::new(err.kind(), format!("failed to register CarPlay BT Accessory EIR: {}", err)))?;
-        }
-        if self.hcihacks && self.carplay && self.server {
-            hci.add_uuid(CARPLAY_EIR_PHONE)
-                .map_err(|err| io::Error::new(err.kind(), format!("failed to register CarPlay BT iPhone EIR: {}", err)))?;
-        }
-
-        if self.hcihacks && self.carplay && !self.server {
-            hci.set_class(CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES)
-                .map_err(|err| io::Error::new(err.kind(), format!("failed to update HCI class to match CarPlay receiver: {}", err)))?;
-        }
-
-        Ok(())
+        let server = self.server;
+        run_blocking_hci(move || {
+            let hci = HciSocket::new(adapter_index)?;
+            if server {
+                hci.add_uuid(CARPLAY_EIR_PHONE).map_err(|err| {
+                    io::Error::new(err.kind(), format!("failed to register CarPlay BT iPhone EIR: {err}"))
+                })?;
+            } else {
+                hci.add_uuid(CARPLAY_EIR_ACCESSORY).map_err(|err| {
+                    io::Error::new(err.kind(), format!("failed to register CarPlay BT Accessory EIR: {err}"))
+                })?;
+                hci.set_class(CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES).map_err(|err| {
+                    io::Error::new(err.kind(), format!("failed to update HCI class to match CarPlay receiver: {err}"))
+                })?;
+            }
+            Ok(())
+        }).await
     }
 
     pub fn get_last_connected(&mut self) -> Option<MacAddr6> {
@@ -255,6 +267,28 @@ impl BluetoothManager {
 #[cfg(test)]
 mod runtime_rfcomm_socket_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_hci_worker_does_not_block_tokio_executor() {
+        // This test never contacts the Bluetooth stack. It simulates a
+        // blocked kernel MGMT read using a standard channel on a worker.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            run_blocking_hci(move || {
+                let _ = started_tx.send(());
+                release_rx.recv().map_err(io::Error::other)?;
+                Ok(27)
+            }).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await.expect("blocking job starved Tokio executor").unwrap();
+        // The underlying operation is still blocked, but Tokio can progress
+        // and deliver the signal above independently of that synchronous IO.
+        assert!(!task.is_finished());
+        release_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 27);
+    }
 
     #[test]
     fn only_transient_hci_errors_retry() {
