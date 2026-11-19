@@ -25,6 +25,17 @@ pub enum BluetoothError {
 
 pub type BluetoothResult<T> = Result<T, BluetoothError>;
 
+/// Only BlueZ/controller settling statuses are worth retrying. In particular,
+/// an HCI socket timeout now takes up to five seconds; repeating that forty
+/// times would stall startup for minutes before silently accepting failure.
+fn transient_hci_error(err: &io::Error) -> bool {
+    let description = err.to_string();
+    err.kind() == io::ErrorKind::Interrupted
+        || description.contains("status=Busy")
+        || description.contains("status=Not powered")
+}
+
+
 /// BlueZ supplies an RFCOMM socket as an owned Unix fd. Tokio assumes
 /// sockets passed to `from_std` are already nonblocking; otherwise an idle
 /// peer may block the runtime's executor and prevent service recovery.
@@ -136,6 +147,12 @@ impl BluetoothManager {
         // TODO: detect BlueZ restart and re-register
         self.start_iap2().await?;
 
+        // Hosts that deliberately disable HCI advertising tweaks must not
+        // open an unnecessary privileged HCI MGMT socket or busy-retry it.
+        if !self.hcihacks || !self.carplay {
+            return Ok(());
+        }
+
         const HCIHACK_ATTEMPTS: usize = 40;
         const HCIHACKS_DELAY: Duration = Duration::from_millis(50);
 
@@ -152,12 +169,12 @@ impl BluetoothManager {
                     }
                     return Ok(());
                 }
-                Err(_) if attempt < HCIHACK_ATTEMPTS => {
+                Err(err) if attempt < HCIHACK_ATTEMPTS && transient_hci_error(&err) => {
                     sleep(HCIHACKS_DELAY).await;
                 }
-                Err(_err) => {
-                    return Ok(());
-                    // return Err(err.into());
+                Err(err) => {
+                    warn!("CarPlay Bluetooth HCI registration failed at adapter {} after {} attempt(s): {}", self.adapter, attempt, err);
+                    return Err(err.into());
                 }
             }
         }
@@ -238,6 +255,22 @@ impl BluetoothManager {
 #[cfg(test)]
 mod runtime_rfcomm_socket_tests {
     use super::*;
+
+    #[test]
+    fn only_transient_hci_errors_retry() {
+        assert!(transient_hci_error(&io::Error::other("MGMT failed (status=Busy)")));
+        assert!(transient_hci_error(&io::Error::other("MGMT failed early (status=Not powered)")));
+        assert!(transient_hci_error(&io::Error::from(io::ErrorKind::Interrupted)));
+        for err in [
+            io::Error::other("MGMT failed (status=Permission denied)"),
+            io::Error::other("MGMT failed (status=Invalid index)"),
+            io::Error::from(io::ErrorKind::TimedOut),
+            io::Error::from(io::ErrorKind::WouldBlock),
+        ] {
+            assert!(!transient_hci_error(&err), "non-transient HCI failure retried: {err}");
+        }
+    }
+
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
 
