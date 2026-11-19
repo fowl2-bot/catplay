@@ -50,6 +50,12 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
     check_written_bytes(written as usize, packet.len())?;
 
     let mut buf = [0u8; 1024];
+    // The control socket receives unsolicited events and other adapters'
+    // replies. A continuous stream of those events can defeat SO_RCVTIMEO,
+    // since the per-read timeout resets with every datagram. Bound the
+    // number of events without completing our command before an error.
+    const MAX_PENDING_EVENTS: usize = 128;
+    let mut pending_events = 0usize;
     loop {
         let len = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
         if len < 0 {
@@ -79,6 +85,11 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
                 let rsp_opcode = u16::from_le_bytes([buf[6], buf[7]]);
                 let status = buf[8];
                 if !mgmt_reply_matches(opcode, index, rsp_opcode, evt_index) {
+                    pending_events += 1;
+                    if pending_events >= MAX_PENDING_EVENTS {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut,
+                            "Bluetooth MGMT command did not complete after event limit"));
+                    }
                     continue;
                 }
                 if status != 0x00 {
@@ -95,14 +106,35 @@ fn send_mgmt_packet(fd: RawFd, opcode: u16, index: u16, payload: &[u8]) -> io::R
                 let rsp_opcode = u16::from_le_bytes([buf[6], buf[7]]);
                 let status = buf[8];
                 if !mgmt_reply_matches(opcode, index, rsp_opcode, evt_index) {
+                    pending_events += 1;
+                    if pending_events >= MAX_PENDING_EVENTS {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut,
+                            "Bluetooth MGMT command did not complete after event limit"));
+                    }
                     continue;
                 }
                 if status == 0x00 {
+                    // A successful Command Status does not finish the
+                    // request: await its matching Command Complete event.
+                    // Count even matching status-only events to prevent a
+                    // controller stuck repeating them from looping forever.
+                    pending_events += 1;
+                    if pending_events >= MAX_PENDING_EVENTS {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut,
+                            "Bluetooth MGMT command did not complete after event limit"));
+                    }
                     continue;
                 }
                 return Err(io::Error::other(format!("MGMT failed early (status={})", MgmtStatus::from(status))));
             }
-            _ => continue,
+            _ => {
+                pending_events += 1;
+                if pending_events >= MAX_PENDING_EVENTS {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut,
+                        "Bluetooth MGMT command did not complete after event limit"));
+                }
+                continue;
+            }
         }
     }
 }
@@ -188,6 +220,66 @@ impl Drop for HciSocket {
 #[cfg(test)]
 mod runtime_mgmt_error_tests {
     use super::*;
+
+    fn run_fake_mgmt_responses(responses: Vec<Vec<u8>>) -> io::Result<()> {
+        let mut pair = [-1; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
+        configure_mgmt_timeout(pair[0]).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut request = [0u8; 64];
+            let len = unsafe { libc::read(pair[1], request.as_mut_ptr() as *mut _, request.len()) };
+            assert!(len >= 6);
+            assert_eq!(&request[..4], &[0x09, 0x00, 0x02, 0x00]);
+            for response in responses {
+                let count = unsafe { libc::write(pair[1], response.as_ptr() as *const _, response.len()) };
+                assert_eq!(count, response.len() as isize);
+            }
+            unsafe { libc::close(pair[1]); }
+        });
+        let result = send_mgmt_packet(pair[0], 9, 2, &[0x10]);
+        unsafe { libc::close(pair[0]); }
+        peer.join().unwrap();
+        result
+    }
+
+    fn mgmt_complete(opcode: u16, adapter: u16, status: u8) -> Vec<u8> {
+        let mut bytes = vec![1u8, 0]; // Command Complete event
+        bytes.extend_from_slice(&adapter.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&opcode.to_le_bytes());
+        bytes.push(status);
+        bytes
+    }
+
+    #[test]
+    fn socket_reply_filters_other_adapters_and_commands_before_success() {
+        assert!(run_fake_mgmt_responses(vec![
+            mgmt_complete(9, 1, 0),
+            mgmt_complete(10, 2, 0),
+            mgmt_complete(9, 2, 0),
+        ]).is_ok());
+    }
+
+    #[test]
+    fn socket_reply_rejects_nonzero_mgmt_status() {
+        let error = run_fake_mgmt_responses(vec![mgmt_complete(9, 2, 0x14)]).unwrap_err();
+        assert!(error.to_string().contains("Permission denied"));
+    }
+
+    #[test]
+    fn unsolicited_mgmt_event_flood_is_bounded() {
+        let unsolicited = vec![0xff, 0xff, 0, 0, 0, 0];
+        let error = run_fake_mgmt_responses(vec![unsolicited; 128]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn repeated_mgmt_command_status_without_completion_is_bounded() {
+        let mut packet = mgmt_complete(9, 2, 0);
+        packet[0] = 2; // Command Status success (not Command Complete)
+        let error = run_fake_mgmt_responses(vec![packet; 128]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn reply_must_match_command_and_adapter() {
