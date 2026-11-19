@@ -54,8 +54,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     bt_last_connect_cache_file: Option<String>,
     bt_last_connect_cache_loaded: bool,
 
-    burst_wakeups: bool,
     last_multicast_check: Option<Instant>,
+    poll_delay: Duration,
 }
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
@@ -98,8 +98,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 last_mac: None,
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
-                burst_wakeups: false,
                 last_multicast_check: None,
+                poll_delay: Duration::from_millis(50),
             },
             Ok(LocalState::Initial),
         )
@@ -161,6 +161,21 @@ fn check_network_health(
         iface: iface.into(),
         reason: err.to_string(),
     })
+}
+
+// While the radio is absent, frequent polling allocates a new D-Bus
+// connection per attempt. Use slower retries for waits, rapid ticks only
+// for local state transitions.
+fn poll_interval(status: &Result<CarPlayWirelessGadgetState, CarPlayWirelessGadgetError>) -> Duration {
+    match status {
+        Err(_) | Ok(CarPlayWirelessGadgetState::WaitingForBluetooth { .. })
+        | Ok(CarPlayWirelessGadgetState::StartingBluetoothPower { .. }) => Duration::from_millis(500),
+        Ok(CarPlayWirelessGadgetState::WaitingForInterface { .. })
+        | Ok(CarPlayWirelessGadgetState::WaitingForInterfaceRunning { .. })
+        | Ok(CarPlayWirelessGadgetState::WaitingForStableMulticast { .. }) => Duration::from_millis(250),
+        Ok(CarPlayWirelessGadgetState::Inviting | CarPlayWirelessGadgetState::Receiving | CarPlayWirelessGadgetState::Passive) => Duration::from_millis(500),
+        Ok(_) => Duration::from_millis(50),
+    }
 }
 
 type LocalResult<T> = Result<T, LocalError>;
@@ -266,14 +281,7 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
 
 impl<T: AirPlayReceiverSink> EventSleeper for CarPlayWirelessGadget<T> {
     async fn sleep(&mut self) -> Option<catplay_util::EventToken> {
-        event_select!(deadline_after(if self.burst_wakeups {
-            Duration::from_millis(50)
-        } else {
-            // AirPlay does not provide a callback when a session is released,
-            // so we periodically check find_active_session(). This fallback
-            // exists primarily to detect that session release.
-            Duration::from_millis(500)
-        }))
+        event_select!(deadline_after(self.poll_delay))
     }
 }
 
@@ -297,11 +305,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             self.last_mac.take();
         }
 
-        self.burst_wakeups = match new {
-            Err(_) => true,
-            Ok(LocalState::Inviting | LocalState::Receiving | LocalState::Passive) => false,
-            Ok(_) => true,
-        };
+        self.poll_delay = poll_interval(&new);
 
         new
     }
@@ -622,6 +626,22 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 mod runtime_readiness_recovery_tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn slow_polling_when_bluez_missing_or_power_attempt_repeats() {
+        let mac = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(poll_interval(&Ok(LocalState::WaitingForBluetooth { hci: "hci1".into() })),
+            Duration::from_millis(500));
+        assert_eq!(poll_interval(&Ok(LocalState::StartingBluetoothPower { hci: "hci1".into(), mac })),
+            Duration::from_millis(500));
+        assert_eq!(poll_interval(&Ok(LocalState::WaitingForInterface { iface: "wlan0".into() })),
+            Duration::from_millis(250));
+        assert_eq!(poll_interval(&Ok(LocalState::Inviting)), Duration::from_millis(500));
+        assert_eq!(poll_interval(&Ok(LocalState::StartingServer { iface: "wlan0".into(), mac })),
+            Duration::from_millis(50));
+        assert_eq!(poll_interval(&Err(LocalError::UnexpectedState)), Duration::from_millis(500));
+    }
+
 
     #[test]
     fn running_and_multicast_are_both_required() {
