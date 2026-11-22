@@ -80,3 +80,14 @@ tests. The UI is not a permission boundary: enabling the upstream server still
 exposes its unauthenticated PUT route directly to any reachable client. The
 user approved local writes as a product feature, not unlimited OTA/recovery
 access or switching on live V851SE services without review.
+
+## Host-only implementation progress — ISSUE-82
+
+`c2a/catplay_c2a/src/status_export.rs` now provides a **tested opt-in**
+atomic status-v1 file writer. It implements the IPC publisher described
+above, but is **not wired to `Main::do_loop`**, nor has the firmware consumer
+been implemented. The source code validates a pre-created private owned
+directory and writes 0600 JSON snapshots through a same-directory temporary
+file plus rename. The firmware integration owner must confirm the target
+filesystem, permissions for the separate HTTP process, resource budget,
+source stale detection, startup and crash/rollback behaviour before using it.

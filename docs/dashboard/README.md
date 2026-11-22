@@ -148,3 +148,26 @@ Offline host test (no network or dongle):
 ```bash
 node --test docs/dashboard/admin.test.cjs docs/dashboard/viewer.test.cjs
 ```
+
+## Atomic runtime status file exporter (ISSUE-82)
+
+An **opt-in Rust library module**, `c2a/catplay_c2a/src/status_export.rs`,
+implements `StatusFileExporter::new(reader, private_dir, max_age)` and
+`publish_once()`: it snapshots the existing redacted status-v1 reader, rejects
+stale/invalid/oversized content, writes to an exclusive 0600 same-directory
+temporary file and renames atomically to `status-v1.json`. The directory must
+be absolute, private (0700), owned by the current process and pre-created by
+the caller. Tests cover stale data, permissions, symlinks, simultaneous
+readers/writers and JSON integrity.
+
+**Still not live:** This module is compiled but neither instantiated nor
+called by `Main`, and has no timer, HTTP listener, boot script or directory
+creation. The firmware owner must select a real tmpfs directory, a safe
+producer cadence, reader UID/group permissions, timestamp validation and
+status HTTP route before shipping it. Stale files are not automatically
+deleted; the HTTP reader must reject their `captured_at`. On crash the last
+file may remain, so do not treat existence as liveness.
+
+```bash
+cargo test --locked -j1 -p catplay_c2a --lib --no-default-features status_export
+```
