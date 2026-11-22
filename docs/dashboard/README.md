@@ -192,3 +192,17 @@ future runtime/firmware integration. Test with:
 ```bash
 cargo test --locked -j1 -p catplay_c2a --lib --no-default-features system_diagnostics
 ```
+
+## Sanitized head-unit input and feature observations (ISSUE-96)
+
+A separate `HeadUnitDiagnosticsV1` DTO in
+`c2a/catplay_c2a/src/headunit_diagnostics.rs` now captures real cached
+car `/info` display/input capabilities. The CatPlay session publishes them
+with generation guards and clears them when the car disconnects; iPhone
+feature negotiation is recorded **separately**, and cleared on phone
+teardown. `Main::status_reader().read_headunit(max_age)` is an opt-in
+read-only accessor. No WebUI route is wired yet: the firmware integration owner
+must decide the bounded IPC handoff for `/api/v1/diagnostics/headunit`. The
+strict `status-v1.json` schema remains unchanged. Only fixed booleans, bounded
+numbers, input type, counts and timestamps are exported; no device IDs, raw
+HID descriptors, gestures, vehicle sensor readings or pairing material.

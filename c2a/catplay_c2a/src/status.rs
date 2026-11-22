@@ -1,6 +1,8 @@
 //! Read-only, transport-independent runtime observations. No configuration or raw
 //! errors enter this module. One bounded latest value; serialization is outside
 //! the lock. Physical radio, firmware acceptance and recovery remain unknown.
+use crate::headunit_diagnostics::{ControllerCapabilities, HeadUnitDiagnosticsV1};
+use catplay_carplay::msg::{ControllerFeature, InfoMessageResponse};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -148,6 +150,7 @@ pub enum StatusEncodeError {
 
 struct State {
     snapshot: StatusSnapshot,
+    headunit: Option<HeadUnitDiagnosticsV1>,
     captured: Instant,
     wall: SystemTime,
     generation: u64,
@@ -192,6 +195,7 @@ impl RuntimeStatus {
                 acceptance: Acceptance::default(),
                 last_error: LastError::default(),
             },
+            headunit: None,
             captured: mono,
             wall,
             generation: 0,
@@ -217,6 +221,7 @@ impl Drop for RuntimeStatus {
         self.publisher.update(None, |s| {
             s.alive = false;
             s.session = false;
+            s.headunit = None;
             s.snapshot.source.availability = Availability::Unavailable;
             s.snapshot.links = Links {
                 car_usb: LinkState::Unavailable,
@@ -233,9 +238,30 @@ impl Drop for RuntimeStatus {
 }
 /// Cloneable consumer capability. It cannot mutate engine state. Age is based
 /// on the last producer observation, not the time of this read.
+#[derive(Clone, Debug)]
+pub struct HeadUnitRead {
+    pub snapshot: HeadUnitDiagnosticsV1,
+    pub freshness: Freshness,
+}
 #[derive(Clone)]
 pub struct StatusReader(Arc<Mutex<State>>);
 impl StatusReader {
+    /// Separate diagnostic DTO, never appended to the strict status-v1 JSON.
+    /// It is present only during the car session whose /info produced it.
+    pub fn read_headunit(&self, max_age: Duration) -> Option<HeadUnitRead> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.alive || !state.session {
+            return None;
+        }
+        state.headunit.clone().map(|snapshot| HeadUnitRead {
+            snapshot,
+            freshness: if Instant::now().saturating_duration_since(state.captured) > max_age {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            },
+        })
+    }
     pub fn read(&self, max_age: Duration) -> StatusRead {
         self.read_at(Instant::now(), max_age)
     }
@@ -283,6 +309,7 @@ impl StatusPublisher {
             s.inviting = inviting;
             if car != LinkState::Connected {
                 s.session = false;
+                s.headunit = None;
                 s.snapshot.links.phone_session = if car == LinkState::Unavailable {
                     LinkState::Unavailable
                 } else {
@@ -310,6 +337,7 @@ impl StatusPublisher {
         let generation = s.generation;
         if s.alive {
             s.session = true;
+            s.headunit = None; // Never retain the previous car's capabilities.
             s.alternate_supported = alternate_supported;
             s.snapshot.links.car_usb = LinkState::Connected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
@@ -343,6 +371,31 @@ pub(crate) struct CarStatusSession {
     generation: u64,
 }
 impl CarStatusSession {
+    pub(crate) fn observe_headunit(&self, info: &InfoMessageResponse, car_enabled: &[ControllerFeature]) {
+        if let Some(observed_at) = timestamp(SystemTime::now()) {
+            let value = HeadUnitDiagnosticsV1::from_car_info(info, car_enabled, observed_at);
+            self.publish_headunit(value);
+        }
+    }
+    fn publish_headunit(&self, value: HeadUnitDiagnosticsV1) {
+        self.publisher
+            .update(Some(self.generation), move |s| s.headunit = Some(value));
+    }
+    pub(crate) fn phone_negotiated(&self, enabled: &[ControllerFeature]) {
+        let features = ControllerCapabilities::from_enabled(enabled);
+        self.publisher.update(Some(self.generation), move |s| {
+            if let Some(car) = s.headunit.as_mut() {
+                car.phone_negotiated = Some(features);
+            }
+        });
+    }
+    pub(crate) fn clear_phone_negotiation(&self) {
+        self.publisher.update(Some(self.generation), |s| {
+            if let Some(car) = s.headunit.as_mut() {
+                car.phone_negotiated = None;
+            }
+        });
+    }
     pub(crate) fn observe(&self, phone: bool, main: DisplayState, alternate: DisplayState) {
         self.publisher.update(Some(self.generation), |s| {
             s.snapshot.links.phone_session = if phone {
@@ -364,6 +417,9 @@ impl CarStatusSession {
         self.publisher.update(Some(self.generation), |s| {
             s.inviting = false;
             s.snapshot.links.phone_session = LinkState::Disconnected;
+            if let Some(car) = s.headunit.as_mut() {
+                car.phone_negotiated = None;
+            }
         });
     }
 
@@ -390,6 +446,7 @@ impl Drop for CarStatusSession {
     fn drop(&mut self) {
         self.publisher.update(Some(self.generation), |s| {
             s.session = false;
+            s.headunit = None;
             s.snapshot.links.car_usb = LinkState::Disconnected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
             s.snapshot.displays = Displays::default();
@@ -402,6 +459,91 @@ mod tests {
     use super::*;
     fn dimensions() -> Dimensions {
         Dimensions::observed(800, 480, Some(30), 160.0)
+    }
+    fn sample_headunit() -> HeadUnitDiagnosticsV1 {
+        HeadUnitDiagnosticsV1 {
+            schema_version: 1,
+            car_observed_at: "2026-11-23T00:00:00Z".into(),
+            displays: vec![],
+            displays_truncated: false,
+            hid_devices_count: 0,
+            hid_devices_truncated: false,
+            car_enabled: ControllerCapabilities::from_enabled(&[ControllerFeature::AltScreen]),
+            phone_negotiated: None,
+        }
+    }
+    #[test]
+    fn headunit_capabilities_follow_car_generation_and_disconnect() {
+        let source = RuntimeStatus::new();
+        let reader = source.reader();
+        assert!(reader.read_headunit(Duration::from_secs(60)).is_none());
+        let first = source.publisher().car_connected(dimensions(), true);
+        first.publish_headunit(sample_headunit());
+        assert!(
+            reader
+                .read_headunit(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .car_enabled
+                .alt_screen
+        );
+        first.phone_negotiated(&[ControllerFeature::Hevc]);
+        assert!(
+            reader
+                .read_headunit(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .phone_negotiated
+                .unwrap()
+                .hevc
+        );
+        first.phone_disconnected();
+        assert!(
+            reader
+                .read_headunit(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .phone_negotiated
+                .is_none()
+        );
+        let second = source.publisher().car_connected(dimensions(), false);
+        assert!(reader.read_headunit(Duration::from_secs(60)).is_none());
+        second.publish_headunit(sample_headunit());
+        first.phone_negotiated(&[ControllerFeature::Hevc]); // stale generation cannot mutate new one
+        drop(first);
+        assert!(
+            reader
+                .read_headunit(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .phone_negotiated
+                .is_none()
+        );
+        drop(second);
+        assert!(reader.read_headunit(Duration::from_secs(60)).is_none());
+    }
+    #[test]
+    fn headunit_metadata_not_added_to_strict_status_v1_wire() {
+        let source = RuntimeStatus::new();
+        let session = source.publisher().car_connected(dimensions(), true);
+        session.publish_headunit(sample_headunit());
+        let v1 = source
+            .reader()
+            .read(Duration::from_secs(60))
+            .to_json()
+            .unwrap();
+        assert!(!v1.contains("headunit"));
+        assert!(!v1.contains("car_enabled"));
+        assert!(!v1.contains("hid_devices"));
+        source
+            .publisher()
+            .transport(LinkState::Disconnected, false, false);
+        assert!(
+            source
+                .reader()
+                .read_headunit(Duration::from_secs(60))
+                .is_none()
+        );
     }
     #[test]
     fn unusable_wall_clock_refuses_contract_serialization() {

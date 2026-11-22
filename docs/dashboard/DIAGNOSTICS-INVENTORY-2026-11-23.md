@@ -45,3 +45,28 @@ The existing `admin.html` can add **System**, **Head unit**, **Inputs**, **Logs*
 `c2a/catplay_c2a/src/system_diagnostics.rs` now provides an **opt-in** `system_diagnostics::collect()` and `SystemDiagnosticsV1::to_json()` for `/proc/meminfo`, `/proc/self/status`, `/proc/uptime` and `/proc/loadavg`. Read limits are 8 KiB per info/status file and 128 bytes per uptime/load file, with safe nulls for absent, oversized or invalid input. Linux `kB` is converted to **bytes**, uptime is seconds and `load_1`, `load_5`, `load_15` are **load averages, not percentages**. Process RSS means the c2a runtime **only when invoked from c2a**. Fixed fields carry no user identifiers, device identity, process names, logs or secrets. Native tests use fake proc trees, including malformed values, overflow and missing fields. This module does not start, poll or serve a network endpoint on its own.
 
 **Backend integration still required:** a later reviewed CatPlay runtime caller must invoke this sampler and publish a bounded snapshot with valid freshness; the separate firmware HTTP service must expose it under a fixed same-origin diagnostics route. No temperature, HU capability event stream or raw kernel logs are implemented by this sampler.
+
+## Sanitized head-unit publisher — ISSUE-96
+
+`c2a/catplay_c2a/src/headunit_diagnostics.rs` now defines a separate
+`HeadUnitDiagnosticsV1` projection of the **actual** cached car `/info` and
+car/controller feature negotiation. `CarManager::new_with_status()` observes
+this data after the car handshake and publishes it through the existing
+session-generation-guarded status state. `CarManager::on_negotiate_features()`
+sets the *distinct* phone-negotiated flags; phone/car disconnect clears them.
+`Main::status_reader().read_headunit(max_age)` is a read-only, opt-in engine
+consumer; **no HTTP endpoint has been added** and strict `status-v1` is not
+altered.
+
+The payload contains at most **four displays**, sanitized width/height/FPS,
+fixed flags for knob, low-/high-fidelity touch and touchpad, primary input type,
+number of HID devices (capped at 64), and fixed `AltScreen`, HEVC, view area,
+corner mask, session management and vehicle-state-**protocol capability**
+booleans. It never exports device UUIDs, OEM assets, HID descriptors, names,
+MACs, pairing data, arbitrary strings, or actual speed/location readings.
+Truncation flags preserve honesty when a car advertises more than the limits.
+`car_observed_at` describes the original car `/info`, not an HTTP read time.
+
+A firmware integrator may later expose `GET /api/v1/diagnostics/headunit` using
+this schema; that requires a reviewed IPC/export bridge in addition to the
+existing `status-v1.json` export. Its values are **not yet viewable live**.

@@ -113,11 +113,13 @@ impl CarManager {
         let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
 
         let status = status.map(|publisher| {
-            publisher.car_connected(
+            let session = publisher.car_connected(
                 crate::status::Dimensions::observed(width, height, screen.max_fps, dpi as f64),
                 car.enabled_features()
                     .contains(&ControllerFeature::AltScreen),
-            )
+            );
+            session.observe_headunit(info, car.enabled_features());
+            session
         });
         Ok(Self {
             status,
@@ -481,6 +483,9 @@ impl CarManager {
             iphone: handle.clone(),
         });
         self.iphone_features.clear();
+        if let Some(status) = self.status.as_ref() {
+            status.clear_phone_negotiation();
+        }
         self.overlay.set_iphone_peer(Some(handle.clone()));
         self.publish_status();
     }
@@ -493,6 +498,7 @@ impl CarManager {
         self.iphone_features = enabled.clone();
         if let Some(status) = self.status.as_ref() {
             status.alternate_supported(enabled.contains(&ControllerFeature::AltScreen));
+            status.phone_negotiated(&enabled);
         }
         enabled
     }
