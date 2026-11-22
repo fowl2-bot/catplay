@@ -39,3 +39,9 @@ The existing `admin.html` can add **System**, **Head unit**, **Inputs**, **Logs*
 5. Port/hardware owner: later verify actual V851SE kernel/proc/sysfs permissions, memory/CPU cost, AP reachability, read/write settings controls, Hyundai i30 advertised flags and car-specific sensor availability. No live firmware modification or connected-car experiments in this issue.
 
 **Acceptance caveat:** Dynamic vehicle sensors are optional/unknown until verified on the car; published diagnostic values should carry *where observed*, *when*, and *which process* to avoid conflating the car, the V851SE dongle, and the viewer's browser.
+
+## Host-only sampler added — ISSUE-85
+
+`c2a/catplay_c2a/src/system_diagnostics.rs` now provides an **opt-in** `system_diagnostics::collect()` and `SystemDiagnosticsV1::to_json()` for `/proc/meminfo`, `/proc/self/status`, `/proc/uptime` and `/proc/loadavg`. Read limits are 8 KiB per info/status file and 128 bytes per uptime/load file, with safe nulls for absent, oversized or invalid input. Linux `kB` is converted to **bytes**, uptime is seconds and `load_1`, `load_5`, `load_15` are **load averages, not percentages**. Process RSS means the c2a runtime **only when invoked from c2a**. Fixed fields carry no user identifiers, device identity, process names, logs or secrets. Native tests use fake proc trees, including malformed values, overflow and missing fields. This module does not start, poll or serve a network endpoint on its own.
+
+**Backend integration still required:** a later reviewed CatPlay runtime caller must invoke this sampler and publish a bounded snapshot with valid freshness; the separate firmware HTTP service must expose it under a fixed same-origin diagnostics route. No temperature, HU capability event stream or raw kernel logs are implemented by this sampler.

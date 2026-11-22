@@ -21,3 +21,4 @@ pub use prod_gadget::*;
 pub mod proxy_rpc;
 pub mod status;
 pub mod status_export;
+pub mod system_diagnostics;
