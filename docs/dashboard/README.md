@@ -109,3 +109,14 @@ The viewer has no npm dependencies. The checked-in sample is validated against
 fixture scenarios additionally passed the JavaScript v1 validator. Runtime
 sources and `viewer.html` share a Git checkout, but there is no runtime HTML
 injection or new listener.
+
+## Live admin UI integration proposal (ISSUE-75)
+
+See [ADMIN-UI-INTEGRATION.md](ADMIN-UI-INTEGRATION.md) for a **review-gated,
+offline** integration contract: existing firmware property HTTP server, a bounded
+status-v1 IPC snapshot bridge from the separate `c2a` engine, hardening of
+existing unauthenticated settings routes before enabling any listener,
+read-only API/UX behavior and later authenticated settings/maintenance phases.
+This is **not a deployed feature or approval to open a network port**. For
+upstream/source reuse and licensing context, see
+[PRIOR-ART-2026-11-23.md](PRIOR-ART-2026-11-23.md).
