@@ -43,7 +43,11 @@
     .value { text-align:right; min-width:0; font-weight:650; overflow-wrap:anywhere; }
     .value.good { color:#a8d9c0; } .value.pending { color:#f1d594; }
     /* At phone widths each setting gets its own readable label, field and Save. */
-    .setting { display:grid; grid-template-columns:minmax(0,1fr); gap:9px; align-items:center; border-top:1px solid #354861; padding:16px 0; }
+    .setting { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; align-items:center; border-top:1px solid #354861; padding:14px 0; }
+    .setting[hidden] { display:none !important; }
+    .setting > .setting-name, .setting > .setting-result { grid-column:1 / -1; }
+    .setting > input, .setting > select { grid-column:1; }
+    .setting > button { grid-column:2; }
     .setting-search { display:grid; gap:7px; margin:16px 0; }
     .setting-search label { font-size:14px; color:#bdcbd9; font-weight:650; }
     .setting-name { display:block; min-width:0; font:14px/1.4 ui-monospace,Menlo,Consolas,monospace; overflow-wrap:anywhere; }
@@ -52,7 +56,7 @@
       padding:10px; color:#f5f8fd; background:#101b2d; font-size:16px; }
     button { min-height:44px; border:1px solid #879bb3; border-radius:9px; padding:10px 14px; color:#e9f2ff;
       background:#273a54; font-size:15px; font-weight:650; cursor:pointer; touch-action:manipulation; }
-    .setting button { width:100%; }
+    .setting button { min-width:80px; width:auto; }
     button.primary { background:#d7e9fa; color:#14243b; border:0; }
     button:disabled { opacity:.5; cursor:wait; }
     :is(button,input,select,a):focus-visible { outline:3px solid #89baf5; outline-offset:2px; }
@@ -64,8 +68,8 @@
       .section-nav { margin-inline:-22px; padding-inline:22px; }
       .summary, .panels { grid-template-columns:repeat(2,minmax(0,1fr)); }
       .setting { grid-template-columns:minmax(110px,1fr) minmax(140px,1.3fr) auto; gap:12px; }
-      .setting button { width:auto; }
-      .setting-result { grid-column:2 / -1; }
+      .setting > .setting-name, .setting > input, .setting > select, .setting > button { grid-column:auto; }
+      .setting > .setting-result { grid-column:2 / -1; }
       .panel, .summary-item { padding:20px; }
     }
     @media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }

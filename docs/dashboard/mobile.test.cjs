@@ -10,7 +10,9 @@ test('mobile-first CSS uses a single-column baseline and enhances at 600px', () 
   assert.ok(css, 'CSS exists');
   const base = css.split('@media(min-width:600px)')[0];
   assert.match(base, /\.summary,\s*\.panels\s*\{[^}]*grid-template-columns:minmax\(0,1fr\)/);
-  assert.match(base, /\.setting\s*\{[^}]*grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(base, /\.setting\s*\{[^}]*grid-template-columns:minmax\(0,1fr\) auto/);
+  assert.match(base, /\.setting\[hidden\]\s*\{[^}]*display:none !important/);
+  assert.match(base, /\.setting > \.setting-name, \.setting > \.setting-result\s*\{[^}]*grid-column:1 \/ -1/);
   assert.doesNotMatch(css, /@media\(max-width:/);
   assert.match(css, /@media\(min-width:600px\)/);
   assert.match(css, /@media\(prefers-reduced-motion:reduce\)/);

@@ -245,3 +245,21 @@ have no browser dependency:
 ```bash
 node --test docs/dashboard/mobile.test.cjs docs/dashboard/admin.test.cjs docs/dashboard/diagnostics.test.cjs docs/dashboard/viewer.test.cjs
 ```
+
+## Screenshot-backed visual polish (ISSUE-113)
+
+The 390px and desktop Chromium captures prompted a more compact mobile
+property editor: label above, input + 44px Save beside it, and an independently
+wrapped result message below. Explicit `[hidden]` CSS ensures filtering
+really hides rows in browsers, not only in DOM tests. To reproduce static
+layout screenshots without a live dongle, with optional Playwright installed:
+
+```bash
+python3 docs/dashboard/mobile-viewport-smoke.py --screenshots /tmp/catplay-admin-layouts
+```
+
+Screenshots with simulated runtime/setting values are illustrative and must
+**not** be interpreted as evidence of live firmware connectivity. The actual
+WebUI is still static HTML + embedded CSS + vanilla JS (no TypeScript,
+React, Angular, Vue or frontend build); the existing firmware's minimal
+property HTML is generated independently in Rust and has not been replaced.

@@ -31,3 +31,17 @@ ISSUE-108 changes:
 | **P3** | **Firmware update, rollback and recovery** | Safe updates from phone, version comparison, tested recoverability | Hardware boot/FEL/recovery verified, signed/hashed artifacts, progress and rollback gates, administrator access; high consequence. No arbitrary script execution. |
 
 **Recommendation:** Prioritize P0 backend integration and P1 troubleshooting/typed settings, **not** a full desktop-style dashboard or JavaScript framework. The 320px mobile view should remain the reference design. Before adding configuration toggles, ensure the existing firmware `/props` really contains property definitions and preserves edits across reboot; both were unverified upstream. Keep the WebUI small and useful while parked, not an interaction surface intended for use by the driver while moving.
+
+## Screenshot-backed visual polish — ISSUE-113
+
+A separate offline Playwright/Chromium render of `admin.html` with clearly
+**simulated** status, setting, system and head-unit data confirms the 390px
+phone and 1280px desktop hierarchy and identifies overly tall setting cards.
+The phone form now places the **44px Save button next to the field** while
+retaining a full-width label and a status/error row. At widths 320/390/768/1280
+the compact field/Save layout stays within the viewport; the local name filter
+has an explicit `[hidden]` CSS rule (avoids author `display:grid` overriding
+the browser's hidden attribute). Browser screenshots are mock previews, not
+on-device evidence. The Node mobile tests assert the CSS structure and the
+optional Playwright smoke script now checks the actual hidden form style and
+can save layout screenshots using `--screenshots DIR`.
