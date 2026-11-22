@@ -171,3 +171,11 @@ file may remain, so do not treat existence as liveness.
 ```bash
 cargo test --locked -j1 -p catplay_c2a --lib --no-default-features status_export
 ```
+
+## Extended diagnostics source inventory (ISSUE-83)
+
+See [DIAGNOSTICS-INVENTORY-2026-11-23.md](DIAGNOSTICS-INVENTORY-2026-11-23.md)
+for verified head-unit display/HID/gesture capability fields, distinction from
+actual vehicle sensor readings, Linux RAM/CPU/uptime/thermal sources, safe
+bounded kernel/application logs, and the proposed independent diagnostic JSON
+endpoints. This is an **offline source audit**, not a running diagnostics API.
