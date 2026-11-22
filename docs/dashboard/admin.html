@@ -25,6 +25,7 @@
     .summary-item strong { display:block; font-size:22px; margin-top:4px; }
     .micro { font-size: 12px; color: #b5c9db; overflow-wrap:anywhere; }
     .panels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    h3 { font-size:16px; margin:0 0 10px; }
     .metric { display:flex; justify-content:space-between; gap:14px; border-top:1px solid #354861; padding:8px 0; }
     .metric-label { color:#bdcbd9; }
     .value { text-align:right; font-weight:650; overflow-wrap:anywhere; }
@@ -42,6 +43,7 @@
   </style>
   <script src="viewer.js" defer></script>
   <script src="admin.js" defer></script>
+  <script src="diagnostics.js" defer></script>
 </head>
 <body>
   <main>
@@ -64,6 +66,16 @@
         <p class="micro">Captured <span id="captured">—</span> · Last transition <span id="transition">—</span></p>
         <div id="panels" class="panels"></div>
       </div>
+    </section>
+    <section class="panel" aria-labelledby="systemDiagnosticsTitle">
+      <div class="section-head"><h2 id="systemDiagnosticsTitle">System diagnostics</h2><button id="reloadSystemDiagnostics" type="button">Refresh</button></div>
+      <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
+      <div id="systemDiagnostics" class="panels"></div>
+    </section>
+    <section class="panel" aria-labelledby="headunitDiagnosticsTitle">
+      <div class="section-head"><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2><button id="reloadHeadunitDiagnostics" type="button">Refresh</button></div>
+      <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
+      <div id="headunitDiagnostics" class="panels"></div>
     </section>
     <section class="panel" aria-labelledby="settingsTitle">
       <div class="section-head"><h2 id="settingsTitle">Device settings</h2><button id="reloadSettings" type="button">Reload</button></div>

@@ -70,3 +70,12 @@ Truncation flags preserve honesty when a car advertises more than the limits.
 A firmware integrator may later expose `GET /api/v1/diagnostics/headunit` using
 this schema; that requires a reviewed IPC/export bridge in addition to the
 existing `status-v1.json` export. Its values are **not yet viewable live**.
+
+## Optional browser panels — ISSUE-98
+
+The existing `admin.html` now includes independently refreshed **System**
+and **Head unit** panels via `diagnostics.js`. Tests cover valid and missing
+endpoints, malformed/oversized/unknown fields, stale system snapshots, safe
+DOM rendering and same-origin GET-only transport. The Rust producers exist
+but the *firmware* routes and cross-process transfer do not yet; do not claim
+this is a live V851SE feature. Admin property writes are unchanged.

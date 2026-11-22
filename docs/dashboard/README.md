@@ -206,3 +206,25 @@ must decide the bounded IPC handoff for `/api/v1/diagnostics/headunit`. The
 strict `status-v1.json` schema remains unchanged. Only fixed booleans, bounded
 numbers, input type, counts and timestamps are exported; no device IDs, raw
 HID descriptors, gestures, vehicle sensor readings or pairing material.
+
+## Optional System and Head-unit browser panels (ISSUE-98)
+
+`admin.html` now loads dependency-free `diagnostics.js`. The **System** panel
+consumes an optional same-origin `GET /api/v1/diagnostics/system` showing RAM,
+swap, CatPlay process RSS/peak, uptime, and load averages (not CPU %). The
+**Head-unit** panel consumes `GET /api/v1/diagnostics/headunit` with sanitized
+display, knob/touch/touchpad flags and car-enabled versus iPhone-negotiated
+features. Both validate a strict, bounded JSON shape and render exclusively
+with text nodes, never raw HID descriptors or identifiers. Both are read-only
+and preserve the already implemented explicit settings Save/PUT controls.
+
+If the firmware route is missing/invalid, System or Head-unit shows **Unavailable**
+rather than fake measurements. System timestamps older than 60 seconds are
+rejected; head-unit handshake capture time is shown without misrepresenting
+it as continuously sampled vehicle sensor telemetry. Neither endpoint is
+installed in the firmware yet. Backend integration and actual iPhone/Safari
+validation remain separate work. Tests:
+
+```bash
+node --test docs/dashboard/diagnostics.test.cjs docs/dashboard/admin.test.cjs docs/dashboard/viewer.test.cjs
+```
