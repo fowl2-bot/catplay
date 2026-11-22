@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>CatPlay · Device Admin</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif; background: #0e1522; color: #e5edf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1080px; padding: 28px 22px 58px; margin: auto; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:26px; }
+    h1 { font-size: clamp(26px, 4vw, 38px); line-height: 1.2; margin: 3px 0 6px; letter-spacing: -.03em; }
+    h2 { font-size: 21px; margin: 0; }
+    p { color: #afc2d5; }
+    .eyebrow { font-size: 12px; color: #a7c7e6; text-transform: uppercase; letter-spacing: .13em; font-weight: 700; }
+    .subtitle { margin: 0; }
+    .tag { border: 1px solid #344963; color: #dce9f4; border-radius: 99px; font-size: 12px; padding: 6px 12px; }
+    .panel, .summary-item { border: 1px solid #33445c; border-radius: 15px; background: #182337; padding: 20px; }
+    .panel { margin: 16px 0; }
+    .section-head { display: flex; justify-content: space-between; gap:12px; align-items:center; }
+    .message { color: #b8cada; font-size: 13px; margin: 10px 0 16px; }
+    .summary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin: 14px 0; }
+    .summary-item strong { display:block; font-size:22px; margin-top:4px; }
+    .micro { font-size: 12px; color: #b5c9db; overflow-wrap:anywhere; }
+    .panels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    .metric { display:flex; justify-content:space-between; gap:14px; border-top:1px solid #354861; padding:8px 0; }
+    .metric-label { color:#bdcbd9; }
+    .value { text-align:right; font-weight:650; overflow-wrap:anywhere; }
+    .value.good { color:#a8d9c0; } .value.pending { color:#f1d594; }
+    .setting { display:grid; grid-template-columns:minmax(140px,1fr) minmax(120px,1fr) auto; gap:10px; align-items:center; border-top:1px solid #354861; padding:14px 0; }
+    .setting-name { font: 13px/1.4 ui-monospace,Menlo,Consolas,monospace; overflow-wrap:anywhere; }
+    .setting-result { color:#b8cada; font-size:12px; grid-column:2 / 4; min-height:1em; }
+    input,select { width:100%; min-height:40px; border-radius:9px; border:1px solid #60728b; padding:8px; color:#f5f8fd; background:#101b2d; font-size:14px; }
+    button { border:1px solid #879bb3; border-radius:9px; padding:9px 13px; color:#e9f2ff; background:#273a54; font-weight:650; cursor:pointer; min-height:39px; }
+    button.primary { background:#d7e9fa; color:#14243b; border:0; }
+    button:disabled { opacity:.5; cursor:wait; }
+    button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #89baf5; outline-offset:2px; }
+    footer { font-size:12px; color:#9fb5ca; padding-top:20px; }
+    @media(max-width:660px) { main { padding:20px 14px 42px; } header { display:block; } .tag { display:inline-block; margin-top:12px; } .summary,.panels { grid-template-columns:1fr; } .setting { grid-template-columns:1fr auto; } .setting-name { grid-column:1 / -1; } .setting-result { grid-column:1 / -1; } }
+  </style>
+  <script src="viewer.js" defer></script>
+  <script src="admin.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <div class="eyebrow">CatPlay · Device management</div>
+        <h1>Admin</h1>
+        <p class="subtitle">Connection diagnostics and settings on this device.</p>
+      </div>
+      <span class="tag">Local device · same origin</span>
+    </header>
+    <section class="panel" aria-labelledby="statusTitle">
+      <div class="section-head"><h2 id="statusTitle">Live status</h2><button id="reloadStatus" type="button">Refresh</button></div>
+      <p id="statusMessage" class="message" role="status" aria-live="polite">Loading status…</p>
+      <div id="report" hidden>
+        <div class="summary">
+          <div class="summary-item"><div class="eyebrow">Engine</div><strong id="availability">Unknown</strong><div class="micro">Runtime source state</div></div>
+          <div class="summary-item"><div class="eyebrow">Freshness</div><strong id="freshness">Unknown</strong><div id="age" class="micro"></div></div>
+        </div>
+        <p class="micro">Captured <span id="captured">—</span> · Last transition <span id="transition">—</span></p>
+        <div id="panels" class="panels"></div>
+      </div>
+    </section>
+    <section class="panel" aria-labelledby="settingsTitle">
+      <div class="section-head"><h2 id="settingsTitle">Device settings</h2><button id="reloadSettings" type="button">Reload</button></div>
+      <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
+      <div id="settings"></div>
+      <p class="micro">Changes are sent only when you select Save. The firmware determines persistence and whether restart is required.</p>
+    </section>
+    <footer>Settings rely on the firmware’s existing property API. This page does not provide access control or firmware recovery. The status endpoint is optional until implemented.</footer>
+  </main>
+</body>
+</html>

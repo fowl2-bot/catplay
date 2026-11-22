@@ -168,5 +168,8 @@
   }
   const api = { validateSnapshot, buildModel, render, init, MAX_INPUT, FRESH_MS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  if (typeof document !== 'undefined') init(document);
+  // The live admin page reuses this redacted-status consumer; only the offline
+  // viewer has file/paste controls and should start its offline input listeners.
+  root.CatPlayStatus = api;
+  if (typeof document !== 'undefined' && document.getElementById('loadPaste')) init(document);
 })(typeof window === 'undefined' ? globalThis : window);

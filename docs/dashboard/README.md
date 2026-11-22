@@ -120,3 +120,31 @@ read-only API/UX behavior and later authenticated settings/maintenance phases.
 This is **not a deployed feature or approval to open a network port**. For
 upstream/source reuse and licensing context, see
 [PRIOR-ART-2026-11-23.md](PRIOR-ART-2026-11-23.md).
+
+## Write-capable firmware WebUI client (ISSUE-79)
+
+[`admin.html`](admin.html) and [`admin.js`](admin.js) are a phone-friendly
+**same-origin** client for the firmware's **existing** property service.
+`GET /props` supplies typed definitions/values, and a user's **Save** action
+sends `PUT /prop/{name}` containing the new plain-text value. The firmware
+returns its canonical value; failed writes restore the prior confirmed value.
+The client supports bool, enum, int and string settings with strict size,
+character and range validation; it never writes automatically or allows an
+arbitrary destination URL. `GET /api/v1/status` is optional until a firmware
+status bridge is deployed; the UI shows unavailable rather than invented live
+data. It reuses `viewer.js`'s strict status-v1 validation/rendering.
+
+**Not deployed:** Opening `admin.html` as a local `file://` document will not
+connect to a dongle. The HTML/JS must be served from the **same origin as the
+firmware HTTP endpoints** by the firmware integration owner. The upstream
+server currently has no independent authentication for property writes, and
+`GET /props` may expose settings values. The existing property definitions
+file is not present in the inspected upstream tree; a blank settings view is
+therefore expected until firmware supplies definitions. Successful writes are
+not proven persistent across device reboots (`/tmp/carlinkit-props.tsv`).
+
+Offline host test (no network or dongle):
+
+```bash
+node --test docs/dashboard/admin.test.cjs docs/dashboard/viewer.test.cjs
+```
