@@ -116,7 +116,7 @@ See [ADMIN-UI-INTEGRATION.md](ADMIN-UI-INTEGRATION.md) for a **review-gated,
 offline** integration contract: existing firmware property HTTP server, a bounded
 status-v1 IPC snapshot bridge from the separate `c2a` engine, hardening of
 existing unauthenticated settings routes before enabling any listener,
-read-only API/UX behavior and later authenticated settings/maintenance phases.
+read-only status API/UX behavior plus the user-approved writable property settings client; privileged maintenance remains separately gated.
 This is **not a deployed feature or approval to open a network port**. For
 upstream/source reuse and licensing context, see
 [PRIOR-ART-2026-11-23.md](PRIOR-ART-2026-11-23.md).
@@ -227,4 +227,21 @@ validation remain separate work. Tests:
 
 ```bash
 node --test docs/dashboard/diagnostics.test.cjs docs/dashboard/admin.test.cjs docs/dashboard/viewer.test.cjs
+```
+
+## Mobile-first admin UX and roadmap (ISSUE-108)
+
+The admin page now uses a **320px-first one-column layout**, accessible
+section navigation and 44px touch targets. Desktop/tablet layout is a
+progressive enhancement. Raw property settings have a local name filter that
+preserves unsaved values, and backgrounded pages suspend automatic diagnostic
+polls. Existing explicit Save and redacted diagnostics remain unchanged.
+See [MOBILE-UX-AND-ROADMAP-2026-11-23.md](MOBILE-UX-AND-ROADMAP-2026-11-23.md)
+for the source audit, browser test evidence, Safari limitations and a
+backend-gated feature backlog. Source-only layout smoke tests can be run with
+Python Playwright/Chromium using `mobile-viewport-smoke.py`; Node-only checks
+have no browser dependency:
+
+```bash
+node --test docs/dashboard/mobile.test.cjs docs/dashboard/admin.test.cjs docs/dashboard/diagnostics.test.cjs docs/dashboard/viewer.test.cjs
 ```

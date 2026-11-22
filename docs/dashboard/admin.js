@@ -105,10 +105,12 @@
     for (const prop of props) {
       const form = doc.createElement('form');
       form.className = 'setting';
-      const name = doc.createElement('span');
+      const name = doc.createElement('label');
       name.className = 'setting-name';
       name.textContent = prop.name;
       const field = makeControl(doc, prop);
+      field.id = 'prop-' + prop.name;
+      name.htmlFor = field.id;
       const button = doc.createElement('button');
       button.type = 'submit';
       button.textContent = 'Save';
@@ -146,6 +148,22 @@
   function init(doc, transport = root.fetch, statusApi = root.CatPlayStatus, clocks = root) {
     const settingsMsg = doc.getElementById('settingsMessage');
     const statusMsg = doc.getElementById('statusMessage');
+    const filterInput = doc.getElementById('settingsFilter');
+    let knownProps = null;
+    function applyFilter() {
+      if (knownProps === null) return;
+      const term = String(filterInput.value || '').trim().toLowerCase();
+      const forms = Array.from(doc.getElementById('settings').children).filter((item) => item.className === 'setting');
+      let visible = 0;
+      for (const form of forms) {
+        const name = form.children[0].textContent.toLowerCase();
+        form.hidden = Boolean(term && !name.includes(term));
+        if (!form.hidden) visible++;
+      }
+      settingsMsg.textContent = term
+        ? `${visible} of ${knownProps} settings match`
+        : `${knownProps} setting${knownProps === 1 ? '' : 's'} available`;
+    }
     const fetcher = async (url, method, body, limit) => {
       const options = { method, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
       if (body !== undefined) {
@@ -177,9 +195,13 @@
         const raw = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
         const props = validateProps(raw);
         renderProps(props, doc, save);
-        settingsMsg.textContent = `${props.length} setting${props.length === 1 ? '' : 's'} available`;
+        knownProps = props.length;
+        filterInput.disabled = props.length === 0;
+        applyFilter();
       } catch (_) {
         doc.getElementById('settings').replaceChildren();
+        knownProps = null;
+        filterInput.disabled = true;
         settingsMsg.textContent = 'Settings unavailable. This firmware may not provide the property API.';
       } finally { loadingSettings = false; }
     }
@@ -200,11 +222,12 @@
         statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
       } finally { loadingStatus = false; }
     }
+    filterInput.addEventListener('input', applyFilter);
     doc.getElementById('reloadSettings').addEventListener('click', () => { void loadSettings(); });
     doc.getElementById('reloadStatus').addEventListener('click', () => { void loadStatus(); });
     void loadSettings();
     void loadStatus();
-    const timer = clocks.setInterval(() => { void loadStatus(); }, 6000);
+    const timer = clocks.setInterval(() => { if (doc.hidden !== true) void loadStatus(); }, 6000);
     return { loadSettings, loadStatus, save, stop: () => clocks.clearInterval(timer) };
   }
   const api = { validateProps, checkValue, endpoint, makeControl, renderProps, init };

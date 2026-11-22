@@ -97,6 +97,8 @@ test('settings DOM is safe; no request happens before explicit Save', async () =
   const forms = doc.getElementById('settings').children;
   assert.equal(forms.length, 4);
   assert.equal(forms[1].children[0].textContent, 'video_fps');
+  assert.equal(forms[1].children[0].tagName, 'label');
+  assert.equal(forms[1].children[0].htmlFor, forms[1].children[1].id);
   assert.equal(forms[1].children[1].type, 'number');
   assert.equal(forms[2].children[1].children.length, 2);
   assert.deepEqual(saves, []);
@@ -186,6 +188,50 @@ test('firmware absent or invalid response never creates editable controls', asyn
   mode = 'unauthorized';
   await session.loadSettings();
   assert.equal(doc.getElementById('settings').children.length, 0);
+  session.stop();
+});
+
+test('local name filtering hides nonmatches without issuing writes or discarding edits', async () => {
+  const doc = document();
+  const calls = [];
+  const fake = async (url, options) => {
+    calls.push([url, options.method]);
+    return url === '/props' ? response(JSON.stringify(props())) : response('Not found', false);
+  };
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  const filter = doc.getElementById('settingsFilter');
+  const forms = doc.getElementById('settings').children;
+  assert.equal(filter.disabled, false);
+  forms[1].children[1].value = '44';
+  filter.value = 'theme';
+  filter.events.get('input')();
+  assert.deepEqual(forms.map((x) => x.hidden), [true, true, false, true]);
+  assert.match(doc.getElementById('settingsMessage').textContent, /1 of 4 settings match/);
+  filter.value = '';
+  filter.events.get('input')();
+  assert.equal(forms[1].children[1].value, '44', 'unsaved edit should survive filtering');
+  assert.ok(forms.every((x) => !x.hidden));
+  assert.deepEqual(calls.map((c) => c[1]), ['GET', 'GET']);
+  session.stop();
+});
+
+test('mobile refresh polls pause when document hidden and resume on visible page', async () => {
+  const doc = document();
+  let tick;
+  const calls = [];
+  const network = async (url) => { calls.push(url); return response('unavailable', false); };
+  const session = init(doc, network, status, { setInterval: (f) => { tick = f; return 3; }, clearInterval: () => {} });
+  await flush();
+  const before = calls.length;
+  doc.hidden = true;
+  tick();
+  await flush();
+  assert.equal(calls.length, before);
+  doc.hidden = false;
+  tick();
+  await flush();
+  assert.equal(calls.length, before + 1);
   session.stop();
 });
 
