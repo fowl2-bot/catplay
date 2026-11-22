@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "captured_at": "2025-01-01T00:00:00.000Z",
+  "source": {"availability": "available", "last_transition_at": "2025-01-01T00:00:00.000Z"},
+  "revisions": {"engine": null, "firmware": null},
+  "links": {"car_usb": "connected", "phone_session": "connected", "bluetooth": "unknown", "wifi": "unknown"},
+  "displays": {"main": "inactive", "alternate": "active", "negotiated": {"width_px": 800, "height_px": 480, "max_fps": 30, "dpi": 160}},
+  "platform": {"board_id": null, "soc": null, "radio": null, "ram_bytes": null},
+  "acceptance": {"target_artifacts_verified": null, "root_medium_verified": null, "recovery_verified": null},
+  "last_error": {"code": null, "origin": null}
+}

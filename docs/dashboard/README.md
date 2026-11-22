@@ -74,3 +74,38 @@ no current ARM target binary, device performance or on-device behavior has
 been measured. RSS/CPU/latency and deployed firmware acceptance remain
 integration/hardware work. Existing UI tests generate `test.h264` and
 `test.png`; keep those out of the source commit.
+
+## Offline diagnostic viewer (ISSUE-64)
+
+Open [`viewer.html`](viewer.html) **directly as a local file** in a browser.
+Use the file picker to select a CatPlay status-v1 JSON snapshot, or paste JSON
+and select **Inspect JSON**. [`sample-status-v1.json`](sample-status-v1.json)
+is a deliberately old, clearly **stale** demo: opening it must not appear to
+show a currently connected device. The browser uses local time and marks
+snapshots over 60 seconds old stale; clock skew is distinct from staleness.
+The viewer updates its age/status without fetching new data.
+
+`viewer.js` performs strict allowlist validation before rendering text nodes,
+with a 16 KiB input limit. It rejects unexpected keys and arbitrary error
+bodies. The page has a restrictive CSP, no network calls, credentials,
+background storage, configuration writes or device controls. It does not
+connect to the engine, deliver real-time events or claim that firmware,
+recovery, radio or board state has been independently established. Loading a
+file is explicit; source availability and link state are shown separately.
+
+The static viewer is only a **consumer prototype**, not a deployed browser
+service or in-car overlay. A subsequent transport/authentication and UI
+integration decision is required for live monitoring. Local `file://`
+JavaScript compatibility needs actual browser smoke testing; this milestone
+has **Node/host model and DOM-mock test evidence**, not an interactive browser
+or real-device acceptance claim.
+
+```bash
+node --test docs/dashboard/viewer.test.cjs
+```
+
+The viewer has no npm dependencies. The checked-in sample is validated against
+`status-v1.schema.json` and the independent host validator; nine native Rust
+fixture scenarios additionally passed the JavaScript v1 validator. Runtime
+sources and `viewer.html` share a Git checkout, but there is no runtime HTML
+injection or new listener.

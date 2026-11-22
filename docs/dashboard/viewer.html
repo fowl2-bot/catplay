@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; form-action 'none'">
+  <title>CatPlay · Offline Status</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; background: #0e1522; color: #e5edf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    main { max-width: 1120px; margin: 0 auto; padding: 36px 24px 65px; }
+    header { display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; margin-bottom: 36px; }
+    h1 { font-size: clamp(26px, 4vw, 39px); line-height: 1.2; letter-spacing: -.03em; margin: 6px 0 10px; }
+    .eyebrow { color: #93b8db; font-size: 12px; text-transform: uppercase; letter-spacing: .16em; font-weight: 750; }
+    .lede, .help { color: #a9bdd2; margin: 0; }
+    .tag { padding: 6px 12px; border: 1px solid #314357; border-radius: 99px; color: #d6e3f2; white-space: nowrap; font-size: 12px; }
+    .inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .panel, .input-card, .summary-item { border: 1px solid #2a3a50; border-radius: 16px; background: #182337; padding: 22px; min-width: 0; }
+    .input-card label { font-weight: 650; display: block; margin-bottom: 9px; }
+    .input-card p { color: #9bb2c9; font-size: 13px; margin: 8px 0 12px; }
+    input[type=file], textarea { display: block; width: 100%; color: #e7f0fb; }
+    input[type=file] { min-height: 42px; padding: 9px; border: 1px dashed #58708c; border-radius: 10px; }
+    textarea { min-height: 74px; max-height: 190px; padding: 11px; resize: vertical; background: #101a2b; border: 1px solid #42556b; border-radius: 10px; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+    button { display: inline-block; margin-top: 10px; background: #d9eafa; color: #12243a; border: 0; border-radius: 9px; font-size: 13px; font-weight: 750; padding: 9px 15px; cursor: pointer; }
+    button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid #87b6f7; outline-offset: 3px; }
+    #error { min-height: 24px; color: #f5a7a7; font-weight: 600; padding: 10px 0; }
+    .summary { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 14px; }
+    .summary-item { background: #202e45; }
+    .summary-item strong { display: block; font-size: 24px; margin-top: 5px; }
+    .micro { font-size: 12px; color: #aac0d4; overflow-wrap: anywhere; }
+    .section-label { color: #a8bfd6; font-size: 13px; text-transform: uppercase; letter-spacing: .09em; margin: 25px 0 10px; }
+    .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    h2 { font-size: 18px; margin: 0 0 15px; }
+    .metric { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 9px 0; border-top: 1px solid #314057; }
+    .metric-label { color: #aebfd0; }
+    .value { font-weight: 650; text-align: right; overflow-wrap: anywhere; }
+    .value.good { color: #9fd6be; }
+    .value.pending { color: #f0d494; }
+    .value.unknown, .value.muted { color: #b6c1d1; }
+    footer { color: #91a8c0; font-size: 12px; margin-top: 30px; }
+    @media(max-width: 680px) { main { padding: 24px 16px; } header { display: block; } .tag { display: inline-block; margin-top: 14px; } .inputs, .summary, .panels { grid-template-columns: 1fr; } }
+  </style>
+  <script src="viewer.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <div class="eyebrow">CatPlay · Diagnostics</div>
+        <h1>Runtime status</h1>
+        <p class="lede">Inspect a redacted v1 snapshot. Disconnected, unavailable, unknown and stale remain separate.</p>
+      </div>
+      <span class="tag">Offline · read-only</span>
+    </header>
+    <section class="inputs" aria-label="Load status snapshot">
+      <div class="input-card">
+        <label for="snapshotFile">Open local status JSON</label>
+        <p>Choose a snapshot from your computer. Nothing is uploaded or stored.</p>
+        <input id="snapshotFile" type="file" accept=".json,application/json">
+      </div>
+      <div class="input-card">
+        <label for="jsonInput">Or paste a snapshot</label>
+        <textarea id="jsonInput" maxlength="16384" spellcheck="false" placeholder="{ &quot;schema_version&quot;: 1, ... }"></textarea>
+        <button id="loadPaste" type="button">Inspect JSON</button>
+      </div>
+    </section>
+    <div id="error" role="alert" aria-live="polite"></div>
+    <section id="report" hidden aria-label="Snapshot details">
+      <div class="summary">
+        <div class="summary-item"><div class="eyebrow">Source availability</div><strong id="availability">Unknown</strong><div class="micro">Engine observation, not physical device proof</div></div>
+        <div class="summary-item"><div class="eyebrow">Snapshot freshness</div><strong id="freshness">Unknown</strong><div id="age" class="micro"></div></div>
+      </div>
+      <div class="micro">Captured: <span id="captured"></span> · Last transition: <span id="transition"></span></div>
+      <p class="section-label">Observed state</p>
+      <div id="panels" class="panels"></div>
+    </section>
+    <footer>No live connection, transport, remote control, firmware operations or device inference. An offline fixture is not current hardware acceptance.</footer>
+  </main>
+</body>
+</html>
