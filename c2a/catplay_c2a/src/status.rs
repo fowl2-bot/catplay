@@ -1,0 +1,625 @@
+//! Read-only, transport-independent runtime observations. No configuration or raw
+//! errors enter this module. One bounded latest value; serialization is outside
+//! the lock. Physical radio, firmware acceptance and recovery remain unknown.
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    #[default]
+    Unknown,
+    Unavailable,
+    Disconnected,
+    Connecting,
+    Paired,
+    Connected,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayState {
+    #[default]
+    Unknown,
+    Unsupported,
+    Inactive,
+    Offered,
+    Negotiated,
+    Active,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    #[default]
+    Unknown,
+    Available,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    Stale,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    TransportUnavailable,
+    CarSessionError,
+    StatusSourceStopped,
+}
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOrigin {
+    Engine,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Source {
+    pub availability: Availability,
+    pub last_transition_at: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Revisions {
+    pub engine: Option<&'static str>,
+    pub firmware: Option<&'static str>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Links {
+    pub car_usb: LinkState,
+    pub phone_session: LinkState,
+    pub bluetooth: LinkState,
+    pub wifi: LinkState,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Dimensions {
+    pub width_px: Option<u32>,
+    pub height_px: Option<u32>,
+    pub max_fps: Option<u32>,
+    pub dpi: Option<u32>,
+}
+impl Dimensions {
+    pub(crate) fn observed(width: u32, height: u32, fps: Option<u32>, dpi: f64) -> Self {
+        Self {
+            width_px: (1..=16384).contains(&width).then_some(width),
+            height_px: (1..=16384).contains(&height).then_some(height),
+            max_fps: fps.filter(|f| (1..=240).contains(f)),
+            dpi: (dpi.is_finite() && (1.0..=2000.0).contains(&dpi)).then_some(dpi.round() as u32),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Displays {
+    pub main: DisplayState,
+    pub alternate: DisplayState,
+    pub negotiated: Dimensions,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Platform {
+    pub board_id: Option<&'static str>,
+    pub soc: Option<&'static str>,
+    pub radio: Option<&'static str>,
+    pub ram_bytes: Option<u64>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Acceptance {
+    pub target_artifacts_verified: Option<bool>,
+    pub root_medium_verified: Option<bool>,
+    pub recovery_verified: Option<bool>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LastError {
+    pub code: Option<ErrorCode>,
+    pub origin: Option<ErrorOrigin>,
+}
+/// Version 1 snapshot matching the host-only CatPlay status contract. All text
+/// is generated timestamps or fixed identifiers, never a config/debug dump.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StatusSnapshot {
+    pub schema_version: u8,
+    pub captured_at: String,
+    pub source: Source,
+    pub revisions: Revisions,
+    pub links: Links,
+    pub displays: Displays,
+    pub platform: Platform,
+    pub acceptance: Acceptance,
+    pub last_error: LastError,
+}
+#[derive(Clone, Debug)]
+pub struct StatusRead {
+    pub snapshot: StatusSnapshot,
+    pub freshness: Freshness,
+}
+impl StatusRead {
+    pub fn to_json(&self) -> Result<String, StatusEncodeError> {
+        if self.snapshot.captured_at.is_empty() {
+            return Err(StatusEncodeError::InvalidClock);
+        }
+        serde_json::to_string(&self.snapshot).map_err(StatusEncodeError::Serialize)
+    }
+}
+#[derive(Debug, thiserror::Error)]
+pub enum StatusEncodeError {
+    #[error("runtime wall clock cannot be represented by status v1")]
+    InvalidClock,
+    #[error("status serialization failed")]
+    Serialize(#[source] serde_json::Error),
+}
+
+struct State {
+    snapshot: StatusSnapshot,
+    captured: Instant,
+    wall: SystemTime,
+    generation: u64,
+    session: bool,
+    inviting: bool,
+    alternate_supported: bool,
+    alive: bool,
+}
+fn timestamp(wall: SystemTime) -> Option<String> {
+    let d = wall.duration_since(UNIX_EPOCH).ok()?;
+    let seconds = i64::try_from(d.as_secs()).ok()?;
+    let date = DateTime::<Utc>::from_timestamp(seconds, d.subsec_nanos())?;
+    // v1 requires a short ISO8601 timestamp; reject clocks outside four-digit years.
+    let value = date.to_rfc3339_opts(SecondsFormat::Millis, true);
+    (value.len() <= 35 && value.as_bytes().get(4) == Some(&b'-')).then_some(value)
+}
+fn revision() -> Option<&'static str> {
+    option_env!("CATPLAY_ENGINE_REVISION").filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+/// Owns the status source lifetime. Dropping Main makes retained readers
+/// unavailable even when detached session tasks still hold a producer clone.
+pub(crate) struct RuntimeStatus {
+    publisher: StatusPublisher,
+}
+impl RuntimeStatus {
+    pub(crate) fn new() -> Self {
+        Self::at(SystemTime::now(), Instant::now())
+    }
+    fn at(wall: SystemTime, mono: Instant) -> Self {
+        let publisher = StatusPublisher(Arc::new(Mutex::new(State {
+            snapshot: StatusSnapshot {
+                schema_version: 1,
+                captured_at: timestamp(wall).unwrap_or_default(),
+                source: Source::default(),
+                revisions: Revisions {
+                    engine: revision(),
+                    firmware: None,
+                },
+                links: Links::default(),
+                displays: Displays::default(),
+                platform: Platform::default(),
+                acceptance: Acceptance::default(),
+                last_error: LastError::default(),
+            },
+            captured: mono,
+            wall,
+            generation: 0,
+            session: false,
+            inviting: false,
+            alternate_supported: false,
+            alive: true,
+        })));
+        Self { publisher }
+    }
+    pub(crate) fn publisher(&self) -> StatusPublisher {
+        self.publisher.clone()
+    }
+    pub(crate) fn reader(&self) -> StatusReader {
+        StatusReader(self.publisher.0.clone())
+    }
+    pub(crate) fn heartbeat(&self) {
+        self.publisher.update(None, |_| {});
+    }
+}
+impl Drop for RuntimeStatus {
+    fn drop(&mut self) {
+        self.publisher.update(None, |s| {
+            s.alive = false;
+            s.session = false;
+            s.snapshot.source.availability = Availability::Unavailable;
+            s.snapshot.links = Links {
+                car_usb: LinkState::Unavailable,
+                phone_session: LinkState::Unavailable,
+                ..Default::default()
+            };
+            s.snapshot.displays = Displays::default();
+            s.snapshot.last_error = LastError {
+                code: Some(ErrorCode::StatusSourceStopped),
+                origin: Some(ErrorOrigin::Engine),
+            };
+        });
+    }
+}
+/// Cloneable consumer capability. It cannot mutate engine state. Age is based
+/// on the last producer observation, not the time of this read.
+#[derive(Clone)]
+pub struct StatusReader(Arc<Mutex<State>>);
+impl StatusReader {
+    pub fn read(&self, max_age: Duration) -> StatusRead {
+        self.read_at(Instant::now(), max_age)
+    }
+    fn read_at(&self, now: Instant, max_age: Duration) -> StatusRead {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        StatusRead {
+            snapshot: state.snapshot.clone(),
+            freshness: if now.saturating_duration_since(state.captured) > max_age {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            },
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct StatusPublisher(Arc<Mutex<State>>);
+impl StatusPublisher {
+    fn update(&self, generation: Option<u64>, f: impl FnOnce(&mut State)) {
+        self.update_at(generation, SystemTime::now(), Instant::now(), f);
+    }
+    fn update_at(&self, generation: Option<u64>, wall: SystemTime, mono: Instant, f: impl FnOnce(&mut State)) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.alive || generation.is_some_and(|g| g != state.generation || !state.session) {
+            return;
+        }
+        let before = state.snapshot.clone();
+        f(&mut state);
+        if wall < state.wall {
+            state.snapshot.source.last_transition_at = None;
+        }
+        if state.alive {
+            state.snapshot.source.availability = Availability::Available;
+        }
+        if state.snapshot != before {
+            state.snapshot.source.last_transition_at = timestamp(wall);
+        }
+        state.snapshot.captured_at = timestamp(wall).unwrap_or_default();
+        state.wall = wall;
+        state.captured = mono;
+    }
+    pub(crate) fn transport(&self, car: LinkState, inviting: bool, failed: bool) {
+        self.update(None, |s| {
+            s.snapshot.links.car_usb = car;
+            s.inviting = inviting;
+            if car != LinkState::Connected {
+                s.session = false;
+                s.snapshot.links.phone_session = if car == LinkState::Unavailable {
+                    LinkState::Unavailable
+                } else {
+                    LinkState::Disconnected
+                };
+                s.snapshot.displays = Displays::default();
+            } else if !s.session || s.snapshot.links.phone_session != LinkState::Connected {
+                s.snapshot.links.phone_session = if inviting { LinkState::Connecting } else { LinkState::Disconnected };
+            }
+            if failed {
+                s.snapshot.last_error = LastError {
+                    code: Some(ErrorCode::TransportUnavailable),
+                    origin: Some(ErrorOrigin::Engine),
+                };
+            }
+        });
+    }
+    pub(crate) fn disabled(&self) {
+        self.transport(LinkState::Unavailable, false, false);
+    }
+    pub(crate) fn car_connected(&self, dimensions: Dimensions, alternate_supported: bool) -> CarStatusSession {
+        // Allocate the generation atomically with the initial snapshot.
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.generation = s.generation.wrapping_add(1);
+        let generation = s.generation;
+        if s.alive {
+            s.session = true;
+            s.alternate_supported = alternate_supported;
+            s.snapshot.links.car_usb = LinkState::Connected;
+            s.snapshot.links.phone_session = LinkState::Disconnected;
+            s.snapshot.displays = Displays {
+                main: DisplayState::Offered,
+                alternate: if alternate_supported {
+                    DisplayState::Inactive
+                } else {
+                    DisplayState::Unsupported
+                },
+                negotiated: dimensions,
+            };
+            s.snapshot.last_error = LastError::default();
+            s.snapshot.source.availability = Availability::Available;
+            let wall = SystemTime::now();
+            s.snapshot.source.last_transition_at = timestamp(wall);
+            s.snapshot.captured_at = timestamp(wall).unwrap_or_default();
+            s.wall = wall;
+            s.captured = Instant::now();
+        }
+        CarStatusSession {
+            publisher: self.clone(),
+            generation,
+        }
+    }
+}
+/// Session generation prevents an older detached car task from overwriting a
+/// newer connection, including its Drop/disconnect cleanup.
+pub(crate) struct CarStatusSession {
+    publisher: StatusPublisher,
+    generation: u64,
+}
+impl CarStatusSession {
+    pub(crate) fn observe(&self, phone: bool, main: DisplayState, alternate: DisplayState) {
+        self.publisher.update(Some(self.generation), |s| {
+            s.snapshot.links.phone_session = if phone {
+                LinkState::Connected
+            } else if s.inviting {
+                LinkState::Connecting
+            } else {
+                LinkState::Disconnected
+            };
+            s.snapshot.displays.main = main;
+            s.snapshot.displays.alternate = if s.alternate_supported {
+                alternate
+            } else {
+                DisplayState::Unsupported
+            };
+        });
+    }
+    pub(crate) fn phone_disconnected(&self) {
+        self.publisher.update(Some(self.generation), |s| {
+            s.inviting = false;
+            s.snapshot.links.phone_session = LinkState::Disconnected;
+        });
+    }
+
+    pub(crate) fn alternate_supported(&self, enabled: bool) {
+        self.publisher.update(Some(self.generation), |s| {
+            s.alternate_supported = enabled;
+            s.snapshot.displays.alternate = if enabled {
+                DisplayState::Inactive
+            } else {
+                DisplayState::Unsupported
+            };
+        });
+    }
+    pub(crate) fn failed(&self) {
+        self.publisher.update(Some(self.generation), |s| {
+            s.snapshot.last_error = LastError {
+                code: Some(ErrorCode::CarSessionError),
+                origin: Some(ErrorOrigin::Engine),
+            }
+        });
+    }
+}
+impl Drop for CarStatusSession {
+    fn drop(&mut self) {
+        self.publisher.update(Some(self.generation), |s| {
+            s.session = false;
+            s.snapshot.links.car_usb = LinkState::Disconnected;
+            s.snapshot.links.phone_session = LinkState::Disconnected;
+            s.snapshot.displays = Displays::default();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dimensions() -> Dimensions {
+        Dimensions::observed(800, 480, Some(30), 160.0)
+    }
+    #[test]
+    fn unusable_wall_clock_refuses_contract_serialization() {
+        let source = RuntimeStatus::at(UNIX_EPOCH - Duration::from_secs(1), Instant::now());
+        assert!(matches!(
+            source.reader().read(Duration::ZERO).to_json(),
+            Err(StatusEncodeError::InvalidClock)
+        ));
+    }
+
+    #[test]
+    fn concurrent_slow_readers_get_consistent_latest_state_without_a_queue() {
+        let source = RuntimeStatus::new();
+        let publisher = source.publisher();
+        let reader = source.reader();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..1000 {
+                let session = publisher.car_connected(dimensions(), true);
+                session.observe(true, DisplayState::Active, DisplayState::Active);
+                publisher.transport(LinkState::Disconnected, false, false);
+            }
+        });
+        for _ in 0..1000 {
+            let status = reader.read(Duration::from_secs(60));
+            if status.snapshot.links.car_usb == LinkState::Disconnected {
+                assert_eq!(status.snapshot.links.phone_session, LinkState::Disconnected);
+                assert_eq!(status.snapshot.displays.negotiated, Dimensions::default());
+            }
+            assert!(status.to_json().unwrap().len() < 2048);
+        }
+        worker.join().unwrap();
+        assert_eq!(reader.read(Duration::ZERO).snapshot.links.car_usb, LinkState::Disconnected);
+    }
+
+    #[test]
+    fn explicit_phone_disconnect_clears_old_invitation_hint() {
+        let source = RuntimeStatus::new();
+        let read = source.reader();
+        let publisher = source.publisher();
+        let session = publisher.car_connected(dimensions(), true);
+        publisher.transport(LinkState::Connected, true, false);
+        session.observe(true, DisplayState::Active, DisplayState::Inactive);
+        session.phone_disconnected();
+        session.observe(false, DisplayState::Active, DisplayState::Inactive);
+        assert_eq!(read.read(Duration::ZERO).snapshot.links.phone_session, LinkState::Disconnected);
+        publisher.transport(LinkState::Connected, true, false);
+        assert_eq!(read.read(Duration::ZERO).snapshot.links.phone_session, LinkState::Connecting);
+    }
+
+    #[test]
+    fn timestamp_rollback_never_places_transition_after_capture() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mono = Instant::now();
+        let source = RuntimeStatus::at(wall, mono);
+        let publisher = source.publisher();
+        publisher.update_at(None, wall, mono, |s| s.snapshot.links.car_usb = LinkState::Connecting);
+        publisher.update_at(None, wall - Duration::from_secs(100), mono + Duration::from_secs(1), |_| {});
+        let snapshot = source.reader().read(Duration::ZERO).snapshot;
+        assert!(
+            snapshot
+                .source
+                .last_transition_at
+                .as_ref()
+                .is_none_or(|t| t <= &snapshot.captured_at)
+        );
+    }
+
+    /// Optional native-test fixture export for the independently owned v1 Python
+    /// validator. No daemon, config read or hardware is required.
+    #[test]
+    fn runtime_contract_snapshots() {
+        let source = RuntimeStatus::new();
+        let reader = source.reader();
+        let publisher = source.publisher();
+        let mut snapshots = vec![("unknown", reader.read(Duration::from_secs(60)))];
+        publisher.transport(LinkState::Connecting, false, false);
+        snapshots.push(("connecting_car", reader.read(Duration::from_secs(60))));
+        let session = publisher.car_connected(dimensions(), true);
+        publisher.transport(LinkState::Connected, true, false);
+        session.observe(false, DisplayState::Active, DisplayState::Inactive);
+        snapshots.push(("connecting_phone", reader.read(Duration::from_secs(60))));
+        session.observe(true, DisplayState::Active, DisplayState::Negotiated);
+        snapshots.push(("cluster_setup", reader.read(Duration::from_secs(60))));
+        session.observe(true, DisplayState::Inactive, DisplayState::Active);
+        snapshots.push(("cluster_active_main_inactive", reader.read(Duration::from_secs(60))));
+        snapshots.push((
+            "stale",
+            reader.read_at(Instant::now() + Duration::from_secs(61), Duration::from_secs(60)),
+        ));
+        session.phone_disconnected();
+        session.observe(false, DisplayState::Active, DisplayState::Inactive);
+        snapshots.push(("phone_disconnected", reader.read(Duration::from_secs(60))));
+        drop(session);
+        snapshots.push(("car_disconnected", reader.read(Duration::from_secs(60))));
+        drop(source);
+        snapshots.push(("unavailable", reader.read(Duration::from_secs(60))));
+        let folder = std::env::var_os("CATPLAY_STATUS_FIXTURE_DIR").map(std::path::PathBuf::from);
+        if let Some(folder) = folder.as_ref() {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (name, snapshot) in snapshots {
+            assert_eq!(
+                snapshot.freshness,
+                if name == "stale" { Freshness::Stale } else { Freshness::Fresh }
+            );
+            let json = snapshot.to_json().unwrap();
+            assert!(json.len() < 2048);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["schema_version"], 1);
+            if let Some(folder) = folder.as_ref() {
+                std::fs::write(folder.join(format!("{name}.json")), json).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_radio_and_acceptance_are_not_inferred_from_running_video() {
+        let source = RuntimeStatus::new();
+        let read = source.reader();
+        assert_eq!(
+            read.read(Duration::from_secs(60))
+                .snapshot
+                .source
+                .availability,
+            Availability::Unknown
+        );
+        let session = source.publisher().car_connected(dimensions(), true);
+        session.observe(true, DisplayState::Active, DisplayState::Inactive);
+        let s = read.read(Duration::from_secs(60)).snapshot;
+        assert_eq!(s.links.phone_session, LinkState::Connected);
+        assert_eq!(s.links.bluetooth, LinkState::Unknown);
+        assert_eq!(s.links.wifi, LinkState::Unknown);
+        assert_eq!(s.acceptance, Acceptance::default());
+        assert_eq!(s.platform, Platform::default());
+    }
+    #[test]
+    fn main_and_cluster_lifecycles_are_independent() {
+        let source = RuntimeStatus::new();
+        let read = source.reader();
+        let session = source.publisher().car_connected(dimensions(), true);
+        session.observe(true, DisplayState::Active, DisplayState::Negotiated);
+        assert_eq!(read.read(Duration::ZERO).snapshot.displays.alternate, DisplayState::Negotiated);
+        session.observe(true, DisplayState::Inactive, DisplayState::Active);
+        let s = read.read(Duration::ZERO).snapshot;
+        assert_eq!(s.displays.main, DisplayState::Inactive);
+        assert_eq!(s.displays.alternate, DisplayState::Active);
+        session.observe(false, DisplayState::Active, DisplayState::Inactive);
+        assert_eq!(read.read(Duration::ZERO).snapshot.links.phone_session, LinkState::Disconnected);
+        session.alternate_supported(false);
+        session.observe(true, DisplayState::Active, DisplayState::Active);
+        assert_eq!(read.read(Duration::ZERO).snapshot.displays.alternate, DisplayState::Unsupported);
+    }
+    #[test]
+    fn old_session_cleanup_and_transport_restart_cannot_revive_stale_state() {
+        let source = RuntimeStatus::new();
+        let pub_ = source.publisher();
+        let read = source.reader();
+        let old = pub_.car_connected(dimensions(), true);
+        let new = pub_.car_connected(dimensions(), true);
+        new.observe(true, DisplayState::Active, DisplayState::Active);
+        drop(old);
+        assert_eq!(read.read(Duration::ZERO).snapshot.links.phone_session, LinkState::Connected);
+        pub_.transport(LinkState::Disconnected, false, false);
+        new.observe(true, DisplayState::Active, DisplayState::Active);
+        let s = read.read(Duration::ZERO).snapshot;
+        assert_eq!(s.links.phone_session, LinkState::Disconnected);
+        assert_eq!(s.displays.negotiated, Dimensions::default());
+    }
+    #[test]
+    fn source_drop_is_unavailable_and_late_events_are_ignored() {
+        let source = RuntimeStatus::new();
+        let read = source.reader();
+        let pub_ = source.publisher();
+        let session = pub_.car_connected(dimensions(), true);
+        drop(source);
+        session.observe(true, DisplayState::Active, DisplayState::Active);
+        pub_.car_connected(dimensions(), true);
+        pub_.transport(LinkState::Connected, true, false);
+        let s = read.read(Duration::ZERO).snapshot;
+        assert_eq!(s.source.availability, Availability::Unavailable);
+        assert_eq!(s.links.car_usb, LinkState::Unavailable);
+        assert_eq!(s.displays.main, DisplayState::Unknown);
+    }
+    #[test]
+    fn polling_does_not_refresh_age_and_wall_clock_is_not_used_for_age() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mono = Instant::now();
+        let source = RuntimeStatus::at(wall, mono);
+        let read = source.reader();
+        let first = read.read_at(mono + Duration::from_secs(61), Duration::from_secs(60));
+        let second = read.read_at(mono + Duration::from_secs(62), Duration::from_secs(60));
+        assert_eq!(first.freshness, Freshness::Stale);
+        assert_eq!(first.snapshot.captured_at, second.snapshot.captured_at);
+        source
+            .publisher()
+            .update_at(None, wall - Duration::from_secs(100), mono + Duration::from_secs(63), |_| {});
+        assert_eq!(
+            read.read_at(mono + Duration::from_secs(64), Duration::from_secs(60))
+                .freshness,
+            Freshness::Fresh
+        );
+    }
+    #[test]
+    fn invalid_capability_values_are_unknown_and_errors_are_closed_codes() {
+        assert_eq!(Dimensions::observed(0, 99999, Some(999), f64::NAN), Dimensions::default());
+        let source = RuntimeStatus::new();
+        let read = source.reader();
+        source
+            .publisher()
+            .transport(LinkState::Connected, true, false);
+        assert_eq!(read.read(Duration::ZERO).snapshot.links.phone_session, LinkState::Connecting);
+        source
+            .publisher()
+            .transport(LinkState::Unavailable, false, true);
+        let json = read.read(Duration::ZERO).to_json().unwrap();
+        assert!(json.contains("TRANSPORT_UNAVAILABLE"));
+        assert!(json.len() < 2048);
+        for forbidden in ["password", "passphrase", "ssid", "pin", "certificate", "device_name", "mac_address"] {
+            assert!(!json.contains(forbidden), "forbidden field {forbidden}");
+        }
+    }
+}

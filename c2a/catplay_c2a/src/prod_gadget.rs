@@ -45,6 +45,7 @@ pub struct ProdGadgetConfig {
 
 pub struct ProdGadget {
     cfg: ProdGadgetConfig,
+    status: Option<crate::status::StatusPublisher>,
 
     rx: Option<Reconciler<CarPlayWirelessGadget<CarPlayRxSession>>>,
     // rx_usb: Option<Reconciler<CarPlayUsbGadget<CarPlayRxSession>>>,
@@ -103,9 +104,14 @@ impl ProdGadget {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
 
     pub fn new(cfg: ProdGadgetConfig) -> Reconciler<Self> {
+        Self::new_with_status(cfg, None)
+    }
+
+    pub(crate) fn new_with_status(cfg: ProdGadgetConfig, status: Option<crate::status::StatusPublisher>) -> Reconciler<Self> {
         Reconciler::new(
             Self {
                 cfg,
+                status,
                 // rx_usb: None,
                 rx: None,
                 tx: None,
@@ -191,6 +197,27 @@ impl Reconcilable for ProdGadget {
         let _ = self.rx.reconcile().await;
         // let _ = self.rx_usb.reconcile().await;
         let _ = self.tx.reconcile().await;
+        if let Some(status) = self.status.as_ref() {
+            use crate::status::LinkState;
+            let (car, failed) = match self.tx.as_ref().map(|tx| tx.state()) {
+                Some(Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup)) => {
+                    (LinkState::Connected, false)
+                }
+                Some(Ok(
+                    CarPlayUsbClientGadgetStatus::WaitingForInvite
+                    | CarPlayUsbClientGadgetStatus::Invited { .. }
+                    | CarPlayUsbClientGadgetStatus::Connecting,
+                )) => (LinkState::Connecting, false),
+                Some(Ok(_)) => (LinkState::Disconnected, false),
+                Some(Err(_)) => (LinkState::Unavailable, true),
+                None => (LinkState::Unknown, false),
+            };
+            let inviting = matches!(
+                self.rx.as_ref().map(|rx| rx.state()),
+                Some(Ok(CarPlayWirelessGadgetState::Inviting))
+            );
+            status.transport(car, inviting, failed);
+        }
 
         let Ok(_status) = prev.as_ref() else {
             let err = prev.err().unwrap();
@@ -261,7 +288,13 @@ impl Reconcilable for ProdGadget {
             let proxy_chan = mpsc::unbounded();
             let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
 
-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone(), self.cfg.hci.clone());
+            let transmitter2 = CarManager::new_with_status(
+                transmitter,
+                proxy_chan.1,
+                self.cfg.persist_dir.clone(),
+                self.cfg.hci.clone(),
+                self.status.clone(),
+            );
             transmitter2.await.expect("TODO").background();
             self.last_tx.lock().unwrap().replace(car_state);
         }

@@ -19,3 +19,4 @@ pub use mfi_manager::*;
 pub use prod_gadget::*;
 
 pub mod proxy_rpc;
+pub mod status;

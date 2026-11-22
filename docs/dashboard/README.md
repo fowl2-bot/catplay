@@ -1,0 +1,76 @@
+# CatPlay runtime status for dashboard consumers
+
+Branch: `work/catplay-dashboard`; baseline engine `490b7a9ebc4ba6cf2bd4a2a8fb9935130ef7a960`.
+This implements the runtime side of the experimental v1 contract originally
+published in meta-orchestrator `ba20a54`, copied verbatim as `status-v1.schema.json`.
+
+## Consumer API
+
+`Main::status_reader()` returns a cloneable, read-only `StatusReader`. Call
+`read(max_age)` to obtain an immutable snapshot plus monotonic `Freshness`.
+`StatusRead::to_json()` emits the v1 snapshot; serialization happens after
+releasing the state mutex. No listener, route, server, configuration write,
+reboot or firmware operation is added. The existing application start/loop
+remains the producer. An embedding dashboard should clone the reader before
+running that loop and poll without blocking it:
+
+```rust,ignore
+let reader = main.status_reader();
+let status = reader.read(std::time::Duration::from_secs(60));
+// Display stale separately, even if last observed link state was connected.
+let json = status.to_json()?;
+```
+
+This is the runtime foundation for a dashboard, not a browser UI deployment.
+A consumer/transport must be selected and reviewed separately. The library
+binary already observes state; external processes have no new access path.
+
+## What is actually observed
+
+| Field | Evidence and semantics |
+| --- | --- |
+| `source.availability` | Unknown until observation, available while engine reports, unavailable when Main is dropped. Not a physical dongle-health verdict. |
+| `car_usb` | USB CarPlay transmitter state: absent accessory/disconnected, invitation/bootstrap/connecting, ready or transmitting/connected, transport error/unavailable. It is a control-session observation, not electrical USB enumeration proof. |
+| `phone_session` | Invitation attempts/connecting, actual CarManager peer/connected, explicit peer teardown/disconnected. A fresh invitation can legitimately follow disconnect. No peer identity is exported. |
+| `displays.main` | Actual accessory screen stream/active (may be overlay), pending SETUP/negotiated, otherwise inactive. It does not claim that iPhone video is visible or offer a fullscreen control. |
+| `displays.alternate` | Actual alt-screen SETUP/negotiated, retained stream/active, no stream/inactive; unsupported when feature negotiation excludes altScreen. Independent of main-screen activity. |
+| `displays.negotiated` | Car display information for the session; out-of-contract numeric values become null. Cleared on car disconnect. |
+| `bluetooth`, `wifi`, `platform`, `acceptance` | Unknown/null: startup configuration or a working video stream does not prove radio connectivity, actual board identity, target artifact validation, root-media correctness or recovery. |
+| `last_error` | Fixed enum codes only. No formatted underlying errors, configuration objects, PIN, MAC, UUID, SSID, password, MFi material or log lines. Last fault persists until a new car session. |
+
+The publisher keeps one latest snapshot, not an event queue. A short mutex
+protects fixed-size fields and timestamp strings; reader serialization is
+outside that lock. Each car session has a generation; old detached tasks and
+old Drop handlers cannot rewrite a newer session. Transport loss invalidates
+the current session. Source shutdown ignores late producer events. Polling
+does not refresh observation age. Freshness uses monotonic time. Wall-clock
+rollback cannot leave transition time after capture; an unrepresentable wall
+clock makes JSON encoding fail rather than produce an invalid v1 timestamp.
+Build revision is null unless a 40-hex `CATPLAY_ENGINE_REVISION` is supplied at
+compile time. Firmware and physical acceptance are never inferred.
+
+## Native host verification
+
+Use a native Rust toolchain and the existing C2A native dependencies. DawnHA
+has `/data/workspace/v851se-runtime-tooling/native-host-env.sh`; source that
+private script when running there, then override CARGO_TARGET_DIR to this
+checkout's own `target`. Do not use or modify the kernel/Yocto build cache.
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target"
+export CATPLAY_STATUS_FIXTURE_DIR="$PWD/target/status-fixtures"
+cargo test --locked -j1 -p catplay_c2a --lib --no-default-features
+python3 docs/dashboard/validate_snapshots.py target/status-fixtures \
+  --host-validator /data/workspace/meta-orchestrator/tools/catplay_status.py
+cargo check --locked -j1 -p catplay_c2a --bins --no-default-features
+```
+
+The native suite exercises the original C2A behavior plus status lifecycle,
+late sessions, clock/age, concurrency, capability sanitization and closed
+error serialization. Nine native fixture scenarios pass both the copied
+JSON schema and original Python validator with explicit expected states and
+secret-field rejection. Python requires jsonschema. This is host evidence;
+no current ARM target binary, device performance or on-device behavior has
+been measured. RSS/CPU/latency and deployed firmware acceptance remain
+integration/hardware work. Existing UI tests generate `test.h264` and
+`test.png`; keep those out of the source commit.

@@ -12,6 +12,7 @@ fn parse_config(path: String) -> Result<AppConfig, String> {
 }
 
 pub struct Main {
+    status: crate::status::RuntimeStatus,
     // usb: Option<UsbInputManager>,
     // usb_out: Option<UsbOutputManager>,
     // bt: Option<BluetoothManager>,
@@ -48,10 +49,12 @@ impl Main {
         let mut homekit = HomeKitManager::default();
         homekit.start(&config, &mfi)?;
 
-        let mut output = CarPlayOutputManager::new();
+        let status = crate::status::RuntimeStatus::new();
+        let mut output = CarPlayOutputManager::new_with_status(status.publisher());
         output.start(&config, &mfi, &homekit)?;
 
         Ok(Main {
+            status,
             mfi: Some(mfi),
             homekit: Some(homekit),
             // input: Some(input),
@@ -59,10 +62,16 @@ impl Main {
         })
     }
 
+    /// Read-only capability for an embedding dashboard consumer. No listener is started.
+    pub fn status_reader(&self) -> crate::status::StatusReader {
+        self.status.reader()
+    }
+
     pub async fn do_loop(&mut self) -> Result<(), Box<dyn Error>> {
         loop {
             let output = self.output.as_mut().unwrap();
             let _ = output.reconcile().await;
+            self.status.heartbeat();
             output.sleep().await;
         }
 
