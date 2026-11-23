@@ -405,3 +405,14 @@ currently **not implemented by the firmware**, and the interface fails closed
 until they are. Contracts, known limitations, security boundaries, browser
 tests and byte measurements are in
 [FIVE-DEVICE-FEATURES-2026-11-23.md](FIVE-DEVICE-FEATURES-2026-11-23.md).
+
+## Producer snapshot bridge (ISSUE-165)
+
+The CatPlay Rust engine now has a bounded, monotonic **128-event session
+transition ring** and opt-in private atomic event/head-unit JSON file
+exporters compatible with the optional five-feature firmware route schemas.
+Neither an exporter background loop nor the firmware listener has been
+started. See
+[PRODUCER-SNAPSHOT-BRIDGE-2026-11-23.md](PRODUCER-SNAPSHOT-BRIDGE-2026-11-23.md)
+for the 0700/0600 IPC contract, tests and required stale-file/boot-generation
+firmware safeguards before actual device activation.

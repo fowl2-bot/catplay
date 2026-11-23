@@ -1,6 +1,7 @@
 //! Read-only, transport-independent runtime observations. No configuration or raw
 //! errors enter this module. One bounded latest value; serialization is outside
 //! the lock. Physical radio, firmware acceptance and recovery remain unknown.
+use crate::event_history::{EventRing, EventsDocument};
 use crate::headunit_diagnostics::{ControllerCapabilities, HeadUnitDiagnosticsV1};
 use catplay_carplay::msg::{ControllerFeature, InfoMessageResponse};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -169,7 +170,25 @@ struct State {
     inviting: bool,
     alternate_supported: bool,
     alive: bool,
+    events: EventRing,
 }
+/// Linux CLOCK_BOOTTIME is monotonic since kernel boot (including suspend).
+/// A process-relative Instant would mislabel time as "dongle uptime" and
+/// restart whenever CatPlay restarts. If unavailable, skip the observation.
+fn boot_uptime_ms() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanos = u64::try_from(time.tv_nsec).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    seconds.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+}
+
 fn timestamp(wall: SystemTime) -> Option<String> {
     let d = wall.duration_since(UNIX_EPOCH).ok()?;
     let seconds = i64::try_from(d.as_secs()).ok()?;
@@ -214,6 +233,7 @@ impl RuntimeStatus {
             inviting: false,
             alternate_supported: false,
             alive: true,
+            events: EventRing::new(),
         })));
         Self { publisher }
     }
@@ -254,9 +274,27 @@ pub struct HeadUnitRead {
     pub snapshot: HeadUnitDiagnosticsV1,
     pub freshness: Freshness,
 }
+#[derive(Clone, Debug)]
+pub struct EventRead {
+    pub snapshot: EventsDocument,
+    pub freshness: Freshness,
+}
 #[derive(Clone)]
 pub struct StatusReader(Arc<Mutex<State>>);
 impl StatusReader {
+    /// Only redacted, fixed-enum events are exposed. The counter resets on
+    /// each engine process start. A stale reader must not be exported.
+    pub fn read_events(&self, max_age: Duration) -> EventRead {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        EventRead {
+            snapshot: state.events.snapshot(),
+            freshness: if !state.alive || Instant::now().saturating_duration_since(state.captured) > max_age {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            },
+        }
+    }
     /// Separate diagnostic DTO, never appended to the strict status-v1 JSON.
     /// It is present only during the car session whose /info produced it.
     pub fn read_headunit(&self, max_age: Duration) -> Option<HeadUnitRead> {
@@ -309,6 +347,10 @@ impl StatusPublisher {
         }
         if state.snapshot != before {
             state.snapshot.source.last_transition_at = timestamp(wall);
+            let after = state.snapshot.clone();
+            if let Some(uptime) = boot_uptime_ms() {
+                state.events.observe_transition(&before, &after, uptime);
+            }
         }
         state.snapshot.captured_at = timestamp(wall).unwrap_or_default();
         state.wall = wall;
@@ -347,6 +389,7 @@ impl StatusPublisher {
         s.generation = s.generation.wrapping_add(1);
         let generation = s.generation;
         if s.alive {
+            let before = s.snapshot.clone();
             s.session = true;
             s.headunit = None; // Never retain the previous car's capabilities.
             s.alternate_supported = alternate_supported;
@@ -368,6 +411,10 @@ impl StatusPublisher {
             s.snapshot.captured_at = timestamp(wall).unwrap_or_default();
             s.wall = wall;
             s.captured = Instant::now();
+            let after = s.snapshot.clone();
+            if let Some(uptime) = boot_uptime_ms() {
+                s.events.observe_transition(&before, &after, uptime);
+            }
         }
         CarStatusSession {
             publisher: self.clone(),
@@ -783,5 +830,33 @@ mod tests {
         for forbidden in ["password", "passphrase", "ssid", "pin", "certificate", "device_name", "mac_address"] {
             assert!(!json.contains(forbidden), "forbidden field {forbidden}");
         }
+    }
+    #[test]
+    fn stale_generation_cannot_inject_old_session_events() {
+        let source = RuntimeStatus::new();
+        let reader = source.reader();
+        let publisher = source.publisher();
+        let first = publisher.car_connected(Dimensions::default(), true);
+        let second = publisher.car_connected(Dimensions::default(), false);
+        let count = reader
+            .read_events(Duration::from_secs(60))
+            .snapshot
+            .events
+            .len();
+        first.observe(true, DisplayState::Active, DisplayState::Inactive);
+        first.failed();
+        drop(first);
+        assert_eq!(
+            reader
+                .read_events(Duration::from_secs(60))
+                .snapshot
+                .events
+                .len(),
+            count
+        );
+        second.observe(true, DisplayState::Active, DisplayState::Unsupported);
+        let events = reader.read_events(Duration::from_secs(60)).snapshot.events;
+        assert!(events.len() > count);
+        assert_eq!(events.last().unwrap().state, crate::event_history::EventState::Active);
     }
 }
