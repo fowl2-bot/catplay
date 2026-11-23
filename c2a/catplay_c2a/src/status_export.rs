@@ -79,7 +79,11 @@ impl StatusFileExporter {
         if read.freshness == Freshness::Stale {
             return Err(StatusExportError::Stale);
         }
-        let body = read.to_json()?;
+        // Typical status is <1 KiB. One modest capacity allocation avoids
+        // the geometric-growth allocations of serde_json::to_string();
+        // retention/pooling or fixed 16-KiB stack buffers aren't warranted.
+        let mut body = Vec::with_capacity(1024);
+        read.write_json(&mut body)?;
         if body.len() > MAX_STATUS_BYTES {
             return Err(StatusExportError::TooLarge);
         }
@@ -96,7 +100,7 @@ impl StatusFileExporter {
                 .create_new(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            file.write_all(body.as_bytes())?;
+            file.write_all(&body)?;
             file.flush()?;
             drop(file);
             fs::rename(&temporary, self.path())

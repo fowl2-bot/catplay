@@ -280,3 +280,15 @@ so status-v1 remains JSON for now. See
 [BUILD-PIPELINE-2026-11-23.md](BUILD-PIPELINE-2026-11-23.md)
 for measured sizes, developer commands, security gates and the HTTP fallback
 contract. `dist/` and `node_modules/` are ignored and **not committed**.
+
+## CPU/RAM serialization benchmark (ISSUE-122)
+
+See [SERIALIZATION-CPU-RAM-2026-11-23.md](SERIALIZATION-CPU-RAM-2026-11-23.md)
+for a **native-host, dev-profile** comparison of existing JSON encoding,
+reusable/fixed buffer JSON and Postcard, with allocation/reallocation counts.
+The opt-in `StatusFileExporter` now encodes strict status-v1 JSON into a
+1-KiB-capacity Vec via `StatusRead::write_json`, avoiding intermediate String
+construction and reducing buffer allocations while retaining every existing
+schema/atomic-write/freshness gate. The only new Postcard dependency is
+**dev-only** for the benchmark example; no browser protocol or firmware
+changes. This does not prove ARM/V851SE speed or live deployment readiness.

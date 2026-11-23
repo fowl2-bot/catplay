@@ -139,6 +139,17 @@ impl StatusRead {
         }
         serde_json::to_string(&self.snapshot).map_err(StatusEncodeError::Serialize)
     }
+
+    /// Encode the unchanged status-v1 JSON contract into the caller's writer.
+    /// The file publisher uses a sized byte Vec to avoid the repeated growth
+    /// allocations in `to_string`; this does not require a stack-sized buffer
+    /// or a new browser/firmware binary codec.
+    pub fn write_json(&self, writer: impl std::io::Write) -> Result<(), StatusEncodeError> {
+        if self.snapshot.captured_at.is_empty() {
+            return Err(StatusEncodeError::InvalidClock);
+        }
+        serde_json::to_writer(writer, &self.snapshot).map_err(StatusEncodeError::Serialize)
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum StatusEncodeError {
@@ -552,6 +563,12 @@ mod tests {
             source.reader().read(Duration::ZERO).to_json(),
             Err(StatusEncodeError::InvalidClock)
         ));
+        let mut bytes = Vec::with_capacity(1024);
+        assert!(matches!(
+            source.reader().read(Duration::ZERO).write_json(&mut bytes),
+            Err(StatusEncodeError::InvalidClock)
+        ));
+        assert!(bytes.is_empty());
     }
 
     #[test]
@@ -650,6 +667,9 @@ mod tests {
                 if name == "stale" { Freshness::Stale } else { Freshness::Fresh }
             );
             let json = snapshot.to_json().unwrap();
+            let mut bytes = Vec::with_capacity(1024);
+            snapshot.write_json(&mut bytes).unwrap();
+            assert_eq!(bytes, json.as_bytes(), "writer output changes strict status-v1 JSON");
             assert!(json.len() < 2048);
             assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["schema_version"], 1);
             if let Some(folder) = folder.as_ref() {
