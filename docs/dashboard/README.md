@@ -292,3 +292,50 @@ construction and reducing buffer allocations while retaining every existing
 schema/atomic-write/freshness gate. The only new Postcard dependency is
 **dev-only** for the benchmark example; no browser protocol or firmware
 changes. This does not prove ARM/V851SE speed or live deployment readiness.
+
+## Compiled SPA browser acceptance and firmware pin (ISSUE-128)
+
+`compiled-spa-smoke.py` checks the **actual generated `dist/admin.html` and
+hashed JavaScript**, not the uncompiled TypeScript entry. It verifies the
+SHA-256/length manifest for all six identity/Brotli/gzip assets and can check
+read-only byte-for-byte parity with the firmware owner's pinned copy. Its
+optional Playwright/Chromium phase intercepts *every* browser request
+locally, supplying a synthetic fresh `status-v1` payload, explicit 403 locked
+settings and unavailable diagnostics; it verifies mobile/desktop layout,
+read-only requests, safe rendering and 503 status recovery. It does **not**
+start an HTTP listener, connect to hardware, or use a real device status.
+
+```bash
+# First build with Node >=22.18 and pinned Vite+.
+npm ci && npm run build
+python3 -m unittest compiled_spa_assets_test.py
+python3 compiled-spa-smoke.py --check-assets-only
+# Optional browser phase on a developer machine with Playwright + Chromium:
+python3 compiled-spa-smoke.py --screenshots /tmp/catplay-offline-screenshots
+# On the existing shared development host, firmware copy parity is read-only:
+python3 compiled-spa-smoke.py --check-assets-only \
+  --firmware-assets /data/workspace/v851se-integration-20261121-reviewed/meta-carlinkit/recipes-bsp/carlinkit-otalib/src/web/assets
+```
+
+The Playwright dependency and browser install are development-only, never
+embedded in firmware. On stripped-down DawnHA shell images the browser may
+be unavailable due to system library dependencies; the checksum and Python
+negative tests work without Chromium. **The firmware copy remains pinned to
+ISSUE-119 source `2aef107`; any future bundle change requires explicit
+firmware owner re-pin and fresh target/security acceptance**, not an implicit
+asset replacement.
+
+
+### Compiled SPA acceptance result (ISSUE-128)
+
+The actual bundled HTML and JS were exercised in isolated Chromium at
+**320, 390, and 1280 CSS-pixel widths** with fully intercepted mock endpoints:
+redacted fresh status, locked 403 settings, unavailable 503 diagnostics,
+503 report clearing/recovery, request allowlist, input/touch accessibility and
+no page overflow all passed. The immutable frontend asset manifest matched
+all six firmware-embedded variants byte-for-byte and by SHA-256. Five Python
+asset-integrity tests catch tampering and missing/extra assets. See
+[COMPILED-SPA-ACCEPTANCE-2026-11-23.md](COMPILED-SPA-ACCEPTANCE-2026-11-23.md)
+for the exact test scope and host-only limitations. The browser environment
+was installed only under the gitignored `target/` tree; **no firmware release,
+dongle or host system package change occurred**.
