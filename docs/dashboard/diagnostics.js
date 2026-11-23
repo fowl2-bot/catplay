@@ -39,7 +39,7 @@
   }
   function json(input) {
     if (typeof input !== 'string' || input.length > MAX_RESPONSE) fail();
-    try { return JSON.parse(input); } catch (_) { fail(); }
+    try { return JSON.parse(input); } catch { fail(); }
   }
   function optionalInteger(v, max) {
     if (v !== null && (!Number.isSafeInteger(v) || v < 0 || v > max)) fail();
@@ -175,7 +175,7 @@
         if (age > MAX_SYSTEM_AGE_MS || age < -5000) throw new Error('Stale');
         renderSystem(d, doc);
         msgSystem.textContent = 'Live system measurements';
-      } catch (_) {
+      } catch {
         doc.getElementById('systemDiagnostics').replaceChildren();
         msgSystem.textContent = 'System diagnostics unavailable or stale';
       } finally { busySystem = false; }
@@ -187,7 +187,7 @@
         const d = validateHeadunit(await get(HEADUNIT_URL));
         renderHeadunit(d, doc);
         msgHeadunit.textContent = 'Head unit capabilities from latest car handshake (not live sensor values)';
-      } catch (_) {
+      } catch {
         doc.getElementById('headunitDiagnostics').replaceChildren();
         msgHeadunit.textContent = 'Head-unit diagnostics unavailable (no active car session or endpoint not installed)';
       } finally { busyHeadunit = false; }

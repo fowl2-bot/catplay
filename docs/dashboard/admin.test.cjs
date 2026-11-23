@@ -235,13 +235,33 @@ test('mobile refresh polls pause when document hidden and resume on visible page
   session.stop();
 });
 
+test('firmware 403 locks settings without exposing edit controls or retrying writes', async () => {
+  const doc = document(), calls = [];
+  const network = async (url, opts) => {
+    calls.push([url, opts.method]);
+    if (url === '/props') return { ok: false, status: 403, text: async () => 'secret-error-body' };
+    return response('Not installed', false);
+  };
+  const session = init(doc, network, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  assert.deepEqual(doc.getElementById('settings').children, []);
+  assert.equal(doc.getElementById('settingsFilter').disabled, true);
+  assert.match(doc.getElementById('settingsMessage').textContent, /Settings locked.*enrollment/);
+  assert.doesNotMatch(doc.getElementById('settingsMessage').textContent, /secret/);
+  assert.ok(calls.every(([, method]) => method === 'GET'));
+  session.stop();
+});
+
 test('admin HTML uses same-origin-only CSP and no remote assets or hidden write automation', () => {
   const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
   const source = fs.readFileSync(path.join(__dirname, 'admin.js'), 'utf8');
   assert.match(html, /connect-src 'self'/);
   assert.match(html, /form-action 'none'/);
-  assert.match(html, /script src="viewer.js" defer/);
-  assert.match(html, /script src="admin.js" defer/);
+  assert.match(html, /script type="module" src="\.\/spa-entry\.ts"/);
+  const entry = fs.readFileSync(path.join(__dirname, 'spa-entry.ts'), 'utf8');
+  for (const source of ['viewer.js', 'admin.js', 'diagnostics.js']) {
+    assert.ok(entry.includes(`./${source}`));
+  }
   assert.doesNotMatch(html, /https?:\/\//);
   assert.doesNotMatch(source, /\.innerHTML\s*=|\beval\s*\(/);
   assert.doesNotMatch(source, /\blocalStorage\b|\bWebSocket\b/);

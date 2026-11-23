@@ -47,7 +47,7 @@
   function validateSnapshot(input) {
     if (typeof input !== 'string' || input.length > MAX_INPUT) invalid();
     let data;
-    try { data = JSON.parse(input); } catch (_) { invalid(); }
+    try { data = JSON.parse(input); } catch { invalid(); }
     shape(data, required.root);
     if (data.schema_version !== 1) invalid();
     dateTime(data.captured_at);
@@ -150,7 +150,7 @@
         current = validateSnapshot(raw);
         errors.textContent = '';
         render(current, doc);
-      } catch (_) {
+      } catch {
         clear();
         // Never reflect raw input, arbitrary JSON keys or parser stack traces.
         errors.textContent = 'Invalid snapshot. Select a CatPlay status-v1 JSON file.';
@@ -162,7 +162,7 @@
       if (!file) return;
       if (file.size > MAX_INPUT) { clear(); errors.textContent = 'Snapshot exceeds the 16 KiB offline input limit.'; return; }
       try { handle(await file.text()); }
-      catch (_) { clear(); errors.textContent = 'Cannot read that local JSON file.'; }
+      catch { clear(); errors.textContent = 'Cannot read that local JSON file.'; }
     });
     return root.setInterval(() => { if (current) render(current, doc); }, 15000);
   }

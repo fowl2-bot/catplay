@@ -263,3 +263,20 @@ Screenshots with simulated runtime/setting values are illustrative and must
 WebUI is still static HTML + embedded CSS + vanilla JS (no TypeScript,
 React, Angular, Vue or frontend build); the existing firmware's minimal
 property HTML is generated independently in Rust and has not been replaced.
+
+## Vite+ static production build and compression (ISSUE-119)
+
+The firmware-hosted SPA now builds **off device** with pinned Vite+ 1.7.0,
+Vite/Rolldown, TypeScript entry, Oxlint/Oxfmt/type-check and Vitest. The
+existing UI runtime remains framework-free vanilla JS. `npm run build`
+emits static minified `dist/` assets and `scripts/precompress.mjs` generates
+Brotli-11, gzip-9 and identity variants with a SHA-256/MIME/size manifest.
+The firmware must not run Node or recompress responses; it will need fixed
+static routes and Accept-Encoding negotiation under its own integration task.
+The browser shows **Settings locked** when the firmware returns 403; secure
+admin enrollment is not implemented by the SPA. A reproducible CBOR/JSON
+benchmark shows binary saves only a few bytes over compressed status JSON,
+so status-v1 remains JSON for now. See
+[BUILD-PIPELINE-2026-11-23.md](BUILD-PIPELINE-2026-11-23.md)
+for measured sizes, developer commands, security gates and the HTTP fallback
+contract. `dist/` and `node_modules/` are ignored and **not committed**.

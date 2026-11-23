@@ -37,7 +37,7 @@
   function validateProps(raw) {
     if (typeof raw !== 'string' || raw.length > MAX_PROPS_JSON) fail();
     let list;
-    try { list = JSON.parse(raw); } catch (_) { fail(); }
+    try { list = JSON.parse(raw); } catch { fail(); }
     if (!Array.isArray(list) || list.length > MAX_PROPS) fail();
     const seen = new Set();
     return list.map((p) => {
@@ -57,7 +57,7 @@
         fields(p, ['name', 'value', 'type', 'min_len', 'max_len']);
         if (!bound(p.min_len, 0, 256) || !bound(p.max_len, p.min_len, 256)) fail();
       } else fail();
-      try { checkValue(p, p.value); } catch (_) { fail(); }
+      try { checkValue(p, p.value); } catch { fail(); }
       return p;
     });
   }
@@ -124,7 +124,7 @@
         if (button.disabled) return;
         let value;
         try { value = checkValue(prop, field.value); }
-        catch (_) { message.textContent = 'Invalid setting value'; return; }
+        catch { message.textContent = 'Invalid setting value'; return; }
         button.disabled = true;
         field.disabled = true;
         message.textContent = 'Saving…';
@@ -133,7 +133,7 @@
           field.value = actual;
           prop.value = actual;
           message.textContent = 'Saved';
-        } catch (_) {
+        } catch {
           field.value = prop.value; // revert an unconfirmed write
           message.textContent = 'Save unconfirmed; displayed value reverted. Reload to verify.';
         } finally {
@@ -175,7 +175,11 @@
       const timer = setTimeout(() => controller.abort(), 4000);
       try {
         const response = await transport(url, options);
-        if (!response.ok) throw new Error('Remote endpoint unavailable');
+        if (!response.ok) {
+          const error = new Error('Remote endpoint unavailable');
+          error.httpStatus = response.status;
+          throw error;
+        }
         const result = await response.text();
         if (utf8Length(result) > limit) throw new Error('Oversized response');
         return result;
@@ -198,11 +202,13 @@
         knownProps = props.length;
         filterInput.disabled = props.length === 0;
         applyFilter();
-      } catch (_) {
+      } catch (error) {
         doc.getElementById('settings').replaceChildren();
         knownProps = null;
         filterInput.disabled = true;
-        settingsMsg.textContent = 'Settings unavailable. This firmware may not provide the property API.';
+        settingsMsg.textContent = error?.httpStatus === 403
+          ? 'Settings locked. Administrator enrollment is required on this firmware.'
+          : 'Settings unavailable. This firmware may not provide the property API.';
       } finally { loadingSettings = false; }
     }
     let loadingStatus = false;
@@ -217,7 +223,7 @@
         if (current.freshness !== 'fresh') throw new Error('Stale status');
         statusApi.render(snapshot, doc);
         statusMsg.textContent = 'Connected to status service';
-      } catch (_) {
+      } catch {
         doc.getElementById('report').hidden = true;
         statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
       } finally { loadingStatus = false; }

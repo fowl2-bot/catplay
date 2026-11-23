@@ -187,7 +187,8 @@ test('missing backend and stale data clear panels instead of retaining green met
 test('diagnostic panel script only uses fixed endpoints and safe DOM text', () => {
   const script = fs.readFileSync(path.join(__dirname, 'diagnostics.js'), 'utf8');
   const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
-  assert.match(html, /src="diagnostics.js"/);
+  assert.match(html, /src="\.\/spa-entry\.ts"/);
+  assert.ok(fs.readFileSync(path.join(__dirname, 'spa-entry.ts'), 'utf8').includes('./diagnostics.js'));
   assert.match(html, /id="systemDiagnostics"/);
   assert.match(html, /id="headunitDiagnostics"/);
   assert.match(html, /connect-src 'self'/);

@@ -1,0 +1,26 @@
+{
+  "name": "@catplay/admin-webui",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Off-device build tools for CatPlay's tiny firmware-hosted admin SPA",
+  "packageManager": "npm@10.9.4",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "vp dev --host 127.0.0.1",
+    "build": "vp build && node scripts/precompress.mjs",
+    "check": "vp check --deny-warnings",
+    "test": "node --test ./*.test.cjs && vp test run",
+    "verify:assets": "node scripts/verify-dist.mjs",
+    "verify": "node --test ./*.test.cjs && vp test run && vp check --deny-warnings && node scripts/verify-dist.mjs",
+    "benchmark:wire": "node scripts/benchmark-wire.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.9",
+    "typescript": "5.9.3",
+    "vite-plus": "1.7.0",
+    "cbor-x": "1.6.9",
+    "vitest": "5.1.0"
+  }
+}
