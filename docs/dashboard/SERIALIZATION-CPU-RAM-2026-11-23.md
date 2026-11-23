@@ -13,10 +13,13 @@ policy**. No hardware sample, on-device profiler or firmware release occurred.
    previously called this on every `publish_once()` and immediately wrote the
    string into an atomic 0600 private status file. It is not currently wired
    into production startup.
-3. The separate firmware `carlinkit-otalib` status reader has a bounded Vec
-   file read and validates the JSON **twice**: once as typed `Document` and
-   again as `serde_json::Value` to establish required nullable field presence.
-   A second dynamic JSON tree is a plausible avoidable cost in the HTTP server.
+3. At the time of the original ISSUE-122 measurement the separate firmware
+   `carlinkit-otalib` status reader performed **two** JSON deserializations:
+   a typed `Document` and a dynamic `serde_json::Value` for required nullable
+   field presence. **The firmware integration owner subsequently removed the
+   second `Value` parse** in `c1d7691` using single-pass typed required-field
+   validation, preserving negative-case tests. This benchmark documents the
+   previous cost, **not** the current production firmware parser.
    **Firmware code belongs to the integration worker; not modified here.**
 4. The browser consumes strict `status-v1` JSON, while HeadUnit and Linux
    metrics use separate DTOs. No protocol migration should implicitly change
@@ -62,10 +65,76 @@ production IPC or HTTP endpoint to Postcard would require deliberate versioned
 DTO/schema, decode implementation, integrity/auth/freshness enforcement,
 fixture compatibility testing and actual ARM benchmarking. In particular,
 Postcard serializes struct fields positionally; changes require coordination.
-This benchmark does **not** include a firmware Postcard decoder, server HTTP
-response, file open/stat/rename, page cache, browser decoder, lock clone, or
-TLS. Production firmware may benefit more from avoiding its JSON dynamic
-Value parse than from replacing the encoding across both processes.
+The original dev-profile example did not include a typed decode; ISSUE-136
+adds an isolated benchmark-only typed mirror, **not** a production firmware
+Postcard decoder. Neither run includes server HTTP response, file
+open/stat/rename, page cache, browser decoder, lock clone or TLS. The
+firmware owner has since eliminated the second dynamic JSON `Value` parse,
+so its actual end-to-end CPU/RAM savings must be measured separately.
+
+## Optimised, size-profile HOST comparison (ISSUE-136)
+
+To avoid rebuilding the entire CatPlay runtime, including unrelated native
+AAC/USB dependencies, `scripts/run-status-codec-bench.py` generates an ignored
+microcrate under `target/status-codec-isolated/` containing **the original
+status DTO type definitions copied verbatim from the existing `status.rs`**
+plus the existing Rust benchmark example. The script checks exact source
+markers and pins Serde, serde_json and Postcard from this repository's
+`Cargo.lock`. It does not mutate the engine, firmware, status schema,
+or production dependencies. Its standalone Cargo build uses the same relevant
+`[profile.release]` settings as the workspace: `opt-level="s"`, LTO and
+`codegen-units=1`.
+
+Reproduce from the CatPlay repository root on the native build host:
+
+```bash
+source /data/workspace/v851se-runtime-tooling/native-host-env.sh
+python3 docs/dashboard/scripts/run-status-codec-bench.py --iterations 100000
+# Re-run the generated target/status-codec-isolated/build/release/
+# catplay-status-codec-isolated executable for repeat samples.
+```
+
+**Host:** Intel Core i3-8100 3.60GHz, x86-64; Rust/Cargo 1.100.0;
+100,000 operations per sample; three independent samples; 150 warm-ups
+per variant. Numbers are **median** times across those three samples,
+rounded to 0.001 microseconds; counts are allocations **and reallocations**,
+with no file IO, HTTP, TLS, thread contention or actual firmware. This
+profiling harness uses the exact production `StatusSnapshot` declarations
+but a separate **benchmark-only** `StatusWire` typed decoder: it matches field
+order, serde enum variants and JSON unknown-field rejection, yet **does not
+implement firmware's mandatory-nullable-presence logic, timestamps or owner
+validation**. Therefore its typed decode timings are indicative, not an
+actual `carlinkit-otalib` measurement.
+
+| Operation | Median µs/op | Alloc/realloc calls/op | Requested B/op |
+| --- | ---: | ---: | ---: |
+| JSON `to_string` | 1.496 | 4 | 1,920 |
+| JSON `to_vec` | 1.492 | 4 | 1,920 |
+| JSON `to_writer` (new 1-KiB-capacity Vec, current exporter) | **1.363** | **1** | **1,024** |
+| JSON `to_writer` (reused Vec) | 1.340 | 0 | 0 |
+| JSON `to_writer` (4-KiB stack Cursor) | 1.028 | 0 | 0 |
+| Postcard `to_slice` (4-KiB stack buffer) | **0.059** | 0 | 0 |
+| JSON typed decode (`StatusWire` mirror) | 1.708 | 2 | 40 |
+| Postcard typed decode (`StatusWire` mirror) | **0.168** | 2 | 40 |
+| JSON generic `Value` decode (**retired firmware path**) | 3.942 | 53 | 6,118 |
+
+The encoded fixture remains **645 bytes JSON versus 79 bytes Postcard**.
+One combined benchmark executable is approximately 462 KiB, but includes
+**both encoders, both decoders, test harness, allocator instrumentation and
+standard runtime**. It is **not** an isolated codec code-size delta or a
+prediction of a 64-MiB ARM firmware image. The allocation count is the
+number of requests made to the allocator, **not peak live heap or RSS**.
+
+**Decision:** preserve the typed, already-encoded status-v1 JSON handoff.
+The current producer pays about 1.4 µs per occasional snapshot on this host;
+a per-request firmware response should reuse validated bytes instead of
+re-serializing. Although Postcard is substantially faster on this host, a
+versioned binary wire contract, embedded typed decoder, cross-language SPA
+decoder and target regression tests are additional work and code size. A
+single modest Vec allocation is preferable to optimising this path without
+V851SE profiling evidence. The firmware owner's separately implemented
+single-pass typed JSON parser already addresses the former dynamic `Value`
+allocation hotspot.
 
 ## Implemented small, backward-compatible improvement
 
@@ -88,10 +157,11 @@ runtime status fixtures, plus the existing private file export tests.
 
 ## Follow-ups for owners
 
-- **Firmware owner:** assess the second typed+`Value` JSON parse and its
-  53-allocation host baseline. A one-pass strict serde visitor/required-field
-  mechanism might help, but must preserve duplicate-key/unknown/missing
-  nullable validation. Do not remove security checks merely for speed.
+- **Firmware owner:** single-pass typed JSON with required nullable tracking
+  is now implemented in the separate firmware branch (`c1d7691`). Validate
+  performance of that **actual implementation** on target ARM; avoid relying
+  on the former 53-allocation `Value` parser baseline. Preserve duplicate,
+  unknown and missing nullable field checks.
 - **Integration owner:** decide whether to publish status at state transitions
   or slow cadence. The *HTTP server should normally return a validated
   already-encoded snapshot*, not encode a DTO per request; current integration

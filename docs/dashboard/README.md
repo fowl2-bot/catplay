@@ -348,3 +348,18 @@ or future timestamps, invalid version, injected unknown fields or truncated
 JSON; it must clear prior success and recover on the next valid snapshot. Unknown
 link/display capabilities remain explicitly unknown. No new backend/SPA source
 change, firmware asset re-pin or runtime dependency is necessary.
+
+
+### Optimised codec CPU/heap follow-up (ISSUE-136)
+
+The host-only `scripts/run-status-codec-bench.py` extracts the **actual
+engine status DTO declarations** and runs the Rust benchmark in an isolated,
+optimised, size-profile Cargo build without compiling unrelated CatPlay audio
+and USB dependencies. On the i3-8100 host, a 1-KiB Vec JSON writer measured
+**1.363 µs / one allocation** versus Postcard `to_slice` **0.059 µs / zero
+allocations**, while typed JSON decode measured **1.708 µs / two allocations**.
+These are medians of three 100,000-iteration runs, **not ARM/firmware numbers**.
+A binary protocol is still unwarranted without proving an on-device hotspot;
+no production codec or HTTP API changed. Detailed reproducibility, memory
+scope and code-size caveats are in
+[SERIALIZATION-CPU-RAM-2026-11-23.md](SERIALIZATION-CPU-RAM-2026-11-23.md).

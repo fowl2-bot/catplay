@@ -4,6 +4,7 @@
 //! real CatPlay DTO. It intentionally excludes any live hardware or services.
 //! Run: cargo run --locked -j1 -p catplay_c2a --example status_codec_bench --no-default-features
 use catplay_c2a::status::{Availability, Dimensions, DisplayState, ErrorCode, ErrorOrigin, LinkState, StatusSnapshot};
+use serde::Deserialize;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
@@ -37,6 +38,133 @@ unsafe impl GlobalAlloc for CountAlloc {
 }
 #[global_allocator]
 static ALLOC: CountAlloc = CountAlloc;
+
+// Benchmark-only, representative typed decoder of the EXACT production
+// StatusSnapshot field order/enum layout. The firmware's stricter nullable
+// presence, timestamps and filesystem checks are deliberately NOT modeled.
+// Avoid deriving Deserialize on production types with &'static str fields.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AvailabilityWire {
+    Unknown,
+    Available,
+    Unavailable,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LinkWire {
+    Unknown,
+    Unavailable,
+    Disconnected,
+    Connecting,
+    Paired,
+    Connected,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisplayWire {
+    Unknown,
+    Unsupported,
+    Inactive,
+    Offered,
+    Negotiated,
+    Active,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ErrorCodeWire {
+    TransportUnavailable,
+    CarSessionError,
+    StatusSourceStopped,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ErrorOriginWire {
+    Engine,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceWire {
+    availability: AvailabilityWire,
+    last_transition_at: Option<String>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionsWire {
+    engine: Option<String>,
+    firmware: Option<String>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinksWire {
+    car_usb: LinkWire,
+    phone_session: LinkWire,
+    bluetooth: LinkWire,
+    wifi: LinkWire,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DimensionsWire {
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    max_fps: Option<u32>,
+    dpi: Option<u32>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplaysWire {
+    main: DisplayWire,
+    alternate: DisplayWire,
+    negotiated: DimensionsWire,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformWire {
+    board_id: Option<String>,
+    soc: Option<String>,
+    radio: Option<String>,
+    ram_bytes: Option<u64>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceWire {
+    target_artifacts_verified: Option<bool>,
+    root_medium_verified: Option<bool>,
+    recovery_verified: Option<bool>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastErrorWire {
+    code: Option<ErrorCodeWire>,
+    origin: Option<ErrorOriginWire>,
+}
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusWire {
+    schema_version: u8,
+    captured_at: String,
+    source: SourceWire,
+    revisions: RevisionsWire,
+    links: LinksWire,
+    displays: DisplaysWire,
+    platform: PlatformWire,
+    acceptance: AcceptanceWire,
+    last_error: LastErrorWire,
+}
 
 fn fixture() -> StatusSnapshot {
     let mut s = StatusSnapshot {
@@ -95,6 +223,12 @@ fn main() {
     let json = serde_json::to_vec(&s).expect("status fixture serializes");
     let mut postcard_scratch = [0u8; 4096];
     let encoded = postcard::to_slice(&s, &mut postcard_scratch).expect("postcard fits");
+    let from_postcard: StatusWire = postcard::from_bytes(encoded).expect("benchmark mirror postcard decode");
+    let from_json: StatusWire = serde_json::from_slice(&json).expect("benchmark mirror JSON decode");
+    assert_eq!(from_postcard.schema_version, s.schema_version);
+    assert_eq!(from_postcard.captured_at, s.captured_at);
+    assert_eq!(from_json.captured_at, s.captured_at);
+    assert!(matches!(from_postcard.links.car_usb, LinkWire::Connected));
     let mut json_scratch = [0u8; 4096];
     let mut json_cursor = Cursor::new(json_scratch.as_mut_slice());
     serde_json::to_writer(&mut json_cursor, &s).expect("JSON fits stack buffer");
@@ -133,6 +267,12 @@ fn main() {
     let mut postcard_buffer = [0u8; 4096];
     measure("postcard/to_slice", iterations, || {
         black_box(postcard::to_slice(black_box(&s), &mut postcard_buffer).unwrap());
+    });
+    measure("json/typed_decode", iterations, || {
+        black_box(serde_json::from_slice::<StatusWire>(black_box(&json)).unwrap());
+    });
+    measure("postcard/typed_decode", iterations, || {
+        black_box(postcard::from_bytes::<StatusWire>(black_box(encoded)).unwrap());
     });
     measure("json/parse_value", iterations, || {
         black_box(serde_json::from_slice::<serde_json::Value>(black_box(&json)).unwrap());
