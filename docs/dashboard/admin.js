@@ -246,7 +246,7 @@
         dirtySummary.textContent = 'No unsaved changes';
         pendingDiscard = false;
         settingsMsg.textContent = error?.httpStatus === 403
-          ? 'Settings locked. Administrator enrollment is required on this firmware.'
+          ? 'Local property writes are not enabled by this firmware.'
           : 'Settings unavailable. This firmware may not provide the property API.';
       } finally { loadingSettings = false; }
     }
@@ -263,11 +263,13 @@
         if (current.freshness !== 'fresh') throw new Error('Stale status');
         statusApi.render(snapshot, doc);
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
+        if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
         if (recordActivity) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
       } catch {
         doc.getElementById('report').hidden = true;
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
+        if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
         if (recordActivity) recordActivity(null);
         statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
       } finally { loadingStatus = false; }

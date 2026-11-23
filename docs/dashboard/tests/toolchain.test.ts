@@ -4,16 +4,19 @@ import { expect, test } from "vite-plus/test";
 
 const root = resolve(import.meta.dirname, "..");
 
-test("build entry remains a framework-free, three-module SPA", () => {
+test("build entry remains a framework-free static SPA", () => {
   const entry = readFileSync(resolve(root, "spa-entry.ts"), "utf8");
   const imports = [...entry.matchAll(/import ['"](\.\/[^'"]+)['"];?/g)].map((match) => match[1]);
   expect(imports).toEqual([
     "./viewer.js",
     "./overview.js",
     "./activity.js",
+    "./device-events.js",
+    "./device-features.js",
     "./admin.js",
     "./diagnostics.js",
     "./support.js",
+    "./quick-actions.js",
   ]);
   expect(entry).not.toMatch(/react|angular|vue|preact|svelte/i);
 });

@@ -93,7 +93,13 @@
     .technical-details summary .micro { margin-left:auto; }
     .activity-list { list-style:none; padding:0; margin:10px 0 4px; display:grid; gap:0; }
     .activity-list li { display:grid; grid-template-columns:56px minmax(0,1fr); gap:13px; font-size:12px; padding:11px 0; border-top:1px solid #33515a; }
-    .activity-list time { color:var(--mint); font-variant-numeric:tabular-nums; }
+    .activity-list time { color:var(--mint); font-variant-numeric:tabular-nums; word-break:break-word; }
+    .device-recorder-head { border-top:1px solid var(--line); padding-top:20px; margin-top:22px; }
+    .activity-list { max-height:440px; overflow:auto; }
+    .activity-list li { grid-template-columns:144px minmax(0,1fr); }
+    .feature-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
+    .feature-controls select { flex:1 1 120px; min-width:0; }
+    .feature-controls label { font-weight:700; font-size:12px; color:var(--muted); }
     .activity-list span { color:#cbdedb; overflow-wrap:anywhere; }
     .locked-help { background:#18323a; border-radius:13px; padding:18px; border:1px solid #456168; }
     .locked-help h3 { margin:0 0 8px; }
@@ -139,7 +145,23 @@
     progress::-webkit-progress-bar { background:#26434a; }
     progress::-webkit-progress-value { background:var(--mint); border-radius:99px; }
     progress::-moz-progress-bar { background:var(--mint); }
+    .feature-tag { display:inline-flex; border-radius:999px; border:1px solid #4b716d; color:var(--mint-dim); font-size:12px; font-weight:750; padding:7px 11px; }
+    .action-grid, .firmware-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:16px 0; }
+    .action-button { display:flex; align-items:center; justify-content:center; min-height:66px; white-space:normal; text-align:center; overflow-wrap:anywhere; }
+    .action-button:disabled { color:#b2c6c3; opacity:.65; border-style:dashed; }
+    .firmware-grid .summary-item strong { font-size:clamp(16px,4vw,23px); }
+    .feature-highlight { display:block; align-items:center; gap:18px; justify-content:space-between; margin:16px 0; padding:17px; background:#18343a; border-radius:14px; border:1px solid #385d63; }
+    .feature-highlight strong { display:block; font-size:24px; font-weight:800; text-transform:capitalize; }
+    .feature-highlight p { max-width:360px; font-size:12px; margin:8px 0 0; }
+    .feature-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:0 22px; }
+    .feature-grid .metric { font-size:13px; }
+    .capability-chips { display:flex; flex-wrap:wrap; gap:7px; margin-top:12px; }
+    .capability-chip { border:1px solid #466a6c; border-radius:100px; background:#18383b; color:#d7f0e9; padding:5px 9px; font-size:11px; font-weight:750; }
+    .capability-chip.positive { color:#09332d; background:#67e6c2; border-color:#67e6c2; }
+    .display-preview { margin:16px auto 8px; width:min(100%,220px); border:7px solid #41656a; border-radius:12px; box-shadow:inset 0 0 18px #173e53; background:linear-gradient(125deg,#1c4950,#12323c); display:grid; place-items:center; min-height:90px; text-align:center; color:#d5faf1; font-size:12px; }
     footer { font-size:12px; color:#8ea7a5; padding:24px 0 4px; overflow-wrap:anywhere; }
+    @media(min-width:600px) { .feature-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .feature-highlight { display:flex; } .feature-highlight p { margin:0; } }
+
     @media(min-width:600px) {
       main { padding:24px 26px 60px; }
       .intro-aside { display:block; }
@@ -177,9 +199,13 @@
     </div>
     <nav class="section-nav" aria-label="Admin sections">
       <a href="#status" aria-current="location">Overview</a>
+      <a href="#recorder">Flight recorder</a>
+      <a href="#actions">Actions</a>
+      <a href="#headunit">Head unit</a>
+      <a href="#wifi">Wi-Fi</a>
+      <a href="#firmware">Firmware</a>
       <a href="#section-settings">Settings</a>
       <a href="#system">System</a>
-      <a href="#headunit">Head unit</a>
     </nav>
     <section id="status" class="panel hero-panel" aria-labelledby="statusTitle">
       <div class="section-head"><div><span class="eyebrow">01 / Device</span><h2 id="statusTitle">Connection overview</h2></div><button id="reloadStatus" type="button" class="ghost">Refresh status</button></div>
@@ -201,10 +227,6 @@
         <button id="downloadReport" type="button">Export report</button>
         <span id="supportMessage" class="micro" role="status" aria-live="polite">Downloads a redacted JSON report, only when selected.</span>
       </div>
-      <details id="activityDetails" class="technical-details">
-        <summary class="details-label"><span>Recent activity <small id="activityCount" class="micro">· This tab</small></span></summary>
-        <ol id="activityList" class="activity-list"><li>Waiting for first observation</li></ol>
-      </details>
       <div id="report" hidden>
         <div class="summary">
           <div class="summary-item"><div class="eyebrow">Runtime source</div><strong id="availability">Unknown</strong><div class="micro">Reported engine availability</div></div>
@@ -218,8 +240,62 @@
         </details>
       </div>
     </section>
+    <section id="recorder" class="panel" aria-labelledby="recorderTitle">
+      <div class="section-head"><div><span class="eyebrow">02 / Evidence</span><h2 id="recorderTitle">Connection flight recorder</h2></div><span class="feature-tag">Tab-local history</span></div>
+      <p class="micro">Capture up to 128 observed state changes, filter connection events and export a CSV for troubleshooting. This is not a persistent dongle log.</p>
+      <details id="activityDetails" class="technical-details">
+        <summary class="details-label"><span>Recent activity <small id="activityCount" class="micro">· This tab</small></span></summary>
+        <p class="micro">Observed by this browser tab only. Device-side history is not installed yet; closing the tab discards these events.</p>
+        <div class="feature-controls">
+          <label for="activityFilter">Show</label>
+          <select id="activityFilter"><option value="all">All events</option><option value="connection">Connection changes</option><option value="feed">Feed interruptions</option></select>
+          <button type="button" id="activityExport" class="ghost" disabled>Export CSV</button>
+          <button type="button" id="activityClear" class="ghost">Clear</button>
+        </div>
+        <ol id="activityList" class="activity-list"></ol>
+      </details>
+      <div class="section-head device-recorder-head"><h3>Dongle flight recorder</h3><div class="feature-controls"><button id="reloadDeviceEvents" type="button" class="ghost">Refresh log</button><button id="exportDeviceEvents" type="button" class="ghost" disabled>Export device CSV</button></div></div>
+      <p id="deviceEventsMessage" class="micro" role="status" aria-live="polite">Checking for device-side event history…</p>
+      <ol id="deviceEventsList" class="activity-list"></ol>
+      <p class="micro">When implemented by firmware, this shows a bounded RAM ring of events since boot. Event times are monotonic uptime, not clock times; no raw logs or identifiers.</p>
+    </section>
+    <section id="actions" class="panel" aria-labelledby="actionsTitle">
+      <div class="section-head"><div><span class="eyebrow">03 / Controls</span><h2 id="actionsTitle">Quick actions</h2></div><button id="reloadActions" type="button" class="ghost">Check availability</button></div>
+      <p id="actionsMessage" class="message" role="status" aria-live="polite">Checking supported commands…</p>
+      <div class="action-grid">
+        <button type="button" class="action-button" id="action-reconnect-phone" disabled>Reconnect phone</button>
+        <button type="button" class="action-button" id="action-rescan-usb" disabled>Rescan USB</button>
+        <button type="button" class="action-button" id="action-restart-service" disabled>Restart CatPlay</button>
+        <button type="button" class="action-button" id="action-reboot-dongle" disabled>Reboot dongle</button>
+      </div>
+      <p class="micro">Commands are disabled unless this firmware explicitly advertises them. Only use disruptive commands when it is safe to interrupt projection. Select an available action twice to confirm; an accepted request does not prove it succeeded.</p>
+    </section>
+    <section id="headunit" class="panel" aria-labelledby="headunitDiagnosticsTitle">
+      <div class="section-head"><div><span class="eyebrow">04 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
+      <div id="headunitDiagnostics" class="panels"></div>
+      <p class="micro">Handshake capabilities are not live vehicle speed, GPS, motion, or safety information.</p>
+    </section>
+    <section id="wifi" class="panel" aria-labelledby="wifiTitle">
+      <div class="section-head"><div><span class="eyebrow">05 / Radio</span><h2 id="wifiTitle">Wi-Fi diagnostics</h2></div><button id="reloadWifi" type="button" class="ghost">Refresh radio</button></div>
+      <div class="feature-highlight"><div><span class="eyebrow">Reported Wi-Fi link</span><strong id="wifiLinkState">Unknown</strong></div><p>Link state is from status-v1. This does not establish radio signal strength or interference.</p></div>
+      <p id="wifiDetailsMessage" class="message" role="status" aria-live="polite">Checking for detailed radio measurements…</p>
+      <div id="wifiDetails" class="feature-grid"></div>
+    </section>
+    <section id="firmware" class="panel" aria-labelledby="firmwareTitle">
+      <div class="section-head"><div><span class="eyebrow">06 / Device identity</span><h2 id="firmwareTitle">Firmware &amp; build</h2></div><button id="reloadFirmware" type="button" class="ghost">More details</button></div>
+      <div class="firmware-grid">
+        <div class="summary-item"><span class="eyebrow">Firmware revision</span><strong id="firmwareVersion">Unknown</strong></div>
+        <div class="summary-item"><span class="eyebrow">Engine revision</span><strong id="firmwareEngine">Unknown</strong></div>
+        <div class="summary-item"><span class="eyebrow">Processor</span><strong id="firmwareSoc">Unknown</strong></div>
+        <div class="summary-item"><span class="eyebrow">Memory reported</span><strong id="firmwareRam">Unknown</strong></div>
+      </div>
+      <p id="firmwareDetailsMessage" class="message" role="status" aria-live="polite">Checking for optional build information…</p>
+      <div id="firmwareDetails" class="feature-grid"></div>
+      <p class="micro">Versions are reported by the device snapshot, not inferred from the build of this web page. Flash/update actions are not provided by this console.</p>
+    </section>
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
-      <div class="section-head"><div><span class="eyebrow">02 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
+      <div class="section-head"><div><span class="eyebrow">07 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
       <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
@@ -231,22 +307,16 @@
         <p class="hint">Each setting is saved individually. A change is never sent until you select Save. Persistence and restart requirements depend on firmware.</p>
       </div>
       <div id="settingsLocked" class="locked-help" hidden>
-        <h3>Protected by your firmware</h3>
-        <p>Editing requires administrator enrolment on the dongle. Until configured, this console cannot change device properties. Read-only status and diagnostics remain available where supported.</p>
+        <h3>Settings not enabled by this firmware</h3>
+        <p>The current firmware rejects property changes. This console does not require a login; local configuration writes need to be enabled safely by the firmware. Read-only status remains available.</p>
       </div>
     </section>
     <section id="system" class="panel" aria-labelledby="systemDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">03 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">08 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
     </section>
-    <section id="headunit" class="panel" aria-labelledby="headunitDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">04 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
-      <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
-      <div id="headunitDiagnostics" class="panels"></div>
-      <p class="micro">Handshake capabilities are not live vehicle speed, GPS, motion, or safety information.</p>
-    </section>
-    <footer>CatPlay device console · Offline-friendly, no third-party requests. Access control and firmware recovery belong to the device firmware, not this page.</footer>
+    <footer>CatPlay device console · Local-first, no external services. Actual capabilities depend on the installed dongle firmware.</footer>
   </main>
 </body>
 </html>

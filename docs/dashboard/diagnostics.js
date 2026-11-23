@@ -151,16 +151,49 @@
     addRow(doc, summary, 'HID devices', `${d.hid_devices_count}${d.hid_devices_truncated ? '+' : ''}`);
     addRow(doc, summary, 'Displays', `${d.displays.length}${d.displays_truncated ? '+' : ''}`);
     const negotiated = section(doc, area, 'Controller features');
+    const chips = doc.createElement('div');
+    chips.className = 'capability-chips';
+    for (const key of CAPABILITY_KEYS) {
+      if (!d.car_enabled[key]) continue;
+      const pill = doc.createElement('span');
+      pill.className = 'capability-chip positive';
+      pill.textContent = `${label(key)} offered by head unit`;
+      chips.append(pill);
+    }
+    if (d.phone_negotiated === null) {
+      const pill = doc.createElement('span');
+      pill.className = 'capability-chip';
+      pill.textContent = 'Phone-side negotiation unobserved';
+      chips.append(pill);
+    }
     for (const key of CAPABILITY_KEYS) {
       addRow(doc, negotiated, `${label(key)} — car`, booleanLabel(d.car_enabled[key]));
       addRow(doc, negotiated, `${label(key)} — phone`, d.phone_negotiated === null ? 'Not negotiated' : booleanLabel(d.phone_negotiated[key]));
     }
+    negotiated.append(chips);
     for (const [i, display] of d.displays.entries()) {
       const panel = section(doc, area, `Display ${i + 1}`);
       addRow(doc, panel, 'Size', display.width_px !== null && display.height_px !== null ? `${display.width_px} × ${display.height_px}` : null);
       addRow(doc, panel, 'Max FPS', display.max_fps);
       addRow(doc, panel, 'Primary input', display.input.primary_input_device === null ? null : label(display.input.primary_input_device));
       for (const key of INPUT_KEYS.filter((x) => x !== 'primary_input_device')) addRow(doc, panel, label(key), booleanLabel(display.input[key]));
+      if (display.width_px > 0 && display.height_px > 0) {
+        const preview = doc.createElement('div');
+        preview.className = 'display-preview';
+        preview.setAttribute('style', `aspect-ratio:${display.width_px}/${display.height_px}`);
+        preview.textContent = `${display.width_px} × ${display.height_px}${display.max_fps === null ? '' : ` · up to ${display.max_fps} FPS`}`;
+        panel.append(preview);
+      }
+      const inputs = doc.createElement('div');
+      inputs.className = 'capability-chips';
+      for (const [key, title] of [['knob','Rotary knob'], ['low_fidelity_touch','Basic touch'], ['high_fidelity_touch','Precision touch'], ['touchpad','Touchpad']]) {
+        if (!display.input[key]) continue;
+        const pill = doc.createElement('span');
+        pill.className = 'capability-chip positive';
+        pill.textContent = title;
+        inputs.append(pill);
+      }
+      panel.append(inputs);
     }
   }
   function init(doc, transport = root.fetch, clocks = root) {

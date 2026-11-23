@@ -389,3 +389,19 @@ firmware's previously pinned assets are deliberately unchanged until reviewed.
 All simulated screenshots are for UI acceptance, not physical dongle status.
 See [CONSOLE-PRODUCT-POLISH-2026-11-23.md](CONSOLE-PRODUCT-POLISH-2026-11-23.md)
 for per-feature design, privacy limits, measured size and backend roadmap.
+
+## Device tools selected by user (ISSUE-151)
+
+The five selected console functions are now represented: (1) **flight
+recorder** with 128 recent tab-only transitions plus an optional bounded
+**device RAM event log**/CSV; (4) **quick actions** that stay disabled until
+explicitly advertised by firmware and need two deliberate clicks; (6)
+**head-unit capability explorer** with negotiated display and controller
+visuals; (7) **Wi-Fi state and optional real radio diagnostics**; (8)
+**firmware/version information** from status-v1 plus an optional strict
+build/storage endpoint. No fabricated metrics, background writes, user
+login, framework or server-side rendering was added. Optional endpoints are
+currently **not implemented by the firmware**, and the interface fails closed
+until they are. Contracts, known limitations, security boundaries, browser
+tests and byte measurements are in
+[FIVE-DEVICE-FEATURES-2026-11-23.md](FIVE-DEVICE-FEATURES-2026-11-23.md).

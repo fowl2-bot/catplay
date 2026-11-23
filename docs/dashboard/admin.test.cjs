@@ -247,7 +247,7 @@ test('firmware 403 locks settings without exposing edit controls or retrying wri
   await flush();
   assert.deepEqual(doc.getElementById('settings').children, []);
   assert.equal(doc.getElementById('settingsFilter').disabled, true);
-  assert.match(doc.getElementById('settingsMessage').textContent, /Settings locked.*enrollment/);
+  assert.match(doc.getElementById('settingsMessage').textContent, /Local property writes are not enabled/);
   assert.doesNotMatch(doc.getElementById('settingsMessage').textContent, /secret/);
   assert.ok(calls.every(([, method]) => method === 'GET'));
   session.stop();

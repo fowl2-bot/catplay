@@ -38,9 +38,11 @@ test('accessible navigation has unique IDs and correct anchor targets', () => {
   for (const href of html.matchAll(/<a\s+[^>]*href="#([^"]+)"/g)) {
     assert.ok(ids.includes(href[1]), `missing link anchor: #${href[1]}`);
   }
-  assert.ok(html.indexOf('id="status"') < html.indexOf('id="section-settings"'));
-  assert.ok(html.indexOf('id="section-settings"') < html.indexOf('id="system"'));
-  assert.ok(html.indexOf('id="system"') < html.indexOf('id="headunit"'));
+  for (const [before, after] of [
+    ['status','recorder'],['recorder','actions'],['actions','headunit'],
+    ['headunit','wifi'],['wifi','firmware'],['firmware','section-settings'],
+    ['section-settings','system'],
+  ]) assert.ok(html.indexOf(`id="${before}"`) < html.indexOf(`id="${after}"`));
 });
 
 test('settings search is a labeled, bounded local UI not a backend query', () => {

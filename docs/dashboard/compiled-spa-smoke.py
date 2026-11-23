@@ -96,6 +96,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         status_mode = ["fresh"]
         settings_mode = ["locked"]
         diagnostics_mode = ["unavailable"]
+        wifi_mode = ["unavailable"]
+        firmware_mode = ["unavailable"]
+        actions_mode = ["unavailable"]
+        events_mode = ["unavailable"]
+        action_writes = []
         writes = []
         demo_properties = [
             {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
@@ -114,6 +119,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             elif request.method == "PUT" and path == "/prop/video_fps" and settings_mode[0] == "editable":
                 writes.append(request.post_data)
                 route.fulfill(status=200, content_type="text/plain", body=request.post_data or "")
+            elif request.method == "POST" and path == "/api/v1/actions/reconnect-phone" and actions_mode[0] == "advertised":
+                assert request.headers.get('content-type') == 'application/json'
+                assert request.headers.get('x-catplay-action') == '1'
+                assert request.post_data == '{"confirm":true}'
+                action_writes.append(path)
+                route.fulfill(status=202, content_type='application/json', body='{"accepted":true}')
             elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
@@ -126,6 +137,38 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
+            elif path == "/api/v1/events":
+                if events_mode[0] == "fresh":
+                    data = {"schema_version":1,"truncated":False,"events":[
+                        {"seq":1,"uptime_ms":1000,"source":"usb","state":"connected","reason":"none"},
+                        {"seq":2,"uptime_ms":2100,"source":"phone","state":"disconnected","reason":"timeout"},
+                    ]}
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+                else:
+                    route.fulfill(status=404,content_type='application/json',body='{"error":"unavailable"}')
+            elif path == "/api/v1/actions":
+                if actions_mode[0] == "advertised":
+                    route.fulfill(status=200, content_type='application/json', body='{"schema_version":1,"available":["reconnect-phone"]}')
+                else:
+                    route.fulfill(status=404, content_type='application/json', body='{"error":"unavailable"}')
+            elif path == "/api/v1/diagnostics/wifi":
+                if wifi_mode[0] == "fresh":
+                    timestamp = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')
+                    data = {"schema_version":1,"sampled_at":timestamp,"state":"connected","mode":"ap",
+                        "channel":36,"frequency_mhz":5180,"signal_dbm":None,"client_count":1,
+                        "tx_retries":10,"disconnects":0}
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+                else:
+                    route.fulfill(status=404,content_type='text/plain',body='unavailable')
+            elif path == "/api/v1/firmware":
+                if firmware_mode[0] == "fresh":
+                    timestamp = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')
+                    data = {"schema_version":1,"sampled_at":timestamp,"firmware_version":"1.0",
+                        "kernel_release":"5.4.0","rootfs_version":"2026-11-01","build_id":"dev-test",
+                        "storage_total_bytes":1073741824,"storage_free_bytes":536870912,"update_state":"unknown"}
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+                else:
+                    route.fulfill(status=404,content_type='text/plain',body='unavailable')
             elif path == "/props":
                 if settings_mode[0] == "editable":
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(demo_properties).encode("utf8"))
@@ -164,7 +207,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.route("**/*", serve)
         page.goto(TEST_ORIGIN + "/", wait_until="domcontentloaded")
         page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')", timeout=7000)
-        page.wait_for_function("() => document.querySelector('#settingsMessage')?.textContent.includes('Settings locked')", timeout=7000)
+        page.wait_for_function("() => document.querySelector('#settingsMessage')?.textContent.includes('Local property writes are not enabled')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('unavailable or stale')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#headunitDiagnosticsMessage')?.textContent.includes('unavailable')", timeout=7000)
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
@@ -172,6 +215,17 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
         assert page.locator("#settingsLocked").is_visible(), "locked firmware must explain enrolment"
         assert not page.locator("#settingsEditor").is_visible(), "locked settings editor must be hidden"
+        # Routes absent in the current firmware must not invent signal data,
+        # build details or turn on potentially disruptive actions.
+        assert all(page.locator('#action-' + name).is_disabled() for name in
+            ['reconnect-phone','rescan-usb','restart-service','reboot-dongle'])
+        page.wait_for_function("() => document.querySelector('#wifiDetailsMessage')?.textContent.includes('unavailable')")
+        page.wait_for_function("() => document.querySelector('#firmwareDetailsMessage')?.textContent.includes('unavailable')")
+        page.wait_for_function("() => document.querySelector('#deviceEventsMessage')?.textContent.includes('unavailable')")
+        assert page.locator('#deviceEventsList li').count() == 0
+        assert page.locator('#wifiDetails .metric').count() == 0
+        assert page.locator('#firmwareDetails .metric').count() == 0
+        assert page.locator('#wifiLinkState').inner_text().lower() in ('unknown','connected','disconnected','connecting','unavailable')
         assert page.locator("#connectionTitle").inner_text() == "Display activity observed"
         assert page.locator("#stageDisplayValue").inner_text() == "Active observed"
         assert page.locator("#activityCount").inner_text() == "1 event"
@@ -194,6 +248,54 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => !!document.querySelector('a[href=\"#section-settings\"][aria-current=\"location\"]')", timeout=2000)
         page.locator('.section-nav a[href="#status"]').click()
         page.wait_for_function("() => !!document.querySelector('a[href=\"#status\"][aria-current=\"location\"]')", timeout=2000)
+        events_mode[0] = 'fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/events'):
+            page.locator('#reloadDeviceEvents').click()
+        page.wait_for_function("() => document.querySelectorAll('#deviceEventsList li').length === 2")
+        assert '+2.1s' in page.locator('#deviceEventsList li').first.inner_text()
+        assert 'Timeout' in page.locator('#deviceEventsList li').first.inner_text()
+        with page.expect_download(timeout=7000) as device_flight_download:
+            page.locator('#exportDeviceEvents').click()
+        device_csv=Path(device_flight_download.value.path()).read_text()
+        assert 'Time,Type,Observation' in device_csv and 'Phone' not in device_csv.upper()[:5]
+        assert 'Disconnected' in device_csv and 'Timeout' in device_csv
+        events_mode[0] = 'unavailable'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/events'):
+            page.locator('#reloadDeviceEvents').click()
+        page.wait_for_function("() => document.querySelectorAll('#deviceEventsList li').length === 0")
+        assert page.locator('#exportDeviceEvents').is_disabled()
+        # Feature routes are strictly optional, and become useful when the
+        # server explicitly advertises real measured data/commands.
+        wifi_mode[0] = 'fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
+            page.locator('#reloadWifi').click()
+        page.wait_for_function("() => document.querySelector('#wifiDetails')?.textContent.includes('5180 MHz')")
+        assert 'Unknown' in page.locator('#wifiDetails').inner_text(), 'AP mode must not invent RSSI'
+        firmware_mode[0] = 'fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
+            page.locator('#reloadFirmware').click()
+        page.wait_for_function("() => document.querySelector('#firmwareDetails')?.textContent.includes('5.4.0')")
+        actions_mode[0] = 'advertised'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/actions'):
+            page.locator('#reloadActions').click()
+        page.locator('#action-reconnect-phone').wait_for(state='visible')
+        page.wait_for_function("() => !document.querySelector('#action-reconnect-phone')?.disabled")
+        assert page.locator('#action-reboot-dongle').is_disabled(), 'unadvertised reboot must stay disabled'
+        page.locator('#action-reconnect-phone').click()
+        assert page.locator('#action-reconnect-phone').inner_text().startswith('Confirm ')
+        assert not action_writes, 'first click must never issue a command'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/actions/reconnect-phone'):
+            page.locator('#action-reconnect-phone').click()
+        assert action_writes == ['/api/v1/actions/reconnect-phone']
+        assert page.locator('#action-reconnect-phone').is_disabled(), 'accepted command must not retry'
+        actions_mode[0] = 'unavailable'
+        wifi_mode[0] = 'unavailable'; firmware_mode[0] = 'unavailable'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
+            page.locator('#reloadWifi').click()
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
+            page.locator('#reloadFirmware').click()
+        page.wait_for_function("() => document.querySelector('#wifiDetails')?.children.length === 0")
+        page.wait_for_function("() => document.querySelector('#firmwareDetails')?.children.length === 0")
         # Export must work on plain HTTP without secure-context clipboard APIs.
         # The resulting local file contains only allowlisted, validated fields.
         with page.expect_download(timeout=7000) as info:
@@ -250,6 +352,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/headunit"):
             page.locator("#reloadHeadunitDiagnostics").click()
         assert "Touch Screen" in page.locator("#headunitDiagnostics").inner_text()
+        assert page.locator('#headunitDiagnostics .display-preview').count() == 1
+        assert 'Precision touch' in page.locator('#headunitDiagnostics').inner_text()
         if screenshot_dir is not None:
             page.locator("#system").scroll_into_view_if_needed()
             page.screenshot(path=str(screenshot_dir / f"compiled-spa-{engine}-diagnostics-{width}.png"), full_page=False)
@@ -297,14 +401,27 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         refresh_status("fresh", True)
         page.locator("#activityDetails summary").click()
         activity = page.locator("#activityList li")
-        assert 2 <= activity.count() <= 12, "session activity must remain bounded"
+        assert 2 <= activity.count() <= 128, "session activity must remain bounded"
         assert "Status feed restored" in activity.first.inner_text(), f"recovery must be visible in the activity timeline: {activity.all_inner_texts()}"
+        page.locator('#activityFilter').select_option('feed')
+        assert page.locator('#activityList li').count() <= activity.count()
+        with page.expect_download(timeout=7000) as flight_download:
+            page.locator('#activityExport').click()
+        csv = Path(flight_download.value.path()).read_text()
+        assert 'Time,Type,Observation' in csv and 'Status feed restored' in csv
+        assert 'USB:' not in csv, 'filtered CSV must contain only feed events'
+        page.locator('#activityClear').click()
+        assert page.locator('#activityList li').count() == 0
+        assert page.locator('#activityExport').is_disabled()
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
+            "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
+            "/api/v1/events", "/api/v1/actions/reconnect-phone",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 1, seen
+        assert sum(method == 'POST' for method,_,_ in seen) == 1, seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 
