@@ -77,3 +77,32 @@ code, binary protocol, server route or firmware pin. Chromium passes at
 320×694, 390×844 and 1280×800; all outbound requests stay intercepted and
 GET-only. These synthetic tests do not establish live session generation/nonce
 semantics or prove a physical V851SE reconnect path.
+
+## WebKit/Safari-engine portability follow-up (ISSUE-141)
+
+The optional real-browser smoke can now run against two Playwright engines:
+`--engine chromium` (default) and `--engine webkit`. It checks the **same
+compiled Vite+ bundle and identical intercepted API fixtures** at 320/390/1280
+CSS-pixel widths; screenshots, if requested, include the engine name.
+
+```bash
+# On a standard developer host with Python Playwright and matching browsers:
+python3 -m playwright install chromium webkit
+python3 compiled-spa-smoke.py --engine chromium
+python3 compiled-spa-smoke.py --engine webkit
+```
+
+**WebKit verification is blocked on stripped-down DawnHA, not passed.** The
+Playwright WebKit 26.0 runtime was installed under the ignored `target/`
+directory and its Linux library dependencies extracted privately without
+system package installation. The headless WPE and the GTK/Xvfb paths both
+launched but failed to create an EGL display (`EGL_SUCCESS`/`EGL_BAD_PARAMETER`)
+in this graphics-limited host; the WebKit SPA assertions were **not reached**.
+This does **not** establish iPhone Safari compatibility or a WebUI defect.
+Run the optional WebKit check on a supported browser development machine,
+then separately test actual iOS Safari using the dongle's HTTP origin and
+secure enrolment when those integrations become available.
+
+Chromium compiled SPA tests continue to pass unchanged with the new option,
+and firmware asset bytes remain pinned and identical. The failed browser
+runtime attempt is **not** a reason to change the production SPA or firmware.

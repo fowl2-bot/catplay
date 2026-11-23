@@ -363,3 +363,13 @@ A binary protocol is still unwarranted without proving an on-device hotspot;
 no production codec or HTTP API changed. Detailed reproducibility, memory
 scope and code-size caveats are in
 [SERIALIZATION-CPU-RAM-2026-11-23.md](SERIALIZATION-CPU-RAM-2026-11-23.md).
+
+### Optional WebKit engine runner (ISSUE-141)
+
+The same compiled SPA acceptance test supports `--engine webkit` or
+`--engine chromium` (default). Run on a supported Playwright development
+machine with browsers installed; this does not add a device-side dependency.
+WebKit couldn't initialize EGL on the stripped-down DawnHA dev host, even
+with isolated library installation; **no WebKit or iPhone Safari PASS is
+claimed**. Chromium still passes. See the limitation in
+[COMPILED-SPA-ACCEPTANCE-2026-11-23.md](COMPILED-SPA-ACCEPTANCE-2026-11-23.md).

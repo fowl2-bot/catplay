@@ -6,7 +6,7 @@ are fulfilled entirely from immutable bytes or synthetic local fixtures: no
 listener, dongle, physical network, credential, or firmware write is involved.
 
 Build first: npm run build
-Run: python3 compiled-spa-smoke.py [--firmware-assets /path/to/web/assets]
+Run: python3 compiled-spa-smoke.py [--engine chromium|webkit] [--firmware-assets /path/to/web/assets]
 Optional: --screenshots /tmp/catplay-e2e
 """
 
@@ -86,7 +86,7 @@ def sample_status(mode: str = "fresh") -> bytes:
     return json.dumps(data, separators=(",", ":")).encode("utf8")
 
 
-def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None) -> None:
+def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, engine: str) -> None:
     script_url = next(name for name in files if name.endswith('.js'))
     for width, height in VIEWPORTS:
         context = browser.new_context(viewport={"width": width, "height": height}, service_workers="block")
@@ -141,7 +141,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None) 
         assert metrics["inputFont"] >= 16 and all(x >= 44 for x in metrics["controls"]), (width, metrics)
         assert metrics["nav"] == "sticky"
         if screenshot_dir is not None:
-            page.screenshot(path=str(screenshot_dir / f"compiled-spa-{width}.png"), full_page=True)
+            page.screenshot(path=str(screenshot_dir / f"compiled-spa-{engine}-{width}.png"), full_page=True)
         def refresh_status(mode: str, healthy: bool):
             status_mode[0] = mode
             # Reset the status label so successive negative cases cannot pass
@@ -179,7 +179,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None) 
             "/", script_url, "/props", "/api/v1/status",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
         }, seen
-        print(f"PASS compiled SPA {width}x{height}: 403 locked; 503/stale/future/schema/malformed fail-closed+recover; unknown remains unknown; no overflow/network")
+        print(f"PASS {engine} compiled SPA {width}x{height}: 403 locked; 503/stale/future/schema/malformed fail-closed+recover; unknown remains unknown; no overflow/network")
         context.close()
 
 
@@ -187,6 +187,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firmware-assets", type=Path, help="Read-only firmware asset directory to verify exact pin")
     parser.add_argument("--screenshots", type=Path, help="Save simulated browser screenshots here")
+    parser.add_argument("--engine", choices=("chromium", "webkit"), default="chromium", help="Playwright browser engine")
     parser.add_argument("--check-assets-only", action="store_true", help="Run SHA+firmware checks without Playwright")
     options = parser.parse_args()
     manifest, files = read_assets(DIST)
@@ -198,9 +199,11 @@ def main() -> None:
         options.screenshots.mkdir(parents=True, exist_ok=True)
     from playwright.sync_api import sync_playwright  # optional dev dependency
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, executable_path=os.environ.get("CHROMIUM_BIN") or None)
+        launcher = getattr(p, options.engine)
+        binary = os.environ.get("CHROMIUM_BIN" if options.engine == "chromium" else "WEBKIT_BIN")
+        browser = launcher.launch(headless=True, executable_path=binary or None)
         try:
-            test_browser(browser, files, options.screenshots)
+            test_browser(browser, files, options.screenshots, options.engine)
         finally:
             browser.close()
 
