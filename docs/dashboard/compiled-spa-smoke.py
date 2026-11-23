@@ -13,7 +13,7 @@ Optional: --screenshots /tmp/catplay-e2e
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -60,11 +60,29 @@ def check_firmware_assets(directory: Path, manifest: dict, dist_files: dict[str,
     print("PASS firmware asset parity: six variant files, SHA-256 and manifest identical")
 
 
-def sample_status() -> bytes:
+def sample_status(mode: str = "fresh") -> bytes:
+    # Synthetic snapshots only. Never encode raw identifiers or unknown sensor
+    # capabilities as affirmative values on behalf of a real vehicle.
     data = json.loads((ROOT / "sample-status-v1.json").read_text())
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    when = datetime.now(timezone.utc)
+    if mode == "stale":
+        when -= timedelta(minutes=2)
+    elif mode == "future":
+        when += timedelta(minutes=2)
+    now = when.isoformat(timespec="seconds").replace("+00:00", "Z")
     data["captured_at"] = now
     data["source"]["last_transition_at"] = now
+    if mode == "unknown":
+        data["links"]["car_usb"] = "unknown"
+        data["links"]["phone_session"] = "unknown"
+        data["displays"]["main"] = "unknown"
+        data["acceptance"]["recovery_verified"] = None
+    elif mode == "extra_key":
+        data["private_car_vin"] = "UNTRUSTED-NOT-FOR-UI"
+    elif mode == "invalid_schema":
+        data["schema_version"] = 999
+    elif mode == "malformed":
+        return b'{"secret":"UNTRUSTED-NOT-FOR-UI","incomplete":'
     return json.dumps(data, separators=(",", ":")).encode("utf8")
 
 
@@ -90,10 +108,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None) 
             elif path in files and path.endswith(".js"):
                 route.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=files[path])
             elif path == "/api/v1/status":
-                if status_mode[0] == "fresh":
-                    route.fulfill(status=200, content_type="application/json", body=sample_status())
-                else:
+                if status_mode[0] == "unavailable":
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
+                else:
+                    route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
             elif path == "/props":
                 route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
             elif path in ("/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit"):
@@ -124,20 +142,44 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None) 
         assert metrics["nav"] == "sticky"
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / f"compiled-spa-{width}.png"), full_page=True)
-        status_mode[0] = "unavailable"
-        page.locator("#reloadStatus").click()
-        page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Live status unavailable')", timeout=7000)
-        assert not page.locator("#report").is_visible(), "cached status left visible after 503"
-        status_mode[0] = "fresh"
-        page.locator("#reloadStatus").click()
-        page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')", timeout=7000)
-        assert page.locator("#report").is_visible(), "status failed to recover"
+        def refresh_status(mode: str, healthy: bool):
+            status_mode[0] = mode
+            # Reset the status label so successive negative cases cannot pass
+            # solely because the preceding case already showed Unavailable.
+            page.locator("#statusMessage").evaluate("e => e.textContent = 'Pending test response'")
+            with page.expect_response(
+                lambda response: urlsplit(response.url).path == "/api/v1/status",
+                timeout=7000,
+            ) as reply:
+                page.locator("#reloadStatus").click()
+            assert reply.value.status == (200 if mode != "unavailable" else 503)
+            expected = "Connected to status service" if healthy else "Live status unavailable"
+            page.wait_for_function(
+                "expected => document.querySelector('#statusMessage')?.textContent.includes(expected)",
+                arg=expected,
+                timeout=7000,
+            )
+            assert page.locator("#report").is_visible() == healthy, (mode, healthy)
+
+        refresh_status("unavailable", False)
+        refresh_status("fresh", True)
+        # Unknown capabilities must not be guessed or presented as connected.
+        refresh_status("unknown", True)
+        car_usb = page.locator("#panels .metric").filter(has_text="Car USB session").locator(".value")
+        car_usb.get_by_text("Unknown", exact=True).wait_for(timeout=7000)
+        assert car_usb.inner_text() == "Unknown", "unobserved USB incorrectly inferred as connected"
+        # Even HTTP 200 is not proof of live state: reject old clocks, future
+        # clocks, invalid schema and attacker-controlled unexpected fields.
+        for mode in ("stale", "future", "invalid_schema", "extra_key", "malformed"):
+            refresh_status(mode, False)
+            assert "UNTRUSTED-NOT-FOR-UI" not in page.locator("body").inner_text(), f"{mode} leaked raw input"
+        refresh_status("fresh", True)
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
         }, seen
-        print(f"PASS compiled SPA {width}x{height}: real JS render, 403 lock, 503 fail-closed/recover, no overflow/network")
+        print(f"PASS compiled SPA {width}x{height}: 403 locked; 503/stale/future/schema/malformed fail-closed+recover; unknown remains unknown; no overflow/network")
         context.close()
 
 

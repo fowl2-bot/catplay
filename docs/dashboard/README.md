@@ -339,3 +339,12 @@ asset-integrity tests catch tampering and missing/extra assets. See
 for the exact test scope and host-only limitations. The browser environment
 was installed only under the gitignored `target/` tree; **no firmware release,
 dongle or host system package change occurred**.
+
+
+### Reconnect and stale-state negative cases (ISSUE-132)
+
+The compiled SPA browser smoke also rejects **200 OK** responses with stale
+or future timestamps, invalid version, injected unknown fields or truncated
+JSON; it must clear prior success and recover on the next valid snapshot. Unknown
+link/display capabilities remain explicitly unknown. No new backend/SPA source
+change, firmware asset re-pin or runtime dependency is necessary.

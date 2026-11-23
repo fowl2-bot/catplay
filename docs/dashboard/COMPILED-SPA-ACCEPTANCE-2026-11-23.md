@@ -61,3 +61,19 @@ ARM bundle size/RAM/flash verification, producer UID/tmpfs mounts, secure
 administrator enrolment or live CarPlay Wi-Fi coexistence. The firmware WebUI
 still remains manual/offline only; property writes must stay **403** until the
 separate security review and explicit activation gate.
+
+## Follow-up: status churn and unknown state negatives (ISSUE-132)
+
+The compiled browser test now extends the successful/503/recovery sequence
+with a successful **HTTP 200** response containing each of: a 120-second-old
+snapshot, a 120-second-future timestamp, an unsupported schema version, an
+unexpected root key holding a synthetic marker, and truncated malformed JSON.
+**All five** must hide the previously visible report, show a generic unavailable
+message (without reflecting untrusted data), and recover on a subsequent
+valid snapshot. An otherwise valid status with unknown car/phone link and
+unknown display state must render **Unknown**, not "Connected" or "Active".
+These tests reuse the *existing pinned Vite+ build*, with no new client runtime
+code, binary protocol, server route or firmware pin. Chromium passes at
+320×694, 390×844 and 1280×800; all outbound requests stay intercepted and
+GET-only. These synthetic tests do not establish live session generation/nonce
+semantics or prove a physical V851SE reconnect path.
