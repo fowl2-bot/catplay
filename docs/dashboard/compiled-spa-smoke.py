@@ -57,7 +57,7 @@ def check_firmware_assets(directory: Path, manifest: dict, dist_files: dict[str,
     pin, content = read_assets(directory)
     assert pin == manifest, "firmware embeds a different manifest; rebuild/re-pin all variants together"
     assert content == dist_files, "firmware has bytes different from local dist"
-    print("PASS firmware asset parity: six variant files, SHA-256 and manifest identical")
+    print("PASS asset parity: six variant files, SHA-256 and manifest identical")
 
 
 def sample_status(mode: str = "fresh") -> bytes:
@@ -94,13 +94,27 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         seen = []
         errors = []
         status_mode = ["fresh"]
+        settings_mode = ["locked"]
+        diagnostics_mode = ["unavailable"]
+        writes = []
+        demo_properties = [
+            {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
+            {"name": "boot_enable", "type": "bool", "value": "true"},
+            {"name": "public_name", "type": "string", "value": "CatPlay", "min_len": 1, "max_len": 32},
+        ]
 
         def serve(route):
             request = route.request
             url = urlsplit(request.url)
             path = url.path
             seen.append((request.method, path, url.hostname))
-            if url.scheme != "http" or url.hostname != "catplay.test" or request.method != "GET":
+            if url.scheme != "http" or url.hostname != "catplay.test":
+                errors.append((request.method, request.url))
+                route.fulfill(status=403, content_type="text/plain", body="blocked by test")
+            elif request.method == "PUT" and path == "/prop/video_fps" and settings_mode[0] == "editable":
+                writes.append(request.post_data)
+                route.fulfill(status=200, content_type="text/plain", body=request.post_data or "")
+            elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
             elif path in ("/", "/admin.html"):
@@ -113,9 +127,36 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
             elif path == "/props":
-                route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
+                if settings_mode[0] == "editable":
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(demo_properties).encode("utf8"))
+                else:
+                    route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
             elif path in ("/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit"):
-                route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
+                if diagnostics_mode[0] == "fresh":
+                    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                    if path.endswith("/system"):
+                        data = {
+                            "schema_version":1,"sampled_at":stamp,"mem_total_bytes":536870912,
+                            "mem_available_bytes":268435456,"swap_total_bytes":0,"swap_free_bytes":0,
+                            "process_rss_bytes":31457280,"process_rss_peak_bytes":33554432,
+                            "uptime_seconds":180,"load_1":0.3,"load_5":0.5,"load_15":1.0,
+                        }
+                    else:
+                        flags = {key: False for key in (
+                            "alt_screen", "hevc", "view_areas", "corner_masks",
+                            "vehicle_state_protocol", "session_management",
+                        )}
+                        data = {
+                            "schema_version":1,"car_observed_at":stamp,"displays":[{
+                                "width_px":800,"height_px":480,"max_fps":30,"input":{
+                                    "knob":False,"low_fidelity_touch":False,"high_fidelity_touch":True,
+                                    "touchpad":False,"primary_input_device":"touch_screen",
+                                }}],"displays_truncated":False,"hid_devices_count":1,
+                            "hid_devices_truncated":False,"car_enabled":flags,"phone_negotiated":None,
+                        }
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(data).encode("utf8"))
+                else:
+                    route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
             else:
                 errors.append((request.method, request.url))
                 route.fulfill(status=404, content_type="text/plain", body="unknown route")
@@ -129,6 +170,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
+        assert page.locator("#settingsLocked").is_visible(), "locked firmware must explain enrolment"
+        assert not page.locator("#settingsEditor").is_visible(), "locked settings editor must be hidden"
+        assert page.locator("#connectionTitle").inner_text() == "Display activity observed"
+        assert page.locator("#stageDisplayValue").inner_text() == "Active observed"
+        assert page.locator("#activityCount").inner_text() == "1 event"
+        assert not page.locator("#technicalDetails").evaluate("e => e.open"), "advanced observations should be collapsed on mobile"
         assert "must not echo" not in page.locator("body").inner_text(), "untrusted backend error leaked"
         metrics = page.evaluate("""() => ({
             clientWidth: document.documentElement.clientWidth,
@@ -142,6 +189,77 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert metrics["nav"] == "sticky"
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / f"compiled-spa-{engine}-{width}.png"), full_page=True)
+        # Active section navigation updates after hash changes without network.
+        page.locator('.section-nav a[href="#section-settings"]').click()
+        page.wait_for_function("() => !!document.querySelector('a[href=\"#section-settings\"][aria-current=\"location\"]')", timeout=2000)
+        page.locator('.section-nav a[href="#status"]').click()
+        page.wait_for_function("() => !!document.querySelector('a[href=\"#status\"][aria-current=\"location\"]')", timeout=2000)
+        # Export must work on plain HTTP without secure-context clipboard APIs.
+        # The resulting local file contains only allowlisted, validated fields.
+        with page.expect_download(timeout=7000) as info:
+            page.locator("#downloadReport").click()
+        downloaded = info.value
+        export = json.loads(Path(downloaded.path()).read_text())
+        assert export["report_version"] == 1 and export["status"]["engine"] == "available"
+        assert export["system"] is None and export["headunit"] is None
+        assert all(key not in json.dumps(export) for key in ("board_id", "revisions", "secret_not_for_dom"))
+        page.locator("#supportMessage").get_by_text("Redacted report downloaded", exact=False).wait_for()
+        # Explicit settings demo. No write occurs on filtering or on a first
+        # Reload click with unsaved edits. Only selecting Save issues one PUT.
+        settings_mode[0] = "editable"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/props"):
+            page.locator("#reloadSettings").click()
+        page.locator("#settingsEditor").wait_for(state="visible")
+        assert page.locator("#settings form.setting").count() == 3
+        assert page.locator('label[for="prop-video_fps"] .setting-friendly').inner_text() == 'Video FPS'
+        assert page.locator('label[for="prop-video_fps"] .setting-key').inner_text() == 'video_fps'
+        if screenshot_dir is not None:
+            page.locator("#section-settings").scroll_into_view_if_needed()
+            page.screenshot(path=str(screenshot_dir / f"compiled-spa-{engine}-settings-{width}.png"), full_page=False)
+        page.locator("#prop-video_fps").fill("47")
+        assert "1 unsaved change" in page.locator("#settingsDirtyCount").inner_text()
+        page.locator("#changedOnly").check()
+        assert page.locator("#settings form.setting:visible").count() == 1
+        before = sum(1 for method, path, _ in seen if method == "GET" and path == "/props")
+        page.locator("#reloadSettings").click()
+        assert "Reload settings again" in page.locator("#settingsMessage").inner_text()
+        assert sum(1 for method, path, _ in seen if method == "GET" and path == "/props") == before
+        assert page.locator("#prop-video_fps").input_value() == "47"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/props"):
+            page.locator("#reloadSettings").click()
+        assert page.locator("#prop-video_fps").input_value() == "30", "Reload did not discard edits after two clicks"
+        page.locator("#changedOnly").uncheck()
+        page.locator("#prop-video_fps").fill("48")
+        assert not writes, "editing or filtering caused an automatic write"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/video_fps"):
+            page.locator("#prop-video_fps").locator("..").get_by_role("button", name="Save change").click()
+        assert writes == ["48"], f"expected one explicit canonical write: {writes}"
+        settings_mode[0] = "locked"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/props"):
+            page.locator("#reloadSettings").click()
+        page.locator("#settingsLocked").wait_for(state="visible")
+        assert page.locator("#settings form.setting:visible").count() == 0
+        assert not page.locator("#settingsEditor").is_visible()
+        # Both optional diagnostics work when present and fail closed again
+        # if a subsequent request is unavailable, without stale counters.
+        diagnostics_mode[0] = "fresh"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/system"):
+            page.locator("#reloadSystemDiagnostics").click()
+        page.locator("#systemDiagnostics progress").wait_for(state="visible")
+        assert page.locator("#systemDiagnostics progress").evaluate("e => e.value") == 50
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/headunit"):
+            page.locator("#reloadHeadunitDiagnostics").click()
+        assert "Touch Screen" in page.locator("#headunitDiagnostics").inner_text()
+        if screenshot_dir is not None:
+            page.locator("#system").scroll_into_view_if_needed()
+            page.screenshot(path=str(screenshot_dir / f"compiled-spa-{engine}-diagnostics-{width}.png"), full_page=False)
+        diagnostics_mode[0] = "unavailable"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/system"):
+            page.locator("#reloadSystemDiagnostics").click()
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/headunit"):
+            page.locator("#reloadHeadunitDiagnostics").click()
+        page.wait_for_function("() => document.querySelector('#systemDiagnostics').children.length === 0")
+        page.wait_for_function("() => document.querySelector('#headunitDiagnostics').children.length === 0")
         def refresh_status(mode: str, healthy: bool):
             status_mode[0] = mode
             # Reset the status label so successive negative cases cannot pass
@@ -165,6 +283,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         refresh_status("fresh", True)
         # Unknown capabilities must not be guessed or presented as connected.
         refresh_status("unknown", True)
+        assert page.locator("#stageUsbValue").inner_text() == "Unknown"
+        assert page.locator("#stagePhoneValue").inner_text() == "Unknown"
+        page.locator("#technicalDetails summary").click()
         car_usb = page.locator("#panels .metric").filter(has_text="Car USB session").locator(".value")
         car_usb.get_by_text("Unknown", exact=True).wait_for(timeout=7000)
         assert car_usb.inner_text() == "Unknown", "unobserved USB incorrectly inferred as connected"
@@ -174,12 +295,17 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             refresh_status(mode, False)
             assert "UNTRUSTED-NOT-FOR-UI" not in page.locator("body").inner_text(), f"{mode} leaked raw input"
         refresh_status("fresh", True)
+        page.locator("#activityDetails summary").click()
+        activity = page.locator("#activityList li")
+        assert 2 <= activity.count() <= 12, "session activity must remain bounded"
+        assert "Status feed restored" in activity.first.inner_text(), f"recovery must be visible in the activity timeline: {activity.all_inner_texts()}"
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
-            "/", script_url, "/props", "/api/v1/status",
+            "/", script_url, "/props", "/api/v1/status", "/prop/video_fps",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
         }, seen
-        print(f"PASS {engine} compiled SPA {width}x{height}: 403 locked; 503/stale/future/schema/malformed fail-closed+recover; unknown remains unknown; no overflow/network")
+        assert sum(method == "PUT" for method, _, _ in seen) == 1, seen
+        print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 
 

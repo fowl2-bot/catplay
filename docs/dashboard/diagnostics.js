@@ -121,6 +121,21 @@
       ['swap_total_bytes', 'Swap total'], ['swap_free_bytes', 'Swap free'],
       ['process_rss_bytes', 'CatPlay resident'], ['process_rss_peak_bytes', 'CatPlay RSS peak'],
     ]) addRow(doc, memory, name, bytes(d[key]));
+    // This is a snapshot of estimated system memory in use, not a capacity
+    // forecast. Never draw a gauge from missing or inconsistent readings.
+    if (d.mem_total_bytes > 0 && d.mem_available_bytes !== null && d.mem_available_bytes <= d.mem_total_bytes) {
+      const used = 100 * (d.mem_total_bytes - d.mem_available_bytes) / d.mem_total_bytes;
+      const gauge = doc.createElement('div');
+      gauge.className = 'resource-gauge';
+      const desc = doc.createElement('span');
+      desc.textContent = `System memory in use · ${used.toFixed(0)}% (estimate)`;
+      const bar = doc.createElement('progress');
+      bar.max = 100;
+      bar.value = used;
+      bar.setAttribute('aria-label', 'Estimated system memory in use');
+      gauge.append(desc, bar);
+      memory.append(gauge);
+    }
     const perf = section(doc, area, 'System');
     addRow(doc, perf, 'Uptime', d.uptime_seconds === null ? null : `${d.uptime_seconds}s`);
     for (const key of ['load_1', 'load_5', 'load_15']) {
@@ -201,5 +216,6 @@
   }
   const api = { validateSystem, validateHeadunit, renderSystem, renderHeadunit, init, MAX_RESPONSE };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.CatPlayDiagnostics = api;
   if (typeof document !== 'undefined' && document.getElementById('systemDiagnostics')) init(document);
 })(typeof window === 'undefined' ? globalThis : window);

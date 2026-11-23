@@ -373,3 +373,19 @@ WebKit couldn't initialize EGL on the stripped-down DawnHA dev host, even
 with isolated library installation; **no WebKit or iPhone Safari PASS is
 claimed**. Chromium still passes. See the limitation in
 [COMPILED-SPA-ACCEPTANCE-2026-11-23.md](COMPILED-SPA-ACCEPTANCE-2026-11-23.md).
+
+## Premium mobile console features (ISSUE-145)
+
+The source admin UI now has a responsive overview with four evidence-backed
+connection stages, context-specific next-step guidance, compact technical
+details, a bounded in-tab connection activity drawer, active section navigation,
+**one-click redacted JSON support report** (strict fixed same-origin GETs on
+explicit user action, no remote upload), protected-settings 403 explanation,
+human-readable property labels plus original keys, changed-only filtering and unsaved-edit/reload protection, an estimated memory
+usage gauge, and a GET-only **Refresh all** action. Browser tests cover
+simulated editable settings and ensure exactly one intentional PUT. The
+separate newer Vite+ build is **13,183 bytes Brotli-11** for HTML and JS; the
+firmware's previously pinned assets are deliberately unchanged until reviewed.
+All simulated screenshots are for UI acceptance, not physical dongle status.
+See [CONSOLE-PRODUCT-POLISH-2026-11-23.md](CONSOLE-PRODUCT-POLISH-2026-11-23.md)
+for per-feature design, privacy limits, measured size and backend roadmap.

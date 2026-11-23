@@ -47,6 +47,7 @@ class Element {
   replaceChildren() { this.children = []; }
   append(...children) { this.children.push(...children); }
   addEventListener(name, cb) { this.events.set(name, cb); }
+  setAttribute(name, value) { (this.attributes ||= {})[name] = value; }
   set innerHTML(_) { throw new Error('Unsafe HTML'); }
 }
 function document() {
@@ -75,6 +76,7 @@ test('strict system DTO and units match Rust sampler without made-up fields', ()
   assert.equal(panels[0].children[1].children[1].textContent, '512.0 MiB');
   assert.equal(panels[0].children[2].children[1].textContent, 'Unknown');
   assert.equal(panels[1].children[1].children[1].textContent, '180s');
+  assert.equal(panels[0].children.some((child) => child.className === 'resource-gauge'), false, 'unknown RAM must not draw a gauge');
 });
 
 test('system rejects malformed, secret-bearing and dangerous numeric fields', () => {
@@ -148,6 +150,11 @@ test('optional same-origin diagnostics endpoints render actual values, no write 
   await flush();
   assert.equal(urls.length, 2);
   assert.equal(doc.getElementById('systemDiagnostics').children.length, 2);
+  const memCard = doc.getElementById('systemDiagnostics').children[0];
+  const gauge = memCard.children.at(-1);
+  assert.equal(gauge.className, 'resource-gauge');
+  assert.match(gauge.children[0].textContent, /50% \(estimate\)/);
+  assert.equal(gauge.children[1].value, 50);
   assert.equal(doc.getElementById('headunitDiagnostics').children.length, 3);
   for (const [, options] of urls) {
     assert.equal(options.method, 'GET');

@@ -7,7 +7,14 @@ const root = resolve(import.meta.dirname, "..");
 test("build entry remains a framework-free, three-module SPA", () => {
   const entry = readFileSync(resolve(root, "spa-entry.ts"), "utf8");
   const imports = [...entry.matchAll(/import ['"](\.\/[^'"]+)['"];?/g)].map((match) => match[1]);
-  expect(imports).toEqual(["./viewer.js", "./admin.js", "./diagnostics.js"]);
+  expect(imports).toEqual([
+    "./viewer.js",
+    "./overview.js",
+    "./activity.js",
+    "./admin.js",
+    "./diagnostics.js",
+    "./support.js",
+  ]);
   expect(entry).not.toMatch(/react|angular|vue|preact|svelte/i);
 });
 

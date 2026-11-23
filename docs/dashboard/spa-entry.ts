@@ -2,5 +2,8 @@
 // intentionally attach read-only helpers to window.CatPlayStatus.
 // No framework runtime, virtual DOM, hydration, router, or dynamic import.
 import "./viewer.js";
+import "./overview.js";
+import "./activity.js";
 import "./admin.js";
 import "./diagnostics.js";
+import "./support.js";

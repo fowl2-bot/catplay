@@ -90,10 +90,14 @@
         element.minLength = p.min_len;
       }
     }
-    element.setAttribute('aria-label', p.name);
     return element;
   }
-  function renderProps(props, doc, save) {
+  function displayName(key) {
+    const acronyms = { usb: 'USB', fps: 'FPS', wifi: 'Wi-Fi', ip: 'IP', ssid: 'SSID', bt: 'BT' };
+    return key.split(/[._-]+/).map((part) => acronyms[part.toLowerCase()] ||
+      part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+  }
+  function renderProps(props, doc, save, onChange) {
     const area = doc.getElementById('settings');
     area.replaceChildren();
     if (props.length === 0) {
@@ -105,9 +109,16 @@
     for (const prop of props) {
       const form = doc.createElement('form');
       form.className = 'setting';
+      form.propertyName = prop.name;
       const name = doc.createElement('label');
       name.className = 'setting-name';
-      name.textContent = prop.name;
+      const friendly = doc.createElement('span');
+      friendly.className = 'setting-friendly';
+      friendly.textContent = displayName(prop.name);
+      const key = doc.createElement('small');
+      key.className = 'setting-key';
+      key.textContent = prop.name;
+      name.append(friendly, key);
       const field = makeControl(doc, prop);
       field.id = 'prop-' + prop.name;
       name.htmlFor = field.id;
@@ -119,12 +130,21 @@
       message.setAttribute('role', 'status');
       form.append(name, field, button, message);
       area.append(form);
+      const updateDirty = () => {
+        const dirty = field.value !== prop.value;
+        form.className = dirty ? 'setting is-dirty' : 'setting';
+        button.textContent = dirty ? 'Save change' : 'Save';
+        if (onChange) onChange();
+      };
+      field.addEventListener('input', updateDirty);
+      field.addEventListener('change', updateDirty);
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         if (button.disabled) return;
         let value;
         try { value = checkValue(prop, field.value); }
         catch { message.textContent = 'Invalid setting value'; return; }
+        if (value === prop.value) { message.textContent = 'Already saved'; updateDirty(); return; }
         button.disabled = true;
         field.disabled = true;
         message.textContent = 'Saving…';
@@ -139,6 +159,7 @@
         } finally {
           field.disabled = false;
           button.disabled = false;
+          updateDirty();
         }
       });
     }
@@ -149,20 +170,30 @@
     const settingsMsg = doc.getElementById('settingsMessage');
     const statusMsg = doc.getElementById('statusMessage');
     const filterInput = doc.getElementById('settingsFilter');
+    const changedOnly = doc.getElementById('changedOnly');
+    const dirtySummary = doc.getElementById('settingsDirtyCount');
     let knownProps = null;
+    let pendingDiscard = false;
+    function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
+    function dirtyCount() { return forms().filter((form) => form.className.includes('is-dirty')).length; }
     function applyFilter() {
       if (knownProps === null) return;
       const term = String(filterInput.value || '').trim().toLowerCase();
-      const forms = Array.from(doc.getElementById('settings').children).filter((item) => item.className === 'setting');
       let visible = 0;
-      for (const form of forms) {
-        const name = form.children[0].textContent.toLowerCase();
-        form.hidden = Boolean(term && !name.includes(term));
+      for (const form of forms()) {
+        const name = form.propertyName.toLowerCase();
+        form.hidden = Boolean((term && !name.includes(term)) || (changedOnly.checked && !form.className.includes('is-dirty')));
         if (!form.hidden) visible++;
       }
-      settingsMsg.textContent = term
+      settingsMsg.textContent = term || changedOnly.checked
         ? `${visible} of ${knownProps} settings match`
         : `${knownProps} setting${knownProps === 1 ? '' : 's'} available`;
+    }
+    function updateChanges() {
+      const count = dirtyCount();
+      dirtySummary.textContent = count ? `${count} unsaved change${count === 1 ? '' : 's'}` : 'No unsaved changes';
+      pendingDiscard = false;
+      applyFilter();
     }
     const fetcher = async (url, method, body, limit) => {
       const options = { method, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
@@ -198,19 +229,28 @@
       try {
         const raw = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
         const props = validateProps(raw);
-        renderProps(props, doc, save);
         knownProps = props.length;
+        doc.getElementById('settingsEditor').hidden = false;
+        doc.getElementById('settingsLocked').hidden = true;
+        renderProps(props, doc, save, updateChanges);
         filterInput.disabled = props.length === 0;
-        applyFilter();
+        changedOnly.disabled = props.length === 0;
+        updateChanges();
       } catch (error) {
         doc.getElementById('settings').replaceChildren();
         knownProps = null;
+        doc.getElementById('settingsEditor').hidden = true;
+        doc.getElementById('settingsLocked').hidden = error?.httpStatus !== 403;
         filterInput.disabled = true;
+        changedOnly.disabled = true;
+        dirtySummary.textContent = 'No unsaved changes';
+        pendingDiscard = false;
         settingsMsg.textContent = error?.httpStatus === 403
           ? 'Settings locked. Administrator enrollment is required on this firmware.'
           : 'Settings unavailable. This firmware may not provide the property API.';
       } finally { loadingSettings = false; }
     }
+    const recordActivity = root.CatPlayActivity?.createHistory?.(doc);
     let loadingStatus = false;
     async function loadStatus() {
       if (loadingStatus) return;
@@ -222,15 +262,36 @@
         const current = statusApi.buildModel(snapshot);
         if (current.freshness !== 'fresh') throw new Error('Stale status');
         statusApi.render(snapshot, doc);
+        if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
+        if (recordActivity) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
       } catch {
         doc.getElementById('report').hidden = true;
+        if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
+        if (recordActivity) recordActivity(null);
         statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
       } finally { loadingStatus = false; }
     }
     filterInput.addEventListener('input', applyFilter);
-    doc.getElementById('reloadSettings').addEventListener('click', () => { void loadSettings(); });
+    changedOnly.addEventListener('change', applyFilter);
+    doc.getElementById('reloadSettings').addEventListener('click', () => {
+      if (dirtyCount() > 0 && !pendingDiscard) {
+        pendingDiscard = true;
+        settingsMsg.textContent = 'Unsaved changes. Select Reload settings again to discard your edits.';
+        return;
+      }
+      pendingDiscard = false;
+      void loadSettings();
+    });
     doc.getElementById('reloadStatus').addEventListener('click', () => { void loadStatus(); });
+    doc.getElementById('refreshAll').addEventListener('click', () => {
+      void loadStatus();
+      // The optional diagnostics modules own their own GET-only refreshes.
+      for (const id of ['reloadSystemDiagnostics', 'reloadHeadunitDiagnostics']) {
+        const button = doc.getElementById(id);
+        if (typeof button.click === 'function') button.click();
+      }
+    });
     void loadSettings();
     void loadStatus();
     const timer = clocks.setInterval(() => { if (doc.hidden !== true) void loadStatus(); }, 6000);

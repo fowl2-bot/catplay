@@ -4,129 +4,249 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; form-action 'none'; base-uri 'none'">
-  <title>CatPlay · Device Admin</title>
+  <meta name="theme-color" content="#08181d">
+  <title>CatPlay · Device Console</title>
   <style>
-    /* Mobile-first: 320px+ single-column, progressively enhanced for larger screens. */
-    :root { color-scheme: dark; font: 16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0e1522; color:#e5edf8; }
+    /* One tiny static stylesheet. No fonts, images, layout frameworks or remote requests. */
+    :root { color-scheme:dark; font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+      --bg:#09151c; --card:#13252d; --card-2:#172e35; --line:#2f4b52; --text:#eefaf8; --muted:#adbfbe;
+      --mint:#67e6c2; --mint-dim:#b3f7df; --amber:#ffd28a; --red:#ffa5a8; --quiet:#7d9b9b;
+      color:var(--text); background:var(--bg); }
     * { box-sizing:border-box; }
-    html { scroll-behavior:smooth; scroll-padding-top:80px; }
-    body { margin:0; min-width:0; }
-    main { width:100%; max-width:1080px; padding:20px max(14px,env(safe-area-inset-right)) max(44px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)); margin:0 auto; }
-    h1 { font-size:clamp(28px,7vw,38px); line-height:1.2; margin:4px 0 6px; letter-spacing:-.03em; }
-    h2 { font-size:clamp(19px,5vw,22px); margin:0; line-height:1.25; }
-    h3 { font-size:16px; margin:0 0 10px; }
-    p { color:#afc2d5; }
+    html { scroll-behavior:smooth; scroll-padding-top:86px; }
+    body { margin:0; min-width:0; background:radial-gradient(ellipse 900px 370px at 80% -160px,#173e45 0%,transparent 78%),var(--bg); }
+    main { width:100%; max-width:1240px; padding:18px max(16px,env(safe-area-inset-right)) max(48px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left)); margin:0 auto; }
+    h1,h2,h3,p { margin-top:0; }
+    h1 { font-size:clamp(32px,8vw,50px); letter-spacing:-.055em; line-height:1.09; margin:8px 0 10px; font-weight:780; }
+    h1 span { color:var(--mint); }
+    h2 { font-size:clamp(19px,4.6vw,25px); letter-spacing:-.03em; line-height:1.24; margin:0; }
+    h3 { font-size:16px; margin:0; letter-spacing:-.01em; }
+    p { color:var(--muted); }
     a { color:inherit; }
-    header { display:flex; flex-direction:column; gap:12px; margin-bottom:18px; }
-    .eyebrow { font-size:12px; color:#a7c7e6; text-transform:uppercase; letter-spacing:.13em; font-weight:700; }
-    .subtitle { margin:0; }
-    .tag { align-self:flex-start; border:1px solid #344963; color:#dce9f4; border-radius:99px; font-size:12px; padding:7px 12px; }
-    .skip-link { position:absolute; left:12px; top:-100px; z-index:30; background:#e5edf8; color:#0e1522; padding:10px; border-radius:8px; }
+    .eyebrow { font-size:11px; color:var(--mint-dim); letter-spacing:.17em; text-transform:uppercase; font-weight:800; }
+    .micro { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+    .skip-link { position:absolute; top:-100px; left:12px; z-index:40; background:var(--mint); color:#0a2022; border-radius:10px; padding:11px 16px; }
     .skip-link:focus { top:12px; }
-    /* Thumb-reachable horizontal section navigation; no JavaScript dependency. */
+    .site-header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:4px 0 22px; }
+    .brand { display:flex; align-items:center; gap:12px; }
+    .brand-mark { display:grid; place-items:center; flex:none; width:39px; height:39px; border:1px solid #75ebcc; border-radius:12px;
+      background:linear-gradient(140deg,#254c51,#10252b); color:var(--mint); font-size:22px; font-weight:900; letter-spacing:-.14em; box-shadow:inset 0 0 15px #2b686b55; }
+    .brand-copy strong { display:block; font-size:16px; letter-spacing:-.025em; }
+    .brand-copy small { display:block; color:var(--muted); font-size:11px; letter-spacing:.045em; }
+    .status-badge { flex:none; display:inline-flex; align-items:center; gap:8px; border-radius:99px; padding:8px 10px;
+      border:1px solid var(--line); background:#172c32; color:var(--muted); font-size:12px; font-weight:750; }
+    .status-badge:before { content:""; width:7px; height:7px; border-radius:100%; background:var(--quiet); }
+    .status-badge.tone-good:before { background:var(--mint); box-shadow:0 0 0 3px #67e6c21c; }
+    .status-badge.tone-pending:before { background:var(--amber); }
+    .status-badge.tone-bad:before { background:var(--red); }
+    .intro { display:flex; justify-content:space-between; gap:18px; align-items:end; margin:2px 0 20px; }
+    .subtitle { max-width:600px; margin:0; font-size:15px; }
+    .intro-aside { display:none; text-align:right; color:var(--muted); font-size:12px; }
+    .intro-aside strong { color:var(--text); display:block; font-size:14px; font-weight:700; }
     .section-nav { display:flex; gap:8px; overflow-x:auto; overscroll-behavior-x:contain; scroll-snap-type:x proximity;
-      position:sticky; top:0; z-index:10; margin:0 -14px 16px; padding:8px max(14px,env(safe-area-inset-left)) 10px;
-      background:#0e1522; border-bottom:1px solid #33445c; scrollbar-width:thin; }
-    .section-nav a { flex:0 0 auto; display:flex; align-items:center; justify-content:center; min-height:44px; padding:8px 15px;
-      border:1px solid #465b74; border-radius:99px; background:#23324a; text-decoration:none; white-space:nowrap; scroll-snap-align:start; font-size:14px; font-weight:650; }
-    .section-nav a:active { background:#354e6e; }
-    .panel, .summary-item { min-width:0; border:1px solid #33445c; border-radius:15px; background:#182337; padding:16px; }
-    .panel { margin:14px 0; scroll-margin-top:82px; }
-    .section-head { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; align-items:center; }
-    .section-head button { margin-left:auto; }
-    .message { color:#b8cada; font-size:14px; margin:10px 0 16px; overflow-wrap:anywhere; }
-    .summary, .panels { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; margin:14px 0; }
-    .summary-item strong { display:block; font-size:22px; margin-top:4px; overflow-wrap:anywhere; }
-    .micro { font-size:13px; color:#b5c9db; overflow-wrap:anywhere; }
-    .metric { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; border-top:1px solid #354861; padding:10px 0; overflow-wrap:anywhere; }
-    .metric-label { color:#bdcbd9; min-width:0; }
-    .value { text-align:right; min-width:0; font-weight:650; overflow-wrap:anywhere; }
-    .value.good { color:#a8d9c0; } .value.pending { color:#f1d594; }
-    /* At phone widths each setting gets its own readable label, field and Save. */
-    .setting { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; align-items:center; border-top:1px solid #354861; padding:14px 0; }
+      position:sticky; top:0; z-index:10; margin:0 -16px 18px; padding:8px max(16px,env(safe-area-inset-left)) 11px;
+      background:#09151cf2; border-bottom:1px solid #294349; scrollbar-width:thin; }
+    .section-nav a { display:flex; flex:0 0 auto; align-items:center; justify-content:center; min-height:44px; border-radius:10px;
+      border:1px solid #33515a; background:#172a32; padding:8px 16px; text-decoration:none; white-space:nowrap;
+      font-size:13px; font-weight:700; scroll-snap-align:start; color:#cfe4e1; }
+    .section-nav a:active, .section-nav a:hover { color:var(--mint-dim); border-color:#5f9c94; background:#214147; }
+    .section-nav a[aria-current="location"] { color:#09252a; background:var(--mint); border-color:var(--mint); }
+    .panel, .summary-item { min-width:0; background:var(--card); border:1px solid var(--line); border-radius:17px; padding:17px; }
+    .panel { margin:14px 0; scroll-margin-top:90px; }
+    .hero-panel { background:linear-gradient(148deg,#18383d 0%,#132930 55%,#11252c 100%); border-color:#42646b; }
+    .section-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+    .section-head > div { min-width:0; }
+    .section-head .eyebrow { margin-bottom:6px; display:block; }
+    .message { display:flex; align-items:center; gap:8px; font-size:13px; color:#b8cbca; margin:10px 0 16px; overflow-wrap:anywhere; }
+    .message:before { content:""; display:inline-block; flex:none; width:5px; height:5px; border-radius:50%; background:#6eaca4; }
+    .hero-dashboard { display:grid; grid-template-columns:minmax(0,1fr); gap:20px; margin:22px 0 16px; }
+    .hero-story { padding:8px 0; }
+    .hero-story .eyebrow { color:#a1e7d2; }
+    .hero-story h3 { font-size:clamp(23px,6vw,34px); line-height:1.16; letter-spacing:-.04em; margin:12px 0; max-width:420px; }
+    .hero-story p { max-width:520px; font-size:14px; margin:0; }
+    .signal-rings { display:inline-flex; vertical-align:middle; align-items:center; justify-content:center; height:30px; width:30px; border-radius:10px;
+      background:#2b5651; color:var(--mint); margin-right:6px; font-size:16px; }
+    .connection-track { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px; }
+    .step { border:1px solid #395961; background:#10252b9a; border-radius:12px; padding:12px 11px; display:flex; align-items:center; gap:10px; min-width:0; }
+    .step-number { flex:0 0 auto; height:26px; width:26px; display:grid; place-items:center; border-radius:9px; background:#264047;
+      font:750 11px/1 ui-monospace,monospace; color:#b5c8c5; }
+    .step-copy { display:block; min-width:0; }
+    .step-copy strong { display:block; font-size:13px; font-weight:750; }
+    .step-copy small { display:block; font-size:11px; color:var(--muted); overflow-wrap:anywhere; line-height:1.35; margin-top:3px; }
+    .step.tone-good .step-number { color:#093129; background:var(--mint); }
+    .step.tone-pending .step-number { color:#43300d; background:var(--amber); }
+    .step.tone-bad .step-number { color:#491c25; background:var(--red); }
+    .quick-actions { display:grid; grid-template-columns:1fr 1fr; gap:9px; border-top:1px solid #39545c; padding-top:15px; align-items:center; }
+    .quick-actions .micro { grid-column:1 / -1; margin:0; }
+    .summary, .panels { display:grid; grid-template-columns:minmax(0,1fr); gap:11px; margin:16px 0; }
+    .summary-item { background:#132a30; }
+    .summary-item .eyebrow { color:#a4c2bd; }
+    .summary-item strong { display:block; font-size:22px; line-height:1.25; letter-spacing:-.035em; margin:6px 0 7px; overflow-wrap:anywhere; }
+    .panel .panel { background:#132d34; border-color:#35555a; margin:0; }
+    #panels .panel h2 { font-size:16px; margin:0 0 14px; }
+    #panels { margin-top:20px; }
+    .details-label { display:flex; align-items:center; justify-content:space-between; gap:12px; color:#c4dad6;
+      margin:12px 0 2px; font-size:13px; font-weight:750; cursor:pointer; min-height:48px; }
+    .details-label:after { content:"Show +"; color:var(--mint); font-size:12px; flex:none; }
+    .technical-details[open] .details-label:after { content:"Hide −"; }
+    .technical-details { border-top:1px solid #3a565c; margin-top:15px; }
+    .technical-details summary .micro { margin-left:auto; }
+    .activity-list { list-style:none; padding:0; margin:10px 0 4px; display:grid; gap:0; }
+    .activity-list li { display:grid; grid-template-columns:56px minmax(0,1fr); gap:13px; font-size:12px; padding:11px 0; border-top:1px solid #33515a; }
+    .activity-list time { color:var(--mint); font-variant-numeric:tabular-nums; }
+    .activity-list span { color:#cbdedb; overflow-wrap:anywhere; }
+    .locked-help { background:#18323a; border-radius:13px; padding:18px; border:1px solid #456168; }
+    .locked-help h3 { margin:0 0 8px; }
+    .locked-help p { margin:0; font-size:13px; }
+    .metric { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; border-top:1px solid #325056;
+      padding:10px 0; overflow-wrap:anywhere; font-size:13px; }
+    .metric-label { color:#b6cbc7; min-width:0; }
+    .value { text-align:right; font-weight:750; min-width:0; overflow-wrap:anywhere; }
+    .value.good { color:var(--mint); } .value.pending { color:var(--amber); }
+    .setting { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; align-items:center; border-top:1px solid var(--line); padding:13px 0; }
     .setting[hidden] { display:none !important; }
     .setting > .setting-name, .setting > .setting-result { grid-column:1 / -1; }
     .setting > input, .setting > select { grid-column:1; }
     .setting > button { grid-column:2; }
-    .setting-search { display:grid; gap:7px; margin:16px 0; }
-    .setting-search label { font-size:14px; color:#bdcbd9; font-weight:650; }
-    .setting-name { display:block; min-width:0; font:14px/1.4 ui-monospace,Menlo,Consolas,monospace; overflow-wrap:anywhere; }
-    .setting-result { min-height:1em; color:#b8cada; font-size:13px; overflow-wrap:anywhere; }
-    input,select { width:100%; min-width:0; min-height:44px; border-radius:9px; border:1px solid #60728b;
-      padding:10px; color:#f5f8fd; background:#101b2d; font-size:16px; }
-    button { min-height:44px; border:1px solid #879bb3; border-radius:9px; padding:10px 14px; color:#e9f2ff;
-      background:#273a54; font-size:15px; font-weight:650; cursor:pointer; touch-action:manipulation; }
+    .setting.is-dirty .setting-name:after { content:"  ·  Modified"; color:var(--mint); font:700 12px/1.5 system-ui,sans-serif; }
+    .setting.is-dirty > input, .setting.is-dirty > select { border-color:var(--mint); }
+    .setting.is-dirty > button { color:#092b27; background:var(--mint); border-color:var(--mint); }
+    .setting-search { display:grid; gap:7px; margin:0; flex:1 1 240px; }
+    .setting-search label { font-size:13px; color:#c2d6d2; font-weight:750; }
+    .setting-name { display:grid; gap:3px; min-width:0; overflow-wrap:anywhere; }
+    .setting-friendly { color:#e9f8f4; font:750 14px/1.3 system-ui,-apple-system,sans-serif; }
+    .setting-key { color:#8caaa8; font:11px/1.35 ui-monospace,Menlo,Consolas,monospace; }
+    .setting-result { min-height:1em; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+    .settings-tools { display:flex; align-items:end; gap:14px; flex-wrap:wrap; margin:16px 0 8px; }
+    .filter-toggle { display:flex; align-items:center; gap:9px; white-space:nowrap; color:#c6d9d6; font-size:13px; font-weight:700; min-height:44px; }
+    .filter-toggle input { width:19px; height:19px; min-height:19px; accent-color:var(--mint); cursor:pointer; }
+    .dirty-summary { color:var(--mint-dim); font-size:12px; font-weight:700; margin:10px 0; min-height:18px; }
+    .hint { font-size:13px; background:#18333a; border-left:3px solid #5d9f97; padding:10px 12px; border-radius:6px; }
+    input,select { width:100%; min-width:0; min-height:44px; border-radius:9px; border:1px solid #607c7f; background:#091e25;
+      padding:9px 12px; color:var(--text); font-size:16px; }
+    input::placeholder { color:#91ada9; }
+    button { min-height:44px; border:1px solid #658d8b; border-radius:9px; padding:10px 14px; color:#f0faf8;
+      background:#21414a; font-size:14px; font-weight:750; cursor:pointer; touch-action:manipulation; font-family:inherit; }
+    button.primary { background:var(--mint); color:#07302c; border-color:var(--mint); }
+    button.ghost { background:#21383d; border-color:#43666a; }
+    button:hover:not(:disabled) { filter:brightness(1.09); }
+    button:active:not(:disabled) { transform:translateY(1px); }
+    button:disabled { opacity:.48; cursor:not-allowed; }
     .setting button { min-width:80px; width:auto; }
-    button.primary { background:#d7e9fa; color:#14243b; border:0; }
-    button:disabled { opacity:.5; cursor:wait; }
-    :is(button,input,select,a):focus-visible { outline:3px solid #89baf5; outline-offset:2px; }
-    footer { font-size:13px; color:#9fb5ca; padding-top:20px; overflow-wrap:anywhere; }
+    :is(button,input,select,a,summary):focus-visible { outline:3px solid #a0f9de; outline-offset:3px; }
+    .resource-gauge { display:grid; gap:7px; margin-top:12px; padding:12px 0 1px; font-size:12px; color:var(--muted); }
+    progress { appearance:none; display:block; width:100%; height:9px; border:0; border-radius:99px; overflow:hidden; background:#26434a; }
+    progress::-webkit-progress-bar { background:#26434a; }
+    progress::-webkit-progress-value { background:var(--mint); border-radius:99px; }
+    progress::-moz-progress-bar { background:var(--mint); }
+    footer { font-size:12px; color:#8ea7a5; padding:24px 0 4px; overflow-wrap:anywhere; }
     @media(min-width:600px) {
-      main { padding:24px 22px 56px; }
-      header { flex-direction:row; justify-content:space-between; align-items:center; gap:16px; }
-      .tag { align-self:center; }
-      .section-nav { margin-inline:-22px; padding-inline:22px; }
+      main { padding:24px 26px 60px; }
+      .intro-aside { display:block; }
+      .section-nav { margin-inline:-26px; padding-inline:26px; }
+      .hero-dashboard { grid-template-columns:minmax(0,1fr) minmax(0,1.05fr); gap:25px; }
+      .connection-track { align-content:center; }
+      .quick-actions { display:flex; }
+      .quick-actions .micro { flex:1; text-align:right; }
       .summary, .panels { grid-template-columns:repeat(2,minmax(0,1fr)); }
       .setting { grid-template-columns:minmax(110px,1fr) minmax(140px,1.3fr) auto; gap:12px; }
       .setting > .setting-name, .setting > input, .setting > select, .setting > button { grid-column:auto; }
       .setting > .setting-result { grid-column:2 / -1; }
-      .panel, .summary-item { padding:20px; }
+      .panel, .summary-item { padding:21px; }
     }
-    @media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
+    @media(min-width:960px) {
+      .panels { grid-template-columns:repeat(3,minmax(0,1fr)); }
+      .hero-dashboard { grid-template-columns:minmax(0,0.9fr) minmax(0,1.1fr); gap:38px; }
+      .connection-track { gap:11px; }
+      .intro { margin-bottom:27px; }
+    }
+    @media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } button:active { transform:none; } }
   </style>
   <script type="module" src="./spa-entry.ts"></script>
 </head>
 <body>
   <a class="skip-link" href="#status">Skip to device status</a>
   <main>
-    <header>
-      <div>
-        <div class="eyebrow">CatPlay · Device management</div>
-        <h1>Admin</h1>
-        <p class="subtitle">Connection diagnostics and settings on this device.</p>
-      </div>
-      <span class="tag">Same-origin interface</span>
+    <header class="site-header">
+      <div class="brand"><div class="brand-mark" aria-hidden="true">C</div><div class="brand-copy"><strong>CatPlay</strong><small>DEVICE CONSOLE</small></div></div>
+      <span id="statusBadge" class="status-badge tone-unknown">Waiting for status</span>
     </header>
+    <div class="intro">
+      <div><div class="eyebrow">Your connection, made clear</div><h1>Know your <span>connection.</span></h1><p class="subtitle">See what the dongle knows, troubleshoot a connection, and manage settings—all from one local page.</p></div>
+      <div class="intro-aside"><strong>Private by design</strong>Same-origin · No analytics<br>No external assets</div>
+    </div>
     <nav class="section-nav" aria-label="Admin sections">
-      <a href="#status">Status</a>
+      <a href="#status" aria-current="location">Overview</a>
       <a href="#section-settings">Settings</a>
       <a href="#system">System</a>
       <a href="#headunit">Head unit</a>
     </nav>
-    <section id="status" class="panel" aria-labelledby="statusTitle">
-      <div class="section-head"><h2 id="statusTitle">Live status</h2><button id="reloadStatus" type="button">Refresh</button></div>
-      <p id="statusMessage" class="message" role="status" aria-live="polite">Loading status…</p>
+    <section id="status" class="panel hero-panel" aria-labelledby="statusTitle">
+      <div class="section-head"><div><span class="eyebrow">01 / Device</span><h2 id="statusTitle">Connection overview</h2></div><button id="reloadStatus" type="button" class="ghost">Refresh status</button></div>
+      <p id="statusMessage" class="message" role="status" aria-live="polite">Checking status…</p>
+      <div class="hero-dashboard">
+        <div class="hero-story"><span class="eyebrow"><span class="signal-rings" aria-hidden="true">↗</span> Your next step</span>
+          <h3 id="connectionTitle">Waiting for a fresh snapshot</h3>
+          <p id="nextAction">Refresh to check the device. A missing status feed does not tell us whether your phone is connected.</p>
+        </div>
+        <div class="connection-track" aria-label="Observed connection stages">
+          <div id="stageEngine" class="step tone-unknown"><span class="step-number">01</span><span class="step-copy"><strong>Engine</strong><small id="stageEngineValue">Unknown</small></span></div>
+          <div id="stageUsb" class="step tone-unknown"><span class="step-number">02</span><span class="step-copy"><strong>Head-unit USB</strong><small id="stageUsbValue">Unknown</small></span></div>
+          <div id="stagePhone" class="step tone-unknown"><span class="step-number">03</span><span class="step-copy"><strong>Phone</strong><small id="stagePhoneValue">Unknown</small></span></div>
+          <div id="stageDisplay" class="step tone-unknown"><span class="step-number">04</span><span class="step-copy"><strong>Display</strong><small id="stageDisplayValue">Unknown</small></span></div>
+        </div>
+      </div>
+      <div class="quick-actions">
+        <button id="refreshAll" class="primary" type="button">Refresh all</button>
+        <button id="downloadReport" type="button">Export report</button>
+        <span id="supportMessage" class="micro" role="status" aria-live="polite">Downloads a redacted JSON report, only when selected.</span>
+      </div>
+      <details id="activityDetails" class="technical-details">
+        <summary class="details-label"><span>Recent activity <small id="activityCount" class="micro">· This tab</small></span></summary>
+        <ol id="activityList" class="activity-list"><li>Waiting for first observation</li></ol>
+      </details>
       <div id="report" hidden>
         <div class="summary">
-          <div class="summary-item"><div class="eyebrow">Engine</div><strong id="availability">Unknown</strong><div class="micro">Runtime source state</div></div>
-          <div class="summary-item"><div class="eyebrow">Freshness</div><strong id="freshness">Unknown</strong><div id="age" class="micro"></div></div>
+          <div class="summary-item"><div class="eyebrow">Runtime source</div><strong id="availability">Unknown</strong><div class="micro">Reported engine availability</div></div>
+          <div class="summary-item"><div class="eyebrow">Snapshot freshness</div><strong id="freshness">Unknown</strong><div id="age" class="micro"></div></div>
         </div>
         <p class="micro">Captured <span id="captured">—</span> · Last transition <span id="transition">—</span></p>
-        <div id="panels" class="panels"></div>
+        <details id="technicalDetails" class="technical-details">
+          <summary class="details-label">Technical details</summary>
+          <p class="micro">Unobserved fields remain Unknown.</p>
+          <div id="panels" class="panels"></div>
+        </details>
       </div>
     </section>
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
-      <div class="section-head"><h2 id="settingsTitle">Device settings</h2><button id="reloadSettings" type="button">Reload</button></div>
+      <div class="section-head"><div><span class="eyebrow">02 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
       <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
-      <div class="setting-search">
-        <label for="settingsFilter">Find a setting</label>
-        <input id="settingsFilter" type="search" placeholder="Filter by name" autocapitalize="off" autocomplete="off" spellcheck="false" disabled>
+      <div id="settingsEditor" hidden>
+        <div class="settings-tools">
+          <div class="setting-search"><label for="settingsFilter">Find a setting</label><input id="settingsFilter" type="search" placeholder="Search by property name" autocapitalize="off" autocomplete="off" spellcheck="false" disabled></div>
+          <label class="filter-toggle"><input id="changedOnly" type="checkbox" disabled> Changes only</label>
+        </div>
+        <p id="settingsDirtyCount" class="dirty-summary" role="status">No unsaved changes</p>
+        <div id="settings"></div>
+        <p class="hint">Each setting is saved individually. A change is never sent until you select Save. Persistence and restart requirements depend on firmware.</p>
       </div>
-      <div id="settings"></div>
-      <p class="micro">Changes are sent only when you select Save. The firmware determines persistence and whether restart is required.</p>
+      <div id="settingsLocked" class="locked-help" hidden>
+        <h3>Protected by your firmware</h3>
+        <p>Editing requires administrator enrolment on the dongle. Until configured, this console cannot change device properties. Read-only status and diagnostics remain available where supported.</p>
+      </div>
     </section>
     <section id="system" class="panel" aria-labelledby="systemDiagnosticsTitle">
-      <div class="section-head"><h2 id="systemDiagnosticsTitle">System diagnostics</h2><button id="reloadSystemDiagnostics" type="button">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">03 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
     </section>
     <section id="headunit" class="panel" aria-labelledby="headunitDiagnosticsTitle">
-      <div class="section-head"><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2><button id="reloadHeadunitDiagnostics" type="button">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">04 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
       <div id="headunitDiagnostics" class="panels"></div>
+      <p class="micro">Handshake capabilities are not live vehicle speed, GPS, motion, or safety information.</p>
     </section>
-
-    <footer>Settings rely on the firmware’s existing property API. This page does not provide access control or firmware recovery. The status endpoint is optional until implemented.</footer>
+    <footer>CatPlay device console · Offline-friendly, no third-party requests. Access control and firmware recovery belong to the device firmware, not this page.</footer>
   </main>
 </body>
 </html>
