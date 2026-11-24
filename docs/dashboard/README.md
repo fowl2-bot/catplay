@@ -452,8 +452,9 @@ The six deep-tool panels now distinguish observed USB/audio/health counter
 is truly opt-in, remains tab-local, and excludes channel changes, long gaps,
 resets and paused intervals from cumulative TX retry comparisons. Anonymous
 phone switching additionally requires a visible tab and a fresh (≤30s)
-capability advertisement before both deliberate confirmation clicks. All
+capability advertisement before both deliberate confirmation clicks;
+streaming diagnostic GETs abort when the 4-KiB wire limit is exceeded. All
 missing/stale data clears prior highlights; read-only boot/recovery remains
-non-actionable. Native/browser tests pass; 23,206-byte Brotli package, still
+non-actionable. Native/browser tests pass; 23,415-byte Brotli package, still
 not pinned or deployed on the V851SE. See
 [DEEP-DEVICE-POLISH-2026-11-24.md](DEEP-DEVICE-POLISH-2026-11-24.md).

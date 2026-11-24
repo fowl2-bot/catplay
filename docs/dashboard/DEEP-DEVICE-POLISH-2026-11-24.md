@@ -62,9 +62,29 @@ image/fonts, hardware probes or commands were introduced.
   at the time it receives POST. These browser checks do not replace server
   enforcement, and **no live phone switch endpoint exists yet**.
 
+## Independent review fixes for ISSUE-180
+
+The earlier six-feature commit was independently returned for correction
+because a stale `can_select` hint could still POST after the user kept a tab
+open. Source now enforces a **30-second** freshness fence before **both**
+confirmation taps, as well as the 10-second two-tap window, recent source
+GET, and visible-tab requirement. Dedicated regression tests cover inventory
+expiry specifically **between** taps, a long-open stale page, and a fresh
+GET restoring the ability to start a *new* two-tap request. The server must
+still independently re-check the current session and slot generation at POST.
+
+The reviewer also requested a real response-size bound. Optional diagnostics
+now use an incremental `ReadableStream` reader with a **4,096-byte UTF-8
+payload cap** and immediate cancellation when the cap is exceeded. If a
+valid Content-Length is advertised above the limit, it is rejected before
+reading. Invalid UTF-8 fails closed. For older/mocked transports without
+streaming, the existing `response.text()` fallback checks the UTF-8 byte
+count after reading. **The client alone cannot protect the device server;
+firmware must enforce its independent response/request caps.**
+
 ## Verification and release boundary
 
-- Native Node test suite: **74 passed** including strict new comparison,
+- Native Node test suite: **77 passed** including strict new comparison,
   reset/gap, radio start/stop and stale/hidden phone selection cases.
 - Vite+ type/format/lint: zero warnings; **2 Vitest** tests pass.
 - Real compiled Chromium smoke: **320×694, 390×844, 1280×800** CSS
@@ -72,9 +92,10 @@ image/fonts, hardware probes or commands were introduced.
   radio capture explicit start, source invalidation/recovery, existing
   redacted export and single deliberate phone-switch POST. No unknown URLs,
   scrolling overflow, external assets or unauthorised device write.
-- Full HTML + one JS bundle is **92,450 bytes raw**, **23,206 bytes
-  Brotli-11**, **26,737 bytes gzip-9**. Previous six-feature package was
-  88,554 raw / 22,292 Brotli / 25,716 gzip: polish adds **914 bytes Brotli**.
+- Full HTML + one JS bundle is **93,026 bytes raw**, **23,415 bytes
+  Brotli-11**, **26,958 bytes gzip-9**. Previous six-feature package was
+  88,554 raw / 22,292 Brotli / 25,716 gzip: polish and bounded-read review
+  fixes together add **1,123 bytes Brotli**.
   No framework runtime or additional software dependencies.
 
 The firmware/backend source worker retains ownership of ISSUE-182. Current

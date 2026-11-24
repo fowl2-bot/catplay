@@ -226,3 +226,69 @@ test('counter insight resets after unavailable source, never bridges an interrup
   await svc.refresh('usb');
   assert.match(doc.getElementById('usbDeepSummary').textContent,/No comparable counter interval/);
 });
+
+test('review regression: phone inventory expiring between the first and second taps cannot POST',async()=>{
+  const doc=fakeDoc(),calls=[];let now=clock;
+  let current=phones();
+  const server=async(url,opt)=>{
+    calls.push([url,opt.method]);
+    if(opt.method==='POST')return {ok:true,status:202};
+    if(url===deep.URLS.phones)return {ok:true,text:async()=>JSON.stringify(current)};
+    return {ok:false};
+  };
+  const svc=deep.init(doc,server,()=>now);await flush();
+  const button=doc.getElementById('phonesDeepData').children[2].children[2];
+  now+=26000;
+  assert.equal(await svc.select(2,button),false,'first tap still within 30 seconds');
+  assert.match(button.textContent,/Confirm switch/);
+  now+=3000;
+  assert.equal(await svc.select(2,button),false,'second tap after the 30-second source fence cannot proceed');
+  assert.match(doc.getElementById('phonesDeepMessage').textContent,/Refresh phones/);
+  assert.equal(button.disabled,true);
+  assert.equal(calls.filter(([,method])=>method==='POST').length,0);
+  now+=30000;
+  assert.equal(await svc.select(2,button),false,'long-open page cannot revive stale capability');
+  assert.equal(calls.filter(([,method])=>method==='POST').length,0);
+  current={...phones(),sampled_at:new Date(now).toISOString()};
+  await svc.refresh('phones');
+  const refreshed=doc.getElementById('phonesDeepData').children[2].children[2];
+  assert.equal(await svc.select(2,refreshed),false);
+  assert.equal(await svc.select(2,refreshed),true);
+  assert.equal(calls.filter(([,method])=>method==='POST').length,1,
+    'only a newly fetched explicit two-tap confirmation may submit');
+});
+
+test('bounded GET reader refuses announced oversized replies before download',async()=>{
+  let consumed=0;
+  const response={headers:{get(name){assert.equal(name,'content-length');return '4097';}},
+    body:{getReader(){consumed++;throw Error('must not read oversized stream');}}};
+  await assert.rejects(()=>deep.readBounded(response),/Invalid/);
+  assert.equal(consumed,0);
+  await assert.rejects(()=>deep.readBounded({...response,headers:{get(){return 'NaN';}}}),/Invalid/);
+});
+
+test('bounded GET reader accepts fragmented valid JSON and aborts oversized stream immediately',async()=>{
+  const bytes=new TextEncoder().encode(JSON.stringify(usb()));
+  const half=Math.floor(bytes.length/2);
+  function response(pieces,header=null) {
+    let cancelled=false, released=false, n=0;
+    const out={
+      headers:{get(){return header;}},
+      body:{getReader(){return {async read(){return n<pieces.length?{done:false,value:pieces[n++]}:{done:true};},
+        async cancel(){cancelled=true;},releaseLock(){released=true;}};}},
+      state(){return {cancelled,released,n};},
+    };
+    return out;
+  }
+  const good=response([bytes.slice(0,half),bytes.slice(half)],String(bytes.length));
+  const decoded=await deep.readBounded(good);
+  assert.deepEqual(deep.validateUsb(decoded),usb());
+  assert.deepEqual(good.state(),{cancelled:false,released:true,n:2});
+  const big=response([new Uint8Array(4000),new Uint8Array(97),new Uint8Array(300)]);
+  await assert.rejects(()=>deep.readBounded(big),/Invalid/);
+  assert.deepEqual(big.state(),{cancelled:true,released:true,n:2},'abort after first over-limit chunk');
+  const invalid=response([new Uint8Array([0xff,0xfe,0xfd])]);
+  await assert.rejects(()=>deep.readBounded(invalid),/Invalid/);
+  await assert.rejects(()=>deep.readBounded({text:async()=>('X'.repeat(4097))}),/Invalid/,
+    'fallback transport also checks UTF8 size');
+});

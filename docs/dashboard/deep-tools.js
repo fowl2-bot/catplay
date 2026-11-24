@@ -203,6 +203,38 @@
     else if (changes.every(([,change])=>change===0))parts.push('No counter increases between these observations');
     return parts.join(' · ');
   }
+  // Limit network memory consumption on modern streaming browsers. The
+  // fallback still checks UTF-8 size after response.text() for older/mocked
+  // transports. Server-side response caps remain necessary independently.
+  async function readBounded(response) {
+    const length=response.headers?.get?.('content-length');
+    if (length !== null && length !== undefined &&
+        (!/^(0|[1-9][0-9]*)$/.test(length) || Number(length)>LIMIT)) fail();
+    const reader=response.body?.getReader?.();
+    if (!reader) {
+      const text=await response.text();
+      if (new TextEncoder().encode(text).length>LIMIT) fail();
+      return text;
+    }
+    const chunks=[];
+    let bytes=0;
+    try {
+      while(true) {
+        const part=await reader.read();
+        if(part.done)break;
+        if(!(part.value instanceof Uint8Array))fail();
+        bytes+=part.value.byteLength;
+        if(bytes>LIMIT) {
+          try {await reader.cancel();}catch { /* abort best-effort */ }
+          fail();
+        }
+        chunks.push(part.value);
+      }
+    } finally {reader.releaseLock?.();}
+    const data=new Uint8Array(bytes);let offset=0;
+    for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.length;}
+    try {return new TextDecoder('utf-8',{fatal:true}).decode(data);}catch {fail();}
+  }
   function init(doc, transport = root.fetch, clock = Date.now) {
     const active = new Set();
     let slotAvailability = new Set();
@@ -225,7 +257,7 @@
       try {
         const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
         if (!response.ok) fail();
-        const raw=await response.text();
+        const raw=await readBounded(response);
         const value=VALIDATORS[kind](raw);
         const age=clock() - when(value.sampled_at);
         if (age < -5000 || age > MAX_AGE) fail();
@@ -355,7 +387,7 @@
     });
     return {refresh,select,status,system};
   }
-  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,compareCounters,sourceSummary,init};
+  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,compareCounters,sourceSummary,readBounded,init};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.CatPlayDeepTools=api;
   if(typeof document!=='undefined'&&document.getElementById('usbDeepData')){
