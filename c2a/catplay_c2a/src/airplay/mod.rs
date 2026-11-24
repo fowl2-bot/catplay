@@ -12,6 +12,7 @@ mod handoff;
 mod ingress;
 mod ipc;
 mod mirror;
+mod mirror_session;
 mod native;
 #[cfg(unix)]
 mod receiver;
@@ -26,6 +27,7 @@ pub use handoff::{HandoffQueue, Invalidation};
 pub use ingress::{TimedFrame, VideoIngress};
 pub use ipc::{FramedRtp, ReadEvent};
 pub use mirror::{MirrorDecoder, MirrorRecord};
+pub use mirror_session::{MirrorEvent, MirrorMedia, NativeMirrorSession};
 pub use native::NativeVideoIngress;
 #[cfg(unix)]
 pub use receiver::{ReceiverChild, UxPlayPlan};

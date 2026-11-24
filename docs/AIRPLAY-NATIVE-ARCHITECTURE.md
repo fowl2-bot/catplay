@@ -148,3 +148,46 @@ records, malicious lengths, report discard, suspension, timeout, EOF and
 feeding a real encoder avcC fixture into NativeVideoIngress. No live
 AirPlay receiver, pairing, decryption, discovery or screen output is
 enabled by this checkpoint.
+
+## Connection composition and existing receiver profile
+
+`AirPlayReceiverProfile::AppleTV` already exists in
+`carplay_rx/receiver_api.rs`. The receiver has an AppleTV feature and Bonjour
+profile, initial setup handling, pairing helper, reverse screen connection
+and screen encryption selection. Prefer extending this profile instead of
+creating a parallel RTSP server. Its current feature set, legacy pairing
+acceptance, unauthenticated-media options and reverse TCP peer binding
+must be audited before reuse; the profile is not currently an assurance
+of authenticated parked mirroring. In particular the existing screen
+receiver may use arrival-time fallback when unsynchronized and ignore
+clear-screen flags. Do not enable those behaviors for the parked source.
+
+`NativeMirrorSession` now owns the record decoder, native video session and
+per-connection `MirrorMedia` adapter. Only complete picture bodies are
+passed to the negotiated cipher callback; configuration and reports never
+advance cipher state. Missing clock synchronization, cipher or parse
+failure, permission expiration, suspension and EOF terminate the entire
+generation and drop the adapter. In-flight frames still require a real
+transport reset. Authority is supplied by the trusted owner and checked
+on each feed/take/write check; no automatic resurrection.
+
+`ClockBoundMirrorMedia` uses the actual CatPlay `MediaClockBox` and
+`NtpU64` fixed-point representation. It rejects unsynchronized clocks,
+implausible sender timestamps before conversion, and excessive local skew
+after conversion. No arrival-time fallback. The negotiated cipher is an
+owned callback, not a new crypto implementation. The control plane must
+verify the real sender's timebase and cipher mode, authenticate the peer
+and bind the socket before creating this session. This checkpoint does
+not wire those call sites. AES-CTR is not message authentication.
+The existing cached catplay_hap library could not be independently linked
+(missing thiserror_impl), so the test exercises a synthetic cipher callback,
+not a real negotiated AirPlay cipher.
+
+The expanded exact-source harness includes CatPlay's existing clock
+implementation. Its unfiltered run returned 68 passing tests and one
+failure in the unchanged media_pll::tests::test_drift_effect: the existing
+DISABLE_PLL constant is true, while the test expects drift correction.
+The clock source is unchanged from the pinned runtime base. Do not
+silently enable PLL correction for the whole runtime; resolve that
+separately with clock ownership and measurements. All other tests passed
+in a separately recorded filtered run.

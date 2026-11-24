@@ -262,3 +262,16 @@ Verification: 49 standalone Rust tests, 55 exact-source harness tests
 (including the standalone suite), and 52 Python regression tests passed.
 All suites have recorded orch test evidence. The full workspace and
 live device remain untested.
+
+## Native connection composition
+
+`NativeMirrorSession` combines bounded framing, codec ingress and
+revocable output ownership. `ClockBoundMirrorMedia` bridges the existing
+CatPlay clock API with an owned cipher callback. Session tests use a
+synthetic cipher and actual encoded H.264 fixture; real pairing, negotiated
+cipher, socket binding and car transport integration are still outstanding.
+
+Verification: 54 standalone Rust tests passed, 68 of 69 exact-source tests
+passed (one unchanged existing PLL drift test fails with DISABLE_PLL=true;
+68 passed with that specific test excluded), and 52 Python tests passed.
+No new dependencies or device changes.

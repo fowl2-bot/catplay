@@ -18,3 +18,17 @@ pub mod screen { pub struct ScreenFrame; }
 pub mod video {
     pub use crate::{avcc::*,avcc_extended::*,nal::*,pts::*,video_frame::*};
 }
+
+
+// Include the real clock source (no network timing client/server).
+#[path = "../../carplay/catplay_carplay/src/clock/media_clock.rs"]
+pub mod media_clock;
+#[path = "../../carplay/catplay_carplay/src/clock/media_session.rs"]
+pub mod media_session;
+#[path = "../../carplay/catplay_carplay/src/clock/media_pll.rs"]
+pub mod media_pll;
+#[path = "../../carplay/catplay_carplay/src/clock/rtcp_timesync.rs"]
+pub mod rtcp_timesync;
+pub mod clock {
+    pub use crate::{media_clock::*, media_session::*, media_pll::*, rtcp_timesync::*};
+}

@@ -1,9 +1,59 @@
 //! Conversion to the existing car-facing frame abstraction. This is not a
 //! transmitter or a grant to display. No runtime call sites are enabled.
-use crate::airplay::{Error, TimedFrame};
+use crate::airplay::{Error, MirrorMedia, TimedFrame};
 use bytes::{Bytes, BytesMut};
+use catplay_carplay::clock::{MediaClockBox, NtpU64};
 use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Bridge to the existing CatPlay synchronized clock and a uniquely owned
+/// negotiated cipher callback. The receiver must authenticate/bind the
+/// peer, select the actual supported wire cipher, and supply that callback.
+/// The callback is never invoked for clear configuration or reports.
+/// This does not introduce cryptography or accept a plaintext fallback.
+pub struct ClockBoundMirrorMedia<D> {
+    clock: MediaClockBox,
+    decrypt: D,
+    max_skew: Duration,
+}
+
+impl<D> ClockBoundMirrorMedia<D> {
+    pub fn new(clock: MediaClockBox, decrypt: D, max_skew: Duration) -> Result<Self, Error> {
+        if max_skew.is_zero() || max_skew > Duration::from_secs(2) {
+            return Err(Error::Clock);
+        }
+        Ok(Self { clock, decrypt, max_skew })
+    }
+}
+
+impl<D: FnMut(&mut [u8]) -> Result<(), Error>> MirrorMedia for ClockBoundMirrorMedia<D> {
+    fn decrypt_picture(&mut self, payload: &mut [u8]) -> Result<(), Error> {
+        (self.decrypt)(payload)
+    }
+
+    fn presentation_time(&mut self, sender_timestamp: u64, now: Instant) -> Result<Instant, Error> {
+        if !self.clock.is_synchronized() {
+            return Err(Error::Clock);
+        }
+        let remote_now = self.clock.encode_remote(now).ok_or(Error::Clock)?;
+        let timestamp = NtpU64(sender_timestamp);
+        // Reject implausible values before calling the existing Instant
+        // conversion. Use the same signed NTP domain as MediaClockSession;
+        // a discontinuity across its signed boundary is not interpolated.
+        if NtpU64::diff_in_nanos(timestamp, remote_now).unsigned_abs() > self.max_skew.as_nanos() {
+            return Err(Error::Clock);
+        }
+        let pts = self.clock.decode_remote(timestamp).ok_or(Error::Clock)?;
+        if now
+            .saturating_duration_since(pts)
+            .max(pts.saturating_duration_since(now))
+            > self.max_skew
+        {
+            return Err(Error::Clock);
+        }
+        Ok(pts)
+    }
+}
 
 /// Must come from the negotiated head-unit capability policy, not an
 /// assumption that all H.264 profiles and dimensions are interchangeable.
@@ -74,6 +124,62 @@ mod tests {
     use super::*;
     use crate::airplay::{Limits, StreamId, VideoIngress};
     use std::time::Instant;
+
+    #[test]
+    fn clock_bridge_uses_real_unsynchronized_clock_without_fallback() {
+        use catplay_carplay::clock::MediaClockSession;
+        let mut bridge = ClockBoundMirrorMedia::new(
+            Box::new(MediaClockSession::new()),
+            |_: &mut [u8]| Ok(()),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(bridge.presentation_time(0, Instant::now()), Err(Error::Clock));
+    }
+
+    #[test]
+    fn clock_bridge_rejects_discontinuity_and_preserves_synchronized_pts() {
+        use catplay_carplay::clock::{MediaClock, NtpU64};
+        struct FixtureClock {
+            base: Instant,
+        }
+        impl MediaClock for FixtureClock {
+            fn is_synchronized(&self) -> bool {
+                true
+            }
+            fn decode_remote(&self, pts: NtpU64) -> Option<Instant> {
+                let nanos = u64::try_from(pts.as_nanos()).ok()?;
+                self.base.checked_add(Duration::from_nanos(nanos))
+            }
+            fn decode_local(&self, pts: NtpU64) -> Instant {
+                self.decode_remote(pts).unwrap()
+            }
+            fn encode_local(&self, pts: Instant) -> NtpU64 {
+                NtpU64::from_monotonic_nanos(pts.saturating_duration_since(self.base).as_nanos() as i128)
+            }
+            fn encode_remote(&self, pts: Instant) -> Option<NtpU64> {
+                Some(self.encode_local(pts))
+            }
+        }
+        let base = Instant::now();
+        let now = base + Duration::from_millis(100);
+        let mut bridge = ClockBoundMirrorMedia::new(
+            Box::new(FixtureClock { base }),
+            |p: &mut [u8]| {
+                p[0] ^= 1;
+                Ok(())
+            },
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        // Exactly representable in NTP fixed-point (1/8 s).
+        let remote = NtpU64::from_monotonic_nanos(125_000_000);
+        assert_eq!(bridge.presentation_time(remote.0, now), Ok(base + Duration::from_millis(125)));
+        assert_eq!(bridge.presentation_time(u64::MAX / 2, now), Err(Error::Clock));
+        let mut bytes = [42];
+        bridge.decrypt_picture(&mut bytes).unwrap();
+        assert_eq!(bytes, [43]);
+    }
 
     fn packet(seq: u16, timestamp: u32, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![128, 224];
