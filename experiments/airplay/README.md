@@ -170,3 +170,57 @@ prove a safe car-native handoff. No live mirroring should be enabled before
 these are established. Actual vehicle capability and parked evidence remain
 unverified. Full crate compilation, dependency/licence review and target
 resource measurements remain necessary before declaring production ready.
+
+## Receiver IPC and session-owner checkpoint
+
+Pinned UxPlay source 48f5ce47 supports explicit -rc configuration selection,
+random PIN authentication, video-only mode, and a caller-specified RTP
+payloader tail. Candidate video pipeline:
+    pt=96 ssrc=<epoch-specific SSRC> mtu=1400 config-interval=-1 ! rtpstreampay ! fdsink fd=0 sync=true
+
+References: https://gstreamer.freedesktop.org/documentation/rtp/rtpstreampay.html
+and https://gstreamer.freedesktop.org/documentation/coreelements/fdsink.html .
+The tail is generated only from typed configuration, not arbitrary user
+pipeline text. UnixStream::pair passes the child endpoint as writable fd 0;
+no filesystem socket name or TCP/UDP media listener is needed. Stdout and
+stderr remain separate protected diagnostics (PIN handling/draining is an
+owner responsibility); no persistent recording or ambient UxPlay rc/plugin
+environment is imported. ReceiverChild implements close/kill request and
+separate reap. The direct child is owned; arbitrary subprocess trees are not
+managed. The dedicated supervisor must observe EOF/process exit, framing
+error and session termination, invalidate the media generation and stop/reap.
+Do not put blocking stop/drop in the display event loop.
+
+FramedRtp handles RFC 4571 partial headers/payloads, concatenated records,
+legal null records, bounded work and allocations, deadline from first
+partial byte, malformed lengths, EOF and permanent framing failure.
+The process/socket ownership test runs only a short local shell fixture
+writing a synthetic record on inherited fd 0; it never runs UxPlay.
+
+VideoSession composes VideoIngress and HandoffQueue under an explicitly
+supplied, epoch-bound eligibility snapshot. Default freshness 250 ms is
+a proposed policy bound, NOT a measured vehicle safety guarantee.
+Unknown/denied/stale or regressing evidence fails closed. The owner must
+tick even when idle; check_write checks the exact in-flight epoch and PTS.
+A terminal outcome is latched and any delivered frame requires transport
+reset on revocation. Session release accounting remains available for the
+old consumer but cannot reactivate the session.
+
+Important gaps: private IPC authenticates the process endpoint, not the
+phone or the per-connection source identity. Stock UxPlay may accept a new
+client in one process; an SSRC configured in GStreamer is not proof of
+sender identity or session continuity. Before runtime enablement establish
+an explicit authenticated connection lifecycle and stop/restart on a
+client transition, with a new source generation. Do not scrape logs as a
+security authority. PIN presentation must be private and nonpersistent.
+The candidate GStreamer pipeline and inherited fd=0 convention still need
+a real host UxPlay/GStreamer compatibility and resource test. No such
+binaries were present on DawnHA PATH. Audio remains separately implemented
+but the video-only process plan does not export it. Vehicle authority,
+transport owner and actual socket-write/blanking integration remain
+unverified. No vehicle output is enabled.
+
+Verification: 35 standalone Rust tests and 41 exact-source harness tests
+(including the same 35, two adapter tests and four existing CatPlay tests)
+passed with warnings denied. 52 Python reference tests passed. No live
+receiver, firmware, network configuration or vehicle changes.

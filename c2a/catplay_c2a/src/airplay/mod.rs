@@ -10,14 +10,22 @@ mod clock;
 mod h264;
 mod handoff;
 mod ingress;
+mod ipc;
+#[cfg(unix)]
+mod receiver;
 mod rtp;
+mod session;
 
 pub use audio::{AUDIO_CHANNELS, AUDIO_RATE, AudioBlock, AudioIngress};
 pub use clock::VideoClock;
 pub use h264::{ConfigGate, Configuration, VideoFrame};
 pub use handoff::{HandoffQueue, Invalidation};
 pub use ingress::{TimedFrame, VideoIngress};
+pub use ipc::{FramedRtp, ReadEvent};
+#[cfg(unix)]
+pub use receiver::{ReceiverChild, UxPlayPlan};
 pub use rtp::{AccessUnit, Depacketizer, Limits, Packet, StreamId};
+pub use session::{Authority, Eligibility, SessionConfig, VideoSession};
 
 use std::fmt;
 
@@ -36,6 +44,7 @@ pub enum Error {
     KeyframeRequired,
     Clock,
     Epoch,
+    Permission,
 }
 
 impl fmt::Display for Error {
@@ -52,6 +61,7 @@ impl fmt::Display for Error {
             Self::Configuration => "invalid or missing codec configuration",
             Self::Unsupported => "unsupported codec feature",
             Self::KeyframeRequired => "fresh IDR required",
+            Self::Permission => "missing, expired or denied screen authority",
             Self::Epoch => "stale or invalidated receiver generation",
             Self::Clock => "invalid media clock discontinuity",
         })

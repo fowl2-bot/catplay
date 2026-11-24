@@ -142,6 +142,14 @@ impl HandoffQueue {
         Ok(Some(frame))
     }
 
+    /// Check the exact frame that is still owned by the serializer.
+    pub(super) fn check_inflight(&self, epoch: u64, pts: Instant, now: Instant) -> Result<(), Error> {
+        if self.failed || epoch != self.epoch || self.inflight.map(|(p, _)| p) != Some(pts) {
+            return Err(Error::Epoch);
+        }
+        self.check_time(pts, now)
+    }
+
     /// Acknowledge only after the consumer no longer retains the frame and
     /// its serialization bytes. If revoked, this releases accounting but
     /// cannot reactivate the source or acknowledge safe display.
