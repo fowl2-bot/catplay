@@ -24,10 +24,11 @@ const BG_COLOR: u32 = 0x000055FF;
 #[cfg(debug_assertions)]
 const BG_COLOR: u32 = 0xFF0000FF;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UiState {
     Hidden,
     NativeDashboard(View),
+    NativePairing { token: u64, device: String, pin: u32 },
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
     Pairing { device: String, pin: String },
@@ -49,10 +50,13 @@ impl UiState {
         if let Self::NativeDashboard(view) = self {
             return dashboard_ops(view, width, height, dpi);
         }
+        if let Self::NativePairing { device, pin, .. } = self {
+            return native_pairing_ops(device, *pin, width, height, dpi);
+        }
         let mut ops = ASSET_OPS.to_vec();
         ops.extend_from_slice(&match self {
             UiState::Hidden => vec![],
-            UiState::NativeDashboard(_) => unreachable!("handled above"),
+            UiState::NativeDashboard(_) | UiState::NativePairing { .. } => unreachable!("handled above"),
             UiState::WaitingForConnection => vec![
                 RenderOp::SetBackground { rgba: BG_COLOR },
                 RenderOp::BlitAsset {
@@ -147,9 +151,28 @@ impl UiState {
     }
 }
 
+impl std::fmt::Debug for UiState {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hidden => f.write_str("Hidden"),
+            Self::WaitingForConnection => f.write_str("WaitingForConnection"),
+            Self::NativeDashboard(view) => f.debug_tuple("NativeDashboard").field(view).finish(),
+            Self::Connecting { ticks, .. } => f
+                .debug_struct("Connecting")
+                .field("ticks", ticks)
+                .finish_non_exhaustive(),
+            Self::Pairing { .. } => f.write_str("Pairing([redacted])"),
+            Self::NativePairing { token, .. } => f.debug_tuple("NativePairing").field(token).finish(),
+        }
+    }
+}
+
 impl Display for UiState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::NativePairing { token, .. } => write!(f, "NativePairing({token})"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -185,6 +208,88 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
             format!("{prefix}{}  |  {}", line.label, line.value)
         };
         // Conservative fit bound for the bundled font; size is also limited by row height.
+        let size_px = (h as f32 * 0.45).min(w as f32 / text.chars().count().max(1) as f32);
+        if size_px < 1.0 {
+            continue;
+        }
+        ops.push(RenderOp::DrawText {
+            text,
+            rect: UiRect {
+                x: Unit::Px(x as f32),
+                y: Unit::Px(y as f32 + h as f32 * 0.65),
+                w: Unit::Px(w as f32),
+                h: Unit::Px(0.0),
+                anchor: Anchor::BaselineLeft,
+            },
+            align: TextAlign::Left,
+            font_id: "font".into(),
+            font_size_pt: size_px * 72.0 / dpi,
+            color,
+        });
+    }
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
+}
+
+fn native_pairing_ops(device: &str, pin: u32, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    use super::native_dashboard::{
+        controller::PAIR_CONFIRM,
+        layout::{Geometry, Rect},
+    };
+    let mut ops = vec![RenderOp::SetBackground { rgba: 0x101923FF }];
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ops;
+    };
+    let Some(geometry) = Geometry::new(w, h, 0, 0, w, h) else {
+        return ops;
+    };
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return ops;
+    }
+    // Bounded printable name, without control/bidi characters or layout injection.
+    let name: String = device
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(32)
+        .collect();
+    let lines = [
+        (
+            Rect {
+                x: 60,
+                y: 60,
+                w: 880,
+                h: 150,
+            },
+            "Confirm Bluetooth pairing".to_owned(),
+            0xF5F8FCFF,
+        ),
+        (
+            Rect {
+                x: 60,
+                y: 230,
+                w: 880,
+                h: 150,
+            },
+            format!("Device: {}", if name.is_empty() { "Unknown" } else { &name }),
+            0xE0E7EFFF,
+        ),
+        (
+            Rect {
+                x: 60,
+                y: 400,
+                w: 880,
+                h: 180,
+            },
+            format!("Match code: {pin:06}"),
+            0xF5F8FCFF,
+        ),
+        (PAIR_CONFIRM, "> Confirm matching code".to_owned(), 0x80E3D5FF),
+    ];
+    ops.push(ASSET_OPS[1].clone());
+    for (bounds, text, color) in lines {
+        let Some((x, y, w, h)) = geometry.pixels(bounds) else {
+            continue;
+        };
         let size_px = (h as f32 * 0.45).min(w as f32 / text.chars().count().max(1) as f32);
         if size_px < 1.0 {
             continue;

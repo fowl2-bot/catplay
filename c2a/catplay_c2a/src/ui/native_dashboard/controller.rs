@@ -2,12 +2,19 @@
 // one unambiguous supported HID device, and timestamped input only.
 use super::{
     hid::Decoder,
-    layout::Geometry,
+    layout::{Geometry, Rect},
     menu::{Context, Event, Input, Menu, Owner},
     presentation::{PhoneState, Status, View},
 };
 use catplay_carplay::msg::{Display, HidDevice, StreamType};
 use std::time::{Duration, Instant};
+
+pub const PAIR_CONFIRM: Rect = Rect {
+    x: 60,
+    y: 670,
+    w: 880,
+    h: 210,
+};
 
 pub struct Controller {
     device: HidDevice,
@@ -23,6 +30,8 @@ struct Active {
     since: Option<Instant>,
     last: Option<Instant>,
     visible: Option<View>,
+    pairing: Option<u64>,
+    confirm_pressed: bool,
 }
 
 impl Controller {
@@ -102,8 +111,71 @@ impl Controller {
             since: None,
             last: None,
             visible: None,
+            pairing: None,
+            confirm_pressed: false,
         });
     }
+    pub fn activate_pairing(&mut self, token: u64) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.pairing == Some(token))
+        {
+            return;
+        }
+        self.deactivate();
+        self.activate();
+        if let Some(a) = self.active.as_mut() {
+            a.pairing = Some(token);
+        }
+    }
+
+    pub fn activate_menu(&mut self) {
+        if self.active.as_ref().is_some_and(|a| a.pairing.is_some()) {
+            self.deactivate();
+        }
+        self.activate();
+    }
+
+    pub fn pairing_presented(&mut self, token: u64, now: Instant) {
+        if let Some(a) = self.active.as_mut()
+            && a.pairing == Some(token)
+        {
+            a.since.get_or_insert(now);
+        }
+    }
+
+    /// A pairing decision is single-use; a new request needs a new token and
+    /// fresh neutral report. Only the explicit confirm region or select counts.
+    pub fn pairing_input(&mut self, token: u64, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> Option<bool> {
+        if self.active.as_ref()?.pairing != Some(token) {
+            return None;
+        }
+        let event = self.decode_input(uuid, report, timestamp, now)?;
+        let a = self.active.as_mut()?;
+        let result = match event.input {
+            Input::Select => Some(true),
+            Input::Back => Some(false),
+            Input::Down(x, y) => {
+                a.confirm_pressed = PAIR_CONFIRM.contains(x, y);
+                None
+            }
+            Input::Move(x, y) => {
+                a.confirm_pressed &= PAIR_CONFIRM.contains(x, y);
+                None
+            }
+            Input::Up(x, y) if a.confirm_pressed && PAIR_CONFIRM.contains(x, y) => Some(true),
+            _ => {
+                a.confirm_pressed = false;
+                None
+            }
+        };
+        if result.is_some() {
+            self.deactivate();
+        }
+        result
+    }
+
     pub fn deactivate(&mut self) {
         self.active = None;
     }
@@ -114,7 +186,11 @@ impl Controller {
         }
     }
     pub fn view(&self) -> Option<View> {
-        let (page, focus) = self.active.as_ref()?.menu.view();
+        let active = self.active.as_ref()?;
+        if active.pairing.is_some() {
+            return None;
+        }
+        let (page, focus) = active.menu.view();
         Some(View::new(page, focus, Self::status()))
     }
     pub fn presented(&mut self, view: View, now: Instant) {
@@ -126,25 +202,30 @@ impl Controller {
             a.visible = Some(view);
         }
     }
-    pub fn input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) {
-        let desired = self.view();
-        let Some(a) = self.active.as_mut() else {
-            return;
-        };
+    fn decode_input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> Option<Event> {
+        let a = self.active.as_mut()?;
         if uuid != self.device.uuid {
-            return;
+            return None;
         }
-        let (Some(t), Some(since)) = (timestamp, a.since) else {
-            return;
-        };
+        let t = timestamp?;
+        let since = a.since?;
         if t < since || t > now || now.duration_since(t) > Duration::from_secs(2) || a.last.is_some_and(|last| t <= last) {
-            return;
+            return None;
         }
         a.last = Some(t);
-        let Some(event) = a
-            .decoder
+        a.decoder
             .decode(a.context, uuid, &self.device.display_uuid, report)
-        else {
+    }
+
+    pub fn input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) {
+        let desired = self.view();
+        if desired.is_none() {
+            return;
+        }
+        let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
+            return;
+        };
+        let Some(a) = self.active.as_mut() else {
             return;
         };
         // Do not select an unseen page/focus. Rotary motion can coalesce on the
@@ -238,6 +319,48 @@ mod tests {
             c.input("knob", &report, Some(when), when);
         }
         assert_eq!(c.view().unwrap().page, Page::Diagnostics);
+    }
+    #[test]
+    fn pairing_requires_fresh_render_and_neutral_and_exact_token() {
+        let (display, device) = fixture();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let when = |n| t + Duration::from_millis(n);
+        c.activate_pairing(1);
+        assert_eq!(c.pairing_input(1, "knob", &[0, 0], Some(when(1)), when(1)), None);
+        c.pairing_presented(1, when(2));
+        assert_eq!(c.pairing_input(1, "knob", &[1, 0], Some(when(3)), when(3)), None);
+        c.pairing_input(1, "knob", &[0, 0], Some(when(4)), when(4));
+        c.activate_pairing(2);
+        c.pairing_presented(1, when(5));
+        assert_eq!(c.pairing_input(2, "knob", &[1, 0], Some(when(6)), when(6)), None);
+        c.pairing_presented(2, when(7));
+        assert_eq!(c.pairing_input(1, "knob", &[0, 0], Some(when(8)), when(8)), None);
+        c.pairing_input(2, "knob", &[0, 0], Some(when(9)), when(9));
+        assert_eq!(c.pairing_input(2, "knob", &[0, 1], Some(when(10)), when(10)), None);
+        assert_eq!(c.pairing_input(2, "knob", &[1, 0], Some(when(11)), when(11)), Some(true));
+        assert_eq!(c.pairing_input(2, "knob", &[1, 0], Some(when(12)), when(12)), None);
+    }
+
+    #[test]
+    fn pairing_touch_requires_complete_confirm_gesture() {
+        let (display, mut device) = fixture();
+        device.hid_descriptor = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        c.activate_pairing(1);
+        c.pairing_presented(1, t);
+        for (i, (down, y)) in [(false, 350), (true, 350), (true, 100), (false, 350), (true, 350), (false, 350)]
+            .into_iter()
+            .enumerate()
+        {
+            let when = t + Duration::from_millis(i as u64 + 1);
+            let report = catplay_hid::TouchScreenSingleReport::new(down, 100, y).to_bytes();
+            assert_eq!(
+                c.pairing_input(1, "knob", &report, Some(when), when),
+                if i == 5 { Some(true) } else { None }
+            );
+        }
     }
     #[test]
     fn wrong_source_missing_and_replayed_timestamp_are_rejected() {

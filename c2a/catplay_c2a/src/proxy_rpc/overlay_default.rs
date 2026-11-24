@@ -24,6 +24,27 @@ impl OverlayPolicyDefault {
             overlay: None,
         }
     }
+    pub fn pending_pairing(&self) -> Option<catplay_bt::PairingRequest> {
+        if self.peer != OverlayPeerState::Unconnected {
+            return None;
+        }
+        let mgr = self.bluez.as_ref().as_ref()?;
+        if !mgr.is_pin_agent_active() {
+            return None;
+        }
+        mgr.get_pairing_request().filter(|req| req.hci == self.hci)
+    }
+
+    pub fn resolve_pairing(&self, expected: &catplay_bt::PairingRequest, accept: bool) -> bool {
+        self.peer == OverlayPeerState::Unconnected
+            && expected.hci == self.hci
+            && self
+                .bluez
+                .as_ref()
+                .as_ref()
+                .is_some_and(|mgr| mgr.resolve_pairing_request(expected, accept))
+    }
+
     async fn start_pin_agent(hci: String) -> BluezManager {
         loop {
             let mut mgr = BluezManager::new();
@@ -100,7 +121,12 @@ impl EventReconciler for OverlayPolicyDefault {
 
     async fn reconcile(&mut self) -> Result<(), Self::Error> {
         // A resolved LazyAsync never recreates its manager unless reset.
-        if self.bluez.as_ref().as_ref().is_some_and(|mgr| !mgr.is_pin_agent_active()) {
+        if self
+            .bluez
+            .as_ref()
+            .as_ref()
+            .is_some_and(|mgr| !mgr.is_pin_agent_active())
+        {
             warn!("BlueZ pairing agent was lost; re-registering");
             let hci = self.hci.clone();
             self.bluez.reset(move || Self::start_pin_agent(hci));

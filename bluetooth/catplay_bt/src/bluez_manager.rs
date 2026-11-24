@@ -170,6 +170,12 @@ impl BluezManager {
         self.agent_registred.load(Ordering::Acquire) != 0
     }
 
+    /// Resolve only the exact request that was displayed to the user.
+    pub fn resolve_pairing_request(&self, expected: &PairingRequest, accept: bool) -> bool {
+        self.is_pin_agent_active()
+            && self.agent_store.as_ref().is_some_and(|store| store.resolve_if_current(expected, accept))
+    }
+
     /// Gets a copy of pending pairing request (if pin agent is active).
     ///
     /// Next calls will continue to return a copy of the same request, unless it's accepted or cancelled.

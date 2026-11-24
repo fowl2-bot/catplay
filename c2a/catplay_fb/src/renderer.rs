@@ -87,7 +87,7 @@ impl fmt::Debug for RenderOp {
                 color,
             } => f
                 .debug_struct("DrawText")
-                .field("text", text)
+                .field("text_len", &text.len())
                 .field("rect", rect)
                 .field("align", align)
                 .field("font_id", font_id)

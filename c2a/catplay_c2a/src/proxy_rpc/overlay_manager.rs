@@ -50,6 +50,8 @@ pub struct OverlayManager {
 
     policy: OverlayPolicyDefault,
     dashboard: Option<Controller>,
+    pairing: Option<(u64, catplay_bt::PairingRequest)>,
+    pairing_generation: u64,
     // stream_state: ResourceTransferType,
 }
 
@@ -78,6 +80,8 @@ impl OverlayManager {
 
             policy: OverlayPolicyDefault::new(hci),
             dashboard: None,
+            pairing: None,
+            pairing_generation: 0,
             lazy_screen: None,
         }
     }
@@ -124,18 +128,37 @@ impl OverlayManager {
         let Some(dashboard) = self.dashboard.as_mut() else {
             return false;
         };
-        // The experimental mode never routes arbitrary input into pairing consent.
-        // Until explicit consent is implemented, pairing uses the legacy mode only.
-        if !owns_screen
-            || self.lazy_screen.is_none()
-            || self.iphone_peer.is_some()
-            || !matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
-        {
+        if !owns_screen || self.lazy_screen.is_none() || self.iphone_peer.is_some() {
             dashboard.deactivate();
+            self.pairing = None;
             return true;
         }
-        if matches!(self.overlay_current, Some(UiState::NativeDashboard(_))) {
-            dashboard.input(uuid, report, timestamp, Instant::now());
+        match self.overlay_current.as_ref() {
+            Some(UiState::NativePairing { token, .. }) => {
+                let Some((bound, expected)) = self.pairing.as_ref() else {
+                    return true;
+                };
+                if bound != token
+                    || !self
+                        .policy
+                        .pending_pairing()
+                        .is_some_and(|r| r.same_request(expected))
+                {
+                    dashboard.deactivate();
+                    self.pairing = None;
+                    return true;
+                }
+                if let Some(accept) = dashboard.pairing_input(*token, uuid, report, timestamp, Instant::now()) {
+                    self.policy.resolve_pairing(expected, accept);
+                    self.pairing = None;
+                    self.overlay_last_keyframe = None;
+                    self.render_policy.hide(self.render_epoch);
+                }
+            }
+            Some(UiState::NativeDashboard(_)) if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) => {
+                dashboard.input(uuid, report, timestamp, Instant::now());
+            }
+            _ => dashboard.deactivate(),
         }
         true
     }
@@ -153,6 +176,7 @@ impl OverlayManager {
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.deactivate();
         }
+        self.pairing = None;
         self.overlay_current = None;
         self.overlay_last_keyframe = None;
         self.retry_after = Instant::now();
@@ -225,6 +249,12 @@ impl OverlayManager {
                                     {
                                         dashboard.presented(view, Instant::now());
                                     }
+                                    if let Some(UiState::NativePairing { token, .. }) = self.overlay_current
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        // A submitted frame is not a hardware display ACK.
+                                        dashboard.pairing_presented(token, Instant::now() + Duration::from_millis(75));
+                                    }
                                 }
                             }
                             Err((err, _)) => {
@@ -282,13 +312,48 @@ impl OverlayManager {
             None
         };
         if let Some(dashboard) = self.dashboard.as_mut() {
-            if matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none() {
-                dashboard.activate();
-                if let Some(view) = dashboard.view() {
-                    next = Some(UiState::NativeDashboard(view));
+            if matches!(next, Some(UiState::Pairing { .. })) && self.iphone_peer.is_none() {
+                if let Some(request) = self
+                    .policy
+                    .pending_pairing()
+                    .filter(|r| r.passkey <= 999999)
+                {
+                    if !self
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|(_, old)| old.same_request(&request))
+                    {
+                        self.pairing = self.pairing_generation.checked_add(1).map(|generation| {
+                            self.pairing_generation = generation;
+                            (generation, request)
+                        });
+                    }
+                    if let Some((token, req)) = self.pairing.as_ref() {
+                        dashboard.activate_pairing(*token);
+                        next = Some(UiState::NativePairing {
+                            token: *token,
+                            device: req.remote_name.clone().unwrap_or_default(),
+                            pin: req.passkey,
+                        });
+                    } else {
+                        dashboard.deactivate();
+                        next = None;
+                    }
+                } else {
+                    self.pairing = None;
+                    dashboard.deactivate();
+                    next = None;
                 }
             } else {
-                dashboard.deactivate();
+                self.pairing = None;
+                if matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none() {
+                    dashboard.activate_menu();
+                    if let Some(view) = dashboard.view() {
+                        next = Some(UiState::NativeDashboard(view));
+                    }
+                } else {
+                    dashboard.deactivate();
+                }
             }
         }
         if self.overlay_current != next {
@@ -364,6 +429,17 @@ impl OverlayManager {
     }
 
     pub fn force_keyframe(&mut self) {
+        if let Some(UiState::NativePairing { token, .. }) = self.overlay_current.as_ref()
+            && !self.pairing.as_ref().is_some_and(|(bound, expected)| {
+                bound == token
+                    && self
+                        .policy
+                        .pending_pairing()
+                        .is_some_and(|req| req.same_request(expected))
+            })
+        {
+            return;
+        }
         if let Some(UiState::NativeDashboard(view)) = self.overlay_current
             && (!matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
                 || self.dashboard.as_ref().and_then(Controller::view) != Some(view))

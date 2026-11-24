@@ -30,6 +30,12 @@ pub struct PairingRequest {
 }
 
 impl PairingRequest {
+    /// Clones of the same pending confirmation share a responder. A new request
+    /// with identical name, address and PIN is still a different confirmation.
+    pub fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.responder, &other.responder)
+    }
+
     pub fn accept(self) {
         self.resolve(true)
     }
@@ -40,7 +46,7 @@ impl PairingRequest {
 
     pub fn is_resolved(&self) -> bool {
         let responder = self.responder.lock().unwrap();
-        responder.is_none()
+        responder.as_ref().is_none_or(|tx| tx.is_closed())
     }
 
     pub fn resolve(self, accept: bool) {
@@ -71,6 +77,18 @@ impl BluezPinAgentStore {
             .as_ref()
             .cloned()
             .take_if(|p| !p.is_resolved())
+    }
+
+    pub(crate) fn resolve_if_current(&self, expected: &PairingRequest, accept: bool) -> bool {
+        let pending = self.pending.lock().unwrap();
+        let Some(req) = pending
+            .as_ref()
+            .filter(|req| req.same_request(expected) && !req.is_resolved())
+        else {
+            return false;
+        };
+        let mut responder = req.responder.lock().unwrap();
+        responder.take().is_some_and(|tx| tx.send(accept).is_ok())
     }
 
     fn store(&self, req: PairingRequest) {
@@ -206,7 +224,7 @@ impl BluezPinAgent {
     }
 
     fn begin_request_confirmation(&self, device: &str, passkey: u32) -> Result<oneshot::Receiver<bool>, MethodErr> {
-        debug!("RequestConfirmation for device {}: {}", device, passkey);
+        debug!("RequestConfirmation received");
         let (tx, rx) = oneshot::channel();
 
         let remote = bluez_parse_path(device);
@@ -351,4 +369,58 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
     });
 
     cr.insert(path, &[iface], agent);
+}
+
+#[cfg(test)]
+mod pairing_identity_tests {
+    use super::*;
+
+    fn request() -> (PairingRequest, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            PairingRequest {
+                hci: "hci0".into(),
+                remote_mac: "fixture".into(),
+                remote_name: Some("fixture".into()),
+                passkey: 123456,
+                responder: Arc::new(Mutex::new(Some(tx))),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn pairing_replaced_request_cannot_be_accepted() {
+        let store = BluezPinAgentStore {
+            pending: Arc::new(Mutex::new(None)),
+        };
+        let (old, mut old_rx) = request();
+        let (new, mut new_rx) = request();
+        store.store(old.clone());
+        assert!(store.get_pending().unwrap().same_request(&old));
+        store.store(new.clone());
+        assert!(!store.resolve_if_current(&old, true));
+        assert!(matches!(old_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(matches!(new_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(store.resolve_if_current(&new, true));
+        assert_eq!(new_rx.try_recv(), Ok(true));
+        assert!(!store.resolve_if_current(&new, true));
+    }
+
+    #[test]
+    fn pairing_cancelled_or_closed_request_cannot_be_accepted() {
+        let store = BluezPinAgentStore {
+            pending: Arc::new(Mutex::new(None)),
+        };
+        let (old, mut rx) = request();
+        store.store(old.clone());
+        assert!(store.resolve_if_current(&old, false));
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(!store.resolve_if_current(&old, true));
+        let (closed, rx) = request();
+        drop(rx);
+        store.store(closed.clone());
+        assert!(store.get_pending().is_none());
+        assert!(!store.resolve_if_current(&closed, true));
+    }
 }

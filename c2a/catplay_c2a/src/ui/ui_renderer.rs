@@ -344,3 +344,21 @@ fn native_dashboard_pages_encode_as_transmitter_frames() {
         ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).expect("dashboard keyframe must serialize");
     }
 }
+
+#[test]
+fn native_dashboard_pairing_encodes_and_redacts_debug() {
+    use catplay_carplay::{clock::MediaClockSession, screen::ScreenFrame};
+    let state = UiState::NativePairing {
+        token: 1,
+        device: "fixture-name".into(),
+        pin: 123456,
+    };
+    assert!(!format!("{state:?}").contains("123456"));
+    assert!(!format!("{:?}", state.as_ops(800, 480, 160.0)).contains("123456"));
+    assert!(state.cache_file_name().is_none());
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    let frame = renderer
+        .render_and_encode_frame(state, Duration::ZERO, false)
+        .unwrap();
+    ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).expect("pairing frame serializes");
+}

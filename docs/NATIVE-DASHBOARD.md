@@ -63,3 +63,19 @@ consent is not implemented yet, so the experimental mode must not be deployed
 as a replacement for normal pairing. Use the default mode for pairing.
 No actual i30 descriptor or timing evidence; no vehicle activation.
 31 targeted host tests passed, including four controller regressions.
+
+## Native pairing confirmation
+The opt-in controller now supersedes the earlier experimental pairing limitation:
+the pairing screen displays a six-digit comparison code, and accepts only a
+fresh rotary Select or complete touch gesture in the shared confirmation
+rectangle. Rotary Back rejects. A change of request or screen owner invalidates
+the controller's capture, neutral state, and render token. The BlueZ store
+resolves only the identical pending responder, not a new request with matching
+device metadata or PIN. Closed and already-resolved responders cannot be reused.
+Pairing input is armed no earlier than successful frame submission plus 75 ms;
+this is not proof of physical display presentation. Actual timestamp and neutral
+report behavior still needs hardware validation, particularly on touch-only HUs.
+The UI does not persist pairing frames and redacts rendered text from operation
+debug logs; this is not a general audit of every upstream log source.
+Default mode remains unchanged. 34 targeted dashboard tests and two BlueZ
+request identity tests passed on host. No live pairing or device deployment.
