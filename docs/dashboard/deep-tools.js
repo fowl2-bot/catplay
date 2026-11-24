@@ -5,6 +5,13 @@
   'use strict';
   const LIMIT = 4096;
   const MAX_AGE = 60000;
+  const PHONE_SELECTION_AGE = 30000;
+  const COMPARE_AGE = 60000;
+  const COUNTERS = {
+    usb: [['resets','USB resets'],['disconnects','USB disconnects'],['protocol_errors','USB errors']],
+    audio: [['underruns','Audio underruns'],['overruns','Audio overruns']],
+    health: [['service_restarts','Service restarts'],['brownouts','Brownouts']],
+  };
   const URLS = Object.freeze({
     usb: '/api/v1/diagnostics/usb',
     audio: '/api/v1/diagnostics/audio',
@@ -116,7 +123,8 @@
       if (p.state === 'connected') active++;
       if (p.can_select && (p.state === 'unknown' || p.state === 'connected')) fail();
     }
-    if (active > 1 || (active === 1 && d.session !== 'connected')) fail();
+    if (active > 1 || (active === 1 && d.session !== 'connected') ||
+        (d.session==='connected' && active!==1)) fail();
     return d;
   }
   const VALIDATORS = {usb:validateUsb,audio:validateAudio,health:validateHealth,recovery:validateRecovery,phones:validatePhones};
@@ -163,16 +171,54 @@
     return [];
   }
   function makeText(doc, tag, text) { const elem=doc.createElement(tag);elem.textContent=text;return elem; }
+  // Cumulative counters are comparable only across two coherent, recent
+  // observations. Never invent a rate, or turn counter wrap/reboot into a
+  // negative value or a misleading 0-delta.
+  function compareCounters(kind, previous, next) {
+    if (!previous || !next || !COUNTERS[kind]) return [];
+    const span=when(next.sampled_at)-when(previous.sampled_at);
+    if (span <= 0 || span > COMPARE_AGE ||
+        (kind==='health' && previous.uptime_seconds!==null && next.uptime_seconds!==null &&
+         next.uptime_seconds < previous.uptime_seconds)) return [];
+    return COUNTERS[kind].map(([key,title])=>{
+      const before=previous[key],after=next[key];
+      return before===null||after===null||after<before ? null : [title,after-before];
+    }).filter(Boolean);
+  }
+  function sourceSummary(kind, current, changes) {
+    const parts=[];
+    if (kind==='usb') {
+      parts.push(`USB ${show(current.enumeration)}`);
+      if (current.speed!=='unknown')parts.push(`${show(current.speed)} speed observed`);
+    } else if (kind==='audio') {
+      parts.push(`${show(current.stream)} audio stream`);
+      if (current.sample_rate_hz!==null)parts.push(`${current.sample_rate_hz.toLocaleString('en-AU')} Hz observed`);
+    } else if (kind==='health') {
+      parts.push(current.soc_temp_mc===null ? 'SoC temperature not reported' :
+        `${(current.soc_temp_mc/1000).toFixed(1)} °C SoC temperature`);
+      if (current.watchdog!=='unknown')parts.push(`Watchdog: ${show(current.watchdog)}`);
+    }
+    for (const [label,change] of changes) if (change>0)parts.push(`+${change.toLocaleString('en-AU')} ${label.toLowerCase()} since previous sample`);
+    if (!changes.length)parts.push('No comparable counter interval yet');
+    else if (changes.every(([,change])=>change===0))parts.push('No counter increases between these observations');
+    return parts.join(' · ');
+  }
   function init(doc, transport = root.fetch, clock = Date.now) {
     const active = new Set();
     let slotAvailability = new Set();
+    let phoneSampleAt = null;
+    let lastPhoneLoadedAt = null;
     let confirm = null;
+    const last = {usb:null,audio:null,health:null,recovery:null};
     let sending = false;
     const messages = {};
     function message(kind, value) { messages[kind] ||= doc.getElementById(`${kind}DeepMessage`); messages[kind].textContent=value; }
     function clear(kind) {
       doc.getElementById(`${kind}DeepData`).replaceChildren();
-      if (kind === 'phones') { slotAvailability = new Set();confirm = null; }
+      if (kind === 'phones') { slotAvailability = new Set();confirm = null;phoneSampleAt=null;lastPhoneLoadedAt=null; }
+      else last[kind] = null;
+      const summary=doc.getElementById(`${kind}DeepSummary`);
+      if (summary)summary.textContent='No fresh measurements available.';
     }
     async function get(kind) {
       const controller = new AbortController();const timeout=setTimeout(()=>controller.abort(),4000);
@@ -189,6 +235,8 @@
     function renderPhones(data) {
       const area=doc.getElementById('phonesDeepData');area.replaceChildren();
       slotAvailability=new Set();confirm=null;
+      phoneSampleAt=when(data.sampled_at);
+      lastPhoneLoadedAt=clock();
       const row=makeText(doc,'p',`Phone session: ${show(data.session)} · ${data.slots.length} anonymous slot${data.slots.length===1?'':'s'} reported`);
       row.className='micro';area.append(row);
       if (!data.slots.length) area.append(makeText(doc,'p','No known phone slots reported.'));
@@ -197,6 +245,7 @@
         const label=makeText(doc,'strong',`Phone slot ${phone.slot}`);
         const state=makeText(doc,'span',`${show(phone.state)} · priority ${phone.priority===null?'unknown':phone.priority}`);
         state.className='micro';
+        if (phone.state==='connected') card.className+=' is-connected';
         card.append(label,state);
         const button=doc.createElement('button');
         button.type='button';button.className='ghost';button.textContent='Select phone';
@@ -208,8 +257,21 @@
     }
     async function select(slot, button) {
       if (sending || !slotAvailability.has(slot)) return false;
-      if (!confirm || confirm.slot !== slot || clock()>confirm.until) {
-        confirm={slot,until:clock()+10000};
+      // The GET capability is a short-lived hint, not permission. A hidden
+      // browser tab or old snapshot must never send a switch operation.
+      const now=clock();
+      const stale=phoneSampleAt===null || lastPhoneLoadedAt===null ||
+        now-phoneSampleAt > PHONE_SELECTION_AGE || now-lastPhoneLoadedAt > PHONE_SELECTION_AGE ||
+        now-phoneSampleAt < -5000 || doc.hidden===true;
+      if(stale) {
+        confirm=null;slotAvailability.clear();
+        const area=doc.getElementById('phonesDeepData');
+        for(const control of area.querySelectorAll?.('button') || []) control.disabled=true;
+        message('phones','Phone slots are no longer fresh or this tab is hidden. Refresh phones before selecting a session.');
+        return false;
+      }
+      if (!confirm || confirm.slot !== slot || now>confirm.until) {
+        confirm={slot,until:now+10000};
         button.textContent='Confirm switch';
         message('phones',`Switching phone sessions may interrupt projection. Select Confirm switch for slot ${slot} within 10 seconds.`);
         return false;
@@ -239,7 +301,15 @@
       try {
         const data=await get(kind);
         if (kind==='phones') renderPhones(data);
-        else drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
+        else {
+          const changes=compareCounters(kind,last[kind],data);
+          drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
+          const summary=doc.getElementById(`${kind}DeepSummary`);
+          if(summary)summary.textContent=kind==='recovery' ?
+            `Boot medium ${show(data.boot_medium)} · image integrity ${show(data.image_integrity)} · ${show(data.recovery_tested)} recovery evidence` :
+            sourceSummary(kind,data,changes);
+          last[kind]=data;
+        }
         if (kind==='recovery') {
           const safe=data.recovery_tested==='observed' && data.image_integrity==='verified';
           message('recovery',safe ? 'Reported evidence: image integrity verified and a recovery path observed. Not a guarantee of unbrickable recovery.' :
@@ -275,9 +345,17 @@
       const load=snapshot.load_1===null?'Load average unknown':`1-minute load ${snapshot.load_1.toFixed(2)}`;
       item.textContent=`Measured system: ${mem} · ${load}. This is not a thermal or watchdog reading.`;
     }
+    if (typeof doc.addEventListener==='function')doc.addEventListener('visibilitychange',()=>{
+      if(doc.hidden===true){
+        confirm=null;
+        slotAvailability.clear();
+        for(const control of doc.getElementById('phonesDeepData').querySelectorAll?.('button') || [])control.disabled=true;
+        message('phones','Phone selection paused while the tab is hidden. Refresh phones to re-check availability.');
+      }
+    });
     return {refresh,select,status,system};
   }
-  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,init};
+  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,compareCounters,sourceSummary,init};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.CatPlayDeepTools=api;
   if(typeof document!=='undefined'&&document.getElementById('usbDeepData')){

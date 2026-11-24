@@ -155,3 +155,74 @@ test('phone selection needs advertised slot and two clicks, then one exact same-
   assert.equal(await service.select(2,button),false,'accepted command cannot be replayed without fresh advertised state');
   assert.equal(calls.filter(([,o])=>o.method==='POST').length,1);
 });
+
+test('diagnostic insights report measured changes, never guessed rates or wraparound',()=>{
+  const oldUsb=usb(),newUsb={...oldUsb,sampled_at:'2026-11-24T06:30:15Z',resets:5,disconnects:1,protocol_errors:1};
+  const deltas=deep.compareCounters('usb',oldUsb,newUsb);
+  assert.deepEqual(deltas,[['USB resets',3],['USB disconnects',0],['USB errors',1]]);
+  const title=deep.sourceSummary('usb',newUsb,deltas);
+  assert.match(title,/USB Configured/);
+  assert.match(title,/\+3 usb resets since previous sample/);
+  assert.doesNotMatch(title,/per second|\/s|Mbps/);
+  const lower={...newUsb,sampled_at:'2026-11-24T06:30:30Z',resets:2};
+  assert.deepEqual(deep.compareCounters('usb',newUsb,lower),[['USB disconnects',0],['USB errors',0]],
+    'counter reset must not contribute negative, positive or fabricated zero resets');
+  const oldAudio=audio(),newAudio={...oldAudio,sampled_at:'2026-11-24T06:30:15Z',underruns:8};
+  assert.deepEqual(deep.compareCounters('audio',oldAudio,newAudio),[['Audio underruns',5],['Audio overruns',0]]);
+  const oldHealth=health(),newHealth={...oldHealth,sampled_at:'2026-11-24T06:30:15Z',service_restarts:7,uptime_seconds:5};
+  assert.deepEqual(deep.compareCounters('health',oldHealth,newHealth),[],
+    'observed engine uptime reset makes all old cumulative counters incomparable');
+  const gap={...oldUsb,sampled_at:'2026-11-24T06:35:00Z',resets:99};
+  assert.deepEqual(deep.compareCounters('usb',oldUsb,gap),[]);
+  assert.deepEqual(deep.compareCounters('usb',oldUsb,oldUsb),[],'duplicate timestamps not a valid interval');
+  assert.match(deep.sourceSummary('health',health(),[]),/No comparable counter interval/);
+});
+
+test('phone freshness fence requires source younger than 30s and visible tab before two-tap POST',async()=>{
+  const doc=fakeDoc();let now=clock;const calls=[];
+  const fixtures={usb:usb(),audio:audio(),health:health(),recovery:recovery(),phones:phones()};
+  const transport=async(url,options)=>{
+    calls.push([url,options.method]);
+    if(options.method==='POST')return {ok:true,status:202};
+    const kind=Object.keys(deep.URLS).find(k=>deep.URLS[k]===url);
+    return {ok:true,text:async()=>JSON.stringify(fixtures[kind])};
+  };
+  const svc=deep.init(doc,transport,()=>now);await flush();
+  const button=doc.getElementById('phonesDeepData').children[2].children[2];
+  now+=30001;
+  assert.equal(await svc.select(2,button),false);
+  assert.equal(button.disabled,true,'outdated capability hint must be disabled');
+  assert.match(doc.getElementById('phonesDeepMessage').textContent,/Refresh phones/);
+  assert.equal(calls.filter(([url])=>url==='/api/v1/phones/select').length,0);
+  fixtures.phones.sampled_at=new Date(now).toISOString();
+  await svc.refresh('phones');
+  doc.hidden=true;
+  assert.equal(await svc.select(2,doc.getElementById('phonesDeepData').children[2].children[2]),false);
+  assert.equal(calls.filter(([url])=>url==='/api/v1/phones/select').length,0);
+  doc.hidden=false;
+  await svc.refresh('phones');
+  const freshButton=doc.getElementById('phonesDeepData').children[2].children[2];
+  assert.equal(await svc.select(2,freshButton),false);
+  assert.equal(await svc.select(2,freshButton),true);
+  assert.equal(calls.filter(([url])=>url==='/api/v1/phones/select').length,1);
+});
+
+test('counter insight resets after unavailable source, never bridges an interruption',async()=>{
+  const doc=fakeDoc();const samples=[usb(),{...usb(),sampled_at:'2026-11-24T06:30:15Z',resets:9}];
+  let index=0;const t=()=>Date.parse('2026-11-24T06:30:30Z');
+  const fetcher=async(url)=>{
+    if(url===deep.URLS.usb){
+      if(index===2){index++;return {ok:false};}
+      return {ok:true,text:async()=>JSON.stringify(samples[Math.min(index++,1)])};
+    }
+    return {ok:false};
+  };
+  const svc=deep.init(doc,fetcher,t);await flush();
+  assert.match(doc.getElementById('usbDeepSummary').textContent,/No comparable counter interval/);
+  await svc.refresh('usb');
+  assert.match(doc.getElementById('usbDeepSummary').textContent,/\+7 usb resets since previous sample/);
+  await svc.refresh('usb');
+  assert.match(doc.getElementById('usbDeepSummary').textContent,/No fresh measurements available/);
+  await svc.refresh('usb');
+  assert.match(doc.getElementById('usbDeepSummary').textContent,/No comparable counter interval/);
+});

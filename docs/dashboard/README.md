@@ -444,3 +444,16 @@ such route. Source and compiled Chromium tests pass, with a **22,292-byte
 Brotli-11** static HTML/JS build. See
 [DEEP-DEVICE-TOOLS-2026-11-24.md](DEEP-DEVICE-TOOLS-2026-11-24.md)
 for schemas, source requirements, safety constraints and rollout stages.
+
+## Diagnostic comparison and safety polish (ISSUE-183)
+
+The six deep-tool panels now distinguish observed USB/audio/health counter
+**differences** from missing measurements and counter resets. Wi-Fi capture
+is truly opt-in, remains tab-local, and excludes channel changes, long gaps,
+resets and paused intervals from cumulative TX retry comparisons. Anonymous
+phone switching additionally requires a visible tab and a fresh (≤30s)
+capability advertisement before both deliberate confirmation clicks. All
+missing/stale data clears prior highlights; read-only boot/recovery remains
+non-actionable. Native/browser tests pass; 23,206-byte Brotli package, still
+not pinned or deployed on the V851SE. See
+[DEEP-DEVICE-POLISH-2026-11-24.md](DEEP-DEVICE-POLISH-2026-11-24.md).

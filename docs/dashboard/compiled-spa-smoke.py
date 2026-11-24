@@ -102,6 +102,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         events_mode = ["unavailable"]
         deep_mode = ["unavailable"]
         deep_writes = []
+        deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         action_writes = []
         writes = []
@@ -156,12 +157,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     stamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
                     d={"schema_version":1,"sampled_at":stamp}
                     if path.endswith('/usb'):
+                        deep_reads['usb']+=1
                         d.update({"role":"device","enumeration":"configured","speed":"high",
-                            "vbus_present":True,"advertised_ma":500,"resets":3,"disconnects":1,
+                            "vbus_present":True,"advertised_ma":500,"resets":3+deep_reads['usb'],"disconnects":1,
                             "protocol_errors":0,"last_failure":"none"})
                     elif path.endswith('/audio'):
+                        deep_reads['audio']+=1
                         d.update({"stream":"active","output_route":"headunit","input_route":"phone",
-                            "sample_rate_hz":48000,"channels":2,"buffer_ms":40,"underruns":1,
+                            "sample_rate_hz":48000,"channels":2,"buffer_ms":40,"underruns":1+deep_reads['audio'],
                             "overruns":0,"ducking":"inactive"})
                     elif path.endswith('/health'):
                         d.update({"uptime_seconds":123,"soc_temp_mc":53000,"service_restarts":0,
@@ -329,6 +332,16 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 page.locator('#reload'+kind.capitalize()+'Deep').click()
             page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
             assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
+        # Two coherent USB and audio source samples render honest cumulative
+        # differences (not inferred rates). Missing source later clears them.
+        page.wait_for_timeout(12)
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/usb'):
+            page.locator('#reloadUsbDeep').click()
+        page.wait_for_function("() => document.querySelector('#usbDeepSummary')?.textContent.includes('+1 usb resets since previous sample')")
+        page.wait_for_timeout(12)
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio'):
+            page.locator('#reloadAudioDeep').click()
+        page.wait_for_function("() => document.querySelector('#audioDeepSummary')?.textContent.includes('+1 audio underruns since previous sample')")
         assert page.locator('#recovery').get_by_text('Read-only',exact=True).count()==1
         assert page.locator('#phonesDeepData .phone-slot').count()==2
         assert page.locator('#phonesDeepData .phone-slot').first.locator('button').is_disabled()
@@ -348,6 +361,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             with page.expect_response(lambda r, endpoint=endpoint: urlsplit(r.url).path == endpoint):
                 page.locator('#reload'+kind.capitalize()+'Deep').click()
             page.wait_for_function("k => document.getElementById(k+'DeepData')?.children.length === 0",arg=kind)
+            if kind in ('usb','audio','health','recovery'):
+                assert 'No fresh measurements' in page.locator('#'+kind+'DeepSummary').inner_text()
         # Feature routes are strictly optional, and become useful when the
         # server explicitly advertises real measured data/commands.
         wifi_mode[0] = 'fresh'
@@ -355,13 +370,23 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelector('#wifiDetails')?.textContent.includes('5180 MHz')")
         assert 'Unknown' in page.locator('#wifiDetails').inner_text(), 'AP mode must not invent RSSI'
-        # Two distinct source observations, not synthetic Wi-Fi data, make a
-        # real cumulative retry delta in the tab-local graph.
-        page.wait_for_timeout(8)
+        # Manual refresh is NOT implicit history recording. Explicit capture
+        # must start before sample history is populated; no background GETs.
+        assert page.locator('#wifiClientsChart .graph-bar').count() == 0
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
+            page.locator('#wifiCaptureToggle').click()
+        page.wait_for_function("() => document.querySelectorAll('#wifiClientsChart .graph-bar').length >= 1")
+        page.wait_for_timeout(12)
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
-        assert page.locator('#wifiClientsChart .graph-bar').count() >= 1
+        page.wait_for_function("() => document.querySelectorAll('#wifiClientsChart .graph-bar').length >= 2")
         assert page.locator('#wifiRetriesChart').get_attribute('aria-label').startswith('TX retries per observed interval')
+        observed_bars=page.locator('#wifiClientsChart .graph-bar').count()
+        page.locator('#wifiCaptureToggle').click()
+        assert page.locator('#wifiCaptureToggle').inner_text().startswith('Start')
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
+            page.locator('#reloadWifi').click()
+        assert page.locator('#wifiClientsChart .graph-bar').count() == observed_bars, 'manual refresh after capture stop must not log history'
         firmware_mode[0] = 'fresh'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
             page.locator('#reloadFirmware').click()
