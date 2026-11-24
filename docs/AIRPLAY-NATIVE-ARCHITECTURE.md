@@ -115,3 +115,36 @@ profiling, instead of adding a copying bridge.
 Do not advertise or start native mirroring until authenticated connection,
 vehicle eligibility, source ownership and transport revocation are actually
 wired and tested. All current work is host-only.
+
+## Native record decoder checkpoint
+
+`MirrorDecoder` is an incremental, transport-independent decoder for the
+128-byte native mirroring header. Observed H.264 packet types/options are
+based on pinned UxPlay's `lib/raop_rtp_mirror.c` and `lib/byteutils.c`;
+this is not a claim of complete current-iOS interoperability.
+
+- Length and raw sender clock are little-endian. The four type/option
+  bytes are checked as a tuple; HEVC and unknown variants fail closed.
+- Picture length is bounded before reservation; the encrypted record is
+  returned as owned bytes, never treated as authenticated plaintext.
+- Configuration length has a separate cap. Header geometry is not trusted;
+  decoded SPS remains authoritative for the admitted dimensions.
+- Streaming reports are discarded without a payload allocation, including
+  the observed large opaque trailer. No report parsing or logging.
+- A suspension header terminates the stream immediately, before reading
+  its body. EOF, malformed records and absolute partial-record timeout
+  cannot be used to resume the same decoder.
+- Each feed returns at most one record and its consumed byte count. The
+  transport owner must bound input chunks, drive the idle timer, revoke
+  on terminal state, and check session/transport ownership at output.
+  Cipher and synchronized clock state remain the responsibility of the
+  existing CatPlay authenticated connection, not the framer.
+- The encrypted-picture keyframe bit is only a hint; validation remains
+  on the actual H.264 slice headers after authenticated transport and
+  permitted decryption.
+
+Synthetic tests cover every split position of a picture record, coalesced
+records, malicious lengths, report discard, suspension, timeout, EOF and
+feeding a real encoder avcC fixture into NativeVideoIngress. No live
+AirPlay receiver, pairing, decryption, discovery or screen output is
+enabled by this checkpoint.

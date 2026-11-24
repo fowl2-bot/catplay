@@ -241,3 +241,24 @@ ISSUE-198 now delegates the work to a separate checkout under orch v2.
 Provisioning requires the chat's real stable identity; the shell does not
 expose it. This checkpoint therefore remains in the original isolated
 scratch checkout. Preserve its commit ancestry during later migration.
+
+## Orch v2 migration and native framing
+
+ISSUE-198 is now provisioned in
+`/data/workspace/catplay-airplay-delegated`, branch
+`work/catplay-airplay`. All four scratch commits through cf53af0 were
+fast-forwarded without modifying the original checkout; baseline tests
+and publication to the canonical DawnHA remote succeeded through orch.
+The worker uses a scoped self-reported local identity, not a
+platform-attested ChatGPT identifier.
+
+MirrorDecoder now validates native mirroring framing before payload
+allocation, drops opaque reports without allocating their bodies, and
+terminates immediately on a suspension header. It retains raw sender
+timestamps and encrypted picture bytes for the future existing CatPlay
+transport/clock integration. See the architecture document for boundaries.
+
+Verification: 49 standalone Rust tests, 55 exact-source harness tests
+(including the standalone suite), and 52 Python regression tests passed.
+All suites have recorded orch test evidence. The full workspace and
+live device remain untested.

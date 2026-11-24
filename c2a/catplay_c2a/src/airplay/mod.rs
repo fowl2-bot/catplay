@@ -11,6 +11,7 @@ mod h264;
 mod handoff;
 mod ingress;
 mod ipc;
+mod mirror;
 mod native;
 #[cfg(unix)]
 mod receiver;
@@ -24,6 +25,7 @@ pub use h264::{ConfigGate, Configuration, VideoFrame};
 pub use handoff::{HandoffQueue, Invalidation};
 pub use ingress::{TimedFrame, VideoIngress};
 pub use ipc::{FramedRtp, ReadEvent};
+pub use mirror::{MirrorDecoder, MirrorRecord};
 pub use native::NativeVideoIngress;
 #[cfg(unix)]
 pub use receiver::{ReceiverChild, UxPlayPlan};
@@ -54,7 +56,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Header => "invalid RTP header",
+            Self::Header => "invalid media packet header",
             Self::PayloadType => "unexpected RTP payload type",
             Self::ForeignStream => "unexpected RTP SSRC",
             Self::Sequence => "RTP sequence discontinuity",
