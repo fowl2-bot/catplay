@@ -224,3 +224,20 @@ Verification: 35 standalone Rust tests and 41 exact-source harness tests
 (including the same 35, two adapter tests and four existing CatPlay tests)
 passed with warnings denied. 52 Python reference tests passed. No live
 receiver, firmware, network configuration or vehicle changes.
+
+## Native-first pivot (2026-11-25)
+
+See [architecture decision](../../docs/AIRPLAY-NATIVE-ARCHITECTURE.md).
+NativeVideoIngress and the common VideoSession now accept direct decrypted
+AVC without the RTP/GStreamer process. Host tests use a real encoder
+fixture and caller-supplied local presentation timestamps; no live native
+AirPlay server, handshake, network or screen integration is claimed.
+
+Verification: 43 standalone Rust tests, 49 exact-source integration harness
+tests (includes the standalone suite), and 52 Python regression tests pass.
+The direct path proves in-place conversion of the actual H.264 fixture
+and shares the same session expiration and transport reset tests.
+ISSUE-198 now delegates the work to a separate checkout under orch v2.
+Provisioning requires the chat's real stable identity; the shell does not
+expose it. This checkpoint therefore remains in the original isolated
+scratch checkout. Preserve its commit ancestry during later migration.

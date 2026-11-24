@@ -1,0 +1,117 @@
+# Native AirPlay mirroring: architecture decision
+
+Status: accepted direction, implementation incomplete; offline only.
+Decision date: 2026-11-25.
+Supersedes UxPlay/GStreamer as the preferred production architecture;
+keep the existing RTP/IPC implementation as an optional interoperability
+reference, not a runtime dependency.
+
+## Goal and constraints
+
+Receive unprotected iPhone screen mirroring, forward the encoded H.264
+picture stream to the existing CatPlay car-facing transport without local
+decode/re-encode, and deliver audio via the existing audio pipeline when
+supported. No GStreamer, FFmpeg, GLib, extra daemon or RTP repacketization
+in the preferred runtime path. Do not claim DRM-protected playback.
+V851SE memory, CPU, binary size and thermal overhead matter; no measured
+resource numbers yet. AirPlay is an explicit parked-only third display
+source, never an iPhone CarPlay stream impersonator.
+
+## Alternatives and component reuse
+
+| Candidate | Assessment | Decision |
+| --- | --- | --- |
+| UxPlay (pinned 48f5ce47c9ef694afccfac907c9e8828329657fe) + GStreamer | Working upstream approach; unnecessary renderer dependencies and packetization for our use | Interoperability baseline |
+| libuxplay | Headless callback fork, no GStreamer build option, GLib remains; primarily Windows-tested | Backup option, validate Linux ARM and licence before adopting |
+| rust-airplay 0.3.2 | Pluggable receiver, GPL-3.0; duplicates existing CatPlay infrastructure | Study interoperability and boundaries, not wholesale dependency |
+| shairplay-rust 0.13.0 | Receiver, experimental screen mirroring; FairPlay provenance needs review | Compare protocol support |
+| cidermill-airplay 0.2.4 | Modular protocol state machines; GPL-3.0, lacks FairPlay | Evaluate isolated state-machine reuse if licensing allows |
+| rairplay 1.0.0 | Custom playback backend; Axum/Tower and bundled C component | Compare behavior; avoid duplicate runtime |
+| h264-reader 0.8.0 | Dedicated H.264 parser; may reduce handwritten header parsing | Evaluate feature footprint, allocation behavior, malformed-stream robustness and license |
+| rubato | Sample-rate conversion | Only adopt if negotiated audio rates require it; benchmark first |
+
+These are screening results, not an audited dependency approval or an
+assertion that any external receiver works with current iOS on this device.
+No new dependencies selected yet. Do not copy GPL code into a project with
+unconfirmed licence compatibility. Confirm CatPlay's actual licensing
+and dependency obligations before introducing third-party source.
+
+References (candidate versions above reflect prior-art screening):
+- https://github.com/FDH2/UxPlay
+- https://github.com/jerjjj/libuxplay
+- https://docs.rs/rust-airplay/0.3.2/rust_airplay/
+- https://github.com/metaneutrons/shairplay-rust
+- https://docs.rs/cidermill-airplay/0.2.4/cidermill_airplay/
+- https://docs.rs/crate/rairplay/1.0.0
+- https://github.com/dholroyd/h264-reader
+- https://docs.rs/rubato/
+
+## Existing CatPlay integration map
+
+Source audit against the runtime base 490b7a9ebc4ba6cf2bd4a2a8fb9935130ef7a960.
+
+| Component | Existing code | What remains |
+| --- | --- | --- |
+| Discovery | core/catplay_bonjour; carplay/catplay_carplay/src/common/bonjour_entry.rs and features.rs | Distinct AirPlay service/profile, interface restriction and truthful capability advertisement |
+| Control | carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs; rtsp_frame/; rtsp_session/ | Separate receiver mode with AirPlay request/response and connection lifecycle; no relaxation of CarPlay auth |
+| Pairing | core/catplay_hap; pairing/pairing_helper_rx.rs | Verify phone pairing modes, PIN policy, separate persistent trust namespace, reject downgrade |
+| FairPlay session | carplay/catplay_fairplay; PairingHelperRx already routes fp-setup | Verify unprotected mirroring session compatibility; no new FairPlay implementation or protected-content bypass |
+| Crypto | cipher/aes.rs derives stream key/IV; core/catplay_hap/src/aes/ctr.rs; screen/screen_frame_codec.rs | Verify wire mode, ownership of stream cipher state, header/body bounds and session reset; reuse primitives only |
+| Screen framing | screen/screen_frame.rs uses 128-byte little-endian header; screen/rx/screen_rx_session.rs | Native profile must distinguish full packet type/options, config/picture/keepalive/report semantics and suspension; existing CarPlay opcode decoder cannot simply be assumed identical |
+| Time | clock/media_clock.rs, timing_client.rs, media_pll.rs, rtcp_timesync.rs | Validate sender timebase and synchronized conversion; use existing clock for audio/video, not an RTP arrival-time substitute |
+| Audio | carplay/catplay_audio/src/codec; c2a/catplay_c2a/src/audiov2 | Reuse negotiated codec and playback path; verify AAC/ALAC configuration, audio focus, rates and synchronization |
+| Display | c2a/catplay_c2a/src/airplay_adapter.rs; proxy_rpc/overlay_manager.rs | Distinct AirPlay source, queue ownership and safe handoff; ensure actual TCP write gate and transport reset |
+
+The upstream reference confirms avcC configuration packets and encrypted
+length-prefixed AVC picture payloads inside a 128-byte mirror header
+(UxPlay lib/raop_rtp_mirror.c). AirPlay and CarPlay are not interchangeable.
+Do not weaken the existing receiver's encryption/pairing rules just because
+the frame formats share structure.
+
+## Architecture
+
+    iPhone -> authenticated native AirPlay receiver/profile
+           -> existing session crypto + synchronized media clock
+           -> NativeVideoIngress (avcC + owned AVC picture)
+           -> VideoSession (epoch/authority + bounded handoff)
+           -> prepare_video -> explicit AirPlay screen owner
+           -> existing car-facing transport
+           -> car head unit
+
+NativeVideoIngress uses transport-independent AccessUnit and ConfigGate.
+It stages single SPS/PPS avcC, validates prefix length/configuration,
+normalizes four-byte length prefixes in place, handles one/two-byte
+prefixes with bounded allocation, validates picture identity, and emits
+existing TimedFrame with caller-supplied synchronized Instant. No new
+clock model. Other config records, codecs, in-band parameter changes and
+unsupported features fail closed. Native and RTP are separate ingress
+modes, but share VideoSession, HandoffQueue, authority expiry, generation
+checks and transport reset outcomes.
+
+Default queue/frame budgets are conservative proposals, not target
+measurements. The existing ScreenFrameCodec accepts payloads up to 4 MiB;
+the native receive path must enforce its own smaller budget before
+allocation/decryption, not only after payload delivery. The new adapter
+currently consumes an already-owned Vec and checks its length/capacity;
+it does not yet solve upstream allocation or eliminate conversion from
+BytesMut. Consider using the same owned byte storage throughout after
+profiling, instead of adding a copying bridge.
+
+## Implementation sequence and gates
+
+1. Direct decrypted media adapter and shared bounded ownership (this commit).
+2. AirPlay-specific profile/discovery and control-state model; compare the
+   protocol against maintained references and add offline request fixtures.
+3. Integrate with existing pairing/authentication and media transport;
+   establish per-connection epoch, bounded header/body parsing before
+   allocation, synchronized media timing and fail-closed disconnect.
+4. Explicit source arbitration in OverlayManager, transport byte budget
+   and serialized/write-side revocation. Do not reuse stale ciphertext
+   or claim queue clearing guarantees the head unit is blank.
+5. Audio, diagnostics, component-library evaluation, full workspace build
+   and ARM size/memory/CPU profiling. Only then plan separately authorized
+   parked-only real device testing.
+
+Do not advertise or start native mirroring until authenticated connection,
+vehicle eligibility, source ownership and transport revocation are actually
+wired and tested. All current work is host-only.

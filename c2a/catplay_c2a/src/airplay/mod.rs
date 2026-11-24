@@ -11,10 +11,12 @@ mod h264;
 mod handoff;
 mod ingress;
 mod ipc;
+mod native;
 #[cfg(unix)]
 mod receiver;
 mod rtp;
 mod session;
+mod unit;
 
 pub use audio::{AUDIO_CHANNELS, AUDIO_RATE, AudioBlock, AudioIngress};
 pub use clock::VideoClock;
@@ -22,10 +24,12 @@ pub use h264::{ConfigGate, Configuration, VideoFrame};
 pub use handoff::{HandoffQueue, Invalidation};
 pub use ingress::{TimedFrame, VideoIngress};
 pub use ipc::{FramedRtp, ReadEvent};
+pub use native::NativeVideoIngress;
 #[cfg(unix)]
 pub use receiver::{ReceiverChild, UxPlayPlan};
-pub use rtp::{AccessUnit, Depacketizer, Limits, Packet, StreamId};
+pub use rtp::{Depacketizer, Limits, Packet, StreamId};
 pub use session::{Authority, Eligibility, SessionConfig, VideoSession};
+pub use unit::AccessUnit;
 
 use std::fmt;
 

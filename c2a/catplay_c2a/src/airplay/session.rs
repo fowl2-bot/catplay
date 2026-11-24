@@ -1,7 +1,7 @@
 //! Compose the bounded ingress and handoff under a single-owner session.
 //! This module consumes vehicle authority supplied by a trusted owner; it
 //! cannot establish that the car is parked or owns the display by itself.
-use super::{Error, HandoffQueue, Invalidation, Limits, StreamId, TimedFrame, VideoIngress};
+use super::{Error, HandoffQueue, Invalidation, Limits, NativeVideoIngress, StreamId, TimedFrame, VideoIngress};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +54,45 @@ pub struct VideoSession {
     observed_at: Instant,
     expires: Instant,
     last_now: Instant,
-    ingress: VideoIngress,
+    ingress: Ingress,
     queue: HandoffQueue,
     terminal: Option<Invalidation>,
 }
 
+enum Ingress {
+    Rtp(VideoIngress),
+    Native(NativeVideoIngress),
+}
+
+impl Ingress {
+    fn invalidate(&mut self) {
+        match self {
+            Self::Rtp(i) => i.invalidate(),
+            Self::Native(i) => i.invalidate(),
+        }
+    }
+}
+
 impl VideoSession {
     pub fn new(stream: StreamId, config: SessionConfig, authority: Authority, now: Instant) -> Result<Self, Error> {
+        let ingress = Ingress::Rtp(VideoIngress::new(
+            authority.epoch,
+            stream,
+            config.ingress,
+            config.latency,
+            config.max_skew,
+        )?);
+        Self::with_ingress(config, authority, now, ingress)
+    }
+
+    /// Native mirroring uses synchronized timestamps supplied by the
+    /// authenticated transport, not a second RTP-derived clock.
+    pub fn new_native(config: SessionConfig, authority: Authority, now: Instant) -> Result<Self, Error> {
+        let ingress = Ingress::Native(NativeVideoIngress::new(authority.epoch, config.ingress, config.max_skew)?);
+        Self::with_ingress(config, authority, now, ingress)
+    }
+
+    fn with_ingress(config: SessionConfig, authority: Authority, now: Instant, ingress: Ingress) -> Result<Self, Error> {
         if config.authority_freshness.is_zero() || config.authority_freshness > Duration::from_secs(1) {
             return Err(Error::Permission);
         }
@@ -71,7 +103,7 @@ impl VideoSession {
             observed_at: authority.observed_at,
             expires,
             last_now: now,
-            ingress: VideoIngress::new(authority.epoch, stream, config.ingress, config.latency, config.max_skew)?,
+            ingress,
             queue: HandoffQueue::new(authority.epoch, config.queue_frames, config.queue_bytes, config.max_skew)?,
             terminal: None,
         })
@@ -144,7 +176,42 @@ impl VideoSession {
         if epoch != self.epoch {
             return Err(Error::Epoch);
         }
-        match self.ingress.push(epoch, packet, now) {
+        let result = match &mut self.ingress {
+            Ingress::Rtp(i) => i.push(epoch, packet, now),
+            Ingress::Native(_) => Err(Error::Unsupported),
+        };
+        self.admit(result, now)
+    }
+
+    pub fn configure_native(&mut self, epoch: u64, record: &[u8], now: Instant) -> Result<(), Error> {
+        self.tick(now)?;
+        if epoch != self.epoch {
+            return Err(Error::Epoch);
+        }
+        let result = match &mut self.ingress {
+            Ingress::Native(i) => i.configure(epoch, record),
+            Ingress::Rtp(_) => Err(Error::Unsupported),
+        };
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+
+    pub fn push_native(&mut self, epoch: u64, payload: Vec<u8>, pts: Instant, now: Instant) -> Result<bool, Error> {
+        self.tick(now)?;
+        if epoch != self.epoch {
+            return Err(Error::Epoch);
+        }
+        let result = match &mut self.ingress {
+            Ingress::Native(i) => i.push_picture(epoch, payload, pts, now),
+            Ingress::Rtp(_) => Err(Error::Unsupported),
+        };
+        self.admit(result, now)
+    }
+
+    fn admit(&mut self, result: Result<Option<TimedFrame>, Error>, now: Instant) -> Result<bool, Error> {
+        match result {
             Ok(Some(frame)) => match self.queue.enqueue(frame, now) {
                 Ok(()) => Ok(true),
                 Err(e) => {
@@ -225,6 +292,27 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn native_source_uses_same_expiring_ownership() {
+        let now = Instant::now();
+        let mut s = VideoSession::new_native(SessionConfig::default(), authority(now), now).unwrap();
+        use super::super::native::tests::{config, picture};
+        s.configure_native(7, &config(4), now).unwrap();
+        assert!(s.push_native(7, picture(5, 4), now, now).unwrap());
+        let f = s.take(now).unwrap().unwrap();
+        s.check_write(7, f.pts, now).unwrap();
+        assert_eq!(s.tick(now + Duration::from_millis(250)), Err(Error::Permission));
+        assert_eq!(s.terminal(), Some(Invalidation::TransportResetRequired));
+    }
+
+    #[test]
+    fn native_source_rejects_wrong_ingress_path() {
+        let now = Instant::now();
+        let mut s = VideoSession::new_native(SessionConfig::default(), authority(now), now).unwrap();
+        assert_eq!(s.push(7, &packet(0, 0, true, &[0x41, 1]), now), Err(Error::Unsupported));
+        assert_eq!(s.terminal(), Some(Invalidation::Discarded));
+    }
+
     #[test]
     fn unknown_and_expired_authority_rejected_at_start() {
         let now = Instant::now();

@@ -1,7 +1,7 @@
-use super::Error;
+use super::unit::{START, check_nal};
+use super::{AccessUnit, Error};
 use std::ops::Range;
 
-pub(super) const START: [u8; 4] = [0, 0, 0, 1];
 const MAX_DATAGRAM: usize = 65_507;
 
 /// Stream parameters must come from an authenticated receiver control plane.
@@ -23,8 +23,8 @@ impl StreamId {
 /// Hard allocation limits, chosen by the embedding application.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    bytes: usize,
-    nals: usize,
+    pub(super) bytes: usize,
+    pub(super) nals: usize,
     packets: usize,
 }
 
@@ -93,28 +93,6 @@ impl<'a> Packet<'a> {
             marker: data[1] & 128 != 0,
             payload,
         })
-    }
-}
-
-/// A complete, marker-delimited AU with normalized four-byte Annex-B starts.
-/// NAL ranges refer to the same allocation; fragmented NALs are appended in
-/// place. No separate full-size fragment buffer or per-NAL copies.
-#[derive(Debug)]
-pub struct AccessUnit {
-    pub(super) timestamp: u32,
-    pub(super) data: Vec<u8>,
-    pub(super) nals: Vec<Range<usize>>,
-}
-
-impl AccessUnit {
-    pub fn timestamp(&self) -> u32 {
-        self.timestamp
-    }
-    pub fn annex_b(&self) -> &[u8] {
-        &self.data
-    }
-    pub fn nals(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        self.nals.iter().map(|r| &self.data[r.clone()])
     }
 }
 
@@ -246,15 +224,8 @@ impl Depacketizer {
         Ok(self.data.len())
     }
 
-    fn check_nal(nal: &[u8]) -> Result<(), Error> {
-        if nal.len() < 2 || nal[0] & 128 != 0 || !(1..=23).contains(&(nal[0] & 31)) || nal.windows(3).any(|w| w == [0, 0, 1]) {
-            return Err(Error::Nal);
-        }
-        Ok(())
-    }
-
     fn add_nal(&mut self, nal: &[u8]) -> Result<(), Error> {
-        Self::check_nal(nal)?;
+        check_nal(nal)?;
         let start = self.start_nal(nal.len())?;
         self.data.extend_from_slice(nal);
         self.nals.push(start..self.data.len());
@@ -318,7 +289,7 @@ impl Depacketizer {
         self.reserve(p.len() - 2)?;
         self.data.extend_from_slice(&p[2..]);
         if end {
-            Self::check_nal(&self.data[offset..])?;
+            check_nal(&self.data[offset..])?;
             self.nals.push(offset..self.data.len());
             self.fragment = None;
         }
