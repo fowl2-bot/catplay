@@ -167,6 +167,17 @@
       padding:13px; border:1px solid #43656b; border-radius:12px; background:#19333a; margin:9px 0; }
     .phone-slot strong { font-size:15px; color:var(--text); }
     .phone-slot.is-connected { border-color:#508f82; background:linear-gradient(120deg,#1c4142,#163039); }
+    .identity-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0 8px; }
+    .identity-toolbar button { min-height:44px; flex:1 1 120px; }
+    .identity-slot { border:1px solid #4a6c69; padding:13px; border-radius:12px; margin:8px 0;
+      background:#1a353b; min-width:0; }
+    .identity-slot > strong { color:var(--mint-dim); font-size:14px; }
+    .identity-values { display:grid; grid-template-columns:minmax(0,112px) minmax(0,1fr);
+      gap:6px 12px; font-size:12px; margin:10px 0 0; }
+    .identity-values dt { color:var(--muted); }
+    .identity-values dd { margin:0; overflow-wrap:anywhere; color:#e6f7ef; font-weight:700; }
+    [hidden] { display:none !important; }
+
     .diagnostic-insight { margin:6px 0 16px; border-left:3px solid var(--mint); padding:9px 12px;
       border-radius:0 8px 8px 0; background:#1a383c; color:#d8f7ee; font-size:13px; overflow-wrap:anywhere; }
     .diagnostic-insight:empty { display:none; }
@@ -350,9 +361,22 @@
     <section id="phones" class="panel" aria-labelledby="phonesDeepTitle">
       <div class="section-head"><div><span class="eyebrow">07 / Connections</span><h2 id="phonesDeepTitle">Phone management</h2></div><button id="reloadPhonesDeep" type="button" class="ghost">Refresh phones</button></div>
       <div class="deep-headline"><span id="phoneDeepFallback" class="feature-tag">Phone session: Unknown</span>
-        <p>Review up to four anonymous paired-phone slots and their priority. No names, Bluetooth addresses or device identifiers leave firmware.</p></div>
+        <p>Inspect currently reported anonymous phone slots and their priority; paired inventory may be unavailable. Names and identifiers have a separate opt-in below.</p></div>
       <p id="phonesDeepMessage" class="message" role="status" aria-live="polite">Checking available phone sessions…</p>
       <div id="phonesDeepData"></div>
+      <details id="phoneIdentityDisclosure" class="technical-details">
+        <summary class="details-label">Phone names and identifiers (optional)</summary>
+        <p class="micro">This is separate from anonymous phone slots. No details are requested until you choose to show them. Identifiers may include phone names, model, MAC addresses and a device ID. No PINs, keys or tokens.</p>
+        <div class="identity-toolbar">
+          <button type="button" class="ghost" id="showPhoneIdentifiersNow">Show now</button>
+          <button type="button" class="ghost" id="showPhoneIdentifiersAlways">Show every time</button>
+          <button type="button" class="ghost" id="hidePhoneIdentifiers">Hide / reset</button>
+        </div>
+        <p id="phoneIdentifierPreference" class="micro">Identifiers are hidden by default.</p>
+        <p id="phoneIdentifiersMessage" class="message" role="status" aria-live="polite">No identifier request has been sent.</p>
+        <div id="phoneIdentifiersData" hidden></div>
+        <p class="micro">Show now is only for this visible tab. Show every time remembers the display preference in this browser, not phone details. Disconnects, stale responses and hidden tabs clear displayed identifiers. A display preference is not authentication or permission to switch phones.</p>
+      </details>
       <p class="deep-footnote">Switching is disabled unless the firmware explicitly advertises it per slot. A permitted switch requires two deliberate taps and may interrupt CarPlay.</p>
     </section>
     <section id="recorder" class="panel" aria-labelledby="recorderTitle">

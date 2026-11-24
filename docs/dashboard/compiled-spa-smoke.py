@@ -102,6 +102,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         events_mode = ["unavailable"]
         deep_mode = ["unavailable"]
         deep_writes = []
+        identifier_mode = ['unavailable']
+        identifier_requests = []
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         action_writes = []
@@ -129,6 +131,22 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.post_data == '{"confirm":true}'
                 action_writes.append(path)
                 route.fulfill(status=202, content_type='application/json', body='{"accepted":true}')
+            elif request.method == "POST" and path == "/api/v1/phones/identifiers":
+                assert request.headers.get('content-type') == 'application/json'
+                assert request.headers.get('x-catplay-action') == '1'
+                assert request.post_data == '{"confirm":true}'
+                identifier_requests.append(path)
+                if identifier_mode[0] == 'fresh':
+                    sample = {
+                        'schema_version':1,
+                        'sampled_at':datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z'),
+                        'phones':[{'slot':2,'name':'Sample <img src=x onerror=alert(1)>',
+                            'model':'Synthetic Test Phone','bluetooth_mac':'00:11:22:AA:bb:CC',
+                            'wifi_mac':None,'device_id':'synthetic-local.2'}],
+                    }
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(sample))
+                else:
+                    route.fulfill(status=503,content_type='application/json',body='{ "secret_failure":"never echo" }')
             elif request.method == "POST" and path == "/api/v1/phones/select" and deep_mode[0] == "fresh":
                 assert request.headers.get('content-type') == 'application/json'
                 assert request.headers.get('x-catplay-action') == '1'
@@ -254,6 +272,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('unavailable or stale')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#headunitDiagnosticsMessage')?.textContent.includes('unavailable')", timeout=7000)
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
+        assert identifier_requests == [], 'default page and status must never request phone identities'
+        assert page.locator('#phoneIdentifiersData').is_hidden()
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
         assert page.locator("#settingsLocked").is_visible(), "locked firmware must explain enrolment"
@@ -291,7 +312,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             clientWidth: document.documentElement.clientWidth,
             scrollWidth: document.documentElement.scrollWidth,
             inputFont: parseFloat(getComputedStyle(document.querySelector('#settingsFilter')).fontSize),
-            controls: [...document.querySelectorAll('button')].map(e => e.getBoundingClientRect().height),
+            controls: [...document.querySelectorAll('button')].filter(e => e.getClientRects().length>0).map(e => e.getBoundingClientRect().height),
             nav: getComputedStyle(document.querySelector('.section-nav')).position,
         })""")
         assert metrics["scrollWidth"] <= metrics["clientWidth"], (width, metrics)
@@ -544,6 +565,50 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#activityList li').count() == 0
         assert page.locator('#activityExport').is_disabled()
         assert not errors, f"unexpected network routes or methods: {errors}"
+        # Identifiers are strictly opt-in and never coupled to anonymous slot
+        # availability. Backend source absent => nothing displayed, no leak.
+        assert not identifier_requests
+        page.locator('#phoneIdentityDisclosure summary').click()
+        assert all(page.locator('#'+button).evaluate('e => e.getBoundingClientRect().height')>=44
+            for button in ('showPhoneIdentifiersNow','showPhoneIdentifiersAlways','hidePhoneIdentifiers'))
+        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersNow').click()
+        assert len(identifier_requests)==1
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersMessage')?.textContent.includes('unavailable')")
+        assert page.locator('#phoneIdentifiersData').is_hidden()
+        assert 'never echo' not in page.locator('body').inner_text()
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
+        identifier_mode[0]='fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersNow').click()
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
+        assert 'Sample <img src=x onerror=alert(1)>' in page.locator('#phoneIdentifiersData').inner_text()
+        assert page.locator('#phoneIdentifiersData img').count()==0, 'identifier must be inert text'
+        assert '00:11:22:AA:bb:CC' in page.locator('#phoneIdentifiersData').inner_text()
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
+        page.locator('#hidePhoneIdentifiers').click()
+        assert page.locator('#phoneIdentifiersData').is_hidden()
+        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
+        # Explicit remember saves ONLY the string 'always', never source data.
+        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersAlways').click()
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") == 'always'
+        prior_identifiers=len(identifier_requests)
+        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
+            page.reload(wait_until='domcontentloaded')
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
+        assert len(identifier_requests)==prior_identifiers+1, 'remembered consent permits one request per new visit'
+        assert page.evaluate("Object.keys(localStorage)") == ['catplay.phone_identifiers.show_every_time.v1']
+        assert page.locator('#phoneIdentityDisclosure').evaluate('e => e.open'), 'remembered choice opens disclosure panel on each visit'
+        page.locator('#hidePhoneIdentifiers').click()
+        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
+        previous=len(identifier_requests)
+        page.reload(wait_until='domcontentloaded')
+        page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')")
+        assert len(identifier_requests)==previous, 'Hide/reset must prevent future automatic disclosure'
+        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
@@ -551,10 +616,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/events", "/api/v1/actions/reconnect-phone",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
-            "/api/v1/phones", "/api/v1/phones/select",
+            "/api/v1/phones", "/api/v1/phones/select", "/api/v1/phones/identifiers",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 1, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == 2, seen
+        assert sum(method == 'POST' for method,_,_ in seen) == 2 + len(identifier_requests), seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 

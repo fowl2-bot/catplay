@@ -13,3 +13,4 @@ import "./quick-actions.js";
 
 import "./deep-tools.js";
 import "./wifi-history.js";
+import "./phone-identifiers.js";

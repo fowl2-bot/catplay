@@ -264,6 +264,7 @@
         statusApi.render(snapshot, doc);
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
+        root.CatPlayPhoneIdentifiersSession?.status(snapshot);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
         if (recordActivity) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
@@ -271,6 +272,7 @@
         doc.getElementById('report').hidden = true;
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
         root.CatPlayDeepToolsSession?.status(null);
+        root.CatPlayPhoneIdentifiersSession?.status(null);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
         if (recordActivity) recordActivity(null);
         statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';

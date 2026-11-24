@@ -485,3 +485,17 @@ remain **unknown** until measured. Publication reuses the existing
 **4,096-byte** audio cap. Host source-only tests pass; nothing has been
 enabled on the V851SE. See
 [AUDIO-SNAPSHOT-PRODUCER-2026-11-24.md](AUDIO-SNAPSHOT-PRODUCER-2026-11-24.md).
+
+## Optional phone identifier disclosure (ISSUE-191)
+
+The anonymous phone view stays redacted. Users may deliberately choose
+**Show now**, **Show every time** (persist only the display preference), or
+**Hide / reset** to inspect optional source-backed phone names/models,
+Bluetooth/Wi-Fi MAC and non-secret device IDs. No identity request is made
+by default, and no identity bytes enter storage, URLs or logs. A valid
+fresh connected phone session, visible tab, separately enabled local
+firmware endpoint and explicit or previously remembered opt-in are required.
+Disconnection, loss of freshness, tab hiding and Hide/reset clear details;
+source observations expire after 60 seconds. UI/source tests pass; no
+verified identifier source or live dongle activation exists yet. See
+[PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md](PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md).
