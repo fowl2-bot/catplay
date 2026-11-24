@@ -1,4 +1,4 @@
-//! Optional, read-only status/event/head-unit cross-process file handoff.
+//! Optional, read-only status/event/head-unit/audio cross-process file handoff.
 //!
 //! NO background task, listener, filesystem modification or runtime startup is
 //! performed by linking this module. A future reviewed integration owner must
@@ -21,6 +21,8 @@ use crate::status::{Freshness, StatusEncodeError, StatusReader};
 pub const STATUS_FILENAME: &str = "status-v1.json";
 pub const EVENTS_FILENAME: &str = "events-v1.json";
 pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
+pub const AUDIO_FILENAME: &str = "audio-v1.json";
+pub const MAX_AUDIO_BYTES: usize = 4096;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(5);
@@ -35,7 +37,7 @@ pub enum StatusExportError {
     ConcurrentProducer,
     #[error("status source is stale")]
     Stale,
-    #[error("head-unit session is missing or no longer current")]
+    #[error("session-scoped observation is missing or no longer current")]
     Unavailable,
     #[error("snapshot exceeds its wire size limit")]
     TooLarge,
@@ -205,6 +207,39 @@ impl HeadUnitFileExporter {
     }
 }
 
+/// The audio producer is *not* a decoder or sampler. The reader only exposes
+/// the latest session/stream-generation-guarded observed lifecycle state.
+/// Missing audio or stale engine heartbeat invalidates the previous file.
+pub struct AudioFileExporter {
+    reader: StatusReader,
+    dir: PathBuf,
+    max_age: Duration,
+}
+impl AudioFileExporter {
+    pub fn new(reader: StatusReader, dir: impl AsRef<Path>, max_age: Duration) -> Result<Self, StatusExportError> {
+        let dir = dir.as_ref().to_path_buf();
+        private_dir(&dir)?;
+        Ok(Self { reader, dir, max_age })
+    }
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(AUDIO_FILENAME)
+    }
+    pub fn publish_once(&self) -> Result<usize, StatusExportError> {
+        private_dir(&self.dir)?;
+        let Some(read) = self.reader.read_audio(self.max_age) else {
+            invalidate(&self.dir, AUDIO_FILENAME)?;
+            return Err(StatusExportError::Unavailable);
+        };
+        if read.freshness != Freshness::Fresh {
+            invalidate(&self.dir, AUDIO_FILENAME)?;
+            return Err(StatusExportError::Stale);
+        }
+        let mut body = Vec::with_capacity(320);
+        serde_json::to_writer(&mut body, &read.snapshot).map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        publish_bytes(&self.dir, AUDIO_FILENAME, &body, MAX_AUDIO_BYTES)
+    }
+}
+
 /// An EXPLICIT opt-in, cooperative publisher run by the existing engine
 /// reconcile loop. No background thread, listener or directory creation.
 /// The file lock prevents overlapping publisher processes from clobbering
@@ -214,6 +249,7 @@ pub struct RuntimeSnapshotPublisher {
     status: StatusFileExporter,
     events: EventsFileExporter,
     headunit: HeadUnitFileExporter,
+    audio: AudioFileExporter,
     _lock: File,
     next_due: Instant,
 }
@@ -240,7 +276,8 @@ impl RuntimeSnapshotPublisher {
         let publisher = Self {
             status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
-            headunit: HeadUnitFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
+            headunit: HeadUnitFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
+            audio: AudioFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
             _lock: file,
             next_due: now,
         };
@@ -255,6 +292,7 @@ impl RuntimeSnapshotPublisher {
         self.status.invalidate()?;
         invalidate(&self.events.dir, EVENTS_FILENAME)?;
         invalidate(&self.headunit.dir, HEADUNIT_FILENAME)?;
+        invalidate(&self.audio.dir, AUDIO_FILENAME)?;
         Ok(())
     }
 
@@ -278,6 +316,13 @@ impl RuntimeSnapshotPublisher {
             Err(err) => {
                 let _ = invalidate(&self.headunit.dir, HEADUNIT_FILENAME);
                 log::warn!("CatPlay private head-unit export unavailable: {err}");
+            }
+        }
+        match self.audio.publish_once() {
+            Ok(_) | Err(StatusExportError::Unavailable) => {}
+            Err(err) => {
+                let _ = invalidate(&self.audio.dir, AUDIO_FILENAME);
+                log::warn!("CatPlay private audio observation unavailable: {err}");
             }
         }
         true
@@ -625,5 +670,96 @@ mod tests {
         assert!(path.exists(), "old file remains until next 5s poll or 60s server TTL");
         assert!(worker.tick(now + SNAPSHOT_PERIOD));
         assert!(!path.exists(), "next due poll removes previous car capabilities");
+    }
+    #[test]
+    fn audio_export_is_private_actual_negotiated_and_invalidated_on_disconnect() {
+        let dir = TestDir::new();
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let exporter = AudioFileExporter::new(reader, &dir.0, Duration::from_secs(60)).unwrap();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::Unavailable)));
+        let car = runtime
+            .publisher()
+            .car_connected(crate::status::Dimensions::default(), false);
+        let handle = car.begin_audio().unwrap();
+        handle.configured(48_000, 2);
+        handle.started();
+        let bytes = exporter.publish_once().unwrap();
+        assert!(bytes < MAX_AUDIO_BYTES);
+        assert_eq!(fs::metadata(exporter.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(exporter.path()).unwrap()).unwrap();
+        assert_eq!(doc["schema_version"], 1);
+        assert_eq!(doc["stream"], "active");
+        assert_eq!(doc["output_route"], "headunit");
+        assert_eq!(doc["sample_rate_hz"], 48000);
+        assert_eq!(doc["channels"], 2);
+        for name in ["input_route", "ducking"] {
+            assert_eq!(doc[name], "unknown");
+        }
+        for name in ["buffer_ms", "underruns", "overruns"] {
+            assert!(doc[name].is_null());
+        }
+        assert!(doc.get("phone_name").is_none() && doc.get("device_id").is_none());
+        car.phone_disconnected();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::Unavailable)));
+        assert!(!exporter.path().exists());
+        drop(handle);
+    }
+
+    #[test]
+    fn runtime_audio_invalidation_clears_previous_process_and_reconcile_stop() {
+        let dir = TestDir::new();
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let car = runtime
+            .publisher()
+            .car_connected(crate::status::Dimensions::default(), false);
+        let handle = car.begin_audio().unwrap();
+        handle.configured(44_100, 2);
+        let now = Instant::now();
+        fs::write(dir.0.join(AUDIO_FILENAME), b"old source bytes").unwrap();
+        let mut publisher = RuntimeSnapshotPublisher::new(reader, &dir.0, now).unwrap();
+        assert!(
+            !dir.0.join(AUDIO_FILENAME).exists(),
+            "takeover must invalidate previous process file"
+        );
+        assert!(publisher.tick(now));
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join(AUDIO_FILENAME)).unwrap()).unwrap();
+        assert_eq!(data["sample_rate_hz"], 44100);
+        assert_eq!(data["stream"], "starting");
+        drop(handle);
+        runtime.heartbeat();
+        assert!(publisher.tick(now + SNAPSHOT_PERIOD));
+        assert!(
+            !dir.0.join(AUDIO_FILENAME).exists(),
+            "last player release must invalidate by next tick"
+        );
+        drop(publisher);
+        assert!(!dir.0.join(AUDIO_FILENAME).exists());
+    }
+
+    #[test]
+    fn audio_file_export_rejects_public_directory_and_symlink_file_target() {
+        let dir = TestDir::new();
+        let runtime = RuntimeStatus::new();
+        let car = runtime
+            .publisher()
+            .car_connected(crate::status::Dimensions::default(), false);
+        let audio = car.begin_audio().unwrap();
+        audio.configured(48_000, 2);
+        let exporter = AudioFileExporter::new(runtime.reader(), &dir.0, Duration::from_secs(60)).unwrap();
+        let sentinel = dir.0.join("external-data");
+        fs::write(&sentinel, b"not overwritten").unwrap();
+        symlink(&sentinel, exporter.path()).unwrap();
+        exporter.publish_once().unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"not overwritten");
+        assert!(
+            fs::symlink_metadata(exporter.path())
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::UnsafeDirectory)));
     }
 }

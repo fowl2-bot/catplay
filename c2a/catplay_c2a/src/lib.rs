@@ -18,9 +18,11 @@ pub use main_init::*;
 pub use mfi_manager::*;
 pub use prod_gadget::*;
 
+pub mod event_history;
+pub mod headunit_diagnostics;
 pub mod proxy_rpc;
 pub mod status;
 pub mod status_export;
-pub mod event_history;
 pub mod system_diagnostics;
-pub mod headunit_diagnostics;
+
+pub mod audio_diagnostics;

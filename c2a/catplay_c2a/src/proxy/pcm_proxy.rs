@@ -74,12 +74,18 @@ impl ProxyShared {
 /// producer. RTP's recorder owns transmission pacing and backpressure.
 pub struct PcmProxyPlayer {
     shared: Arc<ProxyShared>,
+    audio_observer: Option<crate::status::AudioStatusHandle>,
     task: JoinHandle<()>,
     pub guard: Arc<Mutex<Option<TeardownGuard<StreamType>>>>,
 }
 
 impl PcmProxyPlayer {
     pub fn pair() -> (PcmProxyPlayer, PcmProxyRecorder) {
+        Self::pair_with_audio(None)
+    }
+
+    /// Observer of actual audio events, not a polling task or audio sampler.
+    pub(crate) fn pair_with_audio(audio_observer: Option<crate::status::AudioStatusHandle>) -> (PcmProxyPlayer, PcmProxyRecorder) {
         let shared = Arc::new(ProxyShared::default());
         let worker = shared.clone();
         let task = tokio::spawn(async move {
@@ -93,6 +99,7 @@ impl PcmProxyPlayer {
         (
             Self {
                 shared: shared.clone(),
+                audio_observer,
                 task,
                 guard: Default::default(),
             },
@@ -121,6 +128,9 @@ impl AudioPlayer for PcmProxyPlayer {
     fn on_event(&mut self, event: AudioPlayerEvent) {
         if event == AudioPlayerEvent::Stop {
             self.shared.stop();
+            if let Some(status) = self.audio_observer.take() {
+                status.stopped();
+            }
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
@@ -139,6 +149,14 @@ impl AudioPlayer for PcmProxyPlayer {
             AudioPlayerEvent::Stop => unreachable!(),
         }
         drop(state);
+        if let Some(observer) = self.audio_observer.as_ref() {
+            match event {
+                AudioPlayerEvent::Start => observer.started(),
+                AudioPlayerEvent::Pause => observer.paused(),
+                AudioPlayerEvent::Anchor | AudioPlayerEvent::AddedDataToRing => {}
+                AudioPlayerEvent::Stop => unreachable!(),
+            }
+        }
         self.shared.wake.notify_one();
     }
 }
@@ -344,5 +362,95 @@ mod tests {
         assert!(!player.shared.synchronize());
         assert!(!control.is_running());
         assert_eq!(output.stat().readable, capacity);
+    }
+}
+
+#[cfg(test)]
+mod status_observation_tests {
+    use super::*;
+    use crate::status::{Dimensions, RuntimeStatus};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn actual_player_lifecycle_events_drive_only_observed_audio_state() {
+        let status = RuntimeStatus::new();
+        let reader = status.reader();
+        let car = status
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let observer = car.begin_audio().unwrap();
+        let (mut player, _recorder) = PcmProxyPlayer::pair_with_audio(Some(observer.clone()));
+        // An actual successful car SETUP first supplies the negotiated
+        // format, and playback must still wait for a real Start event.
+        observer.configured(48_000, 2);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "starting"
+        );
+        player.on_event(AudioPlayerEvent::Start);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "active"
+        );
+        player.on_event(AudioPlayerEvent::Anchor);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "active"
+        );
+        player.on_event(AudioPlayerEvent::Pause);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "stopped"
+        );
+        player.on_event(AudioPlayerEvent::Start);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "active"
+        );
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(reader.read_audio(Duration::from_secs(60)).is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_audio_player_does_not_leave_a_stale_replayable_session() {
+        let status = RuntimeStatus::new();
+        let reader = status.reader();
+        let car = status
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let observer = car.begin_audio().unwrap();
+        observer.configured(44_100, 2);
+        let (mut player, _recorder) = PcmProxyPlayer::pair_with_audio(Some(observer));
+        player.on_event(AudioPlayerEvent::Start);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .sample_rate_hz,
+            Some(44_100)
+        );
+        drop(player);
+        assert!(reader.read_audio(Duration::from_secs(60)).is_none());
     }
 }

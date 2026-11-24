@@ -462,7 +462,19 @@ impl CarManager {
                 response,
             } => {
                 let tx = self.car_state.clone();
-                let fut = AudioProxyUtil::open_audio(tx, latency, stream_type, audio_type, audio_format, pcm_format, duplex);
+                // This notification is only for actual RTP audio SETUP.
+                // Older detached callbacks are fenced to this car and stream.
+                let audio_observer = self.status.as_ref().and_then(|status| status.begin_audio());
+                let fut = AudioProxyUtil::open_audio(
+                    tx,
+                    latency,
+                    stream_type,
+                    audio_type,
+                    audio_format,
+                    pcm_format,
+                    duplex,
+                    audio_observer,
+                );
                 self.tx_queue.push_back(
                     async move {
                         // Audio setup may fail, but don't treat it as full sanity error - let iPhone decide what it wants to do next

@@ -471,3 +471,17 @@ slots are displayed by reported priority without leaking identifiers.
 Source tests and Chromium at three widths pass, with a **24,418-byte
 Brotli-11** HTML+JS bundle. Details:
 [DEEP-DEVICE-EVIDENCE-UI-2026-11-24.md](DEEP-DEVICE-EVIDENCE-UI-2026-11-24.md).
+
+## Observed audio stream producer (ISSUE-189)
+
+C2A now has an optional private `audio-v1.json` producer sourced from real
+CarPlay RTP audio SETUP and `PcmProxyPlayer` lifecycle events, rather than
+capability guesses. Successful car SETUP yields an observed output route and
+PCM format; only the actual playback Start event marks active. Stale car/
+stream generations, disconnections, player Drops and engine shutdown clear
+the source. Microphone routing, buffering, underruns, overruns and ducking
+remain **unknown** until measured. Publication reuses the existing
+**default-off** five-second private 0700/0600 snapshot mechanism, with a
+**4,096-byte** audio cap. Host source-only tests pass; nothing has been
+enabled on the V851SE. See
+[AUDIO-SNAPSHOT-PRODUCER-2026-11-24.md](AUDIO-SNAPSHOT-PRODUCER-2026-11-24.md).

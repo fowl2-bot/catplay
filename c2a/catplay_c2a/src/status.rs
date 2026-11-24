@@ -1,6 +1,7 @@
 //! Read-only, transport-independent runtime observations. No configuration or raw
 //! errors enter this module. One bounded latest value; serialization is outside
 //! the lock. Physical radio, firmware acceptance and recovery remain unknown.
+use crate::audio_diagnostics::AudioDiagnosticsV1;
 use crate::event_history::{EventRing, EventsDocument};
 use crate::headunit_diagnostics::{ControllerCapabilities, HeadUnitDiagnosticsV1};
 use catplay_carplay::msg::{ControllerFeature, InfoMessageResponse};
@@ -163,6 +164,8 @@ pub enum StatusEncodeError {
 struct State {
     snapshot: StatusSnapshot,
     headunit: Option<HeadUnitDiagnosticsV1>,
+    audio: Option<AudioDiagnosticsV1>,
+    audio_generation: u64,
     captured: Instant,
     wall: SystemTime,
     generation: u64,
@@ -226,6 +229,8 @@ impl RuntimeStatus {
                 last_error: LastError::default(),
             },
             headunit: None,
+            audio: None,
+            audio_generation: 0,
             captured: mono,
             wall,
             generation: 0,
@@ -253,6 +258,7 @@ impl Drop for RuntimeStatus {
             s.alive = false;
             s.session = false;
             s.headunit = None;
+            s.audio = None;
             s.snapshot.source.availability = Availability::Unavailable;
             s.snapshot.links = Links {
                 car_usb: LinkState::Unavailable,
@@ -279,6 +285,11 @@ pub struct EventRead {
     pub snapshot: EventsDocument,
     pub freshness: Freshness,
 }
+#[derive(Clone, Debug)]
+pub struct AudioRead {
+    pub snapshot: AudioDiagnosticsV1,
+    pub freshness: Freshness,
+}
 #[derive(Clone)]
 pub struct StatusReader(Arc<Mutex<State>>);
 impl StatusReader {
@@ -303,6 +314,25 @@ impl StatusReader {
             return None;
         }
         state.headunit.clone().map(|snapshot| HeadUnitRead {
+            snapshot,
+            freshness: if Instant::now().saturating_duration_since(state.captured) > max_age {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            },
+        })
+    }
+    /// A currently owned audio player/SETUP handle is the authority. The
+    /// existing engine heartbeat stamps this retained lifecycle observation;
+    /// no microphone data, audio packets or guessed counters are sampled.
+    pub fn read_audio(&self, max_age: Duration) -> Option<AudioRead> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.alive || !state.session {
+            return None;
+        }
+        let mut snapshot = state.audio.clone()?;
+        snapshot.sampled_at = timestamp(state.wall)?;
+        Some(AudioRead {
             snapshot,
             freshness: if Instant::now().saturating_duration_since(state.captured) > max_age {
                 Freshness::Stale
@@ -363,6 +393,7 @@ impl StatusPublisher {
             if car != LinkState::Connected {
                 s.session = false;
                 s.headunit = None;
+                s.audio = None;
                 s.snapshot.links.phone_session = if car == LinkState::Unavailable {
                     LinkState::Unavailable
                 } else {
@@ -392,6 +423,7 @@ impl StatusPublisher {
             let before = s.snapshot.clone();
             s.session = true;
             s.headunit = None; // Never retain the previous car's capabilities.
+            s.audio = None; // Never retain previous phone's route.
             s.alternate_supported = alternate_supported;
             s.snapshot.links.car_usb = LinkState::Connected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
@@ -428,7 +460,75 @@ pub(crate) struct CarStatusSession {
     publisher: StatusPublisher,
     generation: u64,
 }
+
+/// One observed audio stream. The outer car and inner stream generations must
+/// both match before callbacks may publish. Arc Drop clears the file source
+/// when the *last* owner goes away, not when setup's local clone drops.
+struct AudioObservation {
+    publisher: StatusPublisher,
+    car_generation: u64,
+    stream_generation: u64,
+}
+#[derive(Clone)]
+pub(crate) struct AudioStatusHandle(Arc<AudioObservation>);
+impl AudioStatusHandle {
+    fn update(&self, f: impl FnOnce(&mut AudioDiagnosticsV1)) {
+        let owner = &self.0;
+        owner.publisher.update(Some(owner.car_generation), |s| {
+            if s.audio_generation == owner.stream_generation {
+                if let Some(snapshot) = s.audio.as_mut() {
+                    f(snapshot);
+                }
+            }
+        });
+    }
+    pub(crate) fn configured(&self, rate: u32, channels: u32) {
+        self.update(|v| v.configured(rate, channels));
+    }
+    pub(crate) fn started(&self) {
+        self.update(AudioDiagnosticsV1::started);
+    }
+    pub(crate) fn paused(&self) {
+        self.update(AudioDiagnosticsV1::paused);
+    }
+    pub(crate) fn stopped(&self) {
+        self.0.clear();
+    }
+}
+impl AudioObservation {
+    fn clear(&self) {
+        self.publisher.update(Some(self.car_generation), |s| {
+            if s.audio_generation == self.stream_generation {
+                s.audio = None;
+            }
+        });
+    }
+}
+impl Drop for AudioObservation {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 impl CarStatusSession {
+    /// An actual iPhone audio SETUP begins a new bounded observation. An old
+    /// player from the same car generation cannot overwrite a newer stream.
+    pub(crate) fn begin_audio(&self) -> Option<AudioStatusHandle> {
+        let observed = timestamp(SystemTime::now())?;
+        let mut s = self.publisher.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.alive || !s.session || s.generation != self.generation {
+            return None;
+        }
+        let serial = s.audio_generation.checked_add(1)?;
+        s.audio_generation = serial;
+        s.audio = Some(AudioDiagnosticsV1::starting(observed));
+        drop(s);
+        Some(AudioStatusHandle(Arc::new(AudioObservation {
+            publisher: self.publisher.clone(),
+            car_generation: self.generation,
+            stream_generation: serial,
+        })))
+    }
+
     pub(crate) fn observe_headunit(&self, info: &InfoMessageResponse, car_enabled: &[ControllerFeature]) {
         if let Some(observed_at) = timestamp(SystemTime::now()) {
             let value = HeadUnitDiagnosticsV1::from_car_info(info, car_enabled, observed_at);
@@ -475,6 +575,7 @@ impl CarStatusSession {
         self.publisher.update(Some(self.generation), |s| {
             s.inviting = false;
             s.snapshot.links.phone_session = LinkState::Disconnected;
+            s.audio = None;
             if let Some(car) = s.headunit.as_mut() {
                 car.phone_negotiated = None;
             }
@@ -505,6 +606,7 @@ impl Drop for CarStatusSession {
         self.publisher.update(Some(self.generation), |s| {
             s.session = false;
             s.headunit = None;
+            s.audio = None;
             s.snapshot.links.car_usb = LinkState::Disconnected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
             s.snapshot.displays = Displays::default();
@@ -858,5 +960,150 @@ mod tests {
         let events = reader.read_events(Duration::from_secs(60)).snapshot.events;
         assert!(events.len() > count);
         assert_eq!(events.last().unwrap().state, crate::event_history::EventState::Active);
+    }
+    #[test]
+    fn audio_source_has_actual_setup_and_event_lifecycle_only() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        assert!(reader.read_audio(Duration::from_secs(60)).is_none());
+        let car = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let audio = car.begin_audio().expect("session created");
+        let sample = reader.read_audio(Duration::from_secs(60)).unwrap().snapshot;
+        assert_eq!(sample.stream, "starting");
+        assert_eq!(sample.output_route, "unknown");
+        assert_eq!(sample.sample_rate_hz, None);
+        assert_eq!(sample.underruns, None);
+        audio.started();
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "starting"
+        );
+        audio.configured(48_000, 2);
+        let sample = reader.read_audio(Duration::from_secs(60)).unwrap().snapshot;
+        assert_eq!(sample.stream, "starting", "successful SETUP does not prove running audio");
+        assert_eq!(sample.output_route, "headunit");
+        assert_eq!(sample.sample_rate_hz, Some(48_000));
+        audio.started();
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "active"
+        );
+        audio.paused();
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .stream,
+            "stopped"
+        );
+        let extra = audio.clone();
+        drop(audio);
+        assert!(
+            reader.read_audio(Duration::from_secs(60)).is_some(),
+            "one clone dropping must not clear a live player"
+        );
+        drop(extra);
+        assert!(
+            reader.read_audio(Duration::from_secs(60)).is_none(),
+            "last playback handle drop clears audio"
+        );
+    }
+
+    #[test]
+    fn old_audio_stream_or_car_generation_cannot_override_new_session() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let car = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let previous = car.begin_audio().unwrap();
+        previous.configured(44_100, 1);
+        previous.started();
+        let active = car.begin_audio().unwrap();
+        active.configured(48_000, 2);
+        previous.paused();
+        drop(previous);
+        let current = reader.read_audio(Duration::from_secs(60)).unwrap().snapshot;
+        assert_eq!(current.stream, "starting");
+        assert_eq!(current.sample_rate_hz, Some(48_000));
+        active.started();
+        car.phone_disconnected();
+        assert!(
+            reader.read_audio(Duration::from_secs(60)).is_none(),
+            "disconnect drops current audio"
+        );
+        active.started();
+        assert!(
+            reader.read_audio(Duration::from_secs(60)).is_none(),
+            "old events cannot revive disconnected phone"
+        );
+        let fresh = car.begin_audio().unwrap();
+        fresh.configured(24_000, 1);
+        drop(active);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .sample_rate_hz,
+            Some(24_000)
+        );
+        drop(car);
+        assert!(reader.read_audio(Duration::from_secs(60)).is_none());
+        let car2 = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let second = car2.begin_audio().unwrap();
+        second.configured(16_000, 1);
+        fresh.started();
+        drop(fresh);
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .sample_rate_hz,
+            Some(16_000)
+        );
+    }
+
+    #[test]
+    fn audio_reader_rejects_stale_heartbeat_and_engine_shutdown() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let car = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let audio = car.begin_audio().unwrap();
+        audio.configured(48_000, 2);
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(reader.read_audio(Duration::ZERO).unwrap().freshness, Freshness::Stale);
+        runtime.heartbeat();
+        assert_eq!(
+            reader
+                .read_audio(Duration::from_secs(60))
+                .unwrap()
+                .freshness,
+            Freshness::Fresh
+        );
+        let timestamp = reader
+            .read_audio(Duration::from_secs(60))
+            .unwrap()
+            .snapshot
+            .sampled_at;
+        assert!(timestamp.contains('T') && timestamp.ends_with('Z'));
+        drop(runtime);
+        assert!(reader.read_audio(Duration::from_secs(60)).is_none());
     }
 }
