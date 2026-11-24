@@ -32,27 +32,36 @@ impl<D: FnMut(&mut [u8]) -> Result<(), Error>> MirrorMedia for ClockBoundMirrorM
     }
 
     fn presentation_time(&mut self, sender_timestamp: u64, now: Instant) -> Result<Instant, Error> {
-        if !self.clock.is_synchronized() {
-            return Err(Error::Clock);
-        }
-        let remote_now = self.clock.encode_remote(now).ok_or(Error::Clock)?;
-        let timestamp = NtpU64(sender_timestamp);
-        // Reject implausible values before calling the existing Instant
-        // conversion. Use the same signed NTP domain as MediaClockSession;
-        // a discontinuity across its signed boundary is not interpolated.
-        if NtpU64::diff_in_nanos(timestamp, remote_now).unsigned_abs() > self.max_skew.as_nanos() {
-            return Err(Error::Clock);
-        }
-        let pts = self.clock.decode_remote(timestamp).ok_or(Error::Clock)?;
-        if now
-            .saturating_duration_since(pts)
-            .max(pts.saturating_duration_since(now))
-            > self.max_skew
-        {
-            return Err(Error::Clock);
-        }
-        Ok(pts)
+        checked_remote_pts(self.clock.as_ref(), sender_timestamp, now, self.max_skew)
     }
+}
+
+pub(crate) fn checked_remote_pts(
+    clock: &dyn catplay_carplay::clock::MediaClock,
+    sender_timestamp: u64,
+    now: Instant,
+    max_skew: Duration,
+) -> Result<Instant, Error> {
+    if !clock.is_synchronized() {
+        return Err(Error::Clock);
+    }
+    let remote_now = clock.encode_remote(now).ok_or(Error::Clock)?;
+    let timestamp = NtpU64(sender_timestamp);
+    // Reject implausible values before calling the existing Instant
+    // conversion. Use the same signed NTP domain as MediaClockSession;
+    // a discontinuity across its signed boundary is not interpolated.
+    if NtpU64::diff_in_nanos(timestamp, remote_now).unsigned_abs() > max_skew.as_nanos() {
+        return Err(Error::Clock);
+    }
+    let pts = clock.decode_remote(timestamp).ok_or(Error::Clock)?;
+    if now
+        .saturating_duration_since(pts)
+        .max(pts.saturating_duration_since(now))
+        > max_skew
+    {
+        return Err(Error::Clock);
+    }
+    Ok(pts)
 }
 
 /// Must come from the negotiated head-unit capability policy, not an

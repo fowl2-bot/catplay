@@ -284,3 +284,14 @@ target/airplay-cargo). The source harness control-source-check.rs passes
 6 tests; native media suite passes 54 tests. The new actual HAP tests
 remain unrun because the existing mockall dev-dependency graph needs
 uncached downcast 0.11.0. No runtime call sites or discovery changes.
+
+## Authenticated picture checkpoint
+
+The AEAD path now uses the existing CatPlay ChaCha screen codec, strict
+record bounds and the native admission/session/clock layer.
+Real offline locked cargo check passed for catplay_carplay and for
+catplay_c2a --no-default-features. Default-feature C2A is blocked by
+uncached tikv-jemalloc-sys; four new real-cipher unit tests are unrun
+because of the uncached dev-dependency graph. Regression suites: 54
+standalone media, 6 control, 52 Python passed. No runtime call site,
+advertisement, hardware use or new dependencies.

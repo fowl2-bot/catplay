@@ -243,3 +243,50 @@ media tests passed. Added three real HAP PairVerify/enrollment tests
 to the existing crate; Cargo's offline test dependency resolution
 failed on uncached downcast 0.11.0, so these tests were not run.
 Full C2A build and live testing remain outstanding.
+
+## Authenticated ChaCha picture admission
+
+The separate `AuthenticatedScreenDecoder` wraps the existing
+`ScreenFrameCodec::chacha`, without enabling speculative prefetch or
+best-effort tag skipping. The wrapper checks the 128-byte header and
+record-specific body limits before splitting a complete record, never
+passes a partial picture to the cipher, and destroys its codec on
+framing/authentication failure or suspension. A picture has a private
+constructor and can only be returned after successful codec decryption
+and the expected 16-byte tag/body structure. The actual cipher is
+unchanged. Clear configuration and reports are explicitly not
+authenticated pictures; suspension is fail-closed even without a body.
+The initial profile accepts raw avcC only, not sample-entry format
+descriptions or HEVC.
+
+`AuthenticatedMirrorIngress` composes this decoder with the existing
+clock bridge and native VideoSession. It admits one initial clear
+configuration, validates actual H.264 syntax and IDR, refuses
+reconfiguration within the generation, and checks synchronized sender
+time rather than using arrival time. It makes a bounded owned picture
+copy because a split BytesMut may retain the socket allocation. This
+is a conservative memory-ownership decision; no zero-copy claim.
+It exposes explicit pending/configured/queued/dropped/ignored events,
+a maximum read-buffer size, independent timer, authority update,
+EOF, and in-flight write/release checks. The 512 KiB wire picture
+budget and 500 ms partial deadline are provisional. The transport
+owner must cap reads before allocation, drain complete records,
+bind control and reverse socket, supply real authority, and close/reset
+on terminal state. No caller yet does this in the live receiver.
+Clear configuration has no AEAD guarantee; its codec syntax is
+bounded/validated, but that is not cryptographic authentication.
+
+Actual locked offline Cargo check of catplay_carplay and
+catplay_c2a --no-default-features passed using the private build target.
+Default-feature C2A resolution requires an uncached jemalloc crate.
+The new four real-cipher tests cover record splitting, round-trip,
+AAD/body/tag tampering, replay and length/suspension handling; they
+have not run due to the earlier offline dev-dependency limitation.
+Existing standalone media (54), control (6), Python (52) suites pass.
+The default CarPlay codec and existing receiver dispatch are unchanged.
+
+Next: implement the actual reverse TCP socket owner with bounded reads,
+idle timer and teardown, select it from the restricted AppleTV receiver
+after verified control, and bridge to explicit screen arbitration and
+transport-level revocation. No media SETUP enablement before ownership
+and write-side revocation are proven.
