@@ -1,0 +1,61 @@
+//! Bounded offline-testable ingress for unprotected H.264 mirroring.
+//!
+//! This module does not listen on a network or authorize vehicle output.
+//! A caller must authenticate and bind the receiver, establish a fresh source
+//! epoch, and enforce the car's screen ownership and safety policy.
+#![forbid(unsafe_code)]
+
+mod audio;
+mod clock;
+mod h264;
+mod handoff;
+mod ingress;
+mod rtp;
+
+pub use audio::{AUDIO_CHANNELS, AUDIO_RATE, AudioBlock, AudioIngress};
+pub use clock::VideoClock;
+pub use h264::{ConfigGate, Configuration, VideoFrame};
+pub use handoff::{HandoffQueue, Invalidation};
+pub use ingress::{TimedFrame, VideoIngress};
+pub use rtp::{AccessUnit, Depacketizer, Limits, Packet, StreamId};
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Header,
+    PayloadType,
+    ForeignStream,
+    Sequence,
+    Timestamp,
+    Packetization,
+    Nal,
+    Budget,
+    Configuration,
+    Unsupported,
+    KeyframeRequired,
+    Clock,
+    Epoch,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Header => "invalid RTP header",
+            Self::PayloadType => "unexpected RTP payload type",
+            Self::ForeignStream => "unexpected RTP SSRC",
+            Self::Sequence => "RTP sequence discontinuity",
+            Self::Timestamp => "RTP timestamp changed before access-unit boundary",
+            Self::Packetization => "invalid or unsupported H.264 packetization",
+            Self::Nal => "invalid NAL unit",
+            Self::Budget => "ingress budget exceeded",
+            Self::Configuration => "invalid or missing codec configuration",
+            Self::Unsupported => "unsupported codec feature",
+            Self::KeyframeRequired => "fresh IDR required",
+            Self::Epoch => "stale or invalidated receiver generation",
+            Self::Clock => "invalid media clock discontinuity",
+        })
+    }
+}
+
+impl std::error::Error for Error {}

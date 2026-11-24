@@ -10,6 +10,8 @@ pub mod proxy;
 mod ui;
 
 pub mod audiov2;
+pub mod airplay;
+pub mod airplay_adapter;
 
 pub use config::*;
 pub use cp_output_manager::*;

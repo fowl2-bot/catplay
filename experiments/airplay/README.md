@@ -123,3 +123,50 @@ The Python test models are validated but not linked into CatPlay.
    queue high-water marks, CPU, thermal limits and same-radio coexistence
    on separately authorised target tests. Toy reference budgets
    (512 KiB/AU, 1 MiB queued+in-flight, 3 frames) are not measurements.
+
+## Rust implementation checkpoint
+
+The std-only ingress now lives in the actual catplay_c2a source tree
+(`src/airplay/`), exported through lib.rs. The separate `airplay_adapter.rs`
+builds the real EncodedVideoFrame type, preserving epoch, local PTS, validated
+configuration, and explicit keyframe flag. It checks caller-supplied
+negotiated H.264 capabilities; it does not enable a screen producer.
+
+- RTP assembly writes fragments in-place into one bounded allocation.
+- Codec parsing reads only necessary RBSP header bytes, shares immutable
+  config across frames, verifies same-picture slice identity and removes
+  parameter sets from pictures in place. Initial deltas are dropped while
+  waiting for SPS/PPS and IDR. After activation, discontinuities latch
+  failure. Unsupported codec features remain explicit errors.
+- VideoIngress combines depacketization, codec state, local video clock
+  and epoch-scoped failure. AudioIngress writes into caller-owned i16
+  storage and rejects incompatible negotiated rate/channels.
+- HandoffQueue bounds pending and in-flight retained frame allocations,
+  rejects stale timestamps and generation mismatches, and requires an
+  exact epoch/PTS release acknowledgment. Any invalidation after delivery
+  requests transport reset. This does not bound the separate TCP serialized
+  queue, establish vehicle permission, or attest that the car screen cleared.
+
+Host verification: Rust 1.100.0, rustfmt, warnings denied. 22 standalone Rust
+tests passed; 28 tests passed with the exact pinned CatPlay AVCC, NAL, PTS
+and video-frame source modules plus cached bytes/log/exp-golomb dependencies.
+That second suite includes the 22 ingress tests, 2 adapter tests and 4
+existing CatPlay tests. The full cached catplay_carplay rlib dependency graph
+was incomplete (E0463); full workspace Cargo build remains unverified.
+The minimal harness uses a dummy ScreenFrame only for an unused rustdoc
+import. No transport or firmware build was performed.
+The original 52 Python reference tests still pass.
+
+On DawnHA, use the existing private Rust toolchain and linker wrapper:
+    B=/data/workspace/v851se-runtime-tooling
+    export PATH="$B/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$B/bin:$PATH"
+    export ZIG_GLOBAL_CACHE_DIR="$PWD/target/zig-cache"
+    experiments/airplay/test-rust.sh
+
+Next production work: authenticate the UxPlay IPC receiver and control its
+lifecycle; wire ownership through OverlayManager; bound serialized TCP
+backlog and enforce generation/permission checks at the transport boundary;
+prove a safe car-native handoff. No live mirroring should be enabled before
+these are established. Actual vehicle capability and parked evidence remain
+unverified. Full crate compilation, dependency/licence review and target
+resource measurements remain necessary before declaring production ready.
