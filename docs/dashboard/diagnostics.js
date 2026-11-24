@@ -222,9 +222,11 @@
         const age = Date.now() - timestamp(d.sampled_at);
         if (age > MAX_SYSTEM_AGE_MS || age < -5000) throw new Error('Stale');
         renderSystem(d, doc);
+        root.CatPlayDeepToolsSession?.system(d);
         msgSystem.textContent = 'Live system measurements';
       } catch {
         doc.getElementById('systemDiagnostics').replaceChildren();
+        root.CatPlayDeepToolsSession?.system(null);
         msgSystem.textContent = 'System diagnostics unavailable or stale';
       } finally { busySystem = false; }
     }

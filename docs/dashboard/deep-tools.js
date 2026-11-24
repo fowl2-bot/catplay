@@ -1,0 +1,286 @@
+/* Read-only advanced diagnostics plus explicitly advertised phone selection.
+ * No user identities, raw media, credentials, crash dumps, firmware flashing,
+ * vehicle motion inference, external resources or generic command endpoints. */
+(function (root) {
+  'use strict';
+  const LIMIT = 4096;
+  const MAX_AGE = 60000;
+  const URLS = Object.freeze({
+    usb: '/api/v1/diagnostics/usb',
+    audio: '/api/v1/diagnostics/audio',
+    health: '/api/v1/diagnostics/health',
+    recovery: '/api/v1/diagnostics/recovery',
+    phones: '/api/v1/phones',
+  });
+  const fail = () => { throw new Error('Invalid advanced diagnostic response'); };
+  function shape(data, fields) {
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        Object.keys(data).length !== fields.length || fields.some((field) => !Object.hasOwn(data, field))) fail();
+  }
+  function integer(value, lo, hi, nullable = true) {
+    if (value === null && nullable) return;
+    if (!Number.isSafeInteger(value) || value < lo || value > hi) fail();
+  }
+  function choice(value, options) { if (!options.includes(value)) fail(); }
+  function nullableChoice(value, options) { if (value !== null) choice(value, options); }
+  function when(value) {
+    if (typeof value !== 'string' || value.length > 35 ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) fail();
+    const date = Date.parse(value);
+    const [y, m, d] = value.slice(0, 10).split('-').map(Number);
+    if (!Number.isFinite(date) || y < 2000 || y > 2200 || m < 1 || m > 12 || d < 1 ||
+        d > new Date(Date.UTC(y, m, 0)).getUTCDate()) fail();
+    return date;
+  }
+  function base(data, keys) {
+    shape(data, ['schema_version', 'sampled_at', ...keys]);
+    if (data.schema_version !== 1) fail();
+    when(data.sampled_at);
+  }
+  function parse(raw) {
+    if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > LIMIT) fail();
+    try { return JSON.parse(raw); } catch { fail(); }
+  }
+  function validateUsb(raw) {
+    const d = parse(raw);
+    base(d, ['role','enumeration','speed','vbus_present','advertised_ma','resets','disconnects','protocol_errors','last_failure']);
+    choice(d.role, ['unknown','device','host','dual_role']);
+    choice(d.enumeration, ['unknown','detached','enumerating','configured','failed']);
+    choice(d.speed, ['unknown','low','full','high','super']);
+    if (d.vbus_present !== null && typeof d.vbus_present !== 'boolean') fail();
+    integer(d.advertised_ma, 0, 5000);
+    for (const key of ['resets','disconnects','protocol_errors']) integer(d[key],0,1000000000);
+    nullableChoice(d.last_failure,['none','not_reported','timeout','enumeration','link_lost','usb_reset','protocol_error']);
+    return d;
+  }
+  function validateAudio(raw) {
+    const d = parse(raw);
+    base(d,['stream','output_route','input_route','sample_rate_hz','channels','buffer_ms','underruns','overruns','ducking']);
+    choice(d.stream,['unknown','stopped','starting','active','stalled']);
+    choice(d.output_route,['unknown','none','headunit','phone','usb']);
+    choice(d.input_route,['unknown','none','headunit','phone','usb']);
+    integer(d.sample_rate_hz,8000,192000);
+    integer(d.channels,1,8);
+    integer(d.buffer_ms,0,2000);
+    integer(d.underruns,0,1000000000);
+    integer(d.overruns,0,1000000000);
+    choice(d.ducking,['unknown','inactive','active']);
+    return d;
+  }
+  function validateHealth(raw) {
+    const d = parse(raw);
+    base(d,['uptime_seconds','soc_temp_mc','service_restarts','last_boot_reason','watchdog','brownouts']);
+    integer(d.uptime_seconds,0,10000000000);
+    integer(d.soc_temp_mc,-40000,150000);
+    integer(d.service_restarts,0,100000000);
+    integer(d.brownouts,0,100000000);
+    choice(d.last_boot_reason,['unknown','power_on','software_restart','watchdog','brownout','crash']);
+    choice(d.watchdog,['unknown','armed','not_armed']);
+    return d;
+  }
+  function validateRecovery(raw) {
+    const d = parse(raw);
+    base(d,['boot_medium','active_slot','fallback_slot','image_integrity','recovery_tested','fallback_available','last_boot']);
+    choice(d.boot_medium,['unknown','nand','sd','spi','usb']);
+    choice(d.active_slot,['unknown','a','b','single']);
+    choice(d.fallback_slot,['unknown','a','b','none']);
+    choice(d.image_integrity,['unknown','verified','failed']);
+    choice(d.recovery_tested,['unknown','observed','not_tested']);
+    choice(d.last_boot,['unknown','normal','fallback','failed']);
+    if (d.fallback_available !== null && typeof d.fallback_available !== 'boolean') fail();
+    if ((d.active_slot === 'a' && d.fallback_slot === 'a') ||
+        (d.active_slot === 'b' && d.fallback_slot === 'b') ||
+        (d.active_slot === 'single' && ['a','b'].includes(d.fallback_slot))) fail();
+    if (d.fallback_available === true && ['none','unknown'].includes(d.fallback_slot)) fail();
+    if (d.recovery_tested === 'observed' && d.image_integrity === 'failed') fail();
+    return d;
+  }
+  function validatePhones(raw) {
+    const d = parse(raw);
+    base(d, ['session','slots']);
+    choice(d.session,['unknown','none','connecting','connected']);
+    if (!Array.isArray(d.slots) || d.slots.length > 4) fail();
+    const ids = new Set(); const priorities = new Set();
+    let active = 0;
+    for (const p of d.slots) {
+      shape(p,['slot','state','priority','can_select']);
+      integer(p.slot,1,4,false);
+      if (ids.has(p.slot)) fail(); ids.add(p.slot);
+      choice(p.state,['unknown','paired','connecting','connected','disconnected']);
+      integer(p.priority,1,4);
+      if (p.priority !== null) {
+        if (priorities.has(p.priority)) fail();
+        priorities.add(p.priority);
+      }
+      if (typeof p.can_select !== 'boolean') fail();
+      if (p.state === 'connected') active++;
+      if (p.can_select && (p.state === 'unknown' || p.state === 'connected')) fail();
+    }
+    if (active > 1 || (active === 1 && d.session !== 'connected')) fail();
+    return d;
+  }
+  const VALIDATORS = {usb:validateUsb,audio:validateAudio,health:validateHealth,recovery:validateRecovery,phones:validatePhones};
+  const friendly = (s) => String(s).replaceAll('_',' ').replace(/\b[a-z]/g,(m)=>m.toUpperCase());
+  const show = (value) => value === null || value === undefined || value === 'unknown' ? 'Unknown' :
+    typeof value === 'boolean' ? (value ? 'Yes' : 'No') : friendly(value);
+  const number = (value, unit) => value === null ? 'Unknown' : `${value.toLocaleString('en-AU')}${unit}`;
+  function drawRows(doc, area, rows) {
+    area.replaceChildren();
+    for (const [name, value] of rows) {
+      const row=doc.createElement('div');row.className='metric';
+      const left=doc.createElement('span');left.className='metric-label';left.textContent=name;
+      const right=doc.createElement('span');right.className='value';right.textContent=value;
+      row.append(left,right);area.append(row);
+    }
+  }
+  function rows(kind, d) {
+    switch(kind) {
+      case 'usb': return [
+        ['USB role',show(d.role)],['Enumeration',show(d.enumeration)],['Link speed',show(d.speed)],
+        ['VBUS observed',show(d.vbus_present)],['Advertised current',number(d.advertised_ma,' mA')],
+        ['USB resets',number(d.resets,'')],['Disconnects',number(d.disconnects,'')],
+        ['Protocol errors',number(d.protocol_errors,'')],['Last failure category',show(d.last_failure)],
+      ];
+      case 'audio': return [
+        ['Stream',show(d.stream)],['Playback route',show(d.output_route)],['Microphone route',show(d.input_route)],
+        ['Sample rate',number(d.sample_rate_hz,' Hz')],['Channels',number(d.channels,'')],
+        ['Buffer target',number(d.buffer_ms,' ms')],['Underruns',number(d.underruns,'')],
+        ['Overruns',number(d.overruns,'')],['Ducking',show(d.ducking)],
+      ];
+      case 'health': return [
+        ['Uptime',number(d.uptime_seconds,' s')],
+        ['SoC temperature',d.soc_temp_mc === null ? 'Unknown' : `${(d.soc_temp_mc/1000).toFixed(1)} °C`],
+        ['Service restarts',number(d.service_restarts,'')],['Last boot reason',show(d.last_boot_reason)],
+        ['Watchdog',show(d.watchdog)],['Brownouts observed',number(d.brownouts,'')],
+      ];
+      case 'recovery': return [
+        ['Boot medium',show(d.boot_medium)],['Active slot',show(d.active_slot)],
+        ['Fallback slot',show(d.fallback_slot)],['Fallback available',show(d.fallback_available)],
+        ['Image integrity',show(d.image_integrity)],['Recovery test evidence',show(d.recovery_tested)],
+        ['Last boot',show(d.last_boot)],
+      ];
+    }
+    return [];
+  }
+  function makeText(doc, tag, text) { const elem=doc.createElement(tag);elem.textContent=text;return elem; }
+  function init(doc, transport = root.fetch, clock = Date.now) {
+    const active = new Set();
+    let slotAvailability = new Set();
+    let confirm = null;
+    let sending = false;
+    const messages = {};
+    function message(kind, value) { messages[kind] ||= doc.getElementById(`${kind}DeepMessage`); messages[kind].textContent=value; }
+    function clear(kind) {
+      doc.getElementById(`${kind}DeepData`).replaceChildren();
+      if (kind === 'phones') { slotAvailability = new Set();confirm = null; }
+    }
+    async function get(kind) {
+      const controller = new AbortController();const timeout=setTimeout(()=>controller.abort(),4000);
+      try {
+        const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
+        if (!response.ok) fail();
+        const raw=await response.text();
+        const value=VALIDATORS[kind](raw);
+        const age=clock() - when(value.sampled_at);
+        if (age < -5000 || age > MAX_AGE) fail();
+        return value;
+      } finally {clearTimeout(timeout);}
+    }
+    function renderPhones(data) {
+      const area=doc.getElementById('phonesDeepData');area.replaceChildren();
+      slotAvailability=new Set();confirm=null;
+      const row=makeText(doc,'p',`Phone session: ${show(data.session)} · ${data.slots.length} anonymous slot${data.slots.length===1?'':'s'} reported`);
+      row.className='micro';area.append(row);
+      if (!data.slots.length) area.append(makeText(doc,'p','No known phone slots reported.'));
+      for (const phone of data.slots) {
+        const card=doc.createElement('article');card.className='phone-slot';
+        const label=makeText(doc,'strong',`Phone slot ${phone.slot}`);
+        const state=makeText(doc,'span',`${show(phone.state)} · priority ${phone.priority===null?'unknown':phone.priority}`);
+        state.className='micro';
+        card.append(label,state);
+        const button=doc.createElement('button');
+        button.type='button';button.className='ghost';button.textContent='Select phone';
+        button.disabled=!phone.can_select;button.setAttribute('aria-label',`Select anonymous phone slot ${phone.slot}`);
+        if (phone.can_select) slotAvailability.add(phone.slot);
+        button.addEventListener('click',()=>{void select(phone.slot,button);});
+        card.append(button);area.append(card);
+      }
+    }
+    async function select(slot, button) {
+      if (sending || !slotAvailability.has(slot)) return false;
+      if (!confirm || confirm.slot !== slot || clock()>confirm.until) {
+        confirm={slot,until:clock()+10000};
+        button.textContent='Confirm switch';
+        message('phones',`Switching phone sessions may interrupt projection. Select Confirm switch for slot ${slot} within 10 seconds.`);
+        return false;
+      }
+      confirm=null;sending=true;
+      slotAvailability.clear();
+      for (const control of doc.getElementById('phonesDeepData').querySelectorAll?.('button') || []) control.disabled=true;
+      try {
+        const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),4000);
+        let reply;
+        try {reply=await transport('/api/v1/phones/select', {
+          method:'POST',credentials:'same-origin',redirect:'error',cache:'no-store',
+          headers:{'Content-Type':'application/json','X-CatPlay-Action':'1'},
+          body:JSON.stringify({slot,confirm:true}),signal:controller.signal,
+        });} finally {clearTimeout(timeout);}
+        if (!reply.ok || reply.status!==202) fail();
+        message('phones',`Switch to phone slot ${slot} accepted. Refresh to verify the session changed.`);
+        return true;
+      } catch {
+        message('phones','Phone switch unconfirmed. Refresh to check current state before retrying.');
+        return false;
+      } finally {sending=false;}
+    }
+    async function refresh(kind) {
+      if (active.has(kind) || (kind==='phones' && sending)) return;
+      active.add(kind);
+      try {
+        const data=await get(kind);
+        if (kind==='phones') renderPhones(data);
+        else drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
+        if (kind==='recovery') {
+          const safe=data.recovery_tested==='observed' && data.image_integrity==='verified';
+          message('recovery',safe ? 'Reported evidence: image integrity verified and a recovery path observed. Not a guarantee of unbrickable recovery.' :
+            'Recovery is not fully verified. No flashing, switching or rollback controls are enabled.');
+        } else if (kind==='phones') {
+          message('phones',data.slots.some(p=>p.can_select) ? 'Selection enabled only for slots explicitly advertised by firmware. Confirm twice to switch.' : 'Read-only phone slots. Switching is not advertised by this firmware.');
+        } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);
+      } catch {
+        clear(kind);
+        message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
+      } finally {active.delete(kind);}
+    }
+    for (const kind of Object.keys(URLS)) {
+      doc.getElementById(`reload${friendly(kind)}Deep`).addEventListener('click',()=>{void refresh(kind);});
+      void refresh(kind);
+    }
+    // Feed existing status into read-only glanceable facts, with stale values
+    // cleared by the existing status owner on failed/future/malformed reads.
+    function status(snapshot) {
+      const usb=doc.getElementById('usbDeepFallback');
+      const phone=doc.getElementById('phoneDeepFallback');
+      usb.textContent=`Head-unit USB link: ${show(snapshot?.links.car_usb)}`;
+      phone.textContent=`Phone session: ${show(snapshot?.links.phone_session)}`;
+    }
+    function system(snapshot) {
+      const item=doc.getElementById('healthSystemFallback');
+      if(!snapshot) {
+        item.textContent='System load and memory measurements unavailable or stale.';
+        return;
+      }
+      const mem=snapshot.mem_total_bytes!==null && snapshot.mem_total_bytes>0 && snapshot.mem_available_bytes!==null && snapshot.mem_available_bytes<=snapshot.mem_total_bytes ?
+        `${(100*(snapshot.mem_total_bytes-snapshot.mem_available_bytes)/snapshot.mem_total_bytes).toFixed(0)}% RAM used (estimate)`:'RAM use unknown';
+      const load=snapshot.load_1===null?'Load average unknown':`1-minute load ${snapshot.load_1.toFixed(2)}`;
+      item.textContent=`Measured system: ${mem} · ${load}. This is not a thermal or watchdog reading.`;
+    }
+    return {refresh,select,status,system};
+  }
+  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,init};
+  if(typeof module!=='undefined'&&module.exports)module.exports=api;
+  root.CatPlayDeepTools=api;
+  if(typeof document!=='undefined'&&document.getElementById('usbDeepData')){
+    root.CatPlayDeepToolsSession=init(document);
+  }
+})(typeof window==='undefined'?globalThis:window);

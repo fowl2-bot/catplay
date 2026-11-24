@@ -1,0 +1,157 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const deep = require('./deep-tools.js');
+const stamp = '2026-11-24T06:30:00Z';
+const clock = Date.parse(stamp) + 3000;
+const base = () => ({schema_version:1,sampled_at:stamp});
+const usb = () => ({...base(),role:'device',enumeration:'configured',speed:'high',vbus_present:true,
+  advertised_ma:500,resets:2,disconnects:1,protocol_errors:0,last_failure:'none'});
+const audio = () => ({...base(),stream:'active',output_route:'headunit',input_route:'phone',sample_rate_hz:48000,
+  channels:2,buffer_ms:40,underruns:3,overruns:0,ducking:'inactive'});
+const health = () => ({...base(),uptime_seconds:500,soc_temp_mc:52800,service_restarts:1,
+  last_boot_reason:'power_on',watchdog:'armed',brownouts:null});
+const recovery = () => ({...base(),boot_medium:'nand',active_slot:'a',fallback_slot:'b',
+  image_integrity:'unknown',recovery_tested:'not_tested',fallback_available:null,last_boot:'normal'});
+const phones = () => ({...base(),session:'connected',slots:[
+  {slot:1,state:'connected',priority:1,can_select:false},
+  {slot:2,state:'paired',priority:2,can_select:true},
+]});
+const serializers = [
+  ['USB',deep.validateUsb,usb],['Audio',deep.validateAudio,audio],
+  ['Health',deep.validateHealth,health],['Recovery',deep.validateRecovery,recovery],
+  ['Phones',deep.validatePhones,phones],
+];
+for (const [name,fn,fixture] of serializers) {
+  test(`${String(name)}: validates exact known DTO, nullability, source timestamp and size cap`,()=>{
+    assert.deepEqual(fn(JSON.stringify(fixture())),fixture());
+    for(const mutate of [
+      x=>x.schema_version=2, x=>x.password='UNTRUSTED', x=>delete x.sampled_at,
+      x=>x.sampled_at='2026-02-30T00:00:00Z', x=>x.sampled_at='yesterday',
+    ]) {
+      const item=fixture();mutate(item);assert.throws(()=>fn(JSON.stringify(item)),/Invalid/);
+    }
+    assert.throws(()=>fn(JSON.stringify({...fixture(),secret:'x'.repeat(4300)})),/Invalid/);
+    assert.throws(()=>fn('{"schema_version":'),/Invalid/);
+  });
+}
+test('USB: numerical limits and enum mismatches never become plausible telemetry',()=>{
+  for(const mutate of [d=>d.role='server',d=>d.speed='4.0',d=>d.resets=-1,d=>d.advertised_ma=9999,
+    d=>d.vbus_present='no',d=>d.protocol_errors=1e22,d=>d.last_failure='/etc/passwd']){
+    const d=usb();mutate(d);assert.throws(()=>deep.validateUsb(JSON.stringify(d)),/Invalid/);
+  }
+  const none=usb();none.advertised_ma=null;none.vbus_present=null;none.resets=null;
+  assert.equal(deep.validateUsb(JSON.stringify(none)).resets,null);
+  assert.match(deep.rows('usb',none).find(([label])=>label==='USB resets')[1],/Unknown/);
+});
+test('Audio: no raw audio or mic payload; null means unknown rather than silent',()=>{
+  for(const mutate of [d=>d.sample_rate_hz=441.1,d=>d.channels=0,d=>d.stream='recording',
+    d=>d.mic_samples=[1,2,3],d=>d.input_route='actual phone name',d=>d.underruns=-5]){
+    const d=audio();mutate(d);assert.throws(()=>deep.validateAudio(JSON.stringify(d)),/Invalid/);
+  }
+  const d=audio();d.buffer_ms=null;assert.equal(deep.rows('audio',d).find(x=>x[0]==='Buffer target')[1],'Unknown');
+});
+test('Health: genuine signed millidegrees and observed reboot causes only',()=>{
+  const d=health();d.soc_temp_mc=-10500;
+  assert.equal(deep.rows('health',deep.validateHealth(JSON.stringify(d))).find(x=>x[0]==='SoC temperature')[1],'-10.5 °C');
+  for(const mutate of [d=>d.soc_temp_mc=200000,d=>d.service_restarts=-1,d=>d.last_boot_reason='guessed overheating',
+    d=>d.watchdog=true,d=>d.uptime_seconds=100000000000]){
+    const item=health();mutate(item);assert.throws(()=>deep.validateHealth(JSON.stringify(item)),/Invalid/);
+  }
+});
+test('Recovery: cannot declare contradictory verified state or identical A/B fallback',()=>{
+  for(const mutate of [d=>d.active_slot='b',d=>{d.fallback_available=true;d.fallback_slot='unknown';},
+    d=>{d.recovery_tested='observed';d.image_integrity='failed';},
+    d=>{d.active_slot='a';d.fallback_slot='a';},d=>d.boot_medium='cloud',
+    d=>d.secret_fel_key='abc']) {
+    const d=recovery();mutate(d);assert.throws(()=>deep.validateRecovery(JSON.stringify(d)),/Invalid/);
+  }
+  assert.equal(deep.rows('recovery',recovery()).find(x=>x[0]==='Recovery test evidence')[1],'Not Tested');
+});
+test('Phones: four anonymous slots max, no names/addresses/duplicates, no switching connected/unknown slots',()=>{
+  for(const mutate of [d=>d.slots[0].mac='AA:BB:CC:DD:EE:FF',d=>d.slots[0].state='active',
+    d=>d.slots[0].can_select=true,d=>d.slots[1].slot=1,d=>d.slots[1].priority=1,
+    d=>d.slots.push({slot:3,state:'connected',priority:3,can_select:false}),
+    d=>d.slots.push(...Array(5).fill({slot:3,state:'paired',priority:null,can_select:false})),
+    d=>d.session='none',d=>d.slots[1].can_select='true']) {
+    const d=phones();mutate(d);assert.throws(()=>deep.validatePhones(JSON.stringify(d)),/Invalid/);
+  }
+});
+function fakeDoc() {
+  const nodes = new Map();
+  function node() {return {textContent:'',children:[],disabled:false,className:'',attributes:{},events:new Map(),
+    append(...items){this.children.push(...items);},replaceChildren(){this.children=[];},
+    setAttribute(k,v){this.attributes[k]=v;},addEventListener(k,fn){this.events.set(k,fn);},
+    click(){this.events.get('click')?.();},querySelectorAll(q){return q==='button'?this.children.flatMap(c=>c.children.filter(x=>x.type==='button')):[];}};}
+  return {createElement:node,getElementById(id){if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);}};
+}
+const flush = async () => {await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
+test('missing optional firmware routes show unavailable and no unsupported phone action can POST',async()=>{
+  const doc=fakeDoc(), calls=[];
+  const service=deep.init(doc,async(url,options)=>{calls.push([url,options]);return {ok:false,status:404};},()=>clock);
+  await flush();
+  assert.deepEqual(calls.map(c=>c[0]),Object.values(deep.URLS));
+  assert.ok(calls.every(([,opts])=>opts.method==='GET'&&opts.credentials==='same-origin'&&opts.redirect==='error'));
+  for(const k of Object.keys(deep.URLS)) {
+    assert.match(doc.getElementById(`${k}DeepMessage`).textContent,/unavailable/);
+    assert.equal(doc.getElementById(`${k}DeepData`).children.length,0);
+  }
+  assert.equal(await service.select(1,{textContent:''}),false);
+  assert.equal(calls.length,5);
+  service.status({links:{car_usb:'connected',phone_session:'connecting'}});
+  assert.match(doc.getElementById('usbDeepFallback').textContent,/Connected/);
+  service.status(null);
+  assert.match(doc.getElementById('usbDeepFallback').textContent,/Unknown/);
+  assert.match(doc.getElementById('phoneDeepFallback').textContent,/Unknown/);
+});
+test('all five fresh responses render, stale/error clears; recovery remains strictly read-only',async()=>{
+  const map={'/api/v1/diagnostics/usb':usb(),'/api/v1/diagnostics/audio':audio(),
+    '/api/v1/diagnostics/health':health(),'/api/v1/diagnostics/recovery':recovery(),'/api/v1/phones':phones()};
+  let online=true;
+  const doc=fakeDoc();const service=deep.init(doc,async(url)=>online?{ok:true,text:async()=>JSON.stringify(map[url])}:{ok:false},()=>clock);
+  await flush();
+  assert.match(doc.getElementById('usbDeepData').children[1].children[1].textContent,/Configured/);
+  assert.match(doc.getElementById('audioDeepData').children[3].children[1].textContent,/48,000 Hz/);
+  assert.match(doc.getElementById('healthDeepData').children[1].children[1].textContent,/52.8 °C/);
+  assert.match(doc.getElementById('recoveryDeepMessage').textContent,/not fully verified/);
+  assert.equal(doc.getElementById('phonesDeepData').children.length,3);
+  assert.equal(doc.getElementById('phonesDeepData').children[1].children[2].disabled,true);
+  assert.equal(doc.getElementById('phonesDeepData').children[2].children[2].disabled,false);
+  service.system({mem_total_bytes:500,mem_available_bytes:250,load_1:0.5});
+  assert.match(doc.getElementById('healthSystemFallback').textContent,/50% RAM used/);
+  online=false;
+  for(const kind of Object.keys(map).map(u=>Object.keys(deep.URLS).find(k=>deep.URLS[k]===u))) {
+    await service.refresh(kind);
+    assert.equal(doc.getElementById(`${kind}DeepData`).children.length,0);
+  }
+  service.system(null);
+  assert.match(doc.getElementById('healthSystemFallback').textContent,/unavailable/);
+});
+test('phone selection needs advertised slot and two clicks, then one exact same-origin POST with no retry',async()=>{
+  const doc=fakeDoc(), calls=[];let now=clock;
+  const map={'/api/v1/diagnostics/usb':usb(),'/api/v1/diagnostics/audio':audio(),
+    '/api/v1/diagnostics/health':health(),'/api/v1/diagnostics/recovery':recovery(),'/api/v1/phones':phones()};
+  const service=deep.init(doc,async(url,options)=>{
+    calls.push([url,options]);
+    return options.method==='POST'?{ok:true,status:202}:{ok:true,text:async()=>JSON.stringify(map[url])};
+  },()=>now);
+  await flush();
+  const button=doc.getElementById('phonesDeepData').children[2].children[2];
+  const unavailable=doc.getElementById('phonesDeepData').children[1].children[2];
+  assert.equal(await service.select(1,unavailable),false);
+  assert.equal(await service.select(2,button),false);
+  assert.match(button.textContent,/Confirm switch/);
+  assert.ok(calls.every(([,options])=>options.method==='GET'));
+  now+=11000;
+  assert.equal(await service.select(2,button),false,'expired first tap cannot command');
+  assert.equal(await service.select(2,button),true);
+  const posts=calls.filter(([,opts])=>opts.method==='POST');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0][0],'/api/v1/phones/select');
+  assert.equal(posts[0][1].credentials,'same-origin');
+  assert.equal(posts[0][1].headers['Content-Type'],'application/json');
+  assert.equal(posts[0][1].headers['X-CatPlay-Action'],'1');
+  assert.deepEqual(JSON.parse(posts[0][1].body),{slot:2,confirm:true});
+  assert.equal(await service.select(2,button),false,'accepted command cannot be replayed without fresh advertised state');
+  assert.equal(calls.filter(([,o])=>o.method==='POST').length,1);
+});

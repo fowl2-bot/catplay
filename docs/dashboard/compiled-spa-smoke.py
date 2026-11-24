@@ -100,6 +100,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         firmware_mode = ["unavailable"]
         actions_mode = ["unavailable"]
         events_mode = ["unavailable"]
+        deep_mode = ["unavailable"]
+        deep_writes = []
+        wifi_samples = [0]
         action_writes = []
         writes = []
         demo_properties = [
@@ -125,6 +128,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.post_data == '{"confirm":true}'
                 action_writes.append(path)
                 route.fulfill(status=202, content_type='application/json', body='{"accepted":true}')
+            elif request.method == "POST" and path == "/api/v1/phones/select" and deep_mode[0] == "fresh":
+                assert request.headers.get('content-type') == 'application/json'
+                assert request.headers.get('x-catplay-action') == '1'
+                assert json.loads(request.post_data) == {"slot":2,"confirm":True}
+                deep_writes.append(path)
+                route.fulfill(status=202,content_type='application/json',body='{"accepted":true}')
             elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
@@ -137,6 +146,36 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
+            elif path in (
+                "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
+                "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery", "/api/v1/phones",
+            ):
+                if deep_mode[0] != 'fresh':
+                    route.fulfill(status=404, content_type='application/json', body='{"error":"not installed"}')
+                else:
+                    stamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+                    d={"schema_version":1,"sampled_at":stamp}
+                    if path.endswith('/usb'):
+                        d.update({"role":"device","enumeration":"configured","speed":"high",
+                            "vbus_present":True,"advertised_ma":500,"resets":3,"disconnects":1,
+                            "protocol_errors":0,"last_failure":"none"})
+                    elif path.endswith('/audio'):
+                        d.update({"stream":"active","output_route":"headunit","input_route":"phone",
+                            "sample_rate_hz":48000,"channels":2,"buffer_ms":40,"underruns":1,
+                            "overruns":0,"ducking":"inactive"})
+                    elif path.endswith('/health'):
+                        d.update({"uptime_seconds":123,"soc_temp_mc":53000,"service_restarts":0,
+                            "last_boot_reason":"power_on","watchdog":"unknown","brownouts":None})
+                    elif path.endswith('/recovery'):
+                        d.update({"boot_medium":"nand","active_slot":"a","fallback_slot":"b",
+                            "image_integrity":"unknown","recovery_tested":"not_tested",
+                            "fallback_available":None,"last_boot":"normal"})
+                    else:
+                        d.update({"session":"connected","slots":[
+                            {"slot":1,"state":"connected","priority":1,"can_select":False},
+                            {"slot":2,"state":"paired","priority":2,"can_select":True},
+                        ]})
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(d))
             elif path == "/api/v1/events":
                 if events_mode[0] == "fresh":
                     data = {"schema_version":1,"truncated":False,"events":[
@@ -153,10 +192,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=404, content_type='application/json', body='{"error":"unavailable"}')
             elif path == "/api/v1/diagnostics/wifi":
                 if wifi_mode[0] == "fresh":
-                    timestamp = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')
+                    timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+                    wifi_samples[0] += 1
                     data = {"schema_version":1,"sampled_at":timestamp,"state":"connected","mode":"ap",
                         "channel":36,"frequency_mhz":5180,"signal_dbm":None,"client_count":1,
-                        "tx_retries":10,"disconnects":0}
+                        "tx_retries":10 + wifi_samples[0] * 3,"disconnects":0}
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='text/plain',body='unavailable')
@@ -223,9 +263,22 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#firmwareDetailsMessage')?.textContent.includes('unavailable')")
         page.wait_for_function("() => document.querySelector('#deviceEventsMessage')?.textContent.includes('unavailable')")
         assert page.locator('#deviceEventsList li').count() == 0
+        for kind in ('usb','audio','health','recovery','phones'):
+            page.wait_for_function("kind => document.getElementById(kind+'DeepMessage')?.textContent.includes('unavailable')", arg=kind)
+            assert page.locator('#'+kind+'DeepData').locator('.metric, .phone-slot').count()==0
+        assert 'Head-unit USB link: Connected' in page.locator('#usbDeepFallback').inner_text()
+        assert 'Phone session: Connected' in page.locator('#phoneDeepFallback').inner_text()
         assert page.locator('#wifiDetails .metric').count() == 0
         assert page.locator('#firmwareDetails .metric').count() == 0
         assert page.locator('#wifiLinkState').inner_text().lower() in ('unknown','connected','disconnected','connecting','unavailable')
+        # Refresh All must include the newer optional panels yet never send
+        # an action or edit settings without an explicit user confirmation.
+        writes_before=(len(writes),len(action_writes),len(deep_writes))
+        usb_gets_before=sum(path == '/api/v1/diagnostics/usb' for _,path,_ in seen)
+        with page.expect_response(lambda response: urlsplit(response.url).path == '/api/v1/diagnostics/usb'):
+            page.locator('#refreshAll').click()
+        assert sum(path == '/api/v1/diagnostics/usb' for _,path,_ in seen) > usb_gets_before
+        assert (len(writes),len(action_writes),len(deep_writes)) == writes_before
         assert page.locator("#connectionTitle").inner_text() == "Display activity observed"
         assert page.locator("#stageDisplayValue").inner_text() == "Active observed"
         assert page.locator("#activityCount").inner_text() == "1 event"
@@ -264,6 +317,37 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadDeviceEvents').click()
         page.wait_for_function("() => document.querySelectorAll('#deviceEventsList li').length === 0")
         assert page.locator('#exportDeviceEvents').is_disabled()
+        # The selected deeper views are all optional, and preserve truthful
+        # empty/read-only states without inventing measurements or commands.
+        deep_mode[0] = 'fresh'
+        for kind, expected in [('usb','Configured'),('audio','48,000 Hz'),
+                               ('health','53.0 °C'),('recovery','Not Tested'),('phones','Phone slot 2')]:
+            endpoint={'usb':'/api/v1/diagnostics/usb','audio':'/api/v1/diagnostics/audio',
+                      'health':'/api/v1/diagnostics/health','recovery':'/api/v1/diagnostics/recovery',
+                      'phones':'/api/v1/phones'}[kind]
+            with page.expect_response(lambda r, endpoint=endpoint: urlsplit(r.url).path == endpoint):
+                page.locator('#reload'+kind.capitalize()+'Deep').click()
+            page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
+            assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
+        assert page.locator('#recovery').get_by_text('Read-only',exact=True).count()==1
+        assert page.locator('#phonesDeepData .phone-slot').count()==2
+        assert page.locator('#phonesDeepData .phone-slot').first.locator('button').is_disabled()
+        phone_button=page.locator('#phonesDeepData .phone-slot').nth(1).locator('button')
+        assert phone_button.is_enabled()
+        phone_button.click()
+        assert phone_button.inner_text()=='Confirm switch' and not deep_writes
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/phones/select'):
+            phone_button.click()
+        assert deep_writes == ['/api/v1/phones/select']
+        assert page.locator('#phonesDeepData .phone-slot').nth(1).locator('button').is_disabled()
+        deep_mode[0]='unavailable'
+        for kind in ('usb','audio','health','recovery','phones'):
+            endpoint={'usb':'/api/v1/diagnostics/usb','audio':'/api/v1/diagnostics/audio',
+                      'health':'/api/v1/diagnostics/health','recovery':'/api/v1/diagnostics/recovery',
+                      'phones':'/api/v1/phones'}[kind]
+            with page.expect_response(lambda r, endpoint=endpoint: urlsplit(r.url).path == endpoint):
+                page.locator('#reload'+kind.capitalize()+'Deep').click()
+            page.wait_for_function("k => document.getElementById(k+'DeepData')?.children.length === 0",arg=kind)
         # Feature routes are strictly optional, and become useful when the
         # server explicitly advertises real measured data/commands.
         wifi_mode[0] = 'fresh'
@@ -271,6 +355,13 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelector('#wifiDetails')?.textContent.includes('5180 MHz')")
         assert 'Unknown' in page.locator('#wifiDetails').inner_text(), 'AP mode must not invent RSSI'
+        # Two distinct source observations, not synthetic Wi-Fi data, make a
+        # real cumulative retry delta in the tab-local graph.
+        page.wait_for_timeout(8)
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
+            page.locator('#reloadWifi').click()
+        assert page.locator('#wifiClientsChart .graph-bar').count() >= 1
+        assert page.locator('#wifiRetriesChart').get_attribute('aria-label').startswith('TX retries per observed interval')
         firmware_mode[0] = 'fresh'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
             page.locator('#reloadFirmware').click()
@@ -419,9 +510,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
             "/api/v1/events", "/api/v1/actions/reconnect-phone",
+            "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
+            "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
+            "/api/v1/phones", "/api/v1/phones/select",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 1, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == 1, seen
+        assert sum(method == 'POST' for method,_,_ in seen) == 2, seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 

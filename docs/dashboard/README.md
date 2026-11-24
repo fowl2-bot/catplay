@@ -428,3 +428,19 @@ fixed owned `0700` `/run/catplay` exists. At-most-five-second publication thrott
 cleanup and graceful teardown are host tested. The default remains **off**;
 there is no live V851SE deployment. See
 [OPTIN-RECONCILE-SNAPSHOT-PUBLISHER-2026-11-24.md](OPTIN-RECONCILE-SNAPSHOT-PUBLISHER-2026-11-24.md).
+
+## Six deep device tools (ISSUE-180)
+
+Expanded the mobile console with **USB microscope, audio cockpit, Wi-Fi
+performance lab, device health, read-only firmware/recovery status, and
+anonymous phone-slot management**. The Wi-Fi capture reuses the existing
+validated source and stores at most 24 reset-aware counter observations
+in the active tab; all other new details are explicitly **optional strict
+read-only JSON contracts**, not yet provided by firmware. No fake
+measurements, audio capture, firmware flash operations or automatic phone
+switching are introduced. A phone slot can only be selected after explicit
+firmware advertisement and two confirmations; the current firmware has no
+such route. Source and compiled Chromium tests pass, with a **22,292-byte
+Brotli-11** static HTML/JS build. See
+[DEEP-DEVICE-TOOLS-2026-11-24.md](DEEP-DEVICE-TOOLS-2026-11-24.md)
+for schemas, source requirements, safety constraints and rollout stages.

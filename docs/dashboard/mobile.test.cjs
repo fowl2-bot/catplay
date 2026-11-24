@@ -39,9 +39,10 @@ test('accessible navigation has unique IDs and correct anchor targets', () => {
     assert.ok(ids.includes(href[1]), `missing link anchor: #${href[1]}`);
   }
   for (const [before, after] of [
-    ['status','recorder'],['recorder','actions'],['actions','headunit'],
-    ['headunit','wifi'],['wifi','firmware'],['firmware','section-settings'],
-    ['section-settings','system'],
+    ['status','usb'],['usb','audio'],['audio','wifi'],['wifi','health'],
+    ['health','recovery'],['recovery','phones'],['phones','recorder'],
+    ['recorder','actions'],['actions','headunit'],['headunit','firmware'],
+    ['firmware','section-settings'],['section-settings','system'],
   ]) assert.ok(html.indexOf(`id="${before}"`) < html.indexOf(`id="${after}"`));
 });
 

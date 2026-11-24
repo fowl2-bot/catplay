@@ -102,9 +102,11 @@
           const field = doc.createElement('span'); field.className = 'value'; field.textContent = value === null ? 'Unknown' : String(value);
           row.append(label, field); area.append(row);
         }
+        root.CatPlayRadioHistorySession?.record(d);
         text(doc,'wifiDetailsMessage','Observed radio diagnostics; counters are cumulative, not interference measurements.');
       } catch {
         area.replaceChildren();
+        root.CatPlayRadioHistorySession?.unavailable();
         text(doc,'wifiDetailsMessage','Detailed radio measurements unavailable on this firmware.');
       } finally { busyWifi = false; }
     }

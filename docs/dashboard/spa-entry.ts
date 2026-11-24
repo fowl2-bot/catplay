@@ -10,3 +10,6 @@ import "./admin.js";
 import "./diagnostics.js";
 import "./support.js";
 import "./quick-actions.js";
+
+import "./deep-tools.js";
+import "./wifi-history.js";
