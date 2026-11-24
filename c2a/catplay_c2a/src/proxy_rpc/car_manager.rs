@@ -99,7 +99,15 @@ impl CarManager {
             screen.max_fps.unwrap_or(30),
             screen.dpi(),
         );
-        let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
+        let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
+        if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
+            let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
+            if dashboard.is_some() {
+                overlay.set_dashboard(dashboard);
+            } else {
+                warn!("Native dashboard unavailable: unsupported display or HID descriptor");
+            }
+        }
 
         Ok(Self {
             car_media_clock,
@@ -271,7 +279,7 @@ impl CarManager {
         }
         self.flush_modes();
 
-        self.overlay.reconcile().await;
+        self.overlay.reconcile(self.modes.has_screen()).await;
 
         if let Some(screen) = self.alt_screen.reconcile().await {
             self.schedule_alt_screen_teardown(screen);
@@ -614,11 +622,6 @@ impl CarManager {
             }
             let encoded = decoded.and_then(|t| phone.media_clock().encode_remote(t).map(|t| t.0));
             hid.timestamp = encoded;
-
-            if !self.overlay.on_hid_interact() {
-                cmd.respond_ok();
-                return;
-            }
         }
 
         if let Command::SetNightMode(mode) = cmd.command() {
@@ -697,12 +700,26 @@ impl CarManager {
                 // Will immediately send modesChanged (because dirty flag is active)
             }
             Command::ForceKeyFrame(_) => {
-                self.overlay.force_keyframe();
+                if self.modes.has_screen() {
+                    self.overlay.force_keyframe();
+                }
                 cmd.respond_ok();
             }
-            Command::HidSendReport(_) => {
-                self.overlay.on_hid_interact();
-                // Generic UI interaction/clicked any button
+            Command::HidSendReport(hid) => {
+                let timestamp = if self.overlay.dashboard_enabled() {
+                    let now = self.car_media_clock.encode_local(Instant::now()).0;
+                    hid.timestamp
+                        .filter(|t| now.wrapping_sub(*t) <= (2u64 << 32))
+                        .map(|t| self.car_media_clock.decode_local(NtpU64(t)))
+                } else {
+                    None
+                };
+                if !self
+                    .overlay
+                    .on_dashboard_hid(&hid.uuid, hid.hid_report.as_ref(), timestamp, self.modes.has_screen())
+                {
+                    self.overlay.on_hid_interact();
+                }
                 cmd.respond_ok();
             }
             Command::SetNightMode(v) => {

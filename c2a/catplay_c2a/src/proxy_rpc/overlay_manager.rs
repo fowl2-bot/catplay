@@ -3,7 +3,10 @@ use crate::{
     proxy_rpc::OverlayPolicyDefault,
     ui::{
         UiRenderer, UiResult, UiState,
-        native_dashboard::render_policy::{Completion, RenderPolicy, Ticket},
+        native_dashboard::{
+            controller::Controller,
+            render_policy::{Completion, RenderPolicy, Ticket},
+        },
     },
 };
 use catplay_carplay::{
@@ -46,6 +49,7 @@ pub struct OverlayManager {
     renderer: Option<Arc<Mutex<UiRenderer>>>,
 
     policy: OverlayPolicyDefault,
+    dashboard: Option<Controller>,
     // stream_state: ResourceTransferType,
 }
 
@@ -73,6 +77,7 @@ impl OverlayManager {
             renderer: None,
 
             policy: OverlayPolicyDefault::new(hci),
+            dashboard: None,
             lazy_screen: None,
         }
     }
@@ -107,6 +112,34 @@ impl OverlayManager {
         }
     }
 
+    pub fn set_dashboard(&mut self, dashboard: Option<Controller>) {
+        self.dashboard = dashboard;
+    }
+
+    pub fn dashboard_enabled(&self) -> bool {
+        self.dashboard.is_some()
+    }
+
+    pub fn on_dashboard_hid(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, owns_screen: bool) -> bool {
+        let Some(dashboard) = self.dashboard.as_mut() else {
+            return false;
+        };
+        // The experimental mode never routes arbitrary input into pairing consent.
+        // Until explicit consent is implemented, pairing uses the legacy mode only.
+        if !owns_screen
+            || self.lazy_screen.is_none()
+            || self.iphone_peer.is_some()
+            || !matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
+        {
+            dashboard.deactivate();
+            return true;
+        }
+        if matches!(self.overlay_current, Some(UiState::NativeDashboard(_))) {
+            dashboard.input(uuid, report, timestamp, Instant::now());
+        }
+        true
+    }
+
     pub fn on_hid_interact(&mut self) -> bool {
         self.policy.on_hid_interact()
     }
@@ -117,6 +150,9 @@ impl OverlayManager {
             .checked_add(1)
             .expect("overlay epoch exhausted");
         self.render_policy.set_epoch(self.render_epoch);
+        if let Some(dashboard) = self.dashboard.as_mut() {
+            dashboard.deactivate();
+        }
         self.overlay_current = None;
         self.overlay_last_keyframe = None;
         self.retry_after = Instant::now();
@@ -184,6 +220,11 @@ impl OverlayManager {
                             Ok(()) => {
                                 if self.render_policy.delivered(ticket) {
                                     self.overlay_last_keyframe = Some(frame);
+                                    if let Some(UiState::NativeDashboard(view)) = self.overlay_current
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        dashboard.presented(view, Instant::now());
+                                    }
                                 }
                             }
                             Err((err, _)) => {
@@ -232,10 +273,24 @@ impl OverlayManager {
         self.schedule_overlay();
     }
 
-    async fn reconcile_overlay_next(&mut self) {
+    async fn reconcile_overlay_next(&mut self, owns_screen: bool) {
         self.policy.set_peer_state(self.peer_state());
         let _ = self.policy.reconcile().await;
-        let next = if self.lazy_screen.is_some() { self.policy.overlay() } else { None };
+        let mut next = if owns_screen && self.lazy_screen.is_some() {
+            self.policy.overlay()
+        } else {
+            None
+        };
+        if let Some(dashboard) = self.dashboard.as_mut() {
+            if matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none() {
+                dashboard.activate();
+                if let Some(view) = dashboard.view() {
+                    next = Some(UiState::NativeDashboard(view));
+                }
+            } else {
+                dashboard.deactivate();
+            }
+        }
         if self.overlay_current != next {
             self.overlay_last_keyframe = None;
             self.retry_after = Instant::now();
@@ -302,13 +357,19 @@ impl OverlayManager {
         }
     }
 
-    pub async fn reconcile(&mut self) {
-        self.reconcile_overlay_next().await;
+    pub async fn reconcile(&mut self, owns_screen: bool) {
+        self.reconcile_overlay_next(owns_screen).await;
         self.reconcile_overlay_frame().await;
         self.reconcile_screen_iphone().await;
     }
 
     pub fn force_keyframe(&mut self) {
+        if let Some(UiState::NativeDashboard(view)) = self.overlay_current
+            && (!matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
+                || self.dashboard.as_ref().and_then(Controller::view) != Some(view))
+        {
+            return;
+        }
         if let Some(iphone) = self.iphone_peer.as_ref() {
             iphone.request_keyframe();
         } else if let Some(a) = self.lazy_screen.as_mut()

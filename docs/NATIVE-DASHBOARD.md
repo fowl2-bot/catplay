@@ -46,3 +46,20 @@ descriptor and event cadence remain unverified. The adapter is not yet wired
 to CarManager; no existing pairing behavior was changed. Next: bind negotiated
 main-display/device UUIDs to a session-specific controller, add opt-in menu
 activation and fake-peer handoff tests.
+
+## Experimental runtime entry point
+Set CATPLAY_NATIVE_DASHBOARD=1 in a controlled future test to opt in; it is off
+by default. CarManager admits only one main display, full-screen geometry,
+and one unambiguous supported negotiated HID device. All other cases use the
+existing welcome policy. Controller activation requires no phone, owned screen
+and an established screen sink. Reports must have a fresh local-clock NTP
+timestamp, correct UUID, and a neutral report after activation. The first
+successfully submitted native frame establishes the input epoch; subsequent
+selections are fenced against the last submitted view. Touch release may
+precede focus redraw on the same page. Phone-connected HID is forwarded with
+the existing timestamp translation and no local pairing consumption.
+Native-mode raw reports cannot confirm Bluetooth pairing; explicit pairing
+consent is not implemented yet, so the experimental mode must not be deployed
+as a replacement for normal pairing. Use the default mode for pairing.
+No actual i30 descriptor or timing evidence; no vehicle activation.
+31 targeted host tests passed, including four controller regressions.
