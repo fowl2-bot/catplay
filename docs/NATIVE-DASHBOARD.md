@@ -29,3 +29,20 @@ blocking encoder until completion, rejects superseded tickets, invalidates
 cache on car/phone peer changes and retries failures with a 200 ms delay.
 No pre-rendering before car-screen SETUP; this trades initial latency for
 bounded resource use and explicit sink ownership. Hardware timing is unmeasured.
+
+## Negotiated HID adapter
+The decoder matches exact existing CatPlay descriptor constructors for full
+and minimal rotary controls, single-touch, and single-touch with cancel. It
+validates report lengths, reserved bits, coordinate ranges, device/display
+UUIDs and owner/epoch. A new binding or malformed input requires a neutral
+report before another action. Touch outside the stable rectangle cancels
+capture. Relative wheel reports deliberately produce one navigation step per
+report; absolute joystick axes are not interpreted. The basic knob descriptor
+has a report-count inconsistency and is not supported. Unknown descriptors,
+report-ID variants and multi-touch are not inferred from byte lengths.
+Six new tests cover descriptor mutation/truncation, rotary edges, malformed
+reports, touch-to-menu behavior, cancellation and wrong origin. The real i30
+descriptor and event cadence remain unverified. The adapter is not yet wired
+to CarManager; no existing pairing behavior was changed. Next: bind negotiated
+main-display/device UUIDs to a session-specific controller, add opt-in menu
+activation and fake-peer handoff tests.

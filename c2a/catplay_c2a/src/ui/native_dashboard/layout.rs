@@ -65,6 +65,9 @@ impl Geometry {
         }
         Some(Self { x, y, w, h })
     }
+    pub fn fits(self, width: u32, height: u32) -> bool {
+        self.x.checked_add(self.w).is_some_and(|x| x <= width) && self.y.checked_add(self.h).is_some_and(|y| y <= height)
+    }
     pub fn normalize(self, x: u32, y: u32) -> Option<(u16, u16)> {
         let dx = x.checked_sub(self.x)?;
         let dy = y.checked_sub(self.y)?;
