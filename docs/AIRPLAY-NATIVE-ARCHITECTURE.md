@@ -191,3 +191,55 @@ The clock source is unchanged from the pinned runtime base. Do not
 silently enable PLL correction for the whole runtime; resolve that
 separately with clock ownership and measurements. All other tests passed
 in a separately recorded filtered run.
+
+## Restricted control profile and reverse media binding
+
+The opt-in `AirPlayReceiver::with_verified_mirror_controller` hook now
+uses the existing AppleTV receiver rather than a second RTSP server. It
+requires a controller pre-enrolled in a dedicated HomeKit trust store.
+The real HAP PairVerify completion exposes the verified controller UUID
+and public key; the helper retains those only as verified identity,
+requires the pinned key in verify-only mode, rejects enrollment and
+legacy MFi authentication, and exposes the identity only after the
+encrypted-control transition. A detected trust revocation invalidates
+the restricted policy; subsequent re-enrollment does not authorize the
+same connection. Removed logging of the PairVerify shared secret and
+debug representation of intermediate PairVerify state.
+
+The restricted dispatch explicitly denies media SETUP, RECORD and
+commands until the native session and actual display owner are wired.
+OPTIONS is available before authentication; after verified control,
+the existing /info and /fp-setup handlers are available. This is a
+development hook, not an advertised/usable AirPlay endpoint. Existing
+CarPlay and legacy AppleTV constructors and dispatch remain unchanged.
+The H.264-only advertised feature set is provisional; discovery and
+pairing order still need a real iPhone compatibility check. Dedicated
+trust-store provisioning, enrollment UX, rate limiting, and revocation
+notification to the eventual media owner are not yet implemented.
+
+`MediaPeerBinding` and `ScreenReceiverSession::with_authenticated_peer`
+provide the actual reverse TCP socket restriction at the existing
+TcpSession::init_stream hook, checking both local and remote IP and IPv6
+scope before creating the frame codec. Ports may differ. The opt-in
+screen session accepts only negotiated ChaCha and explicitly removes
+PreferPolySkip even when the C2A build enables that feature. IP binding
+is not cryptographic identity and legacy AES-CTR is not AEAD. The
+existing screen receiver still has legacy presentation/clear-screen
+behavior; this hook does not by itself make it a safe parked mirror.
+No runtime caller selects either new hook.
+
+Two media wire paths need to remain distinct: the bounded native record
+decoder currently models the observed legacy H.264 encrypted payload
+format; the existing HAP ChaCha screen codec uses its own authenticated
+header/body/tag handling. Do not pass ChaCha records to an AES-shaped
+callback or turn off tag verification to make a connection succeed.
+Next: adapt the authenticated decoded ScreenFrame path into native
+validated ingress/ownership, before enabling any media negotiation.
+
+Verification: real offline locked Cargo check of catplay_carplay passed
+using a private target directory and the existing native toolchain.
+Six exact-source control policy/address tests and all 54 standalone
+media tests passed. Added three real HAP PairVerify/enrollment tests
+to the existing crate; Cargo's offline test dependency resolution
+failed on uncached downcast 0.11.0, so these tests were not run.
+Full C2A build and live testing remain outstanding.

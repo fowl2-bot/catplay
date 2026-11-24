@@ -275,3 +275,12 @@ Verification: 54 standalone Rust tests passed, 68 of 69 exact-source tests
 passed (one unchanged existing PLL drift test fails with DISABLE_PLL=true;
 68 passed with that specific test excluded), and 52 Python tests passed.
 No new dependencies or device changes.
+
+## Verified control and peer binding checkpoint
+
+New opt-in hooks are in catplay_carplay's pairing, AppleTV receiver and
+screen receiver code. Real catplay_carplay Cargo check passed (private
+target/airplay-cargo). The source harness control-source-check.rs passes
+6 tests; native media suite passes 54 tests. The new actual HAP tests
+remain unrun because the existing mockall dev-dependency graph needs
+uncached downcast 0.11.0. No runtime call sites or discovery changes.

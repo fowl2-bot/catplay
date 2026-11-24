@@ -1,3 +1,5 @@
+mod verified_peer;
+pub use verified_peer::VerifyOnlyPeer;
 mod pairing_helper_rx;
 pub use pairing_helper_rx::*;
 
