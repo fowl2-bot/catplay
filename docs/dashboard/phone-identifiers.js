@@ -97,7 +97,12 @@
       expiryTimer=null;expiresAt=null;
       container.replaceChildren();container.hidden=true;
     }
-    function cancel() {sequence++;controller?.abort();controller=null;fetching=false;clear();}
+    function cancel() {
+      sequence++;controller?.abort();controller=null;fetching=false;clear();
+      // The canceled request's finally block no longer owns the generation.
+      // Restore controls now, even if its fetch never settles after abort.
+      disableButtons(false);
+    }
     function disableButtons(on){now.disabled=on;every.disabled=on;}
     function remember(value) {
       always=value;
@@ -188,7 +193,7 @@
     now.addEventListener('click',()=>{void reveal();});
     every.addEventListener('click',()=>{remember(true);void reveal();});
     hide.addEventListener('click',()=>{
-      remember(false);cancel();requested=false;disableButtons(false);
+      remember(false);cancel();requested=false;
       msg.textContent='Identifiers hidden and display preference reset.';
     });
     doc.addEventListener?.('visibilitychange',()=>{

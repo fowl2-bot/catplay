@@ -496,6 +496,9 @@ by default, and no identity bytes enter storage, URLs or logs. A valid
 fresh connected phone session, visible tab, separately enabled local
 firmware endpoint and explicit or previously remembered opt-in are required.
 Disconnection, loss of freshness, tab hiding and Hide/reset clear details;
-source observations expire after 60 seconds. UI/source tests pass; no
+source observations expire after 60 seconds. Canceled reads immediately
+restore Show controls, with independent request generations preventing old
+responses from overriding newer requests. Remembered Show every time may
+request again after a later visit, phone reconnection or tab return. UI/source tests pass; no
 verified identifier source or live dongle activation exists yet. See
 [PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md](PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md).

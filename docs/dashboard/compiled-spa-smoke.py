@@ -609,6 +609,42 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')")
         assert len(identifier_requests)==previous, 'Hide/reset must prevent future automatic disclosure'
         assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
+        # Real compiled JS race acceptance: an old, never-settling identity
+        # request must not strand Show controls on disconnect, and a late
+        # reply must not overtake the next explicit observation.
+        page.evaluate("""() => {
+          const race={calls:[],oldResult:null,newResult:null};
+          const transport=() => new Promise(resolve=>race.calls.push(resolve));
+          race.session=window.CatPlayPhoneIdentifiers.init(document,transport,window.localStorage,Date.now,window);
+          race.session.status({links:{phone_session:'connected'}});
+          race.old=race.session.reveal();
+          race.old.then(value=>{race.oldResult=value;});
+          race.reply=name=>({ok:true,status:200,text:async()=>JSON.stringify({
+            schema_version:1,sampled_at:new Date().toISOString(),
+            phones:[{slot:1,name,model:null,bluetooth_mac:null,wifi_mac:null,device_id:null}]
+          })});
+          window.__identityRace=race;
+        }""")
+        assert page.locator('#showPhoneIdentifiersNow').is_disabled()
+        page.evaluate("() => window.__identityRace.session.status(null)")
+        assert page.locator('#showPhoneIdentifiersNow').is_enabled(), 'canceled request must immediately restore Show now'
+        assert page.locator('#showPhoneIdentifiersAlways').is_enabled(), 'canceled request must immediately restore Show every time'
+        page.evaluate("""() => {
+          const r=window.__identityRace;
+          r.session.status({links:{phone_session:'connected'}});
+          r.newer=r.session.reveal();r.newer.then(value=>{r.newResult=value;});
+          r.calls[0](r.reply('Old stale observation'));
+        }""")
+        page.wait_for_function("() => window.__identityRace.oldResult===false")
+        assert page.locator('#showPhoneIdentifiersNow').is_disabled(), 'old finalizer cannot enable newer pending request'
+        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0, 'late abandoned identity must never render'
+        page.evaluate("() => window.__identityRace.calls[1](window.__identityRace.reply('New observed phone'))")
+        page.wait_for_function("() => window.__identityRace.newResult===true")
+        assert page.locator('#showPhoneIdentifiersNow').is_enabled()
+        assert 'New observed phone' in page.locator('#phoneIdentifiersData').inner_text()
+        assert 'Old stale observation' not in page.locator('#phoneIdentifiersData').inner_text()
+        page.locator('#hidePhoneIdentifiers').click()
+        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",

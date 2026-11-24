@@ -22,8 +22,11 @@ there is **no verified phone-identity producer or live V851SE activation**.
 - **Show every time** performs the same single confirmed read and saves
   only the literal preference string `always` under
   `catplay.phone_identifiers.show_every_time.v1` in browser `localStorage`.
-  On later dashboard visits, that prior opt-in permits **one** request when
-  the current validated phone session is connected and the page is visible.
+  On later dashboard visits, after a phone reconnects, or when the tab
+  becomes visible again, that prior opt-in permits **one request per event**
+  when the current validated phone session is connected and the page is
+  visible. This is a remembered consent to read again, not just a preference
+  to display previously fetched data.
   The results panel is expanded when valid details arrive. An error or
   blocked storage cannot silently persist identifiers. No identifier
   bytes, names, MACs, response payload or selected slot IDs are stored.
@@ -34,7 +37,9 @@ there is **no verified phone-identity producer or live V851SE activation**.
   sampled timestamp, including while an otherwise healthy tab remains open.
   Expiration never triggers background polling or automatic retries.
   Late responses after Hide/disconnect/visibility change are rejected by
-  a request generation fence and cannot repopulate identifiers.
+  a request generation fence and cannot repopulate identifiers. The Show
+  controls are re-enabled immediately on abort even if the canceled network
+  request never settles; an old finalizer cannot affect a newer request.
 - This read-only list **never joins with** the separate anonymous phone
   selection inventory. An identifier response cannot enable a Select
   phone button, authorise a POST to `/phones/select`, or imply a paired
@@ -90,7 +95,7 @@ provided. A 503 displays “unavailable,” never its raw error body.
 
 ## Acceptance and remaining work
 
-- **94 Node tests** pass across the dashboard suite, including 13 dedicated
+- **96 Node tests** pass across the dashboard suite, including 13 dedicated
   disclosure tests: no default request, explicit Show now, remembered choice
   across visits, Hide/reset, storage refusal, malformed or oversized JSON,
   invalid Unicode/MAC/device IDs, 60s expiry, disconnect/hidden tab,
@@ -101,8 +106,8 @@ provided. A 503 displays “unavailable,” never its raw error body.
   synthetic 503/200, inert HTML-like names, no default disclosure, local
   preference-only persistence, explicit hide/reset, persisted consent on
   reload, and no new unexpected external URLs or horizontal overflow.
-- One static HTML plus hashed JS, **105,720 bytes raw / 26,198 Brotli-11 /
-  30,103 gzip-9 bytes**. No framework, fonts, remote dependencies or
+- One static HTML plus hashed JS, **105,844 bytes raw / 26,225 Brotli-11 /
+  30,161 gzip-9 bytes**. No framework, fonts, remote dependencies or
   browser persistence of identity payloads.
 
 The backend source owner must separately verify that any legitimate

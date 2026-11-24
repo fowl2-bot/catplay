@@ -255,6 +255,10 @@ test('Hide or disconnect mid-flight aborts and fences stale late identity bytes'
     if(mode==='hide')doc.getElementById('hidePhoneIdentifiers').click();
     else session.status(null);
     assert.equal(calls[0][1].signal.aborted,true);
+    assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,false,
+      'aborting must restore Show now immediately, before stalled fetch settles');
+    assert.equal(doc.getElementById('showPhoneIdentifiersAlways').disabled,false,
+      'aborting must restore Show every time immediately');
     finish({status:200,ok:true,text:async()=>JSON.stringify(fresh())});
     assert.equal(await pending,false);
     assert.equal(doc.getElementById('phoneIdentifiersData').hidden,true);
@@ -279,4 +283,54 @@ test('source expiry timer clears identifiers without any polling',async()=>{
   assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0);
   assert.equal(doc.getElementById('phoneIdentifiersData').hidden,true);
   assert.match(doc.getElementById('phoneIdentifiersMessage').textContent,/expired/);
+});
+
+
+test('aborted stale request cannot override a newly connected explicit request or its controls',async()=>{
+  const doc=makeDom(),store=makeStore();
+  const requests=[];
+  const server=(url,options)=>new Promise(resolve=>{requests.push({url,options,resolve});});
+  const session=identity.init(doc,server,store,()=>at,{setTimeout,clearTimeout});
+  session.status(connected());
+  const first=session.reveal();
+  assert.equal(requests.length,1);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,true);
+  session.status(null);
+  assert.equal(requests[0].options.signal.aborted,true);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,false);
+  session.status(connected());
+  const second=session.reveal();
+  assert.equal(requests.length,2);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,true,
+    'new request owns disabled controls until its own completion');
+  requests[0].resolve({status:200,ok:true,text:async()=>JSON.stringify(fresh())});
+  assert.equal(await first,false);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,true,
+    'old finalizer must not re-enable controls for active new request');
+  assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0);
+  const newest=fresh();newest.phones[0].name='New observed phone';
+  requests[1].resolve({status:200,ok:true,text:async()=>JSON.stringify(newest)});
+  assert.equal(await second,true);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,false);
+  assert.equal(doc.getElementById('showPhoneIdentifiersAlways').disabled,false);
+  assert.equal(doc.getElementById('phoneIdentifiersData').children[0].children[1].children[1].textContent,'New observed phone');
+  assert.deepEqual(store.writes,[]);
+});
+
+test('hiding a tab mid-flight immediately restores both Show controls without replaying identifiers',async()=>{
+  const doc=makeDom(),store=makeStore();let finish;
+  const transport=()=>new Promise(resolve=>{finish=resolve;});
+  const session=identity.init(doc,transport,store,()=>at,{setTimeout,clearTimeout});
+  session.status(connected());
+  const pending=session.reveal();
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,true);
+  doc.toggleHidden(true);
+  assert.equal(doc.getElementById('showPhoneIdentifiersNow').disabled,false);
+  assert.equal(doc.getElementById('showPhoneIdentifiersAlways').disabled,false);
+  finish({status:200,ok:true,text:async()=>JSON.stringify(fresh())});
+  assert.equal(await pending,false);
+  assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0);
+  doc.toggleHidden(false);
+  assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0,
+    'Show now is not remembered when the user returns to the tab');
 });
