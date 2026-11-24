@@ -11,8 +11,9 @@ policy**. No hardware sample, on-device profiler or firmware release occurred.
 2. `StatusRead::to_json()` uses `serde_json::to_string()`, which grows a byte
    vector and converts it to a string. The opt-in `StatusFileExporter`
    previously called this on every `publish_once()` and immediately wrote the
-   string into an atomic 0600 private status file. It is not currently wired
-   into production startup.
+   string into an atomic 0600 private status file. ISSUE-174 subsequently
+   added a **default-off explicit opt-in** in the existing reconcile loop;
+   no dongle startup/deployment has been enabled.
 3. At the time of the original ISSUE-122 measurement the separate firmware
    `carlinkit-otalib` status reader performed **two** JSON deserializations:
    a typed `Document` and a dynamic `serde_json::Value` for required nullable

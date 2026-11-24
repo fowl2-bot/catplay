@@ -5,12 +5,15 @@
 //! explicitly create the private tmpfs directory and call `publish_once`.
 //! Browser clients should only read through a separate validated HTTP endpoint.
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::status::{Freshness, StatusEncodeError, StatusReader};
@@ -20,12 +23,16 @@ pub const EVENTS_FILENAME: &str = "events-v1.json";
 pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
+pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(5);
+const PUBLISHER_LOCK: &str = ".publisher.lock";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StatusExportError {
     #[error("unsafe or missing private status directory")]
     UnsafeDirectory,
+    #[error("another snapshot producer already owns this directory")]
+    ConcurrentProducer,
     #[error("status source is stale")]
     Stale,
     #[error("head-unit session is missing or no longer current")]
@@ -111,6 +118,9 @@ impl StatusFileExporter {
     pub fn path(&self) -> PathBuf {
         self.dir.join(STATUS_FILENAME)
     }
+    pub fn invalidate(&self) -> Result<(), StatusExportError> {
+        invalidate(&self.dir, STATUS_FILENAME)
+    }
 
     /// Write a complete <=16 KiB snapshot to a unique 0600 temporary file,
     /// then atomically rename in the same directory. Never rewrite the public
@@ -192,6 +202,95 @@ impl HeadUnitFileExporter {
         let mut body = Vec::with_capacity(1024);
         serde_json::to_writer(&mut body, &read.snapshot).map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
         publish_bytes(&self.dir, HEADUNIT_FILENAME, &body, MAX_HEADUNIT_BYTES)
+    }
+}
+
+/// An EXPLICIT opt-in, cooperative publisher run by the existing engine
+/// reconcile loop. No background thread, listener or directory creation.
+/// The file lock prevents overlapping publisher processes from clobbering
+/// each other's private snapshots. The lock inode deliberately remains in
+/// the trusted directory after shutdown; unlinking could split the lock.
+pub struct RuntimeSnapshotPublisher {
+    status: StatusFileExporter,
+    events: EventsFileExporter,
+    headunit: HeadUnitFileExporter,
+    _lock: File,
+    next_due: Instant,
+}
+
+impl RuntimeSnapshotPublisher {
+    pub fn new(reader: StatusReader, dir: impl AsRef<Path>, now: Instant) -> Result<Self, StatusExportError> {
+        let dir = dir.as_ref();
+        private_dir(dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(dir.join(PUBLISHER_LOCK))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+            return Err(StatusExportError::UnsafeDirectory);
+        }
+        // Non-blocking OS flock is released if the producer exits/crashes.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(StatusExportError::ConcurrentProducer);
+        }
+        let publisher = Self {
+            status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
+            events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
+            headunit: HeadUnitFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
+            _lock: file,
+            next_due: now,
+        };
+        // Invalidate all snapshots left by the previous process before the
+        // first new publication; a successful lock does NOT imply the old
+        // data belongs to this process or car session.
+        publisher.remove_snapshots()?;
+        Ok(publisher)
+    }
+
+    fn remove_snapshots(&self) -> Result<(), StatusExportError> {
+        self.status.invalidate()?;
+        invalidate(&self.events.dir, EVENTS_FILENAME)?;
+        invalidate(&self.headunit.dir, HEADUNIT_FILENAME)?;
+        Ok(())
+    }
+
+    /// Returns true only when a due publication cycle ran. A missing car
+    /// handshake is normal and removes the old head-unit file.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if now < self.next_due {
+            return false;
+        }
+        self.next_due = now + SNAPSHOT_PERIOD;
+        if let Err(err) = self.status.publish_once() {
+            let _ = self.status.invalidate();
+            log::warn!("CatPlay private status export unavailable: {err}");
+        }
+        if let Err(err) = self.events.publish_once() {
+            let _ = invalidate(&self.events.dir, EVENTS_FILENAME);
+            log::warn!("CatPlay private event export unavailable: {err}");
+        }
+        match self.headunit.publish_once() {
+            Ok(_) | Err(StatusExportError::Unavailable) => {}
+            Err(err) => {
+                let _ = invalidate(&self.headunit.dir, HEADUNIT_FILENAME);
+                log::warn!("CatPlay private head-unit export unavailable: {err}");
+            }
+        }
+        true
+    }
+}
+
+impl Drop for RuntimeSnapshotPublisher {
+    fn drop(&mut self) {
+        // Best-effort graceful shutdown: on crash the firmware's independent
+        // TTL and BOOTTIME checks remain necessary.
+        if let Err(err) = self.remove_snapshots() {
+            log::warn!("CatPlay private snapshot cleanup unavailable: {err}");
+        }
     }
 }
 
@@ -428,5 +527,103 @@ mod tests {
         ));
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(EventsFileExporter::new(source.reader(), &dir.0, Duration::from_secs(60)).is_ok());
+    }
+    #[test]
+    fn reconcile_publisher_writes_only_when_due_and_cleans_up() {
+        use crate::status::LinkState;
+        let dir = TestDir::new();
+        let source = RuntimeStatus::new();
+        source
+            .publisher()
+            .transport(LinkState::Connected, true, false);
+        let now = Instant::now();
+        let mut worker = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
+        let status = dir.0.join(STATUS_FILENAME);
+        let events = dir.0.join(EVENTS_FILENAME);
+        let headunit = dir.0.join(HEADUNIT_FILENAME);
+        assert!(!status.exists());
+        assert!(!events.exists());
+        assert!(!headunit.exists());
+        assert!(worker.tick(now));
+        for path in [&status, &events] {
+            assert!(path.exists());
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!headunit.exists());
+        let before = fs::metadata(&status).unwrap().modified().unwrap();
+        assert!(!worker.tick(now + Duration::from_secs(4)));
+        assert_eq!(fs::metadata(&status).unwrap().modified().unwrap(), before);
+        source.heartbeat();
+        assert!(worker.tick(now + SNAPSHOT_PERIOD));
+        drop(worker);
+        assert!(!status.exists());
+        assert!(!events.exists());
+        assert!(!headunit.exists());
+        assert!(dir.0.join(PUBLISHER_LOCK).exists(), "lock inode must persist");
+    }
+
+    #[test]
+    fn publisher_owns_single_lease_and_invalidates_previous_run_files() {
+        let dir = TestDir::new();
+        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME] {
+            fs::write(dir.0.join(name), b"old source data").unwrap();
+        }
+        let source = RuntimeStatus::new();
+        let now = Instant::now();
+        let first = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
+        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME] {
+            assert!(!dir.0.join(name).exists(), "old process data must be cleared");
+        }
+        assert!(matches!(
+            RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now),
+            Err(StatusExportError::ConcurrentProducer)
+        ));
+        drop(first);
+        assert!(RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).is_ok());
+    }
+
+    #[test]
+    fn publisher_rejects_missing_public_and_symlinked_lease_directories() {
+        let dir = TestDir::new();
+        let source = RuntimeStatus::new();
+        let now = Instant::now();
+        assert!(matches!(
+            RuntimeSnapshotPublisher::new(source.reader(), dir.0.join("missing"), now),
+            Err(StatusExportError::UnsafeDirectory)
+        ));
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now),
+            Err(StatusExportError::UnsafeDirectory)
+        ));
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let sentinel = dir.0.join("sentinel");
+        fs::write(&sentinel, b"keep me").unwrap();
+        symlink(&sentinel, dir.0.join(PUBLISHER_LOCK)).unwrap();
+        assert!(RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).is_err());
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn publisher_refresh_removes_headunit_file_after_session_ends() {
+        use crate::status::Dimensions;
+        use catplay_carplay::msg::{ControllerFeature, InfoMessageResponse};
+        let dir = TestDir::new();
+        let source = RuntimeStatus::new();
+        let now = Instant::now();
+        let session = source
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        session.observe_headunit(&InfoMessageResponse::default(), &[ControllerFeature::Hevc]);
+        let mut worker = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
+        assert!(worker.tick(now));
+        let path = dir.0.join(HEADUNIT_FILENAME);
+        assert!(path.exists());
+        drop(session);
+        source.heartbeat();
+        assert!(!worker.tick(now + Duration::from_secs(1)));
+        assert!(path.exists(), "old file remains until next 5s poll or 60s server TTL");
+        assert!(worker.tick(now + SNAPSHOT_PERIOD));
+        assert!(!path.exists(), "next due poll removes previous car capabilities");
     }
 }

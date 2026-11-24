@@ -416,3 +416,15 @@ started. See
 [PRODUCER-SNAPSHOT-BRIDGE-2026-11-23.md](PRODUCER-SNAPSHOT-BRIDGE-2026-11-23.md)
 for the 0700/0600 IPC contract, tests and required stale-file/boot-generation
 firmware safeguards before actual device activation.
+
+
+## Opt-in runtime IPC publisher (ISSUE-174)
+
+Source-only CatPlay engine integration can now publish `status-v1.json`,
+`events-v1.json` and session-scoped `headunit-v1.json` through the existing
+reconcile loop **only** when `CATPLAY_PRIVATE_SNAPSHOT_EXPORT=1` and a
+fixed owned `0700` `/run/catplay` exists. At-most-five-second publication throttle on reconcile iterations,
+`0600` atomic files, exclusive producer file lease, stale-previous-process
+cleanup and graceful teardown are host tested. The default remains **off**;
+there is no live V851SE deployment. See
+[OPTIN-RECONCILE-SNAPSHOT-PUBLISHER-2026-11-24.md](OPTIN-RECONCILE-SNAPSHOT-PUBLISHER-2026-11-24.md).

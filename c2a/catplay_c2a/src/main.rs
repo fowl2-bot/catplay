@@ -56,7 +56,7 @@ async fn main() {
 
     let mut main = Main::start().await;
     match main {
-        Err(err) => {
+        Err(ref err) => {
             error!("Failed to start: {}", err);
         }
         Ok(ref mut main) => {
@@ -68,6 +68,9 @@ async fn main() {
         }
     }
 
+    // process::exit skips destructors. Release private snapshot leases and
+    // unlink current IPC files before this explicit abnormal exit.
+    drop(main);
     drop(b);
     exit(1);
 }

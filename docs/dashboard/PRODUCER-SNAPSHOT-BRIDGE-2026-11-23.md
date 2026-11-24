@@ -60,19 +60,21 @@ separate responsibilities.
 1. The integration supervisor must ensure `/run/catplay` is a **trusted,
    0700 owned tmpfs directory** whose UID is shared/accepted by the firmware
    reader; files are 0600, atomic and never served by following symlinks.
-   No producer polling/startup is presently wired into `Main::start`.
+   ISSUE-174 now provides an **explicitly opt-in, default-off** publisher
+   through the existing engine reconcile loop; it is not enabled on the
+   dongle. See [the opt-in publication contract](OPTIN-RECONCILE-SNAPSHOT-PUBLISHER-2026-11-24.md).
 2. Call the status/events exporters regularly *outside* the mutex and the
    head-unit exporter only while the current session is valid; call it also
    after session end to remove the old file. A stopped publisher must not
    silently leave files that look fresh.
-3. **Known firmware review gap:** `tools::route` currently passes
-   `mtime_now=None` for `events-v1.json` and `headunit-v1.json` private
-   reads. If CatPlay crashes or the OS restarts without clearing the tmpfs,
-   old events/head-unit files could remain available without fresh source.
-   The firmware owner should require a bounded mtime/lease or validated
-   per-boot active-session generation before enabling either route. A
-   time-bounded mtime requires a regular exporter heartbeat; verify RTC
-   uncertainties when deriving wall-clock freshness from file timestamps.
+3. Firmware ISSUE-166, independently reviewed 24 November, added a
+   **60-second TTL and boot-uptime/boot-epoch safeguards**. The opt-in
+   publisher refreshes no more frequently than every 5 seconds when the
+   existing engine reconcile loop progresses. This is not an independent
+   heartbeat if the loop stalls.
+   A force-killed process may still leave a file eligible within that TTL;
+   no immediate process-liveness proof exists. This remains a rollout gate
+   if instantaneous invalidation is required.
 4. Compare `uptime_ms` against the firmware's own `CLOCK_BOOTTIME` to reject
    snapshots from an earlier kernel boot. A fresh file alone is insufficient
    to claim a successful connection.

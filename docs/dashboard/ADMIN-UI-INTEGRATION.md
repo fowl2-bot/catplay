@@ -85,8 +85,10 @@ access or switching on live V851SE services without review.
 
 `c2a/catplay_c2a/src/status_export.rs` now provides a **tested opt-in**
 atomic status-v1 file writer. It implements the IPC publisher described
-above, but is **not wired to `Main::do_loop`**, nor has the firmware consumer
-been implemented. The source code validates a pre-created private owned
+above, and was originally not connected to the runtime. Source-only ISSUE-174
+subsequently added an **explicit opt-in, default-off** publisher via
+`Main::do_loop`; firmware HTTP consumers now have independently reviewed
+source handlers but are not active on the dongle. The source code validates a pre-created private owned
 directory and writes 0600 JSON snapshots through a same-directory temporary
 file plus rename. The firmware integration owner must confirm the target
 filesystem, permissions for the separate HTTP process, resource budget,
