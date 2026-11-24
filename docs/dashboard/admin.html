@@ -170,6 +170,23 @@
     .diagnostic-insight { margin:6px 0 16px; border-left:3px solid var(--mint); padding:9px 12px;
       border-radius:0 8px 8px 0; background:#1a383c; color:#d8f7ee; font-size:13px; overflow-wrap:anywhere; }
     .diagnostic-insight:empty { display:none; }
+    .evidence-rail { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:12px 0 16px; }
+    .evidence-node { min-width:0; display:grid; gap:4px; border:1px solid #42626a; border-radius:11px;
+      background:linear-gradient(155deg,#203b42,#142d33); padding:10px 12px; }
+    .evidence-node .micro { text-transform:uppercase; font-size:10px; letter-spacing:.07em; }
+    .evidence-value { color:#f0fdf9; font-size:15px; line-height:1.4; font-weight:750; overflow-wrap:anywhere; }
+    .evidence-node.tone-good { border-color:#508c7d; box-shadow:inset 0 0 0 1px #508c7d26; }
+    .evidence-node.tone-bad { border-color:#9e6569; }
+    .evidence-node.tone-warning { border-color:#987747; }
+    .evidence-rail:empty { display:none; }
+    .sample-ledger { width:100%; overflow-x:auto; scrollbar-width:thin; margin:0; }
+    .sample-ledger table { width:100%; min-width:310px; border-collapse:collapse; text-align:left; font-size:12px; }
+    .sample-ledger th,.sample-ledger td { padding:8px 7px; border-bottom:1px solid #34535b; font-variant-numeric:tabular-nums; }
+    .sample-ledger th { color:var(--mint-dim); font-size:11px; }
+    .sample-ledger td { color:#d5e8e3; }
+    .sample-ledger td:last-child { color:var(--muted); }
+    @media(min-width:680px) { .evidence-rail { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+
     .phone-slot span { grid-column:1; grid-row:2; }
     .phone-slot button { grid-column:2; grid-row:1 / span 2; max-width:170px; white-space:normal; }
     .graph-wrap { min-width:0; }
@@ -275,6 +292,7 @@
       <div class="deep-headline"><span id="usbDeepFallback" class="feature-tag">Head-unit USB link: Unknown</span>
         <p>Inspect the observed USB role, VBUS, enumeration, speed and cumulative resets. No control transfers are sent by this page.</p></div>
       <p id="usbDeepMessage" class="message" role="status" aria-live="polite">Checking USB instrumentation…</p>
+      <div id="usbDeepVisual" class="evidence-rail" role="group" aria-label="Current reported usb observations"></div>
       <p id="usbDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="usbDeepData" class="deep-rows"></div>
       <p class="deep-footnote">Reset/error counters are only meaningful when reported by a real kernel or driver source. Unknown is not zero.</p>
@@ -283,6 +301,7 @@
       <div class="section-head"><div><span class="eyebrow">03 / Media</span><h2 id="audioDeepTitle">Audio cockpit</h2></div><button id="reloadAudioDeep" type="button" class="ghost">Refresh audio</button></div>
       <div class="deep-headline"><p>See playback and microphone routing, negotiated format, buffering and underrun/overrun counters.</p></div>
       <p id="audioDeepMessage" class="message" role="status" aria-live="polite">Checking audio pipeline…</p>
+      <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>
       <p id="audioDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="audioDeepData" class="deep-rows"></div>
       <p class="deep-footnote">No microphone capture, recording, playback or audio-control commands. Format fields are observed, not assumed from device capabilities.</p>
@@ -299,12 +318,22 @@
       <p id="wifiCaptureMessage" class="micro" role="status">Only measured radio samples appear here. Sampling runs in this visible tab only when started.</p>
       <div class="compact-grid"><article class="graph-wrap"><h3>Connected Wi-Fi clients</h3><div id="wifiClientsChart" class="graph-bars" role="img" aria-label="Observed client counts; no samples yet"><span class="graph-no-data">No samples</span></div></article>
         <article class="graph-wrap"><h3>TX retries per sample interval</h3><div id="wifiRetriesChart" class="graph-bars" role="img" aria-label="Observed TX retry count changes; no samples yet"><span class="graph-no-data">No samples</span></div></article></div>
-      <p class="deep-footnote">AP mode cannot report its own receive RSSI. Retry increases are per observed sample interval, not interference percentages. Counter resets are excluded from rate calculations.</p>
+      <details class="technical-details" id="wifiSampleDetails">
+        <summary class="details-label">Observed sample details <span id="wifiSampleCount" class="micro">· 0 samples</span></summary>
+        <div class="sample-ledger">
+          <table aria-label="Tab-local measured Wi-Fi sample history">
+            <thead><tr><th scope="col">Time UTC</th><th scope="col">Clients</th><th scope="col">TX retry change</th><th scope="col">Source note</th></tr></thead>
+            <tbody id="wifiSampleRows"><tr><td colspan="4">No observed samples yet.</td></tr></tbody>
+          </table>
+        </div>
+      </details>
+      <p class="deep-footnote">AP mode cannot report its own receive RSSI. Retry increases are per observed sample interval, not interference percentages. Counter resets and sampling gaps are excluded, not counted as zero.</p>
     </section>
     <section id="health" class="panel" aria-labelledby="healthDeepTitle">
       <div class="section-head"><div><span class="eyebrow">05 / Reliability</span><h2 id="healthDeepTitle">Device health</h2></div><button id="reloadHealthDeep" type="button" class="ghost">Refresh health</button></div>
       <p class="micro" id="healthSystemFallback">System memory and load data appear in System diagnostics when available.</p>
       <p id="healthDeepMessage" class="message" role="status" aria-live="polite">Checking thermal, restart and watchdog observations…</p>
+      <div id="healthDeepVisual" class="evidence-rail" role="group" aria-label="Current reported health observations"></div>
       <p id="healthDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="healthDeepData" class="deep-rows"></div>
       <p class="deep-footnote">Temperature and reboot cause are not inferred from CPU load or uptime. A healthy-looking status is not proof of reliable power.</p>
@@ -314,6 +343,7 @@
       <p class="hint">No flashing, boot-slot switching, rollback or recovery commands are available here. We cannot claim unbrickable recovery without a tested boot-ROM/FEL path.</p>
       <div class="section-head"><p class="micro">Observed boot medium, slot, image integrity and recovery evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
       <p id="recoveryDeepMessage" class="message" role="status" aria-live="polite">Checking recovery evidence…</p>
+      <div id="recoveryDeepVisual" class="evidence-rail" role="group" aria-label="Current reported recovery observations"></div>
       <p id="recoveryDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="recoveryDeepData" class="deep-rows"></div>
     </section>

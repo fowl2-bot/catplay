@@ -332,6 +332,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 page.locator('#reload'+kind.capitalize()+'Deep').click()
             page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
             assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
+            if kind in ('usb','audio','health','recovery'):
+                page.wait_for_function("k => document.querySelectorAll('#'+k+'DeepVisual .evidence-node').length === 4",arg=kind)
+                assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
+        assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
+        assert 'Head unit' in page.locator('#audioDeepVisual').inner_text()
+        assert '53.0 °C' in page.locator('#healthDeepVisual').inner_text()
+        assert 'Not Tested' in page.locator('#recoveryDeepVisual').inner_text()
+        assert not page.locator('#recoveryDeepVisual button').count(), 'recovery path is always read only'
         # Two coherent USB and audio source samples render honest cumulative
         # differences (not inferred rates). Missing source later clears them.
         page.wait_for_timeout(12)
@@ -363,6 +371,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.wait_for_function("k => document.getElementById(k+'DeepData')?.children.length === 0",arg=kind)
             if kind in ('usb','audio','health','recovery'):
                 assert 'No fresh measurements' in page.locator('#'+kind+'DeepSummary').inner_text()
+                assert page.locator('#'+kind+'DeepVisual .evidence-node').count()==0, 'stale visual evidence must be erased'
         # Feature routes are strictly optional, and become useful when the
         # server explicitly advertises real measured data/commands.
         wifi_mode[0] = 'fresh'
@@ -381,6 +390,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelectorAll('#wifiClientsChart .graph-bar').length >= 2")
         assert page.locator('#wifiRetriesChart').get_attribute('aria-label').startswith('TX retries per observed interval')
+        page.locator('#wifiSampleDetails summary').click()
+        assert page.locator('#wifiSampleRows tr').count()>=2
+        assert 'Z' in page.locator('#wifiSampleRows tr').first.locator('td').first.inner_text()
+        assert '+3' in page.locator('#wifiSampleRows').inner_text(), 'source retry increment must appear in accessible sample ledger'
+        assert page.locator('#wifiSampleCount').inner_text().startswith('· 2')
         observed_bars=page.locator('#wifiClientsChart .graph-bar').count()
         page.locator('#wifiCaptureToggle').click()
         assert page.locator('#wifiCaptureToggle').inner_text().startswith('Start')

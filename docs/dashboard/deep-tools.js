@@ -130,7 +130,7 @@
   const VALIDATORS = {usb:validateUsb,audio:validateAudio,health:validateHealth,recovery:validateRecovery,phones:validatePhones};
   const friendly = (s) => String(s).replaceAll('_',' ').replace(/\b[a-z]/g,(m)=>m.toUpperCase());
   const show = (value) => value === null || value === undefined || value === 'unknown' ? 'Unknown' :
-    typeof value === 'boolean' ? (value ? 'Yes' : 'No') : friendly(value);
+    typeof value === 'boolean' ? (value ? 'Yes' : 'No') : value==='headunit' ? 'Head unit' : friendly(value);
   const number = (value, unit) => value === null ? 'Unknown' : `${value.toLocaleString('en-AU')}${unit}`;
   function drawRows(doc, area, rows) {
     area.replaceChildren();
@@ -171,6 +171,50 @@
     return [];
   }
   function makeText(doc, tag, text) { const elem=doc.createElement(tag);elem.textContent=text;return elem; }
+  // These tiles show simultaneous CURRENT observations. They are not
+  // histories, confirmation that an earlier phase succeeded, or recovery
+  // guarantees. No credentials, raw media or device identifiers enter DOM.
+  function visualRows(kind, d) {
+    switch (kind) {
+      case 'usb': return [
+        ['Controller role',show(d.role),'neutral'],
+        ['Enumeration now',show(d.enumeration),d.enumeration==='configured'?'good':d.enumeration==='failed'?'bad':d.enumeration==='enumerating'?'warning':'neutral'],
+        ['Observed link speed',show(d.speed),'neutral'],
+        ['VBUS indication',show(d.vbus_present),'neutral'],
+      ];
+      case 'audio': return [
+        ['Stream now',show(d.stream),d.stream==='active'?'good':d.stream==='stalled'?'bad':d.stream==='starting'?'warning':'neutral'],
+        ['Playback route',show(d.output_route),'neutral'],
+        ['Microphone route',show(d.input_route),'neutral'],
+        ['Ducking now',show(d.ducking),'neutral'],
+      ];
+      case 'health': return [
+        ['SoC temperature',d.soc_temp_mc===null?'Unknown':`${(d.soc_temp_mc/1000).toFixed(1)} °C`,'neutral'],
+        ['Watchdog reported',show(d.watchdog),'neutral'],
+        ['Boot reason',show(d.last_boot_reason),'neutral'],
+        ['Restart counter',number(d.service_restarts,''),'neutral'],
+      ];
+      case 'recovery': return [
+        ['Reported active slot',show(d.active_slot),'neutral'],
+        ['Reported fallback',show(d.fallback_slot),'neutral'],
+        ['Image integrity',show(d.image_integrity),d.image_integrity==='failed'?'bad':'neutral'],
+        ['Recovery test evidence',show(d.recovery_tested),'neutral'],
+      ];
+      default:return [];
+    }
+  }
+  function renderVisual(doc, kind, d) {
+    const area=doc.getElementById(`${kind}DeepVisual`);
+    if (!area)return;
+    area.replaceChildren();
+    for(const [label,value,tone] of visualRows(kind,d)) {
+      const card=doc.createElement('article');card.className=`evidence-node tone-${tone}`;
+      const caption=makeText(doc,'span',label);caption.className='micro';
+      const reading=makeText(doc,'strong',value);reading.className='evidence-value';
+      card.append(caption,reading);area.append(card);
+    }
+  }
+
   // Cumulative counters are comparable only across two coherent, recent
   // observations. Never invent a rate, or turn counter wrap/reboot into a
   // negative value or a misleading 0-delta.
@@ -247,6 +291,7 @@
     function message(kind, value) { messages[kind] ||= doc.getElementById(`${kind}DeepMessage`); messages[kind].textContent=value; }
     function clear(kind) {
       doc.getElementById(`${kind}DeepData`).replaceChildren();
+      doc.getElementById(`${kind}DeepVisual`)?.replaceChildren();
       if (kind === 'phones') { slotAvailability = new Set();confirm = null;phoneSampleAt=null;lastPhoneLoadedAt=null; }
       else last[kind] = null;
       const summary=doc.getElementById(`${kind}DeepSummary`);
@@ -272,7 +317,11 @@
       const row=makeText(doc,'p',`Phone session: ${show(data.session)} · ${data.slots.length} anonymous slot${data.slots.length===1?'':'s'} reported`);
       row.className='micro';area.append(row);
       if (!data.slots.length) area.append(makeText(doc,'p','No known phone slots reported.'));
-      for (const phone of data.slots) {
+      // Priority is ordinal only, not a stable phone identity. Preserve the
+      // exact anonymous slot number for server requests, regardless of sort.
+      const ordered=data.slots.slice().sort((a,b)=>
+        (a.priority??5)-(b.priority??5) || a.slot-b.slot);
+      for (const phone of ordered) {
         const card=doc.createElement('article');card.className='phone-slot';
         const label=makeText(doc,'strong',`Phone slot ${phone.slot}`);
         const state=makeText(doc,'span',`${show(phone.state)} · priority ${phone.priority===null?'unknown':phone.priority}`);
@@ -336,6 +385,7 @@
         else {
           const changes=compareCounters(kind,last[kind],data);
           drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
+          renderVisual(doc,kind,data);
           const summary=doc.getElementById(`${kind}DeepSummary`);
           if(summary)summary.textContent=kind==='recovery' ?
             `Boot medium ${show(data.boot_medium)} · image integrity ${show(data.image_integrity)} · ${show(data.recovery_tested)} recovery evidence` :
@@ -387,7 +437,7 @@
     });
     return {refresh,select,status,system};
   }
-  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,compareCounters,sourceSummary,readBounded,init};
+  const api={URLS,validateUsb,validateAudio,validateHealth,validateRecovery,validatePhones,rows,visualRows,renderVisual,compareCounters,sourceSummary,readBounded,init};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.CatPlayDeepTools=api;
   if(typeof document!=='undefined'&&document.getElementById('usbDeepData')){

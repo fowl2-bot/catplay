@@ -458,3 +458,16 @@ missing/stale data clears prior highlights; read-only boot/recovery remains
 non-actionable. Native/browser tests pass; 23,415-byte Brotli package, still
 not pinned or deployed on the V851SE. See
 [DEEP-DEVICE-POLISH-2026-11-24.md](DEEP-DEVICE-POLISH-2026-11-24.md).
+
+## Current-observation evidence UI (ISSUE-184)
+
+USB, audio, health and read-only recovery now have responsive four-metric
+**current observation** tiles, removed on stale/absent data; these never
+claim historical state transitions or proven boot-ROM recovery. Wi-Fi's
+explicit 15-second, max-24-sample capture adds an accessible UTC ledger of
+measured client counts, reset-aware retry changes and source comparison
+reasons, without another endpoint or background logger. Anonymous phone
+slots are displayed by reported priority without leaking identifiers.
+Source tests and Chromium at three widths pass, with a **24,418-byte
+Brotli-11** HTML+JS bundle. Details:
+[DEEP-DEVICE-EVIDENCE-UI-2026-11-24.md](DEEP-DEVICE-EVIDENCE-UI-2026-11-24.md).

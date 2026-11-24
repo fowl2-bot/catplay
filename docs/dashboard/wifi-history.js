@@ -43,9 +43,35 @@
       }
       chart.setAttribute('aria-label',`${title}: ${valid.length} measured observations, maximum ${Math.max(...valid)}`);
     }
+    function renderLedger() {
+      const body=doc.getElementById('wifiSampleRows');
+      const count=doc.getElementById('wifiSampleCount');
+      if (!body || !count)return;
+      body.replaceChildren();
+      count.textContent=` · ${samples.length} measured sample${samples.length===1?'':'s'}`;
+      if (!samples.length) {
+        const row=doc.createElement('tr');
+        const cell=doc.createElement('td');cell.setAttribute('colspan','4');
+        cell.textContent='No observed samples yet.';
+        row.append(cell);body.append(row);return;
+      }
+      // Newest first, bounded by the same 24-entry RAM history as the charts.
+      for(const sample of samples.slice().reverse()) {
+        const tr=doc.createElement('tr');
+        const columns=[
+          new Date(sample.time).toISOString().slice(11,19)+'Z',
+          sample.clients===null?'Unknown':String(sample.clients),
+          sample.retryDelta===null?'Not comparable':`+${sample.retryDelta.toLocaleString('en-AU')}`,
+          sample.note,
+        ];
+        for(const field of columns){const td=doc.createElement('td');td.textContent=field;tr.append(td);}
+        body.append(tr);
+      }
+    }
     function paint() {
       renderChart('wifiClientsChart','clients','Connected Wi-Fi clients');
       renderChart('wifiRetriesChart','retryDelta','TX retries per observed interval');
+      renderLedger();
       const mostRecent=samples.at(-1);
       const retryLabel=mostRecent == null || mostRecent.retryDelta===null?'Awaiting two coherent retry counters':
         `${mostRecent.retryDelta.toLocaleString('en-AU')} additional TX retries since previous sample`;
@@ -72,7 +98,12 @@
       const gap=last && (interval>MAX_INTERVAL_MS || !sameRadio);
       const reset=last && !gap && last.retry!==null && retry!==null && retry<last.retry;
       const retryDelta=last && !gap && !reset && retry!==null && last.retry!==null && retry>=last.retry ? retry-last.retry : null;
-      samples.push({ time:t, clients:clients===null?null:clients, retryDelta, reset:Boolean(reset), gap:Boolean(gap) });
+      const note=!last?'New comparison baseline':
+        interval>MAX_INTERVAL_MS?'Sampling gap >45s':
+        !sameRadio?'Radio configuration changed':
+        reset?'TX retry counter reset':
+        retryDelta===null?'Retry counters unavailable':'Comparable interval';
+      samples.push({ time:t, clients:clients===null?null:clients, retryDelta, reset:Boolean(reset), gap:Boolean(gap), note });
       if(samples.length>MAX)samples.shift();
       last={time:t,retry,mode:data.mode,channel:data.channel,frequency_mhz:data.frequency_mhz};
       paint();

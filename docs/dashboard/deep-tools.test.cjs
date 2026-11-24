@@ -292,3 +292,58 @@ test('bounded GET reader accepts fragmented valid JSON and aborts oversized stre
   await assert.rejects(()=>deep.readBounded({text:async()=>('X'.repeat(4097))}),/Invalid/,
     'fallback transport also checks UTF8 size');
 });
+
+test('visual instrumentation panels show only simultaneous reported states and never imply hidden boot recovery',()=>{
+  const u=deep.visualRows('usb',usb());
+  assert.deepEqual(u.map(x=>x[0]),['Controller role','Enumeration now','Observed link speed','VBUS indication']);
+  assert.deepEqual(u[1],['Enumeration now','Configured','good']);
+  const bad={...usb(),enumeration:'failed',speed:'unknown',role:'unknown',vbus_present:null};
+  const failed=deep.visualRows('usb',bad);
+  assert.deepEqual(failed[1],['Enumeration now','Failed','bad']);
+  assert.equal(failed[2][1],'Unknown');
+  const a=deep.visualRows('audio',audio());
+  assert.equal(a[0][1],'Active');assert.equal(a[1][1],'Head unit');
+  assert.equal(a[2][1],'Phone');
+  const stalled=deep.visualRows('audio',{...audio(),stream:'stalled'});
+  assert.equal(stalled[0][2],'bad');
+  const rec=deep.visualRows('recovery',recovery());
+  assert.equal(rec[3][1],'Not Tested');
+  assert.ok(rec.every(([name])=>!name.toLowerCase().includes('safe')),
+    'a reported boot slot must never be represented as proof of safe recovery');
+  const doc=fakeDoc();
+  deep.renderVisual(doc,'recovery',recovery());
+  const nodes=doc.getElementById('recoveryDeepVisual').children;
+  assert.equal(nodes.length,4);
+  assert.equal(nodes[0].children[1].textContent,'A');
+  assert.equal(nodes[1].children[1].textContent,'B');
+  assert.equal(doc.getElementById('recoveryDeepVisual').textContent,'');
+});
+
+test('stale advanced read clears the previous visual panels as well as the metric grid',async()=>{
+  const doc=fakeDoc();let live=true;
+  const service=deep.init(doc,async(url)=>url===deep.URLS.usb && live?
+    {ok:true,text:async()=>JSON.stringify(usb())}:{ok:false},()=>clock);
+  await flush();
+  assert.equal(doc.getElementById('usbDeepVisual').children.length,4);
+  live=false;
+  await service.refresh('usb');
+  assert.equal(doc.getElementById('usbDeepVisual').children.length,0);
+  assert.equal(doc.getElementById('usbDeepData').children.length,0);
+  assert.match(doc.getElementById('usbDeepSummary').textContent,/No fresh measurements/);
+});
+
+test('phone cards order reported anonymous priority but select still uses actual slot',async()=>{
+  const doc=fakeDoc();const value=phones();
+  value.slots=[{slot:4,state:'paired',priority:3,can_select:true},
+    {slot:2,state:'connected',priority:1,can_select:false},
+    {slot:3,state:'disconnected',priority:2,can_select:true}];
+  const svc=deep.init(doc,async(url)=>url===deep.URLS.phones?
+    {ok:true,text:async()=>JSON.stringify(value)}:{ok:false},()=>clock);
+  await flush();
+  const cards=doc.getElementById('phonesDeepData').children.slice(1);
+  assert.deepEqual(cards.map(x=>x.children[0].textContent),['Phone slot 2','Phone slot 3','Phone slot 4']);
+  assert.equal(cards[0].children[2].disabled,true);
+  assert.equal(cards[1].children[2].disabled,false);
+  assert.equal(await svc.select(3,cards[1].children[2]),false);
+  assert.match(doc.getElementById('phonesDeepMessage').textContent,/slot 3/);
+});

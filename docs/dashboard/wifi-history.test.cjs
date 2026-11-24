@@ -65,3 +65,41 @@ test('capture is user-initiated, hidden tab suppresses GETs, failed source stops
   document.getElementById('wifiCaptureToggle').click();
   assert.equal(jobs.size,0);
 });
+
+test('accessible radio sample ledger exposes bounded measured UTC values and comparison provenance',()=>{
+  const document=doc();let tick=0;
+  const timers={setInterval(){return ++tick;},clearInterval(){}};
+  const session=createHistory(document,timers);
+  const rowBody=document.getElementById('wifiSampleRows');
+  assert.equal(rowBody.children.length,1);
+  assert.match(rowBody.children[0].children[0].textContent,/No observed samples/);
+  const add=(i,clients,retries,extras={})=>session.record({
+    sampled_at:new Date(Date.parse('2026-11-24T05:00:00Z')+i*15000).toISOString(),
+    client_count:clients,tx_retries:retries,mode:'ap',channel:36,frequency_mhz:5180,...extras,
+  });
+  add(0,1,9);assert.equal(session.samples.length,0,'manual source refresh is not history');
+  document.getElementById('wifiCaptureToggle').click();
+  add(0,1,9);
+  add(1,null,11);
+  add(2,3,1);
+  add(3,4,4,{channel:44});
+  assert.equal(rowBody.children.length,4);
+  const cols=rowBody.children.map(x=>x.children.map(td=>td.textContent));
+  assert.deepEqual(cols[0],['05:00:45Z','4','Not comparable','Radio configuration changed']);
+  assert.equal(cols[1][3],'TX retry counter reset');
+  assert.equal(cols[2][1],'Unknown');
+  assert.equal(cols[2][2],'+2');
+  assert.equal(cols[3][3],'New comparison baseline');
+  assert.match(document.getElementById('wifiSampleCount').textContent,/4 measured samples/);
+  assert.ok(cols.every(row=>row.length===4));
+  for(let i=4;i<52;i++)add(i,i%5,i*4,{channel:44});
+  assert.equal(rowBody.children.length,MAX,'bounded chart and accessible table share limit');
+  assert.equal(session.samples.length,MAX);
+  document.getElementById('wifiCaptureToggle').click();
+  const before=rowBody.children.length;
+  add(53,1,200);
+  assert.equal(rowBody.children.length,before);
+  document.getElementById('wifiCaptureClear').click();
+  assert.equal(rowBody.children.length,1);
+  assert.match(document.getElementById('wifiSampleCount').textContent,/0 measured samples/);
+});
