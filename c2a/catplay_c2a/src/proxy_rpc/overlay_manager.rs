@@ -1,7 +1,10 @@
 use super::proxy_screen::ScreenProxyOp;
 use crate::{
     proxy_rpc::OverlayPolicyDefault,
-    ui::{UiRenderer, UiResult, UiState},
+    ui::{
+        UiRenderer, UiResult, UiState,
+        native_dashboard::render_policy::{Completion, RenderPolicy, Ticket},
+    },
 };
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
@@ -13,7 +16,6 @@ use catplay_util::{EventReconciler, EventSleeper, EventToken, deadline, event_se
 use futures::{FutureExt, future::BoxFuture};
 use log::{debug, error, info, warn};
 use std::{
-    mem,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -28,7 +30,11 @@ pub struct OverlayManager {
     persist_dir: Option<PathBuf>,
     lazy_screen: Option<TeardownGuard<ScreenTransmitProxy>>,
 
-    overlay_render_queue: FuturesOrdered<BoxFuture<'static, UiResult<EncodedVideoFrame>>>,
+    // Never drop a running blocking encoder just to cancel presentation.
+    overlay_render_queue: FuturesOrdered<BoxFuture<'static, (Ticket, UiResult<EncodedVideoFrame>)>>,
+    render_policy: RenderPolicy<UiState>,
+    render_epoch: u64,
+    retry_after: Instant,
     overlay_current: Option<UiState>,
     overlay_last_keyframe: Option<EncodedVideoFrame>,
 
@@ -53,6 +59,9 @@ impl OverlayManager {
             persist_dir,
 
             overlay_render_queue: Default::default(),
+            render_policy: RenderPolicy::new(0),
+            render_epoch: 0,
+            retry_after: Instant::now(),
             overlay_current: None,
             overlay_last_keyframe: None,
 
@@ -69,10 +78,12 @@ impl OverlayManager {
     }
 
     pub fn set_car_peer(&mut self, lazy_screen: TeardownGuard<ScreenTransmitProxy>) {
+        self.invalidate_overlay();
         self.lazy_screen.replace(lazy_screen);
     }
 
     pub fn drop_car_peer(&mut self) -> Option<TeardownGuard<ScreenTransmitProxy>> {
+        self.invalidate_overlay();
         self.lazy_screen.take()
     }
 
@@ -81,7 +92,11 @@ impl OverlayManager {
     }
 
     pub fn set_iphone_peer(&mut self, iphone: Option<AirPlayReceiverHandleRef>) {
+        self.invalidate_overlay();
         self.iphone_peer = iphone;
+        if let Some(peer) = self.iphone_peer.as_mut() {
+            peer.request_keyframe();
+        }
     }
 
     pub fn set_iphone_peer_screen(&mut self, screen: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>) {
@@ -96,18 +111,23 @@ impl OverlayManager {
         self.policy.on_hid_interact()
     }
 
-    fn clear_render_queue(&mut self) {
-        std::mem::take(&mut self.overlay_render_queue);
-        self.release_renderer();
+    fn invalidate_overlay(&mut self) {
+        self.render_epoch = self
+            .render_epoch
+            .checked_add(1)
+            .expect("overlay epoch exhausted");
+        self.render_policy.set_epoch(self.render_epoch);
+        self.overlay_current = None;
+        self.overlay_last_keyframe = None;
+        self.retry_after = Instant::now();
+        // In-flight worker still owns its renderer; keep observing its completion.
+        if self.overlay_render_queue.len() == 0 {
+            self.release_renderer();
+        }
     }
 
-    fn reset_overlay(&mut self) {
-        self.overlay_current.take();
-        self.overlay_last_keyframe.take();
-
-        if let Some(iphone) = self.iphone_peer.as_mut() {
-            iphone.request_keyframe();
-        }
+    fn retry_later(&mut self) {
+        self.retry_after = Instant::now() + Duration::from_millis(200);
     }
 
     async fn reconcile_screen_iphone(&mut self) {
@@ -151,74 +171,87 @@ impl OverlayManager {
     }
 
     async fn reconcile_overlay_frame(&mut self) {
-        // If last overlay was rendered before SETUP, unglitch by sending a copy of the overlay keyframe
-        // Check if we have a FIFO rendered frame to publish
-        let Some(lazy_screen) = self.lazy_screen.as_mut() else {
-            return;
-        };
-
-        if self.overlay_current.is_some()
-            && let Some(mut keyframe) = self.overlay_last_keyframe.clone()
-            && lazy_screen.needs_keyframe()
-        {
-            warn!("Repeating overlay keyframe");
-            keyframe.pts = (Instant::now() + Duration::from_millis(75)).into();
-
-            if let Err((err, _)) = lazy_screen.push_frame(keyframe).await {
-                warn!("Sink rejected UI frame?: {err}");
-                // TODO: critical
+        // Drain even with no sink: otherwise a completed stale worker blocks future jobs.
+        if let Some((ticket, result)) = self.overlay_render_queue.take() {
+            let completion = self.render_policy.complete(ticket, result.is_ok());
+            match (completion, result) {
+                (Completion::Present, Ok(mut frame)) => {
+                    if let Some(sink) = self.lazy_screen.as_mut()
+                        && self.render_policy.can_present(ticket)
+                    {
+                        frame.pts = (Instant::now() + Duration::from_millis(75)).into();
+                        match sink.push_frame(frame.clone()).await {
+                            Ok(()) => {
+                                if self.render_policy.delivered(ticket) {
+                                    self.overlay_last_keyframe = Some(frame);
+                                }
+                            }
+                            Err((err, _)) => {
+                                warn!("Sink rejected UI frame: {err}");
+                                self.render_policy.sink_failed(ticket);
+                                self.retry_later();
+                            }
+                        }
+                    } else {
+                        self.render_policy.sink_failed(ticket);
+                    }
+                }
+                (Completion::Retry, Err(err)) => {
+                    error!("Failed to render overlay frame: {err}");
+                    self.release_renderer();
+                    self.retry_later();
+                }
+                (Completion::Discard, Err(_)) => {
+                    // A superseded job may still have poisoned its renderer.
+                    self.release_renderer();
+                }
+                _ => {}
             }
         }
 
-        // TODO dont use push_frame.await; queue instead
-        match self.overlay_render_queue.take() {
-            Some(Ok(mut frame)) => match self.overlay_current.is_some() {
-                false => {
-                    warn!("Dropped rendered overlay frame, because overlay is already disabled by now");
-                }
-                true => {
-                    frame.pts = (Instant::now() + Duration::from_millis(75)).into();
-                    self.overlay_last_keyframe.replace(frame.clone());
-
-                    if let Err((err, _)) = lazy_screen.push_frame(frame).await {
-                        warn!("Sink rejected UI frame?: {err}");
-                        // TODO: critical
-                    }
-                }
-            },
-            Some(Err(err)) => error!("Failed to render overlay frame: {err}"),
-            _ => {}
+        if self.overlay_current.is_none() {
+            if self.overlay_render_queue.len() == 0 {
+                self.release_renderer();
+            }
+            return;
         }
+        if Instant::now() < self.retry_after {
+            return;
+        }
+        if let Some(sink) = self.lazy_screen.as_mut()
+            && self.render_policy.cached().is_some()
+            && let Some(mut frame) = self.overlay_last_keyframe.clone()
+            && sink.needs_keyframe()
+        {
+            frame.pts = (Instant::now() + Duration::from_millis(75)).into();
+            if let Err((err, _)) = sink.push_frame(frame).await {
+                warn!("Sink rejected repeated UI frame: {err}");
+                self.retry_later();
+            }
+        }
+        self.schedule_overlay();
     }
 
     async fn reconcile_overlay_next(&mut self) {
         self.policy.set_peer_state(self.peer_state());
         let _ = self.policy.reconcile().await;
-
-        let overlay_next = self.policy.overlay();
-
-        debug!("reconcile_overlay_next");
-        match (self.overlay_current.clone(), overlay_next.clone()) {
-            (None, None) => {
-                // Overlay stays inactive
+        let next = if self.lazy_screen.is_some() { self.policy.overlay() } else { None };
+        if self.overlay_current != next {
+            self.overlay_last_keyframe = None;
+            self.retry_after = Instant::now();
+            match next.as_ref() {
+                Some(state) => {
+                    self.render_policy.request(self.render_epoch, state.clone());
+                }
+                None => {
+                    self.render_policy.hide(self.render_epoch);
+                    if let Some(iphone) = self.iphone_peer.as_mut() {
+                        iphone.request_keyframe();
+                    }
+                }
             }
-            (Some(_), None) => {
-                // Deactivate overlay and request iPhone keyframe
-                self.clear_render_queue();
-                self.reset_overlay();
-            }
-            (Some(old), Some(current)) if old == current => {
-                // Overlay stays the same.
-                // Consider repeating the keyframe or ticking the UI animation if needed.
-                // self.overlay_current.unwrap().tick();
-            }
-            (_, Some(next)) => {
-                // Something new to render
-                self.push_overlay_queue(next);
-            }
+            self.overlay_current = next;
         }
-
-        self.overlay_current = overlay_next.clone();
     }
 
     fn peer_state(&self) -> OverlayPeerState {
@@ -229,24 +262,26 @@ impl OverlayManager {
         }
     }
 
-    fn push_overlay_queue(&mut self, next: UiState) {
+    fn schedule_overlay(&mut self) {
+        if self.lazy_screen.is_none() || Instant::now() < self.retry_after {
+            return;
+        }
+        let Some(job) = self.render_policy.next() else {
+            return;
+        };
         let renderer = self.init_renderer();
         let latency = Duration::from_millis(25);
-
         let task = async move {
-            spawn_blocking(move || {
-                let mut renderer = renderer.lock().unwrap();
-                renderer.render_and_encode_frame(next, latency, false)
+            let result = spawn_blocking(move || {
+                let mut renderer = renderer
+                    .lock()
+                    .map_err(|_| std::io::Error::other("overlay renderer poisoned"))?;
+                renderer.render_and_encode_frame(job.view, latency, false)
             })
             .await
-            .unwrap()
+            .unwrap_or_else(|err| Err(std::io::Error::other(err).into()));
+            (job.ticket, result)
         };
-
-        if self.overlay_render_queue.len() >= 5 {
-            error!("Overlay render queue overflowing, system too slow?");
-            let _ = mem::take(&mut self.overlay_render_queue);
-        }
-
         self.overlay_render_queue.push_back(task.boxed());
     }
 
@@ -268,8 +303,8 @@ impl OverlayManager {
     }
 
     pub async fn reconcile(&mut self) {
-        self.reconcile_overlay_frame().await;
         self.reconcile_overlay_next().await;
+        self.reconcile_overlay_frame().await;
         self.reconcile_screen_iphone().await;
     }
 
@@ -278,6 +313,7 @@ impl OverlayManager {
             iphone.request_keyframe();
         } else if let Some(a) = self.lazy_screen.as_mut()
             && self.overlay_current.is_some()
+            && self.render_policy.cached().is_some()
             && let Some(mut last) = self.overlay_last_keyframe.clone()
         {
             warn!("Force keyframe: overlay frame");
@@ -310,4 +346,51 @@ pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
     fn overlay(&mut self) -> Option<UiState>;
 
     fn on_hid_interact(&mut self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_dashboard_overlay_peer_invalidation_discards_running_work() {
+        let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+        let state = UiState::Connecting {
+            device: "fixture".into(),
+            ticks: 0,
+        };
+        overlay
+            .render_policy
+            .request(overlay.render_epoch, state.clone());
+        overlay.overlay_current = Some(state.clone());
+        let old = overlay.render_policy.next().unwrap();
+        assert!(overlay.drop_car_peer().is_none());
+        assert!(overlay.overlay_current.is_none());
+        assert!(overlay.overlay_last_keyframe.is_none());
+        overlay.render_policy.request(overlay.render_epoch, state);
+        assert!(overlay.render_policy.next().is_none());
+        assert_eq!(overlay.render_policy.complete(old.ticket, true), Completion::Discard);
+        assert!(overlay.render_policy.next().is_some());
+    }
+
+    #[test]
+    fn native_dashboard_overlay_pairing_state_supersedes_welcome() {
+        let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+        let epoch = overlay.render_epoch;
+        overlay
+            .render_policy
+            .request(epoch, UiState::WaitingForConnection);
+        let welcome = overlay.render_policy.next().unwrap();
+        let pairing = UiState::Pairing {
+            device: "fixture".into(),
+            pin: "123456".into(),
+        };
+        overlay.render_policy.request(epoch, pairing.clone());
+        assert_eq!(overlay.render_policy.complete(welcome.ticket, true), Completion::Discard);
+        let next = overlay.render_policy.next().unwrap();
+        assert_eq!(next.view, pairing);
+        assert_eq!(overlay.render_policy.complete(next.ticket, true), Completion::Present);
+        overlay.set_iphone_peer(None);
+        assert!(!overlay.render_policy.can_present(next.ticket));
+    }
 }

@@ -25,7 +25,7 @@ pub struct RenderPolicy<V> {
     ready: Option<Ticket>,
     presented: Option<Ticket>,
 }
-impl<V: Copy + Eq> RenderPolicy<V> {
+impl<V: Clone + Eq> RenderPolicy<V> {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
@@ -53,7 +53,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
         if epoch != self.epoch {
             return false;
         }
-        if self.desired.is_some_and(|j| j.view == view) {
+        if self.desired.as_ref().is_some_and(|j| j.view == view) {
             return false;
         }
         let Some(sequence) = self.sequence.checked_add(1) else {
@@ -85,7 +85,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
         if self.running.is_some() || self.ready.is_some() {
             return None;
         }
-        let mut job = self.desired?;
+        let mut job = self.desired.clone()?;
         if self.presented == Some(job.ticket) {
             return None;
         }
@@ -100,7 +100,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
         };
         self.sequence = sequence;
         job.ticket.sequence = sequence;
-        self.desired = Some(job);
+        self.desired = Some(job.clone());
         self.running = Some(job.ticket);
         Some(job)
     }
@@ -111,7 +111,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
             return Completion::Discard;
         }
         self.running = None;
-        if self.desired.map(|j| j.ticket) != Some(ticket) {
+        if self.desired.as_ref().map(|j| j.ticket) != Some(ticket) {
             return Completion::Discard;
         }
         if !encoded {
@@ -122,7 +122,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
         Completion::Present
     }
     pub fn can_present(&self, ticket: Ticket) -> bool {
-        self.ready == Some(ticket) && self.desired.map(|j| j.ticket) == Some(ticket)
+        self.ready == Some(ticket) && self.desired.as_ref().map(|j| j.ticket) == Some(ticket)
     }
     pub fn sink_failed(&mut self, ticket: Ticket) -> bool {
         if !self.can_present(ticket) {
@@ -141,7 +141,7 @@ impl<V: Copy + Eq> RenderPolicy<V> {
     }
     pub fn cached(&self) -> Option<Ticket> {
         self.presented
-            .filter(|t| self.desired.map(|j| j.ticket) == Some(*t))
+            .filter(|t| self.desired.as_ref().map(|j| j.ticket) == Some(*t))
     }
 }
 #[cfg(test)]
