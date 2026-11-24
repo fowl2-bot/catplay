@@ -69,7 +69,8 @@ impl UiRenderer {
         if reset {
             self.fb.reset(self.width, self.height, self.dpi);
         }
-        self.fb.execute(&state.as_ops())?;
+        self.fb
+            .execute(&state.as_ops(self.width, self.height, self.dpi))?;
         self.last_state = state;
         Ok(())
     }
@@ -323,4 +324,23 @@ fn test_waiting_for_connection_keyframe_cache_cycle() {
 
     let _ = std::fs::remove_file(cache_file);
     let _ = std::fs::remove_dir(persist_dir);
+}
+
+#[test]
+fn native_dashboard_pages_encode_as_transmitter_frames() {
+    use crate::ui::native_dashboard::{
+        menu::Page,
+        presentation::{Status, View},
+    };
+    use catplay_carplay::{clock::MediaClockSession, screen::ScreenFrame};
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {
+        let state = UiState::NativeDashboard(View::new(page, 0, Status::default()));
+        assert!(state.cache_file_name().is_none());
+        let frame = renderer
+            .render_and_encode_frame(state, Duration::ZERO, false)
+            .unwrap();
+        assert!(!frame.data.is_empty());
+        ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).expect("dashboard keyframe must serialize");
+    }
 }

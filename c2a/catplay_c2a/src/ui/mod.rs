@@ -1,3 +1,4 @@
+pub mod native_dashboard;
 mod ui_renderer;
 mod ui_state;
 
