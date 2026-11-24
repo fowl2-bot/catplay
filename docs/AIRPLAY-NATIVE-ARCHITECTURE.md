@@ -290,3 +290,40 @@ idle timer and teardown, select it from the restricted AppleTV receiver
 after verified control, and bridge to explicit screen arbitration and
 transport-level revocation. No media SETUP enablement before ownership
 and write-side revocation are proven.
+
+## Reverse TCP owner checkpoint
+
+`MediaSocket` owns one accepted nonblocking TCP socket and a fixed
+16 KiB scratch allocation, caps each read to the remaining logical
+buffer budget, and shuts down on EOF, budget failure, I/O error or
+drop. `AuthenticatedMirrorSocket` verifies the accepted local/peer
+addresses against the control-derived binding and owns this socket,
+the authenticated decoder/admission session and incremental buffer.
+It checks the session's expiry before reading, processes at most one
+record and one bounded read per poll, and destroys the connection
+and admission state on terminal failures. Clean EOF also revokes.
+The logical read buffer length is bounded; BytesMut capacity may
+grow geometrically. This is not a measured absolute heap limit.
+
+The caller must drive poll (including during idle intervals, proposed
+10 ms cadence) on the serialized owner loop with fresh monotonic
+timestamps. There is no autonomous listener, timer task or current
+RTSP SETUP call site. Address binding is not peer cryptographic
+authentication. A terminal TransportResetRequired must still be
+consumed by the car-facing owner; merely dropping the input socket
+does not clear the remote display or retract serialized output.
+
+Actual C2A offline no-default-features Cargo check passed. Three
+additional loopback TCP reader tests pass in the standalone suite
+(57 media tests total). Three complete socket-owner tests are added,
+including a real ChaCha-encrypted H.264 fixture and idle expiry after
+handoff. The isolated real-library Cargo harness bypasses missing
+development dependencies but bounded attempts timed out compiling
+native dependencies, including fdk-aac-sys; these three owner tests
+are not yet executed. The partial build is preserved in the private
+target directory. Reproduce with experiments/airplay/test-real-codec.sh
+socket_tests using the existing native-host toolchain environment.
+
+Next: finish the real-codec harness, wire a single bounded socket
+owner into restricted RTSP setup with a real scheduling timer,
+then enforce source arbitration and actual write-side revocation.

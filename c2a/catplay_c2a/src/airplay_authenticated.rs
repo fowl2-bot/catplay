@@ -182,3 +182,296 @@ impl AuthenticatedMirrorIngress {
         self.video.acknowledge_release(epoch, pts)
     }
 }
+
+use crate::airplay::{MediaSocket, SocketRead};
+use catplay_carplay::screen::rx::MediaPeerBinding;
+use std::net::{Shutdown, TcpStream};
+
+/// Outcome of one bounded, nonblocking owner poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketPoll {
+    Idle,
+    Progress(AuthenticatedMirrorEvent),
+    Eof,
+}
+
+/// One accepted reverse socket and its unique media generation. All
+/// operations must run on the serialized screen owner. Drive poll even
+/// when the socket is idle (proposed 10 ms interval); do not wait solely
+/// on readability. This type does not start a listener or a task.
+/// TransportResetRequired must be acted on by the output owner.
+pub struct AuthenticatedMirrorSocket {
+    socket: MediaSocket,
+    ingress: AuthenticatedMirrorIngress,
+    input: BytesMut,
+}
+
+impl AuthenticatedMirrorSocket {
+    /// The caller must derive the binding from verified RTSP control,
+    /// not from the accepted media socket itself. Address binding is
+    /// only supplemental to the authenticated cipher.
+    pub fn adopt(
+        stream: TcpStream,
+        binding: MediaPeerBinding,
+        mut ingress: AuthenticatedMirrorIngress,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        let endpoints = stream.local_addr().ok().zip(stream.peer_addr().ok());
+        if !endpoints.is_some_and(|(local, peer)| binding.matches(local, peer)) {
+            let _ = stream.shutdown(Shutdown::Both);
+            ingress.revoke();
+            return Err(Error::Permission);
+        }
+        ingress.tick(now)?;
+        let socket = MediaSocket::adopt(stream).map_err(|_| Error::Header)?;
+        Ok(Self {
+            socket,
+            ingress,
+            input: BytesMut::new(),
+        })
+    }
+    pub fn terminal(&self) -> Option<Invalidation> {
+        self.ingress.terminal()
+    }
+    pub fn revoke(&mut self) -> Invalidation {
+        self.socket.close();
+        self.input = BytesMut::new();
+        self.ingress.revoke()
+    }
+    fn checked<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+    /// At most one record and one bounded read per invocation. The
+    /// caller may immediately poll again after Progress, but should
+    /// cap its scheduling burst. No read is performed before expiry
+    /// and existing buffered data are checked.
+    pub fn poll(&mut self, now: Instant) -> Result<SocketPoll, Error> {
+        let result = self.poll_inner(now);
+        self.checked(result)
+    }
+    fn poll_inner(&mut self, now: Instant) -> Result<SocketPoll, Error> {
+        self.ingress.tick(now)?;
+        if !self.input.is_empty() {
+            let event = self.ingress.decode(&mut self.input, now)?;
+            if event != AuthenticatedMirrorEvent::Pending {
+                return Ok(SocketPoll::Progress(event));
+            }
+        }
+        let remaining = self
+            .ingress
+            .read_budget()
+            .checked_sub(self.input.len())
+            .ok_or(Error::Budget)?;
+        match self.socket.read(remaining).map_err(|_| Error::Header)? {
+            SocketRead::Pending => Ok(SocketPoll::Idle),
+            SocketRead::Eof => {
+                self.ingress.finish(&mut self.input)?;
+                self.input = BytesMut::new();
+                Ok(SocketPoll::Eof)
+            }
+            SocketRead::Data(bytes) => {
+                // No reserve based on a peer-provided header. Read only
+                // bounded bytes; the input allocation may grow
+                // geometrically (logical length bound is exact).
+                self.input.extend_from_slice(bytes);
+                let event = self.ingress.decode(&mut self.input, now)?;
+                Ok(SocketPoll::Progress(event))
+            }
+        }
+    }
+    pub fn update_authority(&mut self, a: Authority, now: Instant) -> Result<(), Error> {
+        let result = self.ingress.update_authority(a, now);
+        if self.ingress.terminal().is_some() {
+            self.revoke();
+        }
+        result
+    }
+    pub fn take(&mut self, now: Instant) -> Result<Option<TimedFrame>, Error> {
+        let result = self.ingress.take(now);
+        self.checked(result)
+    }
+    pub fn check_write(&mut self, epoch: u64, pts: Instant, now: Instant) -> Result<(), Error> {
+        let result = self.ingress.check_write(epoch, pts, now);
+        self.checked(result)
+    }
+    pub fn acknowledge_release(&mut self, epoch: u64, pts: Instant) -> Result<(), Error> {
+        self.ingress.acknowledge_release(epoch, pts)
+    }
+}
+impl Drop for AuthenticatedMirrorSocket {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use crate::airplay::Eligibility;
+    use catplay_carplay::clock::{MediaClock, NtpU64};
+    use catplay_carplay::screen::{ScreenFrame, ScreenFrameCodec, ScreenFrameHeader, ScreenOpCode, Value64};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    const SECRET: [u8; 32] = [7; 32];
+    const STREAM: u64 = 42;
+    struct FixtureClock(Instant);
+    impl MediaClock for FixtureClock {
+        fn is_synchronized(&self) -> bool {
+            true
+        }
+        fn decode_remote(&self, pts: NtpU64) -> Option<Instant> {
+            self.0
+                .checked_add(Duration::from_nanos(u64::try_from(pts.as_nanos()).ok()?))
+        }
+        fn decode_local(&self, pts: NtpU64) -> Instant {
+            self.decode_remote(pts).unwrap()
+        }
+        fn encode_local(&self, pts: Instant) -> NtpU64 {
+            NtpU64::from_monotonic_nanos(pts.saturating_duration_since(self.0).as_nanos() as i128)
+        }
+        fn encode_remote(&self, pts: Instant) -> Option<NtpU64> {
+            Some(self.encode_local(pts))
+        }
+    }
+    fn authority(now: Instant) -> Authority {
+        Authority {
+            epoch: 9,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        }
+    }
+    fn ingress(now: Instant) -> AuthenticatedMirrorIngress {
+        AuthenticatedMirrorIngress::new(
+            SessionConfig::default(),
+            authority(now),
+            now,
+            SECRET,
+            STREAM,
+            Box::new(FixtureClock(now)),
+        )
+        .unwrap()
+    }
+    fn pair() -> (TcpStream, TcpStream, MediaPeerBinding) {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tx = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (rx, _) = l.accept().unwrap();
+        // Fixture emulates control endpoints on the same hosts, with
+        // arbitrary, different ports. Production derives them from RTSP.
+        let mut local = rx.local_addr().unwrap();
+        local.set_port(7000);
+        let mut peer = rx.peer_addr().unwrap();
+        peer.set_port(7001);
+        let b = MediaPeerBinding::new(local, peer).unwrap();
+        (rx, tx, b)
+    }
+    fn closed(tx: &mut TcpStream) {
+        tx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(tx.read(&mut [0; 1]).unwrap(), 0);
+    }
+    #[test]
+    fn owner_idle_expiry_closes_socket_without_media() {
+        let now = Instant::now();
+        let (rx, mut tx, b) = pair();
+        let mut s = AuthenticatedMirrorSocket::adopt(rx, b, ingress(now), now).unwrap();
+        assert_eq!(s.poll(now), Ok(SocketPoll::Idle));
+        assert_eq!(s.poll(now + Duration::from_millis(250)), Err(Error::Permission));
+        assert_eq!(s.terminal(), Some(Invalidation::Discarded));
+        closed(&mut tx);
+    }
+    #[test]
+    fn owner_rejects_wrong_endpoint_and_clean_eof() {
+        let now = Instant::now();
+        let (rx, mut tx, _) = pair();
+        let b = MediaPeerBinding::new("127.0.0.1:7000".parse().unwrap(), "127.0.0.2:7001".parse().unwrap()).unwrap();
+        assert!(matches!(
+            AuthenticatedMirrorSocket::adopt(rx, b, ingress(now), now),
+            Err(Error::Permission)
+        ));
+        closed(&mut tx);
+        let (rx, tx, b) = pair();
+        let mut s = AuthenticatedMirrorSocket::adopt(rx, b, ingress(now), now).unwrap();
+        tx.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match s.poll(now).unwrap() {
+                SocketPoll::Eof => break,
+                SocketPoll::Idle if Instant::now() < deadline => std::thread::yield_now(),
+                _ => panic!("expected EOF"),
+            }
+        }
+        assert_eq!(s.terminal(), Some(Invalidation::Discarded));
+    }
+    fn fixture() -> (Vec<u8>, Vec<u8>) {
+        let bytes = include_bytes!("../../../experiments/airplay/sample.h264");
+        let mut offsets: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == [0, 0, 0, 1]).then_some(i))
+            .collect();
+        offsets.push(bytes.len());
+        let nals: Vec<_> = offsets.windows(2).map(|w| &bytes[w[0] + 4..w[1]]).collect();
+        let sps = nals.iter().find(|n| n[0] & 31 == 7).unwrap();
+        let pps = nals.iter().find(|n| n[0] & 31 == 8).unwrap();
+        let mut cfg = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        cfg.extend((sps.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(sps);
+        cfg.push(1);
+        cfg.extend((pps.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(pps);
+        let mut pic = Vec::new();
+        for n in nals.into_iter().filter(|n| n[0] & 31 == 5) {
+            pic.extend((n.len() as u32).to_be_bytes());
+            pic.extend_from_slice(n);
+        }
+        (cfg, pic)
+    }
+    #[test]
+    fn owner_authenticated_picture_and_expiry_requires_output_reset() {
+        let now = Instant::now();
+        let (rx, mut tx, b) = pair();
+        let mut s = AuthenticatedMirrorSocket::adopt(rx, b, ingress(now), now).unwrap();
+        let (config, picture) = fixture();
+        let mut sender = ScreenFrameCodec::chacha(SECRET, STREAM, false);
+        let mut bytes = BytesMut::new();
+        let cfg = ScreenFrame::new(
+            ScreenFrameHeader {
+                opcode: ScreenOpCode::VideoConfig,
+                ..Default::default()
+            },
+            BytesMut::from(config.as_slice()),
+        );
+        sender.encode(cfg, &mut bytes).unwrap();
+        let mut h = ScreenFrameHeader {
+            opcode: ScreenOpCode::VideoFrame,
+            ..Default::default()
+        };
+        h.params[0] = Value64::from_u64(0);
+        sender
+            .encode(ScreenFrame::new(h, BytesMut::from(picture.as_slice())), &mut bytes)
+            .unwrap();
+        tx.write_all(&bytes).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut configured = false;
+        loop {
+            match s.poll(now).unwrap() {
+                SocketPoll::Progress(AuthenticatedMirrorEvent::Configured) => configured = true,
+                SocketPoll::Progress(AuthenticatedMirrorEvent::PictureQueued) => break,
+                SocketPoll::Progress(AuthenticatedMirrorEvent::Pending) | SocketPoll::Idle if Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert!(configured);
+        let f = s.take(now).unwrap().unwrap();
+        assert!(f.frame.is_keyframe());
+        s.check_write(f.epoch, f.pts, now).unwrap();
+        assert_eq!(s.poll(now + Duration::from_millis(250)), Err(Error::Permission));
+        assert_eq!(s.terminal(), Some(Invalidation::TransportResetRequired));
+        closed(&mut tx);
+    }
+}

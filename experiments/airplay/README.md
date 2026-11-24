@@ -295,3 +295,14 @@ uncached tikv-jemalloc-sys; four new real-cipher unit tests are unrun
 because of the uncached dev-dependency graph. Regression suites: 54
 standalone media, 6 control, 52 Python passed. No runtime call site,
 advertisement, hardware use or new dependencies.
+
+## Reverse TCP owner
+
+The nonblocking reader and authenticated connection owner now implement
+bounded reads, endpoint checks, EOF and terminal teardown. C2A check
+passed, standalone media tests 57/57 (including three loopback reader
+tests). The owner tests need the actual codec library. Run
+`experiments/airplay/test-real-codec.sh socket_tests` with the native
+toolchain environment. The isolated probe resolves without the
+uncached dev dependencies but native compilation timed out in the
+bounded runs; retained private cache, tests not yet executed.

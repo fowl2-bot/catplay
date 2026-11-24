@@ -18,6 +18,7 @@ mod native;
 mod receiver;
 mod rtp;
 mod session;
+mod socket;
 mod unit;
 
 pub use audio::{AUDIO_CHANNELS, AUDIO_RATE, AudioBlock, AudioIngress};
@@ -33,6 +34,7 @@ pub use native::NativeVideoIngress;
 pub use receiver::{ReceiverChild, UxPlayPlan};
 pub use rtp::{Depacketizer, Limits, Packet, StreamId};
 pub use session::{Authority, Eligibility, SessionConfig, VideoSession};
+pub use socket::{MediaSocket, SocketRead};
 pub use unit::AccessUnit;
 
 use std::fmt;
