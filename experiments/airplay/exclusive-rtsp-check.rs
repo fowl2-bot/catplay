@@ -391,4 +391,98 @@ pub(crate) mod tests {
         assert!(f.tx.is_idle().await);
         assert!(f.requests.try_recv().is_err());
     }
+    #[tokio::test]
+    async fn exclusive_av_denied_before_dispatch_does_not_issue_setup() {
+        use catplay_carplay::msg::AudioFormat;
+        let mut f = fixture().await;
+        let result =
+            f.tx.do_setup_exclusive_av(Duration::from_millis(75), Some(AudioFormat::PCM_48000_STEREO), Box::new(|| false))
+                .await;
+        assert!(matches!(result, Err(RtspError::Closed)));
+        assert!(f.tx.is_idle().await);
+        assert!(f.requests.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn exclusive_av_revoked_during_screen_setup_does_not_start_audio() {
+        use catplay_carplay::msg::AudioFormat;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut f = fixture().await;
+        let active = Arc::new(AtomicBool::new(true));
+        let guard = active.clone();
+        let (result, ()) = tokio::join!(
+            f.tx.do_setup_exclusive_av(
+                Duration::from_millis(75),
+                Some(AudioFormat::PCM_48000_STEREO),
+                Box::new(move || guard.load(Ordering::Acquire))
+            ),
+            async {
+                let req = request(&mut f.requests, RtspMethod::Setup).await;
+                active.store(false, Ordering::Release);
+                accept_setup(req, 12345);
+            }
+        );
+        assert!(matches!(result, Err(RtspError::Closed)));
+        assert!(!f.tx.is_idle().await);
+        let (drained, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            let req = request(&mut f.requests, RtspMethod::Teardown).await;
+            assert_eq!(req.teardown.as_ref().unwrap().streams[0].stream_type, StreamType::Screen);
+            req.answer.send(Ok(None)).unwrap();
+        });
+        drained.unwrap();
+        assert!(f.tx.is_idle().await);
+        assert!(f.requests.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn exclusive_av_revoked_during_audio_setup_releases_both() {
+        use catplay_carplay::msg::AudioFormat;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::io::AsyncReadExt;
+        let mut f = fixture().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let guard = active.clone();
+        let (result, mut car_screen) = tokio::join!(
+            f.tx.do_setup_exclusive_av(
+                Duration::from_millis(75),
+                Some(AudioFormat::PCM_48000_STEREO),
+                Box::new(move || guard.load(Ordering::Acquire))
+            ),
+            async {
+                accept_setup(
+                    request(&mut f.requests, RtspMethod::Setup).await,
+                    listener.local_addr().unwrap().port(),
+                );
+                let socket = timeout(LIMIT, listener.accept()).await.unwrap().unwrap().0;
+                let req = request(&mut f.requests, RtspMethod::Setup).await;
+                active.store(false, Ordering::Release);
+                accept_audio(req, 12345, 12346, false);
+                socket
+            }
+        );
+        assert!(matches!(result, Err(RtspError::Closed)));
+        assert_eq!(
+            timeout(LIMIT, car_screen.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(!f.tx.is_idle().await);
+        let (drained, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            for expected in [StreamType::Screen, StreamType::MainAudio] {
+                let req = request(&mut f.requests, RtspMethod::Teardown).await;
+                assert_eq!(req.teardown.as_ref().unwrap().streams[0].stream_type, expected);
+                req.answer.send(Ok(None)).unwrap();
+            }
+        });
+        drained.unwrap();
+        assert!(f.tx.is_idle().await);
+        assert!(f.requests.try_recv().is_err());
+    }
 }

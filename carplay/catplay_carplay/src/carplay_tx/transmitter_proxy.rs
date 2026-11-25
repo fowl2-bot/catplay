@@ -13,7 +13,7 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox},
     carplay_tx::{
         AirPlayRtspClient, AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterImpl,
-        AirPlayTransmitterSessionError, ExclusiveScreenTransport, TeardownGuard,
+        AirPlayTransmitterSessionError, ExclusiveAudioTransport, ExclusiveScreenTransport, TeardownGuard,
     },
     clock::{MediaClockBox, MediaClockProxy},
     events::CommandPending,
@@ -187,6 +187,23 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
                 let _ = tx.send(t.do_setup_exclusive_screen(latency).await);
             })
         });
+        rx.await.map_err(|_| RtspError::Closed)?
+    }
+
+    async fn setup_exclusive_av(
+        &self,
+        latency: Duration,
+        audio: Option<AudioFormat>,
+        allow: Box<dyn Fn() -> bool + Send + Sync + 'static>,
+    ) -> RtspResult<(ExclusiveScreenTransport, Option<ExclusiveAudioTransport>)> {
+        let (tx, rx) = oneshot::channel();
+        self.schedule(move |t| {
+            Box::pin(async move {
+                let result = t.do_setup_exclusive_av(latency, audio, allow).await;
+                let _ = tx.send(result);
+            })
+        })
+        .map_err(|_| RtspError::Closed)?;
         rx.await.map_err(|_| RtspError::Closed)?
     }
 

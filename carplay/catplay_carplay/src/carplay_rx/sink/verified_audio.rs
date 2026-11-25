@@ -27,6 +27,13 @@ pub struct VerifiedAudioTransport {
     clock: MediaClockBox,
 }
 impl VerifiedAudioTransport {
+    pub fn format(&self) -> AudioFormat {
+        self.format
+    }
+    pub fn control_trust(&self) -> &MirrorControlTrust {
+        &self.trust
+    }
+
     /// Convert an independently established sender timestamp using this
     /// session's synchronized clock. This does not authenticate the
     /// timestamp or establish its correspondence to an RTP sample.

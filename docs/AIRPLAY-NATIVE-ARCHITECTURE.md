@@ -810,3 +810,32 @@ This is a positive combined source/bridge/lease lifecycle,
 not the complete CarManager audio admission transaction,
 actual iOS interoperability, measured lip sync, or a verified
 real-world clock-anchor producer. Live activation remains off.
+
+## ISSUE246 serialized CarManager A/V admission
+
+The bounded local owner admission can carry an optional
+verified audio transport and explicitly established source/car
+sample anchors. Admission requires an exact shared control
+session, fresh authority, valid source clock mapping and no
+connected normal CarPlay phone. The existing display reservation
+and normal teardown precede a single transmitter-queue A/V
+SETUP transaction; neither lease is transferred until both
+requested transports have succeeded. The cancellation latch
+is dropped on pending-source removal, and checks control
+liveness and authority at dispatch, after drains, before/after
+each SETUP and before attaching sockets. Late or partial
+results drop leases; uncertain reservations persist until the
+existing cleanup transaction drains them. A connected normal
+phone revokes the pending/active mirror. No default activation
+or evidence provider is installed.
+
+The combined real loopback fixture exercises the new
+all-or-nothing transmitter transaction. Three new real RTSP
+regressions cover denied dispatch, revocation during screen
+SETUP (no audio SETUP sent), and revocation during audio SETUP
+(both reservations released via acknowledged teardown). 114/114
+linked tests and locked offline C2A compile pass. The full
+CarManager event loop has not been exercised by these fixtures.
+Anchor authenticity, actual iOS negotiation, vehicle-state
+authority and physical display/audio restoration remain
+unproven; no deployment or firmware repin.

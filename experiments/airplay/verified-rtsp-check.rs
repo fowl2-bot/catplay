@@ -251,23 +251,26 @@ mod tests {
         // Real car RTSP transactions and both separate negotiated leases.
         let mut f = car::fixture().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (screen, (mut car_screen, screen_id)) = tokio::join!(f.tx.do_setup_exclusive_screen(latency), async {
-            let screen_id = car::accept_setup(
-                car::request(&mut f.requests, RtspMethod::Setup).await,
-                listener.local_addr().unwrap().port(),
-            );
-            (timeout(limit, listener.accept()).await.unwrap().unwrap().0, screen_id)
-        });
         let car_data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let car_ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (car_audio, car_id) = tokio::join!(f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, latency), async {
-            car::accept_audio(
-                car::request(&mut f.requests, RtspMethod::Setup).await,
-                car_data.local_addr().unwrap().port(),
-                car_ctrl.local_addr().unwrap().port(),
-                false,
-            )
-        });
+        let (transport, (mut car_screen, screen_id, car_id)) = tokio::join!(
+            f.tx.do_setup_exclusive_av(latency, Some(AudioFormat::PCM_48000_STEREO), Box::new(|| true)),
+            async {
+                let screen_id = car::accept_setup(
+                    car::request(&mut f.requests, RtspMethod::Setup).await,
+                    listener.local_addr().unwrap().port(),
+                );
+                let car_screen = timeout(limit, listener.accept()).await.unwrap().unwrap().0;
+                let car_id = car::accept_audio(
+                    car::request(&mut f.requests, RtspMethod::Setup).await,
+                    car_data.local_addr().unwrap().port(),
+                    car_ctrl.local_addr().unwrap().port(),
+                    false,
+                );
+                (car_screen, screen_id, car_id)
+            }
+        );
+        let (screen, car_audio) = transport.unwrap();
         let (receiver, _store, client, video_rx) = fixture();
         let (audio_tx, audio_rx) = tokio::sync::oneshot::channel::<VerifiedAudioOffer>();
         let mut receiver = receiver.with_verified_audio_offer(audio_tx).unwrap();
@@ -348,7 +351,7 @@ mod tests {
         source.bind_authority_feed(reader.clone()).unwrap();
         let mut owner = AuthenticatedMirrorBridge::from_transport(
             source,
-            screen.unwrap(),
+            screen,
             H264Capabilities {
                 max_width: 1920,
                 max_height: 1080,
