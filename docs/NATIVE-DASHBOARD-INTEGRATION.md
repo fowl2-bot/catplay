@@ -1,0 +1,59 @@
+# Reviewed native dashboard integration handoff
+
+ISSUE-197 was approved at a2ec080946b2cccb34265729bba2f9a481033df0.
+ISSUE-234 records this follow-up. No shared branch writes or live actions.
+
+## Exact source pins
+
+- Common base / runtime: 490b7a9ebc4ba6cf2bd4a2a8fb9935130ef7a960
+- Reviewed native: a2ec080946b2cccb34265729bba2f9a481033df0
+- Web/status: 84f95b5f420977eb6276ae17634cbf078037ccc2
+- AirPlay: 526b15707b9fb9c42fbf2e654ac1b8953cfafc62
+
+Read-only git merge-base, diff --name-only and three-argument merge-tree
+comparisons against the local published bare repository:
+native vs web overlaps only car_manager.rs (no textual conflict marker);
+native vs AirPlay overlaps car_manager.rs and overlay_manager.rs (four
+textual conflict blocks in the latter). This does not establish a clean
+three-way combined build or behavioral compatibility.
+
+## Integration requirements
+
+Integration owner should merge exact reviewed commits into its isolated
+integration checkout, preserve the web new_with_status constructor and
+publish_status observations, and resolve OverlayManager around one
+screen authority and one native encoder ticket policy. Preserve AirPlay
+authority, revocation, restoration acknowledgment and projection priority.
+Never combine native and mirror frame submission paths independently.
+On every owner change invalidate native capture, pairing token and cache;
+drain the actual blocking worker. Evaluate current authority and pairing
+request before presenting, and preserve phone HID forwarding. Do not
+restore legacy arbitrary-input pairing consent in native opt-in mode.
+CarManager passes modes.has_screen() to the combined reconciliation and
+HID paths. An actual display ACK remains unavailable.
+
+## Status reuse
+
+Use typed in-process observations from status.rs, not another JSON polling
+loop. Preserve StatusPublisher / CarStatusSession and StatusReader::read
+freshness. Map fresh phone link observations to explicit phone states;
+unsupported or unknown link values must remain unknown. Map projection
+from the actual phone display stream, not offered/negotiated as active.
+Keep the separate pairing-agent readiness field: it does not mean
+Bluetooth radio/link connected. Only expose Wi-Fi readiness from a fresh
+authoritative observation, not from the existence of CarPlay. Vehicle
+data remains unknown. Do not display phone identifiers or error payloads.
+Keep native view redraw coalescing; no new probe or file publisher.
+Status producer currently resides on the separate web branch.
+
+## Acceptance
+
+After integration rerun native dashboard suite, BlueZ identity tests,
+AirPlay ownership/revocation tests and status/diagnostic tests. Include
+combined fake-peer scenarios: native render in flight during mirror
+reservation; car or phone owner revokes mirror; pending pairing is
+replaced during render; no stale input after ownership restoration.
+Test default (native disabled), native enabled, and mirror admission
+without verified stationary authority. Keep unsupported configurations
+fail-closed. Real i30 HID descriptors and frame timing require separate
+authorized hardware evidence; no flashing or enablement in this task.

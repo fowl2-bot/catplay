@@ -58,9 +58,9 @@ successfully submitted native frame establishes the input epoch; subsequent
 selections are fenced against the last submitted view. Touch release may
 precede focus redraw on the same page. Phone-connected HID is forwarded with
 the existing timestamp translation and no local pairing consumption.
-Native-mode raw reports cannot confirm Bluetooth pairing; explicit pairing
-consent is not implemented yet, so the experimental mode must not be deployed
-as a replacement for normal pairing. Use the default mode for pairing.
+At this initial milestone, native-mode raw reports could not confirm pairing.
+The explicit request-bound consent implementation described below supersedes
+that limitation; experimental mode remains off by default.
 No actual i30 descriptor or timing evidence; no vehicle activation.
 31 targeted host tests passed, including four controller regressions.
 
@@ -72,8 +72,10 @@ rectangle. Rotary Back rejects. A change of request or screen owner invalidates
 the controller's capture, neutral state, and render token. The BlueZ store
 resolves only the identical pending responder, not a new request with matching
 device metadata or PIN. Closed and already-resolved responders cannot be reused.
-Pairing input is armed no earlier than successful frame submission plus 75 ms;
-this is not proof of physical display presentation. Actual timestamp and neutral
+Pairing input is armed at the later of successful frame submission completion
+and the scheduled frame PTS (assigned 75 ms ahead of submission start).
+There is no additional 75 ms delay after submission completes, and this is
+not proof of physical display presentation. Actual timestamp and neutral
 report behavior still needs hardware validation, particularly on touch-only HUs.
 The UI does not persist pairing frames and redacts rendered text from operation
 debug logs; this is not a general audit of every upstream log source.
