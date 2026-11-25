@@ -61,6 +61,22 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'symlink'):
                 E2E.verify_staged(root, evidence)
 
+    def test_embedded_manifest_mismatch_rejected_before_asset_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'asset-manifest.json').write_text('{}')
+            with self.assertRaisesRegex(AssertionError, 'differs from expected release pin'):
+                E2E.verify_assets(root, '0' * 64)
+            with self.assertRaisesRegex(AssertionError, 'expected SHA-256'):
+                E2E.verify_assets(root, 'not-a-digest')
+
+    def test_legacy_exception_cannot_skip_new_release_expiry(self):
+        with self.assertRaisesRegex(AssertionError, 'known older manifest'):
+            E2E.prepare(Path('/unused'), production_listener=True,
+                        embedded_manifest='0' * 64, legacy_baseline=True)
+        with self.assertRaisesRegex(AssertionError, 'requires actual listener'):
+            E2E.prepare(Path('/unused'), embedded_manifest=E2E.BASELINE_MANIFEST)
+
     def test_only_complete_local_ready_marker(self):
         marker = b'test web::host_e2e ... CATPLAY_E2E_READY 127.0.0.1:43210\n'
         self.assertEqual(E2E.ready_port(marker), 43210)

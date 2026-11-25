@@ -26,12 +26,18 @@ fi
 # copying into any backend test bundle. Does not generate or edit dist.
 cd "$DASHBOARD"
 NODE="$ROOT/target/toolchain/node-v22.21.1-linux-x64/bin/node"
-if [[ -x "$NODE" ]]; then
+if [[ -z "${CATPLAY_EMBEDDED_MANIFEST:-}" && -x "$NODE" ]]; then
   "$NODE" scripts/verify-dist.mjs
 fi
 listener_args=()
 if [[ "${CATPLAY_PRODUCTION_LISTENER:-0}" == 1 ]]; then
   listener_args+=(--production-listener)
+fi
+if [[ -n "${CATPLAY_EMBEDDED_MANIFEST:-}" ]]; then
+  listener_args+=(--embedded-manifest "$CATPLAY_EMBEDDED_MANIFEST")
+fi
+if [[ "${CATPLAY_LEGACY_BASELINE:-0}" == 1 ]]; then
+  listener_args+=(--legacy-baseline)
 fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$DASHBOARD/real-backend-e2e.py" "${listener_args[@]}" --prepare --firmware-repo "$FIRMWARE_REPO" --firmware-revision "${CATPLAY_FIRMWARE_REVISION:-HEAD}"
 # Environment is a private sysroot, not an on-host package install.

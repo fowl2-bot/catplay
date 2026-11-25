@@ -85,32 +85,49 @@ def verify_staged(crate: Path, evidence: dict) -> None:
         'staged crate changed: prepare and compile again')
 
 
-def prepare(repo: Path, revision: str = 'HEAD', production_listener: bool = False) -> None:
-    shim = PRODUCTION_SHIM if production_listener else SHIM
-    assert shim.is_file()
-    assets = DASHBOARD / 'dist'
-    manifest = json.loads((assets / 'asset-manifest.json').read_text())
+BASELINE_MANIFEST = 'd11d4a9b185f0ff2a150b974faeb632577a33579dc479f718827145663e99a70'
+
+
+def verify_assets(assets: Path, expected_manifest: str | None = None) -> str:
+    payload = (assets / 'asset-manifest.json').read_bytes()
+    if expected_manifest is not None:
+        assert re.fullmatch(r'[0-9a-f]{64}', expected_manifest), 'expected SHA-256 required'
+        assert sha256(payload) == expected_manifest, 'embedded manifest differs from expected release pin'
+    manifest = json.loads(payload)
     assert manifest['version'] == 1 and len(manifest['assets']) == 2
-    js_assets = [path for path in manifest['assets'] if path.endswith('.js')]
+    assert '/admin.html' in manifest['assets']
+    js_assets = [path for path in manifest['assets'] if re.fullmatch(r'/assets/admin-[A-Za-z0-9_-]+\.js', path)]
     assert len(js_assets) == 1
-    js = js_assets[0]
     for path, variants in manifest['assets'].items():
-        assert path.startswith('/') and '..' not in path
         for key, extension in [('identity', ''), ('br', '.br'), ('gzip', '.gz')]:
             file = assets / (path[1:] + extension)
             data = file.read_bytes()
             assert len(data) == variants[key]['size'] and sha256(data) == variants[key]['sha256']
+    return Path(js_assets[0]).name
+
+
+def prepare(repo: Path, revision: str = 'HEAD', production_listener: bool = False,
+            embedded_manifest: str | None = None, legacy_baseline: bool = False) -> None:
+    assert not embedded_manifest or production_listener, 'embedded release test requires actual listener'
+    assert not legacy_baseline or embedded_manifest == BASELINE_MANIFEST, 'legacy baseline exception is limited to the known older manifest'
+    shim = PRODUCTION_SHIM if production_listener else SHIM
+    assert shim.is_file()
     STAGE.mkdir(parents=True, exist_ok=True)
+    (STAGE / 'source-evidence.json').unlink(missing_ok=True)
     target = STAGE / 'crate'
     if target.exists():
         shutil.rmtree(target)
     commit = archive_crate(repo, revision, target)
     assert (target / 'Cargo.lock').is_file() and (target / 'src/web/mod.rs').is_file()
+    target_assets = target / 'src/web/assets'
+    assets = target_assets if embedded_manifest else DASHBOARD / 'dist'
+    new_js = verify_assets(assets, embedded_manifest)
     source_hashes = {
         'firmware_router_sha256': sha256((target / 'src/web/mod.rs').read_bytes()),
         'firmware_deep_router_sha256': sha256((target / 'src/web/tools/deep.rs').read_bytes()),
         'firmware_tools_sha256': sha256((target / 'src/web/tools.rs').read_bytes()),
-        'firmware_original_static_manifest_sha256': sha256((target / 'src/web/assets/asset-manifest.json').read_bytes()),
+        'firmware_original_static_manifest_sha256': sha256((target_assets / 'asset-manifest.json').read_bytes()),
+        'firmware_original_selector_sha256': sha256((target / 'src/web/assets.rs').read_bytes()),
     }
     # The staging checkout is nested under CatPlay's unrelated Cargo workspace;
     # make this COPY an independent workspace without touching either owner.
@@ -119,16 +136,16 @@ def prepare(repo: Path, revision: str = 'HEAD', production_listener: bool = Fals
     old_names = set(re.findall(r'include_bytes!\("assets/assets/(admin-[A-Za-z0-9_-]+\.js)', original))
     assert len(old_names) == 1
     old_js = next(iter(old_names))
-    new_js = Path(js).name
-    patched = original.replace(old_js, new_js)
-    # When firmware eventually repins latest reviewed assets, this remains a
-    # valid regression instead of failing just because the pin was fixed.
-    if old_js != new_js:
-        assert patched != original
-    (target / 'src/web/assets.rs').write_text(patched)
-    target_assets = target / 'src/web/assets'
-    shutil.rmtree(target_assets)
-    shutil.copytree(assets, target_assets)
+    if embedded_manifest:
+        assert old_js == new_js, 'embedded selector does not match its manifest'
+        # No writes to the production asset selector or embedded files.
+    else:
+        patched = original.replace(old_js, new_js)
+        if old_js != new_js:
+            assert patched != original
+        (target / 'src/web/assets.rs').write_text(patched)
+        shutil.rmtree(target_assets)
+        shutil.copytree(assets, target_assets)
     # No firmware router source copied into the resulting test shim; it is
     # compiled from unchanged real backend route logic under src/web/mod.rs.
     source = target / 'src/web/mod.rs'
@@ -146,9 +163,11 @@ def prepare(repo: Path, revision: str = 'HEAD', production_listener: bool = Fals
         'staged_crate_sha256': tree_digest(target),
         'test_only': True,
         'production_listener': production_listener,
+        'embedded_manifest': embedded_manifest,
+        'legacy_baseline': legacy_baseline,
     }
     (STAGE / 'source-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
-    print('PREPARED isolated backend source overlay:', target, flush=True)
+    print('PREPARED isolated backend with embedded assets' if embedded_manifest else 'PREPARED isolated backend source overlay', target, flush=True)
     print(json.dumps(evidence, indent=2), flush=True)
 
 
@@ -282,7 +301,7 @@ def check_backend_deep_routes(base: str, documents: dict):
     print('PASS real firmware health boot clock 200 and unavailable live status/settings',flush=True)
 
 
-def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest_js: str):
+def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest_js: str, assets: Path, legacy_baseline: bool = False):
     from playwright.sync_api import sync_playwright
     path = directory / 'audio-pipeline-v1.json'
     try:
@@ -294,14 +313,17 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
     print('PASS real HTTP optional route 503 absent', flush=True)
     docs = other_deep_sources(directory)
     check_backend_deep_routes(base, docs)
-    new_js = next(path[1:] for path in json.loads((DASHBOARD/'dist/asset-manifest.json').read_text())['assets'] if path.endswith('.js'))
+    new_js = next(path[1:] for path in json.loads((assets/'asset-manifest.json').read_text())['assets'] if path.endswith('.js'))
     js_status, js_headers, js_body = http(base, '/' + new_js)
-    assert js_status == 200 and sha256(js_body) == sha256((DASHBOARD/'dist'/new_js).read_bytes())
+    assert js_status == 200 and sha256(js_body) == sha256((assets/new_js).read_bytes())
     assert js_headers.get('Cache-Control') == 'public, max-age=31536000, immutable'
     assert js_headers.get('Content-Type', '').startswith('text/javascript')
     br_status, br_headers, br_body = http(base,'/' + new_js, extra={'Accept-Encoding':'br'})
     assert br_status == 200 and br_headers.get('Content-Encoding') == 'br'
-    assert sha256(br_body) == sha256((DASHBOARD/'dist'/(new_js+'.br')).read_bytes())
+    assert sha256(br_body) == sha256((assets/(new_js+'.br')).read_bytes())
+    gz_status, gz_headers, gz_body = http(base,'/' + new_js, extra={'Accept-Encoding':'gzip'})
+    assert gz_status == 200 and gz_headers.get('Content-Encoding') == 'gzip'
+    assert sha256(gz_body) == sha256((assets/(new_js+'.gz')).read_bytes())
     if firmware_old_js != latest_js:
         assert http(base,'/assets/' + firmware_old_js)[0] == 404, 'outdated firmware-pinned asset must not be served by latest test bundle'
     assert http(base,extra={'Host':'evil.example'})[0] == 403
@@ -333,7 +355,7 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
                 # The precise HTML and JS actually came from the compiled assets,
                 # delivered by original firmware asset selector/HTTP writer.
                 code, headers, body = http(base, '/admin.html')
-                assert code == 200 and sha256(body) == sha256((DASHBOARD/'dist/admin.html').read_bytes())
+                assert code == 200 and sha256(body) == sha256((assets/'admin.html').read_bytes())
                 assert 'script-src' in headers.get('Content-Security-Policy', '')
                 assert headers.get('Cache-Control') == 'no-store'
                 write_snapshot(directory, sample())
@@ -392,7 +414,7 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
                 with page.expect_response(lambda r: r.url.endswith(API) and r.status == 200):
                     page.locator('#reloadAudioPipeline').click()
                 page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 2")
-                if width == 390:
+                if width == 390 and not legacy_baseline:
                     # Near-expiry observation must disappear on its own even
                     # with the backend still present; no additional PCM GET.
                     write_snapshot(directory, sample(seconds_ago=7))
@@ -437,13 +459,22 @@ def check_production_boundary(base: str) -> None:
 
 def run() -> None:
     evidence = json.loads((STAGE / 'source-evidence.json').read_text())
-    assert evidence['source_static_manifest_sha256'] == sha256((DASHBOARD / 'dist/asset-manifest.json').read_bytes()), 'compiled frontend changed: prepare and compile again'
     crate = STAGE / 'crate'
+    assets = crate / 'src/web/assets'
+    verify_assets(assets, evidence['source_static_manifest_sha256'])
+    if evidence.get('embedded_manifest'):
+        assert evidence['embedded_manifest'] == evidence['source_static_manifest_sha256']
+        assert sha256((crate / 'src/web/assets.rs').read_bytes()) == evidence['firmware_original_selector_sha256']
+    else:
+        assert evidence['source_static_manifest_sha256'] == sha256((DASHBOARD / 'dist/asset-manifest.json').read_bytes()), 'compiled frontend changed: prepare and compile again'
     assert (crate / 'src/web/host_e2e.rs').exists()
     # The source checkout can advance independently after preparation.
     # Validate the exact immutable staged crate, including the test shim.
     verify_staged(crate, evidence)
     print('Testing pinned firmware commit', evidence['firmware_git_sha'], flush=True)
+    if evidence.get('legacy_baseline'):
+        assert evidence.get('embedded_manifest') == BASELINE_MANIFEST
+        print('LEGACY BASELINE ONLY: PCM automatic expiry not asserted; not final release acceptance', flush=True)
     # Cargo build step is performed separately to avoid silent long-running
     # compile or unintended live host startup if the tool is interrupted.
     with tempfile.TemporaryDirectory(prefix='private-snap-',dir=STAGE) as private:
@@ -452,7 +483,7 @@ def run() -> None:
         with server(crate, directory, True) as base:
             if evidence.get("production_listener"):
                 check_production_boundary(base)
-            real_browser_checks(base, directory, evidence['firmware_source_js'], evidence['current_dashboard_js'])
+            real_browser_checks(base, directory, evidence['firmware_source_js'], evidence['current_dashboard_js'], assets, evidence.get('legacy_baseline', False))
         write_snapshot(directory, sample())
         with server(crate, directory, False) as base:
             code, _, body = http(base)
@@ -470,9 +501,11 @@ if __name__ == '__main__':
     cli.add_argument('--firmware-repo', type=Path, default=FIRMWARE_DEFAULT)
     cli.add_argument('--firmware-revision', default='HEAD', help='Git commit/ref resolved once during prepare')
     cli.add_argument('--production-listener', action='store_true', help='use actual WebServer bind/run (ISSUE264 or later)')
+    cli.add_argument('--embedded-manifest', help='require exact embedded asset manifest SHA-256; no asset overlay')
+    cli.add_argument('--legacy-baseline', action='store_true', help='explicit known old baseline; skip PCM auto-expiry check only')
     options = cli.parse_args()
     if options.prepare:
-        prepare(options.firmware_repo, options.firmware_revision, options.production_listener)
+        prepare(options.firmware_repo, options.firmware_revision, options.production_listener, options.embedded_manifest, options.legacy_baseline)
     if options.run:
         run()
     if not options.prepare and not options.run:

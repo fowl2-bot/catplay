@@ -166,3 +166,28 @@ dashboard; this test overlays the current reviewed assets in the isolated
 copy only. It therefore proves the new listener and UI contract together,
 not that a final repinned ARM image exists. No production source, hardware,
 AP or service changes.
+
+## ISSUE-269: no-overlay embedded release acceptance
+
+To test the actual firmware-pinned frontend (rather than substituting the
+current dashboard build), set CATPLAY_PRODUCTION_LISTENER=1 and
+CATPLAY_EMBEDDED_MANIFEST to the independently reviewed manifest SHA-256,
+along with CATPLAY_FIRMWARE_REVISION to the exact firmware commit.
+The runner verifies all six embedded file hashes and sizes before compilation,
+preserves the original asset selector and files, and checks that the real
+HTTP listener returns the exact embedded HTML and JS (identity, Brotli and
+gzip JS variants). The staged whole-crate digest is checked before the run.
+The test-only loopback fixture remains necessary; this is not an ARM image test.
+
+Current embedded baseline at firmware 87d4acc, manifest
+d11d4a9b185f0ff2a150b974faeb632577a33579dc479f718827145663e99a70,
+passes the three-width browser and access-boundary checks using
+CATPLAY_LEGACY_BASELINE=1. That explicit exception is restricted to this
+one historical manifest, which predates automatic PCM expiry. It is not
+final release acceptance.
+
+For the final reviewed repin, omit CATPLAY_LEGACY_BASELINE and use the new
+approved manifest digest. The 10-second PCM visible expiry assertion is then
+mandatory, in addition to all existing backend and browser checks. Incorrect
+manifest digests fail before compilation; five harness unit tests and the
+production-listener overlay regression also pass.
