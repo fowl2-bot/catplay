@@ -53,7 +53,7 @@ impl AuthenticatedMirrorBridge {
         latency: Duration,
     ) -> Result<Self, Error> {
         let epoch = source.epoch();
-        if source.terminal().is_some() || !clock.is_synchronized() {
+        if source.terminal().is_some() {
             source.revoke();
             let _ = car_socket.shutdown(std::net::Shutdown::Both);
             return Err(Error::Permission);
@@ -128,9 +128,8 @@ impl AuthenticatedMirrorBridge {
                 output: WriteProgress::Idle,
             });
         }
-        if !self.clock.is_synchronized() {
-            return Err(Error::Clock);
-        }
+        // Output encodes in our local sender domain. Only the input
+        // (remote sender) clock must be synchronized.
         if !self.writer.has_pending() {
             if let Some(frame) = self.source.take(Instant::now())? {
                 let identity = WriteIdentity {

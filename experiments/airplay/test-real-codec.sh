@@ -16,9 +16,11 @@ edition = "2024"
 catplay_carplay = {path = "$ROOT/carplay/catplay_carplay", features=["screen_skip_poly_best_effort"]}
 bytes = "1.11.0"
 catplay_util = {path = "$ROOT/core/catplay_util"}
+catplay_tokio = {path = "$ROOT/async/catplay_tokio"}
+async-trait = "0.1"
 catplay_hap = {path = "$ROOT/core/catplay_hap"}
 uuid = "1"
-tokio = {version = "1", features=["macros","rt","net","time"]}
+tokio = {version = "1", features=["macros","rt","net","time","io-util"]}
 EOF
 cat > "$PROBE/src/lib.rs" <<EOF
 #[path="$ROOT/c2a/catplay_c2a/src/airplay/mod.rs"]
@@ -40,6 +42,8 @@ mod verified_mirror;
 mod verified_rtsp_check;
 #[path="$ROOT/experiments/airplay/restricted-clock-check.rs"]
 mod restricted_clock_check;
+#[path="$ROOT/experiments/airplay/exclusive-rtsp-check.rs"]
+mod exclusive_rtsp_check;
 EOF
 # Seed resolution from the main workspace lock. The isolated probe adds
 # its own root package and does not rewrite the main lock.

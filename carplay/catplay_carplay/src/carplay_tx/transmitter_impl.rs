@@ -13,10 +13,7 @@ use crate::{
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
-    msg::{
-        AudioFormat, AudioType, Command, FeedbackPayload, Setup, StreamDescriptionAudio, StreamDescriptionScreen, StreamType,
-        TeardownPayload,
-    },
+    msg::{AudioFormat, AudioType, Command, FeedbackPayload, Setup, StreamDescriptionAudio, StreamDescriptionScreen, StreamType},
     rtp::RtpReceiver,
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
     screen::{
@@ -352,9 +349,8 @@ impl AirPlayTransmitterImpl {
             .as_ref()
             .ok_or(RtspError::ProtocolViolation("missing clock"))?
             .boxed();
-        if !clock.is_synchronized() {
-            return Err(RtspError::ProtocolViolation("unsynchronized screen clock"));
-        }
+        // TimingServer defines the local sender clock. The remote head
+        // unit synchronizes to it, not vice versa. No remote clock required.
         let client = self
             .streams
             .client

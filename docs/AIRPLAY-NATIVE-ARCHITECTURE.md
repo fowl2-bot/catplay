@@ -570,3 +570,32 @@ superseded timing responses, malformed response framing, reversed
 service time, late probes, stale/discontinuous clocks, and
 actual ChaCha pictures with matching/missing/altered SPS/PPS.
 Car RTSP transaction peer tests remain outstanding.
+
+## ISSUE245 car-side RTSP transaction verification
+
+The real CatPlay RTSP receiver and transmitter codecs now exercise
+the exclusive negotiation over private loopback TCP, using a mock
+head-unit callback with explicitly controlled responses. Tests cover
+real stream SETUP payloads, normal/exclusive writer conflict,
+socket EOF before TEARDOWN, exact display UUID and stream type,
+cancellation after TEARDOWN is transmitted (resumes one request),
+cancellation during SETUP with a late response (explicit cleanup),
+and invalid SETUP response followed by failed TEARDOWN (sticky
+reservation; no blind retry).
+
+This revealed a functional blocker in the old exclusive sender:
+the transmitter's real TimingServer clock deliberately has no
+remote synchronization. Its local sender timestamp domain is
+valid. Exclusive negotiation and output serialization no longer
+require this clock to report remote synchronization, whereas
+incoming mirror PTS still require a synchronized fresh source
+clock. The actual ciphertext bridge fixture now uses a real
+TimingServer clock, not an always-synchronized output mock.
+
+Linked suite 96/96 and C2A locked offline no-default-features
+check passed. The tests exercise actual RTSP framing, socket
+lifecycle and response correlation on loopback, not a real car
+or the complete CarManager event loop. No hardware interaction,
+discovery or live activation. Independent review of the earlier
+published ISSUE198 revision remains pending; follow-on commits
+are held locally until the reviewed boundary can advance.

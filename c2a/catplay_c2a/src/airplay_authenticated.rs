@@ -647,6 +647,8 @@ mod socket_tests {
         use crate::airplay_bridge::AuthenticatedMirrorBridge;
         use catplay_carplay::screen::{AuthenticatedScreenDecoder, RestrictedScreenEvent};
 
+        let (_, car_clock) = catplay_carplay::clock::TimingServer::new();
+        assert!(!car_clock.is_synchronized());
         let now = Instant::now();
         let (rx, mut sender_socket, binding) = pair();
         let source = AuthenticatedMirrorSocket::adopt(rx, binding, ingress(now), now).unwrap();
@@ -657,7 +659,7 @@ mod socket_tests {
             source,
             car_tx,
             ScreenFrameCodec::chacha(car_secret, car_stream, false),
-            Box::new(FixtureClock(now)),
+            car_clock.boxed(),
             H264Capabilities {
                 max_width: 1920,
                 max_height: 1080,
