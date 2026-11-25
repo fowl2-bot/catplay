@@ -536,3 +536,37 @@ discovery, and measured timer/latency/target behavior remain
 follow-on work. Do not infer parking from an IP, user setting,
 connection, CarPlay screen mode or limited-UI hint. No advertising,
 device deployment, firmware repin or external publication.
+
+## ISSUE245 restricted clock and AVC configuration provenance
+
+The restricted receiver now selects an opt-in timing client. Exact
+response framing, current outstanding probe timestamp, bounded
+250 ms round trip, nonnegative remote processing duration and
+single-use response acceptance apply during both burst and steady
+state. Invalid packets do not refresh liveness. An initialized
+clock expires after three seconds without accepted responses;
+an observed timing discontinuity above 100 ms or an expired
+probe series is terminal. Legacy CarPlay timing is unchanged.
+This establishes request correlation and freshness, not
+cryptographic authenticity of UDP timing.
+
+Verified transport admission treats clear avcC as an untrusted
+hint until the first authenticated AVC picture begins with byte-
+identical SPS and PPS under fixed four-byte length framing.
+The matching sets are stripped only after validation; normal
+native admission must accept an IDR before emitting output.
+No configuration or picture can be emitted from a clear record
+alone. Missing/mismatched sets or a second configuration record
+terminate the generation. The restricted clock must remain
+synchronized once used, including idle and write checks.
+This is deliberately narrower than generic iOS mirroring:
+a sender that never repeats SPS/PPS in authenticated media
+will not be admitted. Real iOS compatibility and timing
+authentication remain unresolved.
+
+Offline verification: 93 linked tests, 69 standalone tests,
+locked offline C2A check. New tests cover unsolicited/replayed/
+superseded timing responses, malformed response framing, reversed
+service time, late probes, stale/discontinuous clocks, and
+actual ChaCha pictures with matching/missing/altered SPS/PPS.
+Car RTSP transaction peer tests remain outstanding.

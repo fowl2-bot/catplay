@@ -320,7 +320,7 @@ impl AirPlayReceiver {
             let control = MirrorControlOwner::new(self.homekit.clone(), controller, key)?;
             let mut remote = self.peer_ip;
             remote.set_port(data.timing_port);
-            let (timing, clock) = TimingClient::new();
+            let (timing, clock) = TimingClient::new_restricted();
             let (timing, bind, _) = UdpHelper::connect(remote, timing)?;
             resp.set_plist(InitialSetupResponse {
                 event_port: 0,

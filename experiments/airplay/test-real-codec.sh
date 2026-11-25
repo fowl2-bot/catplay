@@ -38,6 +38,8 @@ mod exclusive_screen;
 mod verified_mirror;
 #[path="$ROOT/experiments/airplay/verified-rtsp-check.rs"]
 mod verified_rtsp_check;
+#[path="$ROOT/experiments/airplay/restricted-clock-check.rs"]
+mod restricted_clock_check;
 EOF
 # Seed resolution from the main workspace lock. The isolated probe adds
 # its own root package and does not rewrite the main lock.

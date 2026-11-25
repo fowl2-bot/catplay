@@ -187,6 +187,32 @@ fn config_unit(record: &[u8], limits: Limits) -> Result<(usize, AccessUnit), Err
     Ok((length, AccessUnit { timestamp: 0, data, nals }))
 }
 
+/// Clear avcC is only a hint. Require the authenticated first access
+/// unit to begin with exactly the same SPS/PPS under the fixed four-byte
+/// framing profile. Return the remaining authenticated VCL payload.
+pub fn verify_initial_avcc(record: &[u8], picture: &mut Vec<u8>, limits: Limits) -> Result<(), Error> {
+    let (length, unit) = config_unit(record, limits)?;
+    if length != 4 || picture.len() > limits.bytes || picture.capacity() > limits.bytes {
+        return Err(Error::Configuration);
+    }
+    let mut pos = 0usize;
+    for range in &unit.nals {
+        let prefix = picture.get(pos..pos + 4).ok_or(Error::Configuration)?;
+        let size = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+        let start = pos + 4;
+        let end = start.checked_add(size).ok_or(Error::Budget)?;
+        if picture.get(start..end) != unit.data.get(range.clone()) {
+            return Err(Error::Configuration);
+        }
+        pos = end;
+    }
+    if pos == picture.len() {
+        return Err(Error::KeyframeRequired);
+    }
+    picture.drain(..pos);
+    Ok(())
+}
+
 fn picture_unit(mut data: Vec<u8>, length: usize, limits: Limits) -> Result<AccessUnit, Error> {
     let mut offset = 0;
     let mut normalized = 0usize;

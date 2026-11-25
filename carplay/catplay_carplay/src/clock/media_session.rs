@@ -15,6 +15,9 @@ pub struct MediaClockSession<C: Clock> {
     syncs: u64,
     best_rtt: i128,
     best_offset: i128,
+    restricted: bool,
+    restricted_invalid: bool,
+    last_accepted_ns: Option<i128>,
 }
 
 impl<C: Clock> MediaClockSession<C> {
@@ -26,8 +29,64 @@ impl<C: Clock> MediaClockSession<C> {
             syncs: 0,
             best_rtt: i128::MAX,
             best_offset: 0,
+            restricted: false,
+            restricted_invalid: false,
+            last_accepted_ns: None,
             pll: None,
         }
+    }
+}
+
+impl<C: Clock> MediaClockSession<C> {
+    pub fn new_restricted_with_clock(clock: C) -> Self {
+        let mut session = Self::new_with_clock(clock);
+        session.restricted = true;
+        session
+    }
+    fn restricted_fresh(&self) -> bool {
+        !self.restricted
+            || (!self.restricted_invalid
+                && self.last_accepted_ns.is_some_and(|t| {
+                    let age = self.clock.elapsed_ns() - t;
+                    (0..3_000_000_000).contains(&age)
+                }))
+    }
+    /// Accept exactly one matching response per sent probe, including
+    /// initial burst. UDP timing is correlated, not cryptographically
+    /// authenticated. Do not silently reset a live restricted clock.
+    pub fn feed_restricted(&mut self, resp: RtcpTimeSyncPacket) -> bool {
+        if !self.restricted || self.restricted_invalid || self.last_t3 != Some(resp.t1) {
+            return false;
+        }
+        let now = self.clock.elapsed_ns();
+        if self.last_accepted_ns.is_some() && !self.restricted_fresh() {
+            self.restricted_invalid = true;
+            return false;
+        }
+        let t4 = NtpU64::from_monotonic_nanos(now + NTP_UNIX_EPOCH_OFFSET_NS);
+        let elapsed = NtpU64::diff_in_nanos(t4, resp.t1);
+        let service = NtpU64::diff_in_nanos(resp.t3, resp.t2);
+        if !(0..=250_000_000).contains(&elapsed) || service < 0 || service > elapsed {
+            return false;
+        }
+        let offset = resp.offset_ns(t4);
+        if self.initialized
+            && self
+                .pll
+                .as_ref()
+                .is_some_and(|pll| (offset - pll.offset_ns).abs() > 100_000_000)
+        {
+            self.restricted_invalid = true;
+            return false;
+        }
+        if !self.initialized && self.syncs > 0 && (offset - self.best_offset).abs() > 100_000_000 {
+            self.restricted_invalid = true;
+            return false;
+        }
+        self.feed_at(resp, now + NTP_UNIX_EPOCH_OFFSET_NS);
+        self.last_t3 = None;
+        self.last_accepted_ns = Some(now);
+        true
     }
 }
 
@@ -45,6 +104,9 @@ impl MediaClockSession<ClockMonotonic> {
 
 impl<C: Clock> MediaClock for MediaClockSession<C> {
     fn decode_remote(&self, pts: NtpU64) -> Option<Instant> {
+        if !self.restricted_fresh() {
+            return None;
+        }
         let Some(ref pll) = self.pll else {
             // Either iPhone wants to perform a decode, and it's not possible - we don't know/track time domain of HU
             // or HU wants to perform a decode, but clock is not initialized at this stage (and caller should fallback to assuming `pts = Instant::now()`)
@@ -70,6 +132,9 @@ impl<C: Clock> MediaClock for MediaClockSession<C> {
     }
 
     fn encode_remote(&self, pts: Instant) -> Option<NtpU64> {
+        if !self.restricted_fresh() {
+            return None;
+        }
         // HU wants to encode "PTS" of a HID event in iPhone-local time domain
         let nanos = self
             .pll
@@ -79,7 +144,7 @@ impl<C: Clock> MediaClock for MediaClockSession<C> {
     }
 
     fn is_synchronized(&self) -> bool {
-        self.initialized
+        self.initialized && self.restricted_fresh()
     }
 }
 
@@ -101,10 +166,16 @@ impl<C: Clock> MediaClockSession<C> {
 
     /// As a HU, handle response that came after sending packet from `create_sync`.
     pub fn feed(&mut self, resp: RtcpTimeSyncPacket) {
+        if self.restricted {
+            let _ = self.feed_restricted(resp);
+            return;
+        }
+        self.feed_at(resp, self.clock.elapsed_ns() + NTP_UNIX_EPOCH_OFFSET_NS);
+    }
+    fn feed_at(&mut self, resp: RtcpTimeSyncPacket, now_ns: i128) {
         const RESET_THRESHOLD: Duration = Duration::from_millis(100);
         const SYNCS_TO_INITIALIZE: u64 = 3;
 
-        let now_ns = self.clock.elapsed_ns() + NTP_UNIX_EPOCH_OFFSET_NS;
         let t4 = NtpU64::from_monotonic_nanos(now_ns);
         let offset = resp.offset_ns(t4);
         let rtt = resp.rtt_ns(t4);

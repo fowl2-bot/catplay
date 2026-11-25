@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub enum AuthenticatedMirrorEvent {
     Pending,
     Configured,
+    ConfigurationPending,
     PictureQueued,
     PictureDropped,
     Ignored,
@@ -27,6 +28,10 @@ pub struct AuthenticatedMirrorIngress {
     epoch: u64,
     max_skew: Duration,
     configured: bool,
+    require_config_proof: bool,
+    pending_config: Option<Vec<u8>>,
+    limits: crate::airplay::Limits,
+    clock_used: bool,
     partial_since: Option<Instant>,
     max_read_bytes: usize,
 }
@@ -50,6 +55,10 @@ impl AuthenticatedMirrorIngress {
             epoch: authority.epoch,
             max_skew: config.max_skew,
             configured: false,
+            require_config_proof: false,
+            pending_config: None,
+            limits: config.ingress,
+            clock_used: false,
             partial_since: None,
             max_read_bytes: MAX_PICTURE + 128 + 16 + 16384,
         })
@@ -59,14 +68,16 @@ impl AuthenticatedMirrorIngress {
         self.video.terminal()
     }
     pub fn revoke(&mut self) -> Invalidation {
+        self.pending_config.take();
         self.decoder.invalidate();
         self.video.revoke()
     }
     pub fn tick(&mut self, now: Instant) -> Result<(), Error> {
         let result = self.video.tick(now).and_then(|()| {
-            if self
-                .partial_since
-                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
+            if (self.clock_used && !self.clock.is_synchronized())
+                || self
+                    .partial_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
             {
                 Err(Error::Clock)
             } else {
@@ -115,15 +126,20 @@ impl AuthenticatedMirrorIngress {
             RestrictedScreenEvent::Configuration(avcc) => {
                 // Clear configuration is never evidence of authorization.
                 // Require a fresh connection for any subsequent config.
-                if self.configured {
+                if self.configured || self.pending_config.is_some() {
                     return Err(Error::Configuration);
                 }
-                self.video.configure_native(self.epoch, &avcc, now)?;
-                self.configured = true;
+                if self.require_config_proof {
+                    self.pending_config = Some(avcc.to_vec());
+                    return Ok(AuthenticatedMirrorEvent::ConfigurationPending);
+                } else {
+                    self.video.configure_native(self.epoch, &avcc, now)?;
+                    self.configured = true;
+                }
                 Ok(AuthenticatedMirrorEvent::Configured)
             }
             RestrictedScreenEvent::Picture(picture) => {
-                if !self.configured {
+                if !self.configured && self.pending_config.is_none() {
                     return Err(Error::Configuration);
                 }
                 let pts = checked_remote_pts(self.clock.as_ref(), picture.timestamp(), now, self.max_skew)?;
@@ -135,7 +151,17 @@ impl AuthenticatedMirrorIngress {
                     .try_reserve_exact(data.len())
                     .map_err(|_| Error::Budget)?;
                 owned.extend_from_slice(&data);
+                let proving = self.pending_config.is_some();
+                if let Some(config) = self.pending_config.take() {
+                    crate::airplay::verify_initial_avcc(&config, &mut owned, self.limits)?;
+                    self.video.configure_native(self.epoch, &config, now)?;
+                    self.configured = true;
+                }
+                self.clock_used = true;
                 let queued = self.video.push_native(self.epoch, owned, pts, now)?;
+                if proving && !queued {
+                    return Err(Error::KeyframeRequired);
+                }
                 Ok(if queued {
                     AuthenticatedMirrorEvent::PictureQueued
                 } else {
@@ -245,7 +271,8 @@ impl AuthenticatedMirrorSocket {
         if !trust.valid() {
             return Err(Error::Permission);
         }
-        let ingress = AuthenticatedMirrorIngress::new(config, authority, now, secret, stream_id, clock)?;
+        let mut ingress = AuthenticatedMirrorIngress::new(config, authority, now, secret, stream_id, clock)?;
+        ingress.require_config_proof = true;
         let mut owner = Self::adopt(socket, binding, ingress, now)?;
         owner.control = Some(trust);
         Ok(owner)
@@ -546,6 +573,71 @@ mod socket_tests {
         assert_eq!(s.poll(now + Duration::from_millis(250)), Err(Error::Permission));
         assert_eq!(s.terminal(), Some(Invalidation::TransportResetRequired));
         closed(&mut tx);
+    }
+
+    #[test]
+    fn strict_config_requires_matching_authenticated_parameter_sets() {
+        for (include_sets, corrupt) in [(true, false), (false, false), (true, true)] {
+            let now = Instant::now();
+            let mut i = ingress(now);
+            i.require_config_proof = true;
+            let (config, picture) = fixture();
+            let mut sender = ScreenFrameCodec::chacha(SECRET, STREAM, false);
+            let mut wire = BytesMut::new();
+            sender
+                .encode(
+                    ScreenFrame::new(
+                        ScreenFrameHeader {
+                            opcode: ScreenOpCode::VideoConfig,
+                            ..Default::default()
+                        },
+                        BytesMut::from(config.as_slice()),
+                    ),
+                    &mut wire,
+                )
+                .unwrap();
+            assert_eq!(i.decode(&mut wire, now), Ok(AuthenticatedMirrorEvent::ConfigurationPending));
+            assert!(!i.configured);
+            assert!(i.take(now).unwrap().is_none());
+            let mut payload = Vec::new();
+            if include_sets {
+                let mut pos = 6usize;
+                for n in 0..2 {
+                    let size = u16::from_be_bytes(config[pos..pos + 2].try_into().unwrap()) as usize;
+                    pos += 2;
+                    payload.extend_from_slice(&(size as u32).to_be_bytes());
+                    payload.extend_from_slice(&config[pos..pos + size]);
+                    pos += size;
+                    if n == 0 {
+                        pos += 1;
+                    }
+                }
+                if corrupt {
+                    payload[5] ^= 1;
+                }
+            }
+            payload.extend_from_slice(&picture);
+            sender
+                .encode(
+                    ScreenFrame::new(
+                        ScreenFrameHeader {
+                            opcode: ScreenOpCode::VideoFrame,
+                            ..Default::default()
+                        },
+                        BytesMut::from(payload.as_slice()),
+                    ),
+                    &mut wire,
+                )
+                .unwrap();
+            let r = i.decode(&mut wire, now);
+            if include_sets && !corrupt {
+                assert_eq!(r, Ok(AuthenticatedMirrorEvent::PictureQueued));
+                assert!(i.take(now).unwrap().unwrap().frame.is_keyframe());
+            } else {
+                assert_eq!(r, Err(Error::Configuration));
+                assert!(i.terminal().is_some());
+            }
+        }
     }
 
     #[test]

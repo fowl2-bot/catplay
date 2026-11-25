@@ -33,6 +33,7 @@ pub use ipc::{FramedRtp, ReadEvent};
 pub use mirror::{MirrorDecoder, MirrorRecord};
 pub use mirror_session::{MirrorEvent, MirrorMedia, NativeMirrorSession};
 pub use native::NativeVideoIngress;
+pub use native::verify_initial_avcc;
 pub use output::{ScreenWireWriter, WriteIdentity, WriteProgress};
 pub use ownership::{DisplayOwnership, DisplayPhase};
 #[cfg(unix)]
