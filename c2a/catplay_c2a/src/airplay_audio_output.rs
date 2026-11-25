@@ -140,6 +140,11 @@ impl NativeAudioOutput {
     pub(crate) fn authority(&self) -> &AuthorityReader {
         &self.authority
     }
+    pub(crate) fn matches_screen(&self, screen: &catplay_carplay::carplay_tx::ExclusiveScreenLease) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| lease.same_car_session(screen))
+    }
     pub(crate) fn has_exclusive_lease(&self) -> bool {
         self.lease.as_ref().is_some_and(|lease| lease.is_live())
     }

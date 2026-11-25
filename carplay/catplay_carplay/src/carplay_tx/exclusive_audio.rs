@@ -90,6 +90,14 @@ impl ExclusiveAudioLease {
             .lock()
             .is_ok_and(|s| s.as_ref().is_some_and(|c| !c.client.is_closed()))
     }
+    /// Both leases must come from the same live car RTSP session.
+    pub fn same_car_session(&self, screen: &super::ExclusiveScreenLease) -> bool {
+        self.shared.lock().is_ok_and(|s| {
+            s.as_ref()
+                .is_some_and(|c| !c.client.is_closed() && screen.matches_client(&c.client))
+        })
+    }
+
     /// Packet plaintext starts after the fixed RTP header. Check the
     /// caller's generation at the actual nonblocking send boundary.
     /// Any error closes the transport; retry requires fresh negotiation.

@@ -122,6 +122,9 @@ impl NativeAudioBridge {
                 .as_ref()
                 .is_some_and(|t| t.valid() && t.same_session(control))
     }
+    pub(crate) fn matches_screen(&self, screen: &catplay_carplay::carplay_tx::ExclusiveScreenLease) -> bool {
+        !self.terminal() && self.output.matches_screen(screen)
+    }
     pub(crate) fn tick(&mut self) -> Result<(), Error> {
         let result = (|| {
             if self.terminal() || self.control_trust.as_ref().is_some_and(|t| !t.valid()) {
@@ -146,14 +149,20 @@ impl NativeAudioBridge {
         self.output.revoke();
     }
     pub fn poll(&mut self) -> Result<AudioBridgePoll, Error> {
-        let result = self.poll_inner();
+        self.poll_guarded(|| true)
+    }
+    pub(crate) fn poll_guarded(&mut self, allow: impl Fn() -> bool) -> Result<AudioBridgePoll, Error> {
+        let result = self.poll_inner(allow);
         if result.is_err() {
             self.revoke();
         }
         result
     }
-    fn poll_inner(&mut self) -> Result<AudioBridgePoll, Error> {
+    fn poll_inner(&mut self, allow: impl Fn() -> bool) -> Result<AudioBridgePoll, Error> {
         self.tick()?;
+        if !allow() {
+            return Err(Error::Permission);
+        }
         // Drain one due packet before accepting a new one. Preserve
         // bounded work per poll even when the socket is flooded.
         let sent = self.input.deliver_due(Instant::now(), |epoch, block| {
@@ -161,7 +170,7 @@ impl NativeAudioBridge {
                 return Err(Error::Permission);
             }
             self.output
-                .write_guarded(epoch, block, || self.control_trust.as_ref().is_none_or(|t| t.valid()))
+                .write_guarded(epoch, block, || allow() && self.control_trust.as_ref().is_none_or(|t| t.valid()))
         })?;
         let received = match self
             .socket

@@ -575,4 +575,39 @@ pub(crate) mod tests {
         result.unwrap();
         assert!(f.tx.is_idle().await);
     }
+    #[tokio::test]
+    async fn exclusive_audio_cannot_match_screen_from_another_car_session() {
+        use catplay_carplay::msg::AudioFormat;
+        let mut a = fixture().await;
+        let mut b = fixture().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (screen, _car_screen) = tokio::join!(a.tx.do_setup_exclusive_screen(Duration::from_millis(75)), async {
+            accept_setup(
+                request(&mut a.requests, RtspMethod::Setup).await,
+                listener.local_addr().unwrap().port(),
+            );
+            timeout(LIMIT, listener.accept()).await.unwrap().unwrap().0
+        });
+        let screen = screen.unwrap();
+        let data = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (audio, _) = tokio::join!(
+            b.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)),
+            async {
+                accept_audio(
+                    request(&mut b.requests, RtspMethod::Setup).await,
+                    data.local_addr().unwrap().port(),
+                    ctrl.local_addr().unwrap().port(),
+                    false,
+                )
+            }
+        );
+        let (audio, _, _) = audio.unwrap().into_parts();
+        assert!(screen.lease.is_live());
+        assert!(audio.is_live());
+        assert!(!audio.same_car_session(&screen.lease));
+        drop(a.tx);
+        assert!(!screen.lease.is_live());
+        assert!(audio.is_live());
+    }
 }

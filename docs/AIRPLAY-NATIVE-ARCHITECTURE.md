@@ -958,3 +958,24 @@ New regressions cover mismatched anchors before media, malformed
 RTP header rejection with acknowledged lease cleanup, and aliased
 negotiated ports. No hardware or live activation. Full manager
 event-loop validation remains outstanding.
+
+### ISSUE246 exact car-side control identity
+
+Both exclusive car media leases must originate from the same
+live RTSP client capability (shared control handle identity,
+not merely matching addresses or format). The screen lease
+tracks control liveness and transmitter-side release. Optional
+audio attachment is allowed only before the first bridge poll.
+Each screen write checks its lease and the companion lease's
+session identity; each audio write checks screen lease liveness
+as well as its existing own-control and authority guards.
+This is a point-of-use check, not an atomic remote revocation
+guarantee across a network syscall. No late audio attachment
+or silent downgrade to video-only is permitted.
+
+128/128 linked tests and locked offline C2A compile passed.
+Positive combined A/V transfer and separate live car RTSP
+sessions demonstrate same-session acceptance and mismatch
+denial; transmitter drop invalidates its screen lease. Actual
+sample anchors, real iOS interoperability, physical restoration
+and full CarManager event-loop evidence remain outstanding.

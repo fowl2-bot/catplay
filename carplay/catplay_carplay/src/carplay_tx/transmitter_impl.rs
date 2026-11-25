@@ -544,7 +544,7 @@ impl AirPlayTransmitterImpl {
             .exclusive_screen
             .as_mut()
             .ok_or(RtspError::Closed)?
-            .attach(&socket)
+            .attach(&socket, Some(client))
             .map_err(|_| RtspError::Closed)?;
         let codec = ScreenFrameCodec::new(self.streams.cipher, id, false);
         Ok(ExclusiveScreenTransport {

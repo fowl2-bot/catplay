@@ -38,6 +38,10 @@ impl AirPlayRtspClient {
         }
     }
 
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handle, &other.handle)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.rtsp.is_closed()
     }
