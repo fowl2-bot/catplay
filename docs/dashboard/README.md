@@ -525,3 +525,14 @@ can reroute CarPlay audio, making on-device **route feasibility** the first
 gate. Camera-only and same-phone record-then-analyse are documented
 fallbacks. Absolute CarPlay speaker latency has not been measured. See
 [LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md](LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md).
+
+## Phase-0 single-iPhone audio-route probe (ISSUE-240)
+
+A separate, source-only [Latency Lab route-feasibility page](tools/README.md)
+uses short low-volume Web Audio tones before and during a user-permitted
+microphone stream to test **qualitatively** whether iOS Safari keeps output
+on CarPlay speakers. It requires parked confirmation and manual route choices,
+forbids media uploads/storage and automatically releases mic and AudioContext
+resources. No actual iPhone/CarPlay route is claimed or tested yet. It is
+intentionally excluded from the compiled dongle SPA; run it on **trusted
+HTTPS**, not the firmware's raw HTTP address.

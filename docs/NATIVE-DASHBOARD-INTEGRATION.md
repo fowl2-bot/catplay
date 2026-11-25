@@ -154,3 +154,14 @@ revision; not independently rerun here. No production mirror owner
 port or listener enabled. Parking evidence, remote restoration evidence,
 iOS timing interoperability and target performance remain unverified.
 No firmware repin or deployment.
+
+## ISSUE-258: independently reviewed standalone route probe
+
+Merged approved ISSUE-240 exact 3b022874ad15cad473d4763c5889934261b2e8f6
+into da84d547c9578414d906e5d1f1201b275212a81e. The delta is confined
+to standalone dashboard tools, documentation and tests. No production
+SPA, firmware or Rust source changed. All 18 targeted Node tests passed.
+The prior 209-test runtime result was not rerun; ISSUE-257 review stays
+pinned to da84d54. Real iPhone microphone/output routing remains
+unverified. AirPlay ISSUE-246 audio source remains outside this merge
+until independently reviewed.
