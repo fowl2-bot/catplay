@@ -27,6 +27,30 @@ pub struct VerifiedAudioTransport {
     clock: MediaClockBox,
 }
 impl VerifiedAudioTransport {
+    /// Convert an independently established sender timestamp using this
+    /// session's synchronized clock. This does not authenticate the
+    /// timestamp or establish its correspondence to an RTP sample.
+    pub fn map_source_timestamp(&self, timestamp: crate::clock::NtpU64) -> Option<Instant> {
+        if !self.trust.valid() || !self.clock.is_synchronized() {
+            return None;
+        }
+        let now = Instant::now();
+        let remote = self.clock.encode_remote(now)?;
+        let bound = Duration::from_millis(100);
+        if crate::clock::NtpU64::diff_in_nanos(timestamp, remote).unsigned_abs() > bound.as_nanos() {
+            return None;
+        }
+        let pts = self.clock.decode_remote(timestamp)?;
+        if now
+            .saturating_duration_since(pts)
+            .max(pts.saturating_duration_since(now))
+            > bound
+        {
+            return None;
+        }
+        Some(pts)
+    }
+
     /// Single-use negotiated capability. The control socket must remain
     /// owned by the same audio receiver until teardown.
     pub fn into_parts(

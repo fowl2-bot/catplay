@@ -224,4 +224,305 @@ mod tests {
             .unwrap();
         assert!(!trust.valid() && !video_trust.valid());
     }
+    #[tokio::test]
+    async fn verified_combined_av_owner_transfers_pcm_and_closes_both_leases() {
+        use crate::airplay::{Authority, AuthorityPublisher, Eligibility, SessionConfig};
+        use crate::airplay_adapter::H264Capabilities;
+        use crate::airplay_audio::AudioAnchor;
+        use crate::airplay_audio_bridge::NativeAudioBridge;
+        use crate::airplay_audio_output::{CarAudioAnchor, NativeAudioOutput};
+        use crate::airplay_authenticated::AuthenticatedMirrorSocket;
+        use crate::airplay_bridge::AuthenticatedMirrorBridge;
+        use crate::exclusive_rtsp_check::tests as car;
+        use catplay_carplay::{
+            carplay_rx::sink::VerifiedAudioOffer,
+            clock::{NtpU64, RtcpTimeSyncPacket},
+            msg::{AudioFormat, AudioType, StreamDescriptionAudio},
+            rtp::{AsRtpPacket, RtpChaChaDecoder, RtpHeader},
+        };
+        use std::time::Instant;
+        use tokio::{
+            io::AsyncReadExt,
+            net::{TcpListener, UdpSocket},
+            time::timeout,
+        };
+        let limit = Duration::from_secs(2);
+        let latency = Duration::from_millis(75);
+        // Real car RTSP transactions and both separate negotiated leases.
+        let mut f = car::fixture().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (screen, (mut car_screen, screen_id)) = tokio::join!(f.tx.do_setup_exclusive_screen(latency), async {
+            let screen_id = car::accept_setup(
+                car::request(&mut f.requests, RtspMethod::Setup).await,
+                listener.local_addr().unwrap().port(),
+            );
+            (timeout(limit, listener.accept()).await.unwrap().unwrap().0, screen_id)
+        });
+        let car_data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let car_ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (car_audio, car_id) = tokio::join!(f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, latency), async {
+            car::accept_audio(
+                car::request(&mut f.requests, RtspMethod::Setup).await,
+                car_data.local_addr().unwrap().port(),
+                car_ctrl.local_addr().unwrap().port(),
+                false,
+            )
+        });
+        let (receiver, _store, client, video_rx) = fixture();
+        let (audio_tx, audio_rx) = tokio::sync::oneshot::channel::<VerifiedAudioOffer>();
+        let mut receiver = receiver.with_verified_audio_offer(audio_tx).unwrap();
+        verify(&mut receiver, &*client).await;
+        let secret = receiver.pairing.shared_secret().unwrap();
+        let timing = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let timing_port = timing.local_addr().unwrap().port();
+        // Use a single sender clock domain for both response and media.
+        // The task is fixture-only and bounded by the surrounding timeout.
+        let origin = Instant::now();
+        let task = tokio::spawn(async move {
+            let mut packet = [0; 64];
+            loop {
+                let (n, peer) = timing.recv_from(&mut packet).await.unwrap();
+                let req = RtcpTimeSyncPacket::parse(&packet[..n]).unwrap();
+                // Timing replies use the same NTP epoch convention as TimingServer.
+                let stamp = NtpU64::from_monotonic_nanos(origin.elapsed().as_nanos() as i128 + 2_208_988_800i128 * 1_000_000_000);
+                let r = RtcpTimeSyncPacket::build_response(req.t3, stamp, stamp);
+                timing.send_to(&r.serialize(), peer).await.unwrap();
+            }
+        });
+        initial(&mut receiver, timing_port).await;
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        req.set_plist(Setup::new(&[StreamDescriptionScreen::new(
+            7,
+            StreamType::Screen,
+            latency,
+            "fixture",
+        )
+        .into()]))
+            .unwrap();
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        let mut phone_screen = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let video = video_rx.await.unwrap().accept().await.unwrap();
+        let phone_data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone_ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let desc = StreamDescriptionAudio::new(
+            8,
+            latency,
+            StreamType::MainAudio,
+            AudioFormat::PCM_48000_STEREO,
+            AudioType::Media,
+            Some(phone_data.local_addr().unwrap().port()),
+            Some(phone_ctrl.local_addr().unwrap().port()),
+            false,
+            false,
+            false,
+        );
+        req.set_plist(Setup::new(&[desc.into()])).unwrap();
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        phone_data
+            .connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let audio = audio_rx.await.unwrap().accept().unwrap();
+        let deadline = Instant::now() + limit;
+        let (stamp, pts) = loop {
+            let stamp = NtpU64::from_monotonic_nanos(origin.elapsed().as_nanos() as i128);
+            if let Some(pts) = audio.map_source_timestamp(stamp) {
+                break (stamp, pts);
+            }
+            assert!(Instant::now() < deadline, "real timing synchronization did not complete");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let now = Instant::now();
+        let auth = Authority {
+            epoch: 22,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        };
+        let (publisher, reader) = AuthorityPublisher::new(auth, now).unwrap();
+        let mut source = AuthenticatedMirrorSocket::from_verified_transport(video, SessionConfig::default(), auth, now).unwrap();
+        source.bind_authority_feed(reader.clone()).unwrap();
+        let mut owner = AuthenticatedMirrorBridge::from_transport(
+            source,
+            screen.unwrap(),
+            H264Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                max_level: 42,
+                baseline: true,
+                main: true,
+                high: true,
+            },
+            latency,
+        )
+        .unwrap();
+        let output =
+            NativeAudioOutput::from_transport(car_audio.unwrap(), CarAudioAnchor { pts, sample_time: 300 }, reader, now, latency).unwrap();
+        let bridge = NativeAudioBridge::from_verified_transport(
+            audio,
+            output,
+            AudioAnchor {
+                rtp_timestamp: 10,
+                source_timestamp: stamp,
+            },
+            42,
+            now,
+            latency,
+        )
+        .unwrap();
+        owner.attach_audio(bridge).unwrap();
+        // Real AVC configuration and IDR, with initial parameter sets
+        // repeated inside authenticated media to prove the clear avcC.
+        use catplay_carplay::screen::{
+            AuthenticatedScreenDecoder, RestrictedScreenEvent, ScreenFrame, ScreenFrameCodec, ScreenFrameHeader, ScreenOpCode,
+        };
+        use tokio::io::AsyncWriteExt;
+        let fixture = include_bytes!("sample.h264");
+        let mut offsets: Vec<_> = fixture
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == [0, 0, 0, 1]).then_some(i))
+            .collect();
+        offsets.push(fixture.len());
+        let nals: Vec<_> = offsets
+            .windows(2)
+            .map(|w| &fixture[w[0] + 4..w[1]])
+            .collect();
+        let sps = nals.iter().find(|n| n[0] & 31 == 7).unwrap();
+        let pps = nals.iter().find(|n| n[0] & 31 == 8).unwrap();
+        let mut config = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        config.extend((sps.len() as u16).to_be_bytes());
+        config.extend_from_slice(sps);
+        config.push(1);
+        config.extend((pps.len() as u16).to_be_bytes());
+        config.extend_from_slice(pps);
+        let mut picture = Vec::new();
+        let mut idr = Vec::new();
+        for nal in [sps, pps] {
+            picture.extend((nal.len() as u32).to_be_bytes());
+            picture.extend_from_slice(nal);
+        }
+        for nal in nals.iter().filter(|n| n[0] & 31 == 5) {
+            idr.extend((nal.len() as u32).to_be_bytes());
+            idr.extend_from_slice(nal);
+        }
+        picture.extend_from_slice(&idr);
+        let mut video_sender = ScreenFrameCodec::chacha(secret, 7, false);
+        let mut wire = BytesMut::new();
+        video_sender
+            .encode(
+                ScreenFrame::new(
+                    ScreenFrameHeader {
+                        opcode: ScreenOpCode::VideoConfig,
+                        ..Default::default()
+                    },
+                    BytesMut::from(config.as_slice()),
+                ),
+                &mut wire,
+            )
+            .unwrap();
+        let mut header = ScreenFrameHeader {
+            opcode: ScreenOpCode::VideoFrame,
+            ..Default::default()
+        };
+        header.params[0] = catplay_carplay::screen::Value64::from_u64(stamp.0);
+        video_sender
+            .encode(ScreenFrame::new(header, BytesMut::from(picture.as_slice())), &mut wire)
+            .unwrap();
+        phone_screen.write_all(&wire).await.unwrap();
+
+        let mut sender = RtpChaChaDecoder::new(secret, 8, false);
+        let mut buf = [0; 1500];
+        buf[12..16].copy_from_slice(&[0x7f, 0xff, 0x80, 0]);
+        let bytes = sender
+            .encode_rtp_payload_in_place(
+                &mut buf,
+                4,
+                &RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    csrc_count: 0,
+                    marker: false,
+                    payload_type: StreamType::MainAudio as u8,
+                    sequence_number: 1,
+                    timestamp: 10,
+                    ssrc: 42,
+                },
+            )
+            .unwrap();
+        phone_data.send(bytes).await.unwrap();
+        let deadline = now + Duration::from_millis(60);
+        let mut packet = [0; 1500];
+        let mut video_complete = false;
+        let mut audio_len = None;
+        let n = loop {
+            if matches!(owner.poll().unwrap().output, crate::airplay::WriteProgress::Complete(_)) {
+                video_complete = true;
+            }
+            if audio_len.is_none() {
+                match car_data.try_recv(&mut packet) {
+                    Ok(n) => {
+                        audio_len = Some(n);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            if video_complete && let Some(n) = audio_len {
+                break n;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        };
+        let mut decoder = RtpChaChaDecoder::new([7; 32], car_id, true);
+        let decoded = decoder.decode_rtp_payload(&mut packet[..n]).unwrap();
+        assert_eq!(decoded.header().timestamp, 300);
+        assert_eq!(decoded.payload(), &[0x7f, 0xff, 0x80, 0]);
+        let teardown = RtspRequest::new(RtspMethod::Teardown, "rtsp://fixture");
+        receiver
+            .process_request(&teardown, &mut resp)
+            .await
+            .unwrap();
+        assert!(owner.poll().is_err());
+        assert!(owner.terminal().is_some());
+        assert_eq!(
+            timeout(limit, phone_screen.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let mut screen_wire = Vec::new();
+        timeout(limit, car_screen.read_to_end(&mut screen_wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wire = BytesMut::from(screen_wire.as_slice());
+        let mut video_decoder = AuthenticatedScreenDecoder::new([7; 32], screen_id, 512 * 1024).unwrap();
+        assert!(matches!(
+            video_decoder.decode(&mut wire).unwrap(),
+            Some(RestrictedScreenEvent::Configuration(_))
+        ));
+        match video_decoder.decode(&mut wire).unwrap() {
+            Some(RestrictedScreenEvent::Picture(p)) => assert_eq!(&p.into_payload()[..], idr.as_slice()),
+            _ => panic!("missing authenticated car picture"),
+        }
+        assert!(wire.is_empty());
+        let (drained, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            for expected in [StreamType::Screen, StreamType::MainAudio] {
+                let req = car::request(&mut f.requests, RtspMethod::Teardown).await;
+                assert_eq!(req.teardown.as_ref().unwrap().streams[0].stream_type, expected);
+                req.answer.send(Ok(None)).unwrap();
+            }
+        });
+        drained.unwrap();
+        assert!(f.tx.is_idle().await);
+        drop(publisher);
+        task.abort();
+    }
 }

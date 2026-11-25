@@ -785,3 +785,28 @@ A/V lifecycle with verified anchors remains to be tested.
 The linked tests check shared control identity and denial of
 unverified audio even at the matching epoch, with both video
 sockets closed on denial. 110/110 linked tests; no new dependency.
+
+## ISSUE246 combined A/V lifecycle fixture
+
+A positive integration test combines real signed PairVerify,
+restricted receiver SETUP, correlated UDP timing probes and
+actual car-side RTSP SETUP of both exclusive leases. It attaches
+the companion audio bridge under the same authority and exact
+control identity, sends authenticated H.264 (including matching
+parameter sets) and encrypted stereo PCM on their separate
+media transports at a shared synthetic sender timestamp, and
+decodes both resulting car ciphertext streams. Controller
+TEARDOWN then closes both screen TCP endpoints and releases
+both exclusive reservations; the mock car acknowledges each
+RTSP TEARDOWN. The fixture uses the CatPlay timing epoch
+convention, explicit synthetic source/car sample anchors and
+real local monotonic clock conversion. The timestamp mapping
+helper bounds both remote and local skew to 100 ms and
+requires live verified control and synchronized timing; it
+does not establish source timestamp authenticity.
+
+111/111 linked tests and locked offline C2A check passed.
+This is a positive combined source/bridge/lease lifecycle,
+not the complete CarManager audio admission transaction,
+actual iOS interoperability, measured lip sync, or a verified
+real-world clock-anchor producer. Live activation remains off.

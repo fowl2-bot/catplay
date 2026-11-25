@@ -1,7 +1,7 @@
 //! Actual CatPlay RTSP transmitter and receiver codecs over loopback.
 //! Mock head unit only; no live device or discovery.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use async_trait::async_trait;
     use catplay_carplay::{
         carplay_tx::{AirPlayRtspClient, AirPlayTransmitterBootstrapStreams, AirPlayTransmitterImpl},
@@ -44,11 +44,11 @@ mod tests {
     }
     impl RtspTransmitterCallback for ClientInit {}
 
-    struct Request {
+    pub(crate) struct Request {
         method: RtspMethod,
         setup: Option<Setup>,
-        teardown: Option<TeardownPayload>,
-        answer: oneshot::Sender<RtspResult<Option<SetupResponse>>>,
+        pub(crate) teardown: Option<TeardownPayload>,
+        pub(crate) answer: oneshot::Sender<RtspResult<Option<SetupResponse>>>,
     }
     struct MockCar(mpsc::Sender<Request>);
     impl AsyncShutdown for MockCar {}
@@ -88,13 +88,13 @@ mod tests {
         }
     }
     impl RtspReceiverCallback for MockCar {}
-    struct Fixture {
-        tx: AirPlayTransmitterImpl,
-        requests: mpsc::Receiver<Request>,
+    pub(crate) struct Fixture {
+        pub(crate) tx: AirPlayTransmitterImpl,
+        pub(crate) requests: mpsc::Receiver<Request>,
         _client: TcpHelper<RtspTransmitter<ClientInit>>,
         _car: TcpHelper<RtspReceiver<MockCar>>,
     }
-    async fn fixture() -> Fixture {
+    pub(crate) async fn fixture() -> Fixture {
         let (requests, rx) = mpsc::channel(4);
         let (car, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(MockCar(requests))).unwrap();
         let (init, ready) = oneshot::channel();
@@ -125,12 +125,12 @@ mod tests {
             _car: car,
         }
     }
-    async fn request(rx: &mut mpsc::Receiver<Request>, method: RtspMethod) -> Request {
+    pub(crate) async fn request(rx: &mut mpsc::Receiver<Request>, method: RtspMethod) -> Request {
         let req = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
         assert_eq!(req.method, method);
         req
     }
-    fn accept_setup(req: Request, port: u16) {
+    pub(crate) fn accept_setup(req: Request, port: u16) -> u64 {
         let setup = req.setup.unwrap();
         let [StreamDescription::Screen(screen)] = setup.streams.as_slice() else {
             panic!("expected main screen");
@@ -142,6 +142,7 @@ mod tests {
                 streams: vec![StreamDescriptionResponse::new_screen(StreamType::Screen, port)],
             })))
             .unwrap();
+        screen.stream_connection_id
     }
 
     #[tokio::test]
@@ -240,7 +241,7 @@ mod tests {
         );
         assert!(f.requests.try_recv().is_err(), "no blind retry after rejection");
     }
-    fn accept_audio(req: Request, data: u16, control: u16, wrong_id: bool) -> u64 {
+    pub(crate) fn accept_audio(req: Request, data: u16, control: u16, wrong_id: bool) -> u64 {
         use catplay_carplay::msg::AudioFormat;
         let setup = req.setup.unwrap();
         let [StreamDescription::Audio(audio)] = setup.streams.as_slice() else {
