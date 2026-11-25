@@ -251,6 +251,12 @@ impl AuthenticatedMirrorSocket {
     /// caller may immediately poll again after Progress, but should
     /// cap its scheduling burst. No read is performed before expiry
     /// and existing buffered data are checked.
+    /// Expiry-only check while exclusive output SETUP is pending.
+    pub fn tick(&mut self, now: Instant) -> Result<(), Error> {
+        let result = self.ingress.tick(now);
+        self.checked(result)
+    }
+
     pub fn poll(&mut self, now: Instant) -> Result<SocketPoll, Error> {
         let result = self.poll_inner(now);
         self.checked(result)
@@ -375,6 +381,19 @@ mod socket_tests {
         tx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         assert_eq!(tx.read(&mut [0; 1]).unwrap(), 0);
     }
+    #[test]
+    fn negotiation_tick_does_not_consume_media_and_expiry_closes_source() {
+        let now = Instant::now();
+        let (rx, mut tx, binding) = pair();
+        let mut source = AuthenticatedMirrorSocket::adopt(rx, binding, ingress(now), now).unwrap();
+        // A complete malformed header would fail actual media polling.
+        tx.write_all(&[255; 128]).unwrap();
+        source.tick(now).unwrap();
+        assert!(source.terminal().is_none());
+        assert_eq!(source.tick(now + Duration::from_millis(250)), Err(Error::Permission));
+        assert_eq!(source.terminal(), Some(Invalidation::Discarded));
+    }
+
     #[test]
     fn owner_idle_expiry_closes_socket_without_media() {
         let now = Instant::now();

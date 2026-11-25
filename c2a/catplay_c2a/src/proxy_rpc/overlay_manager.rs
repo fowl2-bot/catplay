@@ -97,6 +97,13 @@ impl OverlayManager {
         self.display_ownership.normal_allowed()
     }
 
+    pub(super) fn mirror_phase(&self) -> DisplayPhase {
+        self.display_ownership.phase()
+    }
+    pub(super) fn mirror_epoch(&self) -> u64 {
+        self.display_ownership.epoch()
+    }
+
     // Integration hooks for the actual CarManager transaction owner.
     // Not called by production negotiation yet. The caller must check
     // pending normal SETUP/TEARDOWN and obtain actual remote acknowledgments.

@@ -336,3 +336,12 @@ socket/codec/clock/lease. Release and transmitter destruction close
 the actual TCP stream. Real-codec harness 76/76 passed; C2A
 no-default-features locked offline check passed. RTSP peer transaction
 tests, CarManager scheduling and live activation are outstanding.
+
+## CarManager negotiation checkpoint
+
+The exclusive reservation now schedules the actual transmitter
+SETUP and routes matching completions into the lease-owning bridge.
+Revocation rejects late results and requires teardown plus separate
+safe restoration acknowledgment. Linked harness 77/77, including
+expiry-only pending source tests; C2A no-default-features check
+passed. No live receiver activation or actual RTSP peer tests.

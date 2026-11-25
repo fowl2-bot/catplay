@@ -447,3 +447,32 @@ tests (release and transmitter destruction). These tests exercise
 actual shutdown and reservation ownership, not a simulated RTSP
 peer; SETUP/TEARDOWN cancellation and response paths are compile-
 checked but not exercised with a live peer. No new runtime dependency.
+
+## CarManager exclusive negotiation transaction
+
+CarManager now owns the admitted authenticated source throughout
+reservation, normal RTSP drain, exclusive SETUP, and activation.
+The reservation requires an idle transaction queue, matching epoch,
+live source and screen mode. The pending source is checked for
+expiry but does not ingest media until the exclusive output exists.
+Authority refresh updates both the reservation and pending source.
+The successful matching SETUP result transfers the unique negotiated
+lease into AuthenticatedMirrorBridge; revoked or expired generations
+discard late results and close the lease. After revocation, a separate
+queued RTSP drain must complete before the owner can acknowledge
+safe remote restoration for that epoch. Neither a successful SETUP
+nor a teardown acknowledgment alone establishes trusted parking
+or remote display clearing.
+
+This integrates the opt-in transaction hooks, not a production
+caller. A queued or already dispatched RTSP SETUP can still finish
+after revocation; its result cannot activate and is torn down.
+Cooperative timer scheduling and all RTSP paths still need mock-peer
+and target validation. Restricted verified receiver SETUP, source
+creation and trusted authority/restoration evidence remain absent.
+The real-codec linked suite passes 77/77 including expiry-only
+negotiation polling; C2A locked offline no-default-features check
+passes. CarManager transaction itself is compile-checked, not
+exercised against a peer. No new dependencies or hardware actions.
+Native dashboard and web source convergence are separate owner
+branches; do not merge unreviewed AirPlay work into them.
