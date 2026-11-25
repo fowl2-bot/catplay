@@ -876,3 +876,40 @@ failure. The real proxy test now shuts down its worker and
 checks that two subsequent closed() calls immediately return
 the cached disconnect error. 118/118 linked tests pass.
 The full CarManager event-loop test remains outstanding.
+
+## ISSUE247 restricted capability profile and session slot
+
+The verify-only receiver now has a small explicit feature
+allowlist, independent of the legacy AppleTV/CarPlay profile.
+Without a configured screen offer it claims only HK encrypted
+control; screen offers add screen mirroring, and explicit
+experimental audio offers add only audio and PCM. The offline
+Bonjour descriptor and authenticated /info (including
+txtAirPlay) share these flags, canonical MAC identity and
+model. No FairPlay, legacy unencrypted audio, HEVC, password
+enrollment, CarPlay, HID or keepalive claims. Restricted info
+does not invoke legacy sink initialization/info hooks; optional
+audio metadata is only one-way 44.1/48 kHz stereo MainAudio
+Default/Media. No fabricated display geometry or latencies.
+FairPlay setup is rejected, RECORD requires an admitted screen,
+and closed control cannot negotiate again.
+
+One restricted session slot is shared by all receivers using
+the same AirPlayServerShared instance. Acquisition occurs at
+verified initial SETUP. The control trust retains the reservation
+until all outstanding capabilities are dropped, including after
+TEARDOWN revokes them; a second session cannot claim it early.
+This slot is separate from the normal phone lock; CarManager
+still controls phone precedence. No cross-process coordination
+or new listener is introduced.
+
+Signed PairVerify fixtures check exact feature/status and
+TXT/structured info consistency for video and optional PCM,
+legacy hook exclusion, FairPlay rejection, RECORD ordering,
+contention and slot release after media drop. 120/120 linked
+tests and locked offline C2A compile pass. Descriptor values
+(including the inherited AppleTV model) are an interoperability
+hypothesis, not verified iOS discovery behavior. No service
+registration, live advertisement or hardware activation.
+Actual encrypted control-wire fixture, iOS selection/negotiation
+and vehicle authority remain outstanding.

@@ -21,7 +21,11 @@ mod tests {
     impl EventReconciler for NoLegacySink {
         type Error = RtspError;
     }
+    #[async_trait::async_trait]
     impl AirPlayReceiverSink for NoLegacySink {
+        async fn on_info(&mut self, _: &mut catplay_carplay::msg::InfoMessageResponse) {
+            panic!("restricted info must not invoke legacy sink");
+        }
         fn init(&mut self, _: AirPlayReceiverHandleRef) -> RtspResult<()> {
             panic!("restricted setup must never initialize legacy sink")
         }
@@ -44,21 +48,29 @@ mod tests {
         client
             .add_paired(server.device_id(), public_key(&*server))
             .unwrap();
+        let (receiver, rx) = make_receiver(server.clone(), client.device_id(), AirPlayServerShared::new());
+        (receiver, server, client, rx)
+    }
+    fn make_receiver(
+        server: HomekitStorageRef,
+        controller: uuid::Uuid,
+        shared: AirPlayServerShared,
+    ) -> (AirPlayReceiver, tokio::sync::oneshot::Receiver<VerifiedMirrorOffer>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut receiver = AirPlayReceiver::new(
             "lo",
             "02:00:00:00:00:01".parse().unwrap(),
             server.clone(),
             None,
-            AirPlayServerShared::new(),
+            shared,
             Box::new(NoLegacySink),
             AirPlayReceiverProfile::AppleTV,
         )
-        .with_verified_mirror_offer(client.device_id(), tx)
+        .with_verified_mirror_offer(controller, tx)
         .unwrap();
         receiver.bind_ip = "127.0.0.1:123".parse().unwrap();
         receiver.peer_ip = "127.0.0.1:456".parse().unwrap();
-        (receiver, server, client, rx)
+        (receiver, rx)
     }
     async fn verify(receiver: &mut AirPlayReceiver, client: &dyn HomekitStorage) {
         let (step, m1) = PairVerify::client().unwrap();
@@ -603,5 +615,146 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn restricted_info_matches_offline_discovery_and_never_uses_legacy_sink() {
+        use catplay_carplay::{
+            carplay_rx::sink::VerifiedAudioOffer,
+            common::{AirPlayFeature, AirPlayStatus},
+            msg::{AudioFormat, AudioType, InfoMessage, InfoMessageResponse, InfoMessageTxtAirPlayResponse},
+        };
+        use std::collections::BTreeMap;
+        fn decode_txt(mut bytes: &[u8]) -> BTreeMap<String, String> {
+            let mut fields = BTreeMap::new();
+            while let Some((&n, rest)) = bytes.split_first() {
+                let (chunk, remaining) = rest.split_at(n as usize);
+                let (key, value) = std::str::from_utf8(chunk).unwrap().split_once('=').unwrap();
+                assert!(fields.insert(key.to_string(), value.to_string()).is_none());
+                bytes = remaining;
+            }
+            fields
+        }
+        for audio in [false, true] {
+            let (mut receiver, store, client, _screen_rx) = fixture();
+            let (audio_tx, _audio_rx) = tokio::sync::oneshot::channel::<VerifiedAudioOffer>();
+            if audio {
+                receiver = receiver.with_verified_audio_offer(audio_tx).unwrap();
+            }
+            verify(&mut receiver, &*client).await;
+            let req = RtspRequest::new(RtspMethod::Get, "/info");
+            let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+            receiver.process_request(&req, &mut resp).await.unwrap();
+            let info: InfoMessageResponse = resp.get_plist().unwrap();
+            let mut expected = AirPlayFeature::SCREEN | AirPlayFeature::HK_PAIRING_AND_ENCRYPT;
+            if audio {
+                expected |= AirPlayFeature::AUDIO | AirPlayFeature::AUDIO_PCM;
+            }
+            assert_eq!(info.features, expected);
+            assert_eq!(info.status_flags, if audio { AirPlayStatus::AUDIO } else { AirPlayStatus::empty() });
+            assert!(!info.keep_alive_low_power);
+            assert!(
+                info.extended_features.is_empty()
+                    && info.hid_devices.is_empty()
+                    && info.audio_latencies.is_empty()
+                    && info.hevc_info.is_none()
+            );
+            assert_eq!(info.audio_formats.len(), if audio { 2 } else { 0 });
+            for (format, kind) in info
+                .audio_formats
+                .iter()
+                .zip([AudioType::Default, AudioType::Media])
+            {
+                assert_eq!(format.stream_type, StreamType::MainAudio);
+                assert_eq!(format.audio_type, Some(kind));
+                assert!(format.audio_input_formats.is_none());
+                assert_eq!(
+                    format.audio_output_formats,
+                    Some(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO)
+                );
+            }
+            let descriptor = AirPlayReceiver::restricted_bonjour(store, "02:00:00:00:00:01".parse().unwrap(), true, audio);
+            assert_eq!(descriptor.features, info.features);
+            assert_eq!(descriptor.flags, info.status_flags);
+            assert_eq!(descriptor.deviceid, info.device_id);
+            assert_eq!(descriptor.model, info.model);
+            let mut req = RtspRequest::new(RtspMethod::Get, "/info");
+            req.set_plist(InfoMessage {
+                qualifier: Some(vec!["txtAirPlay".into()]),
+            })
+            .unwrap();
+            receiver.process_request(&req, &mut resp).await.unwrap();
+            let txt: InfoMessageTxtAirPlayResponse = resp.get_plist().unwrap();
+            let actual = decode_txt(&txt.txt_airplay);
+            assert_eq!(actual, decode_txt(&descriptor.to_rtsp_info_string()));
+            assert!(!actual.contains_key("vv") && !actual.contains_key("pw"));
+            assert!(
+                receiver
+                    .process_request(&RtspRequest::new(RtspMethod::Post, "/fp-setup"), &mut resp)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_session_slot_survives_teardown_until_media_handle_drops() {
+        let (_, store, client, _) = fixture();
+        let shared = AirPlayServerShared::new();
+        let (mut first, offer) = make_receiver(store.clone(), client.device_id(), shared.clone());
+        let (mut second, _offer) = make_receiver(store, client.device_id(), shared);
+        verify(&mut first, &*client).await;
+        verify(&mut second, &*client).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = timing.local_addr().unwrap().port();
+        initial(&mut first, port).await;
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        req.set_plist(InitialSetup {
+            device_id: "fixture".into(),
+            model: "fixture".into(),
+            name: "fixture".into(),
+            os_build_version: "fixture".into(),
+            session_uuid: "00000000-0000-0000-0000-000000000001".into(),
+            source_version: "fixture".into(),
+            timing_port: port,
+            is_screen_mirroring_session: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        assert!(matches!(
+            second.process_request(&req, &mut resp).await,
+            Err(RtspError::StreamConflict(StreamType::Screen))
+        ));
+        let mut screen_req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        screen_req
+            .set_plist(Setup::new(&[StreamDescriptionScreen::new(
+                7,
+                StreamType::Screen,
+                Duration::from_millis(75),
+                "fixture",
+            )
+            .into()]))
+            .unwrap();
+        let record = RtspRequest::new(RtspMethod::Record, "rtsp://fixture");
+        assert!(first.process_request(&record, &mut resp).await.is_err());
+        first.process_request(&screen_req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        let _peer = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let media = offer.await.unwrap().accept().await.unwrap();
+        first.process_request(&record, &mut resp).await.unwrap();
+        assert!(first.process_request(&record, &mut resp).await.is_err());
+        first
+            .process_request(&RtspRequest::new(RtspMethod::Teardown, "rtsp://fixture"), &mut resp)
+            .await
+            .unwrap();
+        assert!(matches!(
+            second.process_request(&req, &mut resp).await,
+            Err(RtspError::StreamConflict(StreamType::Screen))
+        ));
+        drop(media);
+        second.process_request(&req, &mut resp).await.unwrap();
+        assert!(first.process_request(&screen_req, &mut resp).await.is_err());
     }
 }

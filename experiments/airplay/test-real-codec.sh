@@ -15,6 +15,7 @@ edition = "2024"
 [dependencies]
 catplay_carplay = {path = "$ROOT/carplay/catplay_carplay", features=["screen_skip_poly_best_effort"]}
 bytes = "1.11.0"
+log = "0.4.27"
 catplay_util = {path = "$ROOT/core/catplay_util"}
 catplay_tokio = {path = "$ROOT/async/catplay_tokio"}
 async-trait = "0.1"
@@ -39,7 +40,9 @@ pub mod airplay_authenticated;
 pub mod airplay_bridge;
 #[path="$ROOT/c2a/catplay_c2a/src/airplay_owner_port.rs"]
 pub mod airplay_owner_port;
-pub use catplay_carplay::{carplay_tx,clock,msg,rtsp_frame,screen};
+pub use catplay_carplay::{carplay_rx,carplay_tx,clock,msg,rtsp_frame,screen};
+#[path="$ROOT/carplay/catplay_carplay/src/carplay_rx/sink/session_guard.rs"]
+mod session_guard;
 #[path="$ROOT/carplay/catplay_carplay/src/carplay_tx/exclusive_screen.rs"]
 mod exclusive_screen;
 #[path="$ROOT/carplay/catplay_carplay/src/carplay_rx/sink/verified_mirror.rs"]

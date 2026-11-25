@@ -1,4 +1,8 @@
 use log::debug;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::watch;
 
 use crate::carplay_rx::AirPlayReceiverHandleRef;
@@ -8,6 +12,7 @@ use crate::carplay_rx::AirPlayReceiverHandleRef;
 #[derive(Clone)]
 pub struct AirPlayServerShared {
     locked: watch::Sender<Option<AirPlayReceiverHandleRef>>,
+    restricted: Arc<AtomicBool>,
 }
 
 impl Default for AirPlayServerShared {
@@ -20,7 +25,18 @@ impl AirPlayServerShared {
     pub fn new() -> Self {
         Self {
             locked: watch::channel(None).0,
+            restricted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A restricted listener uses the same shared state for every
+    /// accepted connection. This is independent of the legacy phone
+    /// lock; CarManager decides phone precedence and display safety.
+    pub(super) fn lock_restricted(&self) -> Option<RestrictedSessionGuard> {
+        self.restricted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(RestrictedSessionGuard(self.restricted.clone()))
     }
 
     /// Observes session lock state.
@@ -63,5 +79,14 @@ impl Drop for AirPlaySessionGuard {
     fn drop(&mut self) {
         debug!("Unlocking AirPlay session!");
         self.locked.send_replace(None);
+    }
+}
+
+/// Keep the slot occupied while any verified media capability exists,
+/// even after control revocation. Drop cannot unlock a later owner.
+pub(super) struct RestrictedSessionGuard(Arc<AtomicBool>);
+impl Drop for RestrictedSessionGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }

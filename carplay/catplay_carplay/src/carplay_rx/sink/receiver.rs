@@ -275,9 +275,7 @@ impl AirPlayReceiver {
         }
         self.pairing = PairingHelperRx::new_verify_only(self.homekit.clone(), controller)?;
         self.state = AirPlayReceiverState::Pairing;
-        self.features
-            .remove(AirPlayFeature::SUPPORTS_SCREEN_MULTI_CODEC);
-        self.features.insert(AirPlayFeature::HK_PAIRING_AND_ENCRYPT);
+        self.features = Self::restricted_features(false, false);
         Ok(self)
     }
 
@@ -290,6 +288,7 @@ impl AirPlayReceiver {
     ) -> RtspResult<Self> {
         self = self.with_verified_mirror_controller(controller)?;
         self.mirror_offer = Some(offer);
+        self.features = Self::restricted_features(true, false);
         Ok(self)
     }
 
@@ -300,6 +299,7 @@ impl AirPlayReceiver {
             return Err(RtspError::ProtocolViolation("audio requires verified mirror owner"));
         }
         self.audio_offer = Some(offer);
+        self.features = Self::restricted_features(true, true);
         Ok(self)
     }
 
@@ -333,7 +333,11 @@ impl AirPlayReceiver {
             if crate::screen::rx::MediaPeerBinding::new(self.bind_ip, self.peer_ip).is_none() {
                 return Err(RtspError::ProtocolViolation("invalid control endpoints"));
             }
-            let control = MirrorControlOwner::new(self.homekit.clone(), controller, key)?;
+            let reservation = self
+                .shared
+                .lock_restricted()
+                .ok_or(RtspError::StreamConflict(StreamType::Screen))?;
+            let control = MirrorControlOwner::new(self.homekit.clone(), controller, key, reservation)?;
             let mut remote = self.peer_ip;
             remote.set_port(data.timing_port);
             let (timing, clock) = TimingClient::new_restricted();
@@ -431,6 +435,9 @@ impl AirPlayReceiver {
         }
 
         if let AirPlayReceiverState::Closed(err) = &self.state {
+            self.mirror_control.take();
+            self.mirror_offer.take();
+            self.audio_offer.take();
             return Err(AirPlayReceiverSessionError::Sink(err.clone()));
         }
 
@@ -441,9 +448,11 @@ impl AirPlayReceiver {
         let (method, url) = (req.method, req.url.clone());
 
         if self.pairing.is_verify_only() {
-            // No pairing downgrade, legacy media or commands. The actual
-            // authenticated media path is not connected yet; make that
-            // limitation explicit rather than invoking legacy screen sinks.
+            if matches!(self.state, AirPlayReceiverState::Closed(_)) {
+                return Err(RtspError::Closed);
+            }
+            // No pairing downgrade, legacy media, FairPlay or commands.
+            // Restricted media is only transferred via single-use offers.
             if method == Options {
                 resp.set_header(
                     HttpHeader::Public,
@@ -464,9 +473,15 @@ impl AirPlayReceiver {
             return match (method, url.as_str()) {
                 (Post, "/pair-verify") => self.pairing.respond_pair_verify(req, resp).await,
                 (Get | Post, "/info") => self.respond_info(req, resp).await,
-                (Post, "/fp-setup") => self.pairing.respond_fp_setup(req, resp),
                 (Setup, _) => self.restricted_setup(req, resp).await,
-                (Record, _) if self.mirror_control.is_some() && self.state == AirPlayReceiverState::PreRecord => {
+                (Record, _)
+                    if self.mirror_stream_id.is_some()
+                        && self
+                            .mirror_control
+                            .as_ref()
+                            .is_some_and(|c| c.trust().valid())
+                        && self.state == AirPlayReceiverState::PreRecord =>
+                {
                     self.state.change(AirPlayReceiverState::PostRecord);
                     Ok(())
                 }
@@ -474,6 +489,8 @@ impl AirPlayReceiver {
                     self.mirror_control.take();
                     self.mirror_offer.take();
                     self.audio_offer.take();
+                    self.streams.timing_socket.take();
+                    self.streams.media_clock.take();
                     self.state
                         .change(AirPlayReceiverState::Closed(RtspError::Closed));
                     Ok(())
@@ -599,6 +616,33 @@ impl AirPlayReceiver {
         features
     }
 
+    fn restricted_features(screen: bool, audio: bool) -> AirPlayFeature {
+        let mut features = AirPlayFeature::HK_PAIRING_AND_ENCRYPT;
+        if screen {
+            features |= AirPlayFeature::SCREEN;
+        }
+        if screen && audio {
+            features |= AirPlayFeature::AUDIO | AirPlayFeature::AUDIO_PCM;
+        }
+        features
+    }
+    /// Offline descriptor only; no registration or listener. Use the
+    /// exact same capability profile as the restricted RTSP info handler.
+    pub fn restricted_bonjour(homekit: HomekitStorageRef, device_id: MacAddr6, screen: bool, audio: bool) -> AirPlayBonjourEntry {
+        let mut entry = Self::bonjour(AirPlayReceiverProfile::AppleTV, homekit, device_id);
+        entry.features = Self::restricted_features(screen, audio);
+        entry.flags = if screen && audio {
+            AirPlayStatus::AUDIO
+        } else {
+            AirPlayStatus::empty()
+        };
+        entry.deviceid = device_id.to_string();
+        // No FairPlay media or password-based enrollment.
+        entry.vv.clear();
+        entry.pw.clear();
+        entry
+    }
+
     pub fn bonjour(profile: AirPlayReceiverProfile, homekit: HomekitStorageRef, device_id: MacAddr6) -> AirPlayBonjourEntry {
         pub const AIRPLAY_MODEL_BRAND_CARPLAY: &str = "CarPlay";
         pub const AIRPLAY_MODEL_BRAND_MIRROR: &str = "AppleTV3,2";
@@ -713,10 +757,17 @@ impl AirPlayReceiver {
     }
 
     async fn respond_info(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
-        let mut bon = Self::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
-        if self.pairing.is_verify_only() {
-            bon.features = self.features;
-        }
+        let restricted = self.pairing.is_verify_only();
+        let bon = if restricted {
+            Self::restricted_bonjour(
+                self.homekit.clone(),
+                self.mac_addr,
+                self.features.contains(AirPlayFeature::SCREEN),
+                self.features.contains(AirPlayFeature::AUDIO),
+            )
+        } else {
+            Self::bonjour(self.profile, self.homekit.clone(), self.mac_addr)
+        };
 
         if let Ok(info) = req.get_plist::<InfoMessage>()
             && info
@@ -730,7 +781,7 @@ impl AirPlayReceiver {
         }
 
         let mut r = InfoMessageResponse {
-            status_flags: AirPlayStatus::AUDIO,
+            status_flags: bon.flags,
             features: self.features,
             extended_features: if self.profile == AirPlayReceiverProfile::CarPlay {
                 vec![ExtendedFeature::EnhancedRequestCarUI, ExtendedFeature::VocoderInfo]
@@ -740,7 +791,7 @@ impl AirPlayReceiver {
             device_id: bon.deviceid,
             firmware_revision: "1.0".into(),
             hardware_revision: "1.0".into(),
-            keep_alive_low_power: true,
+            keep_alive_low_power: !restricted,
             manufacturer: "unknown".into(),
             model: if self.profile == AirPlayReceiverProfile::CarPlay {
                 "CatPlay".into()
@@ -756,6 +807,23 @@ impl AirPlayReceiver {
 
             ..Default::default()
         };
+
+        if restricted {
+            // Never invoke legacy sink hooks or advertise their audio,
+            // HID, iAP2 or CarPlay capabilities in the restricted path.
+            if self.features.contains(AirPlayFeature::AUDIO) {
+                use crate::msg::{AudioFormat, AudioFormatStruct, AudioType};
+                for audio_type in [AudioType::Default, AudioType::Media] {
+                    r.audio_formats.push(AudioFormatStruct {
+                        audio_input_formats: None,
+                        audio_output_formats: Some(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO),
+                        stream_type: StreamType::MainAudio,
+                        audio_type: Some(audio_type),
+                    });
+                }
+            }
+            return resp.set_plist(r);
+        }
 
         r.modes = self.sink.init_modes();
 
