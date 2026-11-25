@@ -599,3 +599,40 @@ or the complete CarManager event loop. No hardware interaction,
 discovery or live activation. Independent review of the earlier
 published ISSUE198 revision remains pending; follow-on commits
 are held locally until the reviewed boundary can advance.
+
+## ISSUE246 native audio ingress and timestamp-preserving handoff
+
+The native audio adapter uses the existing CatPlay ChaCha RTP
+decoder. It accepts explicitly negotiated matching 44.1/48 kHz
+stereo signed PCM, explicit byte order, a distinct stream key
+and a trusted RTP-to-source-clock anchor. Replay/nonmonotonic
+nonce, sequence/sample discontinuity, unexpected SSRC/type,
+unsupported format, AEAD failure, clock loss or authority
+revocation terminates the generation. Timestamp/SSRC and
+payload are authenticated by the existing codec; sequence/type
+are consistency checks, not authenticated fields. RTP sample
+clock wrap is handled with a cumulative integer sample count,
+without per-packet rounding drift. PTS mapping uses the same
+source clock as video and checks mapped time against the
+anchored timeline. No resampling or compressed audio decoding.
+
+The handoff has at most eight blocks, up to 100 ms of sample
+storage (at 48 kHz stereo signed 16-bit, at most 19,200 bytes
+of retained PCM), configurable tighter bounds and a due-time
+callback. Expiry, overflow or failed delivery discards all
+queued PCM; authority is checked again immediately before
+the synchronous callback. Any downstream wire transport must
+independently enforce revocation and teardown. No automatic
+resumption or arrival-time anchor fallback.
+
+The existing car-facing RtpRecorder generates its own sample
+counter and pacer, while PcmProxy transfers a PCM ring without
+the original PTS. Simply attaching that proxy does not prove
+A/V synchronization. Next integrate an explicit timestamp/
+pacing boundary and exclusive audio lease with real output
+tests, then restricted audio SETUP/anchor negotiation. The
+current native ingress is not wired into a runtime receiver
+or an output recorder, and endpoint/anchor provenance must
+be established by the control owner. No new runtime
+dependencies; real linked suite 101/101, standalone 72/72,
+C2A locked offline no-default-features check passed.

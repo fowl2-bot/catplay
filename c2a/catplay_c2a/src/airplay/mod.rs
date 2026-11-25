@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod audio_timeline;
 mod authority_feed;
 mod clock;
 mod h264;
@@ -25,6 +26,7 @@ mod socket;
 mod unit;
 
 pub use audio::{AUDIO_CHANNELS, AUDIO_RATE, AudioBlock, AudioIngress};
+pub use audio_timeline::{AudioHandoff, AudioTimeline, PcmFormat, TimedPcm};
 pub use clock::VideoClock;
 pub use h264::{ConfigGate, Configuration, VideoFrame};
 pub use handoff::{HandoffQueue, Invalidation};
