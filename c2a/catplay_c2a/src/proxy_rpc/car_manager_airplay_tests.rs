@@ -312,13 +312,14 @@ async fn tick(m: &mut CarManager) {
         m.tx_current.replace(LazyAsync::new(move || task));
     }
     let _ = m.tx_current.sleep().now_or_never();
+    let _ = m.pending_screen_setup.sleep().now_or_never();
     let _ = m.pending_mirror_drain.sleep().now_or_never();
     let _ = m.pending_mirror_setup.sleep().now_or_never();
     let _ = m.pending_mirror_cleanup.sleep().now_or_never();
     let _ = m.mirror_requests.sleep().now_or_never();
     tokio::task::yield_now().await;
 }
-async fn drive(m: &mut CarManager, done: impl Fn(&CarManager) -> bool) {
+async fn drive(m: &mut CarManager, done: impl Fn(&mut CarManager) -> bool) {
     timeout(LIMIT, async {
         while !done(m) {
             tick(m).await;
@@ -461,4 +462,105 @@ async fn manager_phone_arrival_cancels_queued_setup_before_dispatch() {
     f.manager.reconcile_airplay_owner();
     assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
     assert!(f.manager.overlay.normal_screen_allowed());
+}
+
+/// Start a real normal screen through the manager's normal SETUP path.
+async fn normal_screen(f: &mut Fixture) -> TcpStream {
+    let modes = car_request(f, RtspMethod::Post).await;
+    modes.reply.send(None).unwrap();
+    let request = car_request(f, RtspMethod::Setup).await;
+    let listener = respond_setup(request).await;
+    let (screen, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    drive(&mut f.manager, |m| {
+        m.overlay.has_car_peer() && m.pending_screen_setup.is_none() && m.tx_idle() && m.tx_queue.is_empty()
+    })
+    .await;
+    assert!(f.manager.overlay.normal_screen_allowed());
+    screen
+}
+async fn expect_screen_eof(screen: &mut TcpStream) {
+    use tokio::io::AsyncReadExt;
+    // A normal session can have an already-written keepalive. Bound the
+    // discarded bytes and require EOF before acknowledging TEARDOWN.
+    timeout(LIMIT, async {
+        let mut total = 0;
+        let mut buf = [0; 4096];
+        loop {
+            let n = screen.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            assert!(total <= 64 * 1024, "unexpected screen payload");
+        }
+    })
+    .await
+    .expect("old screen socket must close");
+}
+#[tokio::test]
+async fn manager_drains_existing_normal_screen_before_mirror_and_restores_after_ack() {
+    let mut f = fixture().await;
+    let mut normal = normal_screen(&mut f).await;
+    let (mut source, admission, mut publisher) = source().await;
+    let mut port = f.manager.attach_airplay_owner().unwrap();
+    let reply = port.try_admit(admission).unwrap();
+    // Unlike empty-screen fixtures, ordinary reconcile dispatches
+    // admission naturally with an existing normal peer.
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::DrainingNormal).await;
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+    assert!(!f.manager.overlay.has_car_peer());
+    let drain = car_request(&mut f, RtspMethod::Teardown).await;
+    assert_eq!(drain.teardown.as_ref().unwrap().streams[0].stream_type, StreamType::Screen);
+    expect_screen_eof(&mut normal).await;
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::DrainingNormal);
+    assert!(f.manager.pending_mirror_setup.is_none());
+    assert!(
+        f.requests.try_recv().is_err(),
+        "mirror SETUP must wait for normal teardown acknowledgement"
+    );
+    drain.reply.send(None).unwrap();
+    let req = car_request(&mut f, RtspMethod::Setup).await;
+    let listener = respond_setup(req).await;
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::Mirroring).await;
+    let (mut mirror, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    publisher.revoke();
+    finish_cleanup(&mut f, &mut port).await;
+    expect_screen_eof(&mut mirror).await;
+    expect_screen_eof(&mut source.phone).await;
+    assert!(f.requests.try_recv().is_err());
+    let _restored_normal = normal_screen(&mut f).await;
+}
+
+#[tokio::test]
+async fn manager_revocation_during_normal_teardown_blocks_mirror_setup() {
+    let mut f = fixture().await;
+    let mut normal = normal_screen(&mut f).await;
+    let (mut source, admission, mut publisher) = source().await;
+    let mut port = f.manager.attach_airplay_owner().unwrap();
+    let reply = port.try_admit(admission).unwrap();
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::DrainingNormal).await;
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+    let drain = car_request(&mut f, RtspMethod::Teardown).await;
+    expect_screen_eof(&mut normal).await;
+
+    publisher.revoke();
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::RestoreRequired).await;
+    assert!(f.manager.pending_mirror_drain.is_some());
+    assert!(f.manager.pending_mirror_setup.is_none());
+    assert!(f.manager.acknowledge_airplay_restored(1).is_err());
+    expect_screen_eof(&mut source.phone).await;
+
+    drain.reply.send(None).unwrap();
+    drive(&mut f.manager, |m| m.mirror_cleanup_ack == Some(1)).await;
+    assert!(f.requests.try_recv().is_err(), "revoked mirror must never issue SETUP");
+    assert!(!f.manager.overlay.normal_screen_allowed());
+    assert!(f.manager.acknowledge_airplay_restored(2).is_err());
+    let reply = port.try_restored(1).unwrap();
+    timeout(LIMIT, f.manager.mirror_requests.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile_airplay_owner();
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+    assert!(f.manager.overlay.normal_screen_allowed());
+    let _restored_normal = normal_screen(&mut f).await;
 }

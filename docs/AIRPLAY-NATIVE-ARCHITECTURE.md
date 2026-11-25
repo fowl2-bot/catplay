@@ -1004,3 +1004,17 @@ restoration, real iOS negotiation, actual audio anchor provenance,
 or behavior with an already-active normal screen. The sole new
 dev dependency is the existing workspace catplay_tokio crate.
 No runtime logic or production dependencies changed.
+
+Two further manager regressions start with an actually negotiated
+normal screen, using normal modes assertion and SETUP. Admission is
+processed by ordinary manager reconciliation. The mock head unit
+observes the normal TCP stream close before acknowledging its
+TEARDOWN; exclusive SETUP cannot dispatch until that acknowledgement.
+After mirror revocation and teardown, explicit restoration proof
+is required before a fresh normal SETUP. Revocation while the
+normal teardown is outstanding prevents any mirror SETUP; a
+wrong-epoch restoration acknowledgement is rejected. All five
+manager transaction tests pass. These are loopback protocol and
+socket observations, not proof of physical display clearing or
+vehicle state. The test scheduler still deliberately excludes
+production Bluetooth policy polling; no runtime changes.
