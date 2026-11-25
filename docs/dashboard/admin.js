@@ -1,0 +1,313 @@
+/* CatPlay device WebUI. Same-origin GET /props and explicit PUT /prop/name are
+ * compatible with upstream carlinkit-otalib. Optional status-v1 GET is additive.
+ * This client is NOT authorization; the firmware server owns access control. */
+(function (root) {
+  'use strict';
+  const MAX_PROPS = 64;
+  const MAX_PROPS_JSON = 32768;
+  const MAX_STATUS_JSON = 16384;
+  const MAX_WRITE_RESPONSE = 1024;
+  const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+  const TOKEN = /^[^\t\r\n]*$/;
+  const INT = /^-?[0-9]+$/;
+  const utf8Length = (s) => new TextEncoder().encode(s).length;
+  const fail = () => { throw new Error('Invalid property response'); };
+  function fields(obj, keys) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) ||
+        Object.keys(obj).length !== keys.length || Object.keys(obj).some((key) => !keys.includes(key))) fail();
+  }
+  function bound(n, min, max) { return Number.isSafeInteger(n) && n >= min && n <= max; }
+  function checkValue(prop, value) {
+    if (typeof value !== 'string' || utf8Length(value) > 256 || !TOKEN.test(value)) throw new Error('Invalid value');
+    if (prop.type === 'bool') {
+      if (!['true', 'false', '1', '0'].includes(value)) throw new Error('Invalid boolean');
+      return (value === 'true' || value === '1') ? 'true' : 'false';
+    }
+    if (prop.type === 'enum') {
+      if (!prop.values.includes(value)) throw new Error('Invalid enum');
+      return value;
+    }
+    if (prop.type === 'int') {
+      if (!INT.test(value) || !bound(Number(value), prop.min, prop.max)) throw new Error('Invalid integer range');
+      return String(Number(value));
+    }
+    if (utf8Length(value) < prop.min_len || utf8Length(value) > prop.max_len) throw new Error('Invalid text length');
+    return value;
+  }
+  function validateProps(raw) {
+    if (typeof raw !== 'string' || raw.length > MAX_PROPS_JSON) fail();
+    let list;
+    try { list = JSON.parse(raw); } catch { fail(); }
+    if (!Array.isArray(list) || list.length > MAX_PROPS) fail();
+    const seen = new Set();
+    return list.map((p) => {
+      if (!p || typeof p !== 'object' || !NAME.test(p.name) || seen.has(p.name)) fail();
+      seen.add(p.name);
+      if (p.type === 'bool') {
+        fields(p, ['name', 'value', 'type']);
+      } else if (p.type === 'enum') {
+        fields(p, ['name', 'value', 'type', 'values']);
+        if (!Array.isArray(p.values) || p.values.length === 0 || p.values.length > 32 ||
+            p.values.some((v) => typeof v !== 'string' || !v || utf8Length(v) > 64 || !TOKEN.test(v)) ||
+            new Set(p.values).size !== p.values.length) fail();
+      } else if (p.type === 'int') {
+        fields(p, ['name', 'value', 'type', 'min', 'max']);
+        if (!bound(p.min, -2147483648, 2147483647) || !bound(p.max, p.min, 2147483647)) fail();
+      } else if (p.type === 'string') {
+        fields(p, ['name', 'value', 'type', 'min_len', 'max_len']);
+        if (!bound(p.min_len, 0, 256) || !bound(p.max_len, p.min_len, 256)) fail();
+      } else fail();
+      try { checkValue(p, p.value); } catch { fail(); }
+      return p;
+    });
+  }
+  function endpoint(name) {
+    if (typeof name !== 'string' || !NAME.test(name)) fail();
+    return '/prop/' + encodeURIComponent(name);
+  }
+  function makeControl(doc, p) {
+    let element;
+    if (p.type === 'bool' || p.type === 'enum') {
+      element = doc.createElement('select');
+      const choices = p.type === 'bool' ? ['true', 'false'] : p.values;
+      for (const value of choices) {
+        const option = doc.createElement('option');
+        option.value = value;
+        option.textContent = p.type === 'bool' ? (value === 'true' ? 'Enabled' : 'Disabled') : value;
+        element.append(option);
+      }
+      element.value = checkValue(p, p.value);
+    } else {
+      element = doc.createElement('input');
+      element.type = p.type === 'int' ? 'number' : 'text';
+      element.value = p.value;
+      if (p.type === 'int') {
+        element.min = String(p.min);
+        element.max = String(p.max);
+        element.step = '1';
+      } else {
+        element.maxLength = p.max_len;
+        element.minLength = p.min_len;
+      }
+    }
+    return element;
+  }
+  function displayName(key) {
+    const acronyms = { usb: 'USB', fps: 'FPS', wifi: 'Wi-Fi', ip: 'IP', ssid: 'SSID', bt: 'BT' };
+    return key.split(/[._-]+/).map((part) => acronyms[part.toLowerCase()] ||
+      part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+  }
+  function renderProps(props, doc, save, onChange) {
+    const area = doc.getElementById('settings');
+    area.replaceChildren();
+    if (props.length === 0) {
+      const empty = doc.createElement('p');
+      empty.textContent = 'No properties are configured on this firmware image.';
+      area.append(empty);
+      return;
+    }
+    for (const prop of props) {
+      const form = doc.createElement('form');
+      form.className = 'setting';
+      form.propertyName = prop.name;
+      const name = doc.createElement('label');
+      name.className = 'setting-name';
+      const friendly = doc.createElement('span');
+      friendly.className = 'setting-friendly';
+      friendly.textContent = displayName(prop.name);
+      const key = doc.createElement('small');
+      key.className = 'setting-key';
+      key.textContent = prop.name;
+      name.append(friendly, key);
+      const field = makeControl(doc, prop);
+      field.id = 'prop-' + prop.name;
+      name.htmlFor = field.id;
+      const button = doc.createElement('button');
+      button.type = 'submit';
+      button.textContent = 'Save';
+      const message = doc.createElement('span');
+      message.className = 'setting-result';
+      message.setAttribute('role', 'status');
+      form.append(name, field, button, message);
+      area.append(form);
+      const updateDirty = () => {
+        const dirty = field.value !== prop.value;
+        form.className = dirty ? 'setting is-dirty' : 'setting';
+        button.textContent = dirty ? 'Save change' : 'Save';
+        if (onChange) onChange();
+      };
+      field.addEventListener('input', updateDirty);
+      field.addEventListener('change', updateDirty);
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (button.disabled) return;
+        let value;
+        try { value = checkValue(prop, field.value); }
+        catch { message.textContent = 'Invalid setting value'; return; }
+        if (value === prop.value) { message.textContent = 'Already saved'; updateDirty(); return; }
+        button.disabled = true;
+        field.disabled = true;
+        message.textContent = 'Saving…';
+        try {
+          const actual = await save(prop, value);
+          field.value = actual;
+          prop.value = actual;
+          message.textContent = 'Saved';
+        } catch {
+          field.value = prop.value; // revert an unconfirmed write
+          message.textContent = 'Save unconfirmed; displayed value reverted. Reload to verify.';
+        } finally {
+          field.disabled = false;
+          button.disabled = false;
+          updateDirty();
+        }
+      });
+    }
+  }
+  // Fixed same-origin URLs; no redirects, credentials from another origin,
+  // cross-origin URL input or automatic writes.
+  function init(doc, transport = root.fetch, statusApi = root.CatPlayStatus, clocks = root) {
+    const settingsMsg = doc.getElementById('settingsMessage');
+    const statusMsg = doc.getElementById('statusMessage');
+    const filterInput = doc.getElementById('settingsFilter');
+    const changedOnly = doc.getElementById('changedOnly');
+    const dirtySummary = doc.getElementById('settingsDirtyCount');
+    let knownProps = null;
+    let pendingDiscard = false;
+    function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
+    function dirtyCount() { return forms().filter((form) => form.className.includes('is-dirty')).length; }
+    function applyFilter() {
+      if (knownProps === null) return;
+      const term = String(filterInput.value || '').trim().toLowerCase();
+      let visible = 0;
+      for (const form of forms()) {
+        const name = form.propertyName.toLowerCase();
+        form.hidden = Boolean((term && !name.includes(term)) || (changedOnly.checked && !form.className.includes('is-dirty')));
+        if (!form.hidden) visible++;
+      }
+      settingsMsg.textContent = term || changedOnly.checked
+        ? `${visible} of ${knownProps} settings match`
+        : `${knownProps} setting${knownProps === 1 ? '' : 's'} available`;
+    }
+    function updateChanges() {
+      const count = dirtyCount();
+      dirtySummary.textContent = count ? `${count} unsaved change${count === 1 ? '' : 's'}` : 'No unsaved changes';
+      pendingDiscard = false;
+      applyFilter();
+    }
+    const fetcher = async (url, method, body, limit) => {
+      const options = { method, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
+      if (body !== undefined) {
+        options.body = body;
+        options.headers = { 'Content-Type': 'text/plain; charset=utf-8' };
+      }
+      const controller = new AbortController();
+      options.signal = controller.signal;
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const response = await transport(url, options);
+        if (!response.ok) {
+          const error = new Error('Remote endpoint unavailable');
+          error.httpStatus = response.status;
+          throw error;
+        }
+        const result = await response.text();
+        if (utf8Length(result) > limit) throw new Error('Oversized response');
+        return result;
+      } finally { clearTimeout(timer); }
+    };
+    async function save(prop, value) {
+      const body = await fetcher(endpoint(prop.name), 'PUT', value, MAX_WRITE_RESPONSE);
+      // The firmware returns the canonical value after a successful write.
+      return checkValue(prop, body);
+    }
+    let loadingSettings = false;
+    async function loadSettings() {
+      if (loadingSettings) return;
+      loadingSettings = true;
+      settingsMsg.textContent = 'Loading settings…';
+      try {
+        const raw = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
+        const props = validateProps(raw);
+        knownProps = props.length;
+        doc.getElementById('settingsEditor').hidden = false;
+        doc.getElementById('settingsLocked').hidden = true;
+        renderProps(props, doc, save, updateChanges);
+        filterInput.disabled = props.length === 0;
+        changedOnly.disabled = props.length === 0;
+        updateChanges();
+      } catch (error) {
+        doc.getElementById('settings').replaceChildren();
+        knownProps = null;
+        doc.getElementById('settingsEditor').hidden = true;
+        doc.getElementById('settingsLocked').hidden = error?.httpStatus !== 403;
+        filterInput.disabled = true;
+        changedOnly.disabled = true;
+        dirtySummary.textContent = 'No unsaved changes';
+        pendingDiscard = false;
+        settingsMsg.textContent = error?.httpStatus === 403
+          ? 'Local property writes are not enabled by this firmware.'
+          : 'Settings unavailable. This firmware may not provide the property API.';
+      } finally { loadingSettings = false; }
+    }
+    const recordActivity = root.CatPlayActivity?.createHistory?.(doc);
+    let loadingStatus = false;
+    async function loadStatus() {
+      if (loadingStatus) return;
+      loadingStatus = true;
+      try {
+        if (!statusApi) throw new Error('Status client missing');
+        const raw = await fetcher('/api/v1/status', 'GET', undefined, MAX_STATUS_JSON);
+        const snapshot = statusApi.validateSnapshot(raw);
+        const current = statusApi.buildModel(snapshot);
+        if (current.freshness !== 'fresh') throw new Error('Stale status');
+        statusApi.render(snapshot, doc);
+        if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
+        root.CatPlayDeepToolsSession?.status(snapshot);
+        root.CatPlayPhoneIdentifiersSession?.status(snapshot);
+        if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
+        if (recordActivity) recordActivity(snapshot);
+        statusMsg.textContent = 'Connected to status service';
+      } catch {
+        doc.getElementById('report').hidden = true;
+        if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
+        root.CatPlayDeepToolsSession?.status(null);
+        root.CatPlayPhoneIdentifiersSession?.status(null);
+        if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
+        if (recordActivity) recordActivity(null);
+        statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
+      } finally { loadingStatus = false; }
+    }
+    filterInput.addEventListener('input', applyFilter);
+    changedOnly.addEventListener('change', applyFilter);
+    doc.getElementById('reloadSettings').addEventListener('click', () => {
+      if (dirtyCount() > 0 && !pendingDiscard) {
+        pendingDiscard = true;
+        settingsMsg.textContent = 'Unsaved changes. Select Reload settings again to discard your edits.';
+        return;
+      }
+      pendingDiscard = false;
+      void loadSettings();
+    });
+    doc.getElementById('reloadStatus').addEventListener('click', () => { void loadStatus(); });
+    doc.getElementById('refreshAll').addEventListener('click', () => {
+      void loadStatus();
+      // The optional diagnostics modules own their own GET-only refreshes.
+      for (const id of [
+        'reloadSystemDiagnostics','reloadHeadunitDiagnostics',
+        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
+        'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
+      ]) {
+        const button = doc.getElementById(id);
+        if (typeof button.click === 'function') button.click();
+      }
+    });
+    void loadSettings();
+    void loadStatus();
+    const timer = clocks.setInterval(() => { if (doc.hidden !== true) void loadStatus(); }, 6000);
+    return { loadSettings, loadStatus, save, stop: () => clocks.clearInterval(timer) };
+  }
+  const api = { validateProps, checkValue, endpoint, makeControl, renderProps, init };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (typeof document !== 'undefined' && document.getElementById('settings')) init(document);
+})(typeof window === 'undefined' ? globalThis : window);

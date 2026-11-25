@@ -33,6 +33,7 @@ use crate::{
 use super::audio_info::filter_audio_sample_rates;
 
 pub struct CarManager {
+    status: Option<crate::status::CarStatusSession>,
     // TODO dont wrap the ref with TeardownGuard...
     car_state: TeardownGuard<AirPlayTransmitterProxyRef>,
     car_had_record: bool,
@@ -89,6 +90,16 @@ impl CarManager {
         persist_dir: Option<PathBuf>,
         bluetooth_adapter: String,
     ) -> RtspResult<Self> {
+        Self::new_with_status(car, proxy_rx, persist_dir, bluetooth_adapter, None).await
+    }
+
+    pub(crate) async fn new_with_status(
+        car: TeardownGuard<AirPlayTransmitterProxyRef>,
+        proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
+        persist_dir: Option<PathBuf>,
+        bluetooth_adapter: String,
+        status: Option<crate::status::StatusPublisher>,
+    ) -> RtspResult<Self> {
         let info = car.info_cached();
         let car_media_clock = car.media_clock();
         let screen = info.displays.first().ok_or(RtspError::Unknown)?;
@@ -109,7 +120,17 @@ impl CarManager {
             }
         }
 
+        let status = status.map(|publisher| {
+            let session = publisher.car_connected(
+                crate::status::Dimensions::observed(width, height, screen.max_fps, dpi as f64),
+                car.enabled_features()
+                    .contains(&ControllerFeature::AltScreen),
+            );
+            session.observe_headunit(info, car.enabled_features());
+            session
+        });
         Ok(Self {
+            status,
             car_media_clock,
             car_had_record: false,
             iphone_peer: None,
@@ -168,6 +189,9 @@ impl CarManager {
 
         loop {
             if let Err(err) = self.reconcile().await {
+                if let Some(status) = self.status.as_ref() {
+                    status.failed();
+                }
                 error!("Exiting CarManager because of err: {err}");
                 return;
             }
@@ -279,13 +303,35 @@ impl CarManager {
         }
         self.flush_modes();
 
-        self.overlay.reconcile(self.modes.has_screen()).await;
+        let phone = self.iphone_peer.is_some();
+        let phone_state = self
+            .status
+            .as_ref()
+            .map(|status| crate::ui::native_dashboard::presentation::PhoneState::from_link(status.phone_link(phone)));
+        self.overlay
+            .reconcile(self.modes.has_screen(), phone_state)
+            .await;
 
         if let Some(screen) = self.alt_screen.reconcile().await {
             self.schedule_alt_screen_teardown(screen);
         }
 
+        self.publish_status();
         Ok(())
+    }
+
+    fn publish_status(&mut self) {
+        if let Some(status) = self.status.as_ref() {
+            use crate::status::DisplayState;
+            let main = if self.overlay.has_car_peer() {
+                DisplayState::Active
+            } else if self.pending_screen_setup.is_some() {
+                DisplayState::Negotiated
+            } else {
+                DisplayState::Inactive
+            };
+            status.observe(self.iphone_peer.is_some(), main, self.alt_screen.status_state());
+        }
     }
 
     pub fn flush_modes(&mut self) {
@@ -431,7 +477,19 @@ impl CarManager {
                 response,
             } => {
                 let tx = self.car_state.clone();
-                let fut = AudioProxyUtil::open_audio(tx, latency, stream_type, audio_type, audio_format, pcm_format, duplex);
+                // This notification is only for actual RTP audio SETUP.
+                // Older detached callbacks are fenced to this car and stream.
+                let audio_observer = self.status.as_ref().and_then(|status| status.begin_audio());
+                let fut = AudioProxyUtil::open_audio(
+                    tx,
+                    latency,
+                    stream_type,
+                    audio_type,
+                    audio_format,
+                    pcm_format,
+                    duplex,
+                    audio_observer,
+                );
                 self.tx_queue.push_back(
                     async move {
                         // Audio setup may fail, but don't treat it as full sanity error - let iPhone decide what it wants to do next
@@ -452,7 +510,11 @@ impl CarManager {
             iphone: handle.clone(),
         });
         self.iphone_features.clear();
+        if let Some(status) = self.status.as_ref() {
+            status.clear_phone_negotiation();
+        }
         self.overlay.set_iphone_peer(Some(handle.clone()));
+        self.publish_status();
     }
 
     pub fn on_negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
@@ -461,10 +523,17 @@ impl CarManager {
 
         info!("Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, enabled: {enabled:?}");
         self.iphone_features = enabled.clone();
+        if let Some(status) = self.status.as_ref() {
+            status.alternate_supported(enabled.contains(&ControllerFeature::AltScreen));
+            status.phone_negotiated(&enabled);
+        }
         enabled
     }
 
     pub fn on_peer_disconnect(&mut self) {
+        if let Some(status) = self.status.as_ref() {
+            status.phone_disconnected();
+        }
         debug!("iPhone gone?");
         if let Some(peer) = self.iphone_peer.take() {
             // If iPhone happened to disconnect while we were proxying commands
@@ -483,6 +552,7 @@ impl CarManager {
         if let Some(screen) = self.alt_screen.reset() {
             self.schedule_alt_screen_teardown(screen);
         }
+        self.publish_status();
     }
 
     pub fn on_patch_info(&mut self, info: &mut InfoMessageResponse) {

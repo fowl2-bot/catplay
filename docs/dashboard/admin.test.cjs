@@ -1,0 +1,320 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { validateProps, checkValue, endpoint, renderProps, init } = require('./admin.js');
+const status = require('./viewer.js');
+const settings = [
+  { name: 'boot_enable', type: 'bool', value: 'true' },
+  { name: 'video_fps', type: 'int', value: '30', min: 1, max: 60 },
+  { name: 'theme', type: 'enum', value: 'dark', values: ['dark', 'light'] },
+  { name: 'public_name', type: 'string', value: 'CatPlay', min_len: 1, max_len: 32 },
+];
+const props = () => structuredClone(settings);
+class Element {
+  constructor(tag = 'div') {
+    this.tagName = tag;
+    this.children = [];
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.hidden = true;
+    this.events = new Map();
+    this.attributes = {};
+  }
+  append(...children) { this.children.push(...children); }
+  replaceChildren() { this.children = []; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(name, cb) { this.events.set(name, cb); }
+  set innerHTML(_) { throw Error('Unsafe HTML assignment'); }
+}
+function document() {
+  const els = new Map();
+  return {
+    createElement: (name) => new Element(name),
+    getElementById: (id) => {
+      if (!els.has(id)) els.set(id, new Element());
+      return els.get(id);
+    },
+  };
+}
+const response = (body, ok = true) => ({ ok, text: async () => body });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test('upstream prop JSON typed forms validate and preserve canonical values', () => {
+  assert.deepEqual(validateProps(JSON.stringify(settings)), settings);
+  assert.equal(checkValue(settings[0], '1'), 'true');
+  assert.equal(checkValue(settings[0], '0'), 'false');
+  assert.equal(checkValue(settings[1], '030'), '30');
+  assert.equal(checkValue(settings[2], 'light'), 'light');
+  assert.equal(checkValue(settings[3], 'CarPlay UI'), 'CarPlay UI');
+  const unicode = { ...settings[3], max_len: 3 };
+  assert.throws(() => checkValue(unicode, 'éé'), /Invalid/); // Rust limits UTF-8 bytes, not JS characters
+  assert.equal(endpoint('g_iphone_start_delay'), '/prop/g_iphone_start_delay');
+});
+
+test('bounds and name validation reject arbitrary, duplicated or secret-bearing fields', () => {
+  const corruptions = [
+    (xs) => { xs[0].name = '../cgi-bin/reboot.cgi'; },
+    (xs) => { xs[0].name = '<script>secret</script>'; },
+    (xs) => { xs[1].name = xs[0].name; },
+    (xs) => { xs[0].secret = 'DO_NOT_RENDER'; },
+    (xs) => { xs[0].value = 'now'; },
+    (xs) => { xs[1].max = 200000000000; },
+    (xs) => { xs[1].value = '62'; },
+    (xs) => { xs[2].values.push('dark'); },
+    (xs) => { xs[2].value = 'neon'; },
+    (xs) => { xs[3].max_len = 30000; },
+    (xs) => { xs[3].value = 'hi\nnext'; },
+  ];
+  for (const corrupt of corruptions) {
+    const current = props(); corrupt(current);
+    assert.throws(() => validateProps(JSON.stringify(current)), /Invalid/);
+  }
+  assert.throws(() => validateProps(JSON.stringify(props()).repeat(1000)), /Invalid/);
+  assert.throws(() => validateProps(JSON.stringify(Array(65).fill(settings[0]))), /Invalid/);
+  for (const invalid of [{}, null, '<img src=x>', 'broken']) {
+    assert.throws(() => validateProps(JSON.stringify(invalid)), /Invalid/);
+  }
+  assert.deepEqual(validateProps('[]'), []);
+  assert.throws(() => endpoint('x/../reboot'), /Invalid/);
+});
+
+test('value validation rejects invalid writes before any request', () => {
+  for (const [prop, values] of [
+    [settings[0], ['yes', '2', '', 'true\nfalse']],
+    [settings[1], ['61', '0', '-1', '1.5', '1e1', 'NaN', ' 10', '2147483648']],
+    [settings[2], ['neon', '<img>', 'light\r']],
+    [settings[3], ['', 'x'.repeat(33), 'two\tlines']],
+  ]) for (const value of values) assert.throws(() => checkValue(prop, value), /Invalid/);
+});
+
+test('settings DOM is safe; no request happens before explicit Save', async () => {
+  const doc = document();
+  const saves = [];
+  renderProps(props(), doc, async (p, v) => { saves.push([p.name, v]); return v; });
+  const forms = doc.getElementById('settings').children;
+  assert.equal(forms.length, 4);
+  assert.equal(forms[1].children[0].children[0].textContent, 'Video FPS');
+  assert.equal(forms[1].children[0].children[1].textContent, 'video_fps');
+  assert.equal(forms[1].children[0].tagName, 'label');
+  assert.equal(forms[1].children[0].htmlFor, forms[1].children[1].id);
+  assert.equal(forms[1].children[1].type, 'number');
+  assert.equal(forms[2].children[1].children.length, 2);
+  assert.deepEqual(saves, []);
+  const form = forms[1], field = form.children[1], message = form.children[3];
+  field.value = '47';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.deepEqual(saves, [['video_fps', '47']]);
+  assert.equal(message.textContent, 'Saved');
+  assert.equal(field.disabled, false);
+  field.value = '999';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.deepEqual(saves, [['video_fps', '47']]);
+  assert.equal(message.textContent, 'Invalid setting value');
+});
+
+test('failed write rolls back the last confirmed value without reflecting secret errors', async () => {
+  const doc = document();
+  renderProps([settings[3]], doc, async () => { throw new Error('password=secret'); });
+  const form = doc.getElementById('settings').children[0];
+  form.children[1].value = 'NewName';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.equal(form.children[1].value, 'CatPlay');
+  assert.equal(form.children[3].textContent, 'Save unconfirmed; displayed value reverted. Reload to verify.');
+  assert.doesNotMatch(form.children[3].textContent, /secret|password/);
+});
+
+test('live admin uses same-origin GETs and PUT; status endpoint is optional', async () => {
+  const doc = document(), calls = [];
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
+  fixture.captured_at = new Date().toISOString();
+  const fake = async (url, opts) => {
+    calls.push([url, opts]);
+    if (url === '/props') return response(JSON.stringify(props()));
+    if (url === '/api/v1/status') return response(JSON.stringify(fixture));
+    if (url === '/prop/video_fps') return response(opts.body);
+    return response('unknown', false);
+  };
+  const timers = { setInterval: () => 42, clearInterval: () => {} };
+  const session = init(doc, fake, status, timers);
+  await flush();
+  assert.equal(doc.getElementById('settings').children.length, 4);
+  assert.equal(doc.getElementById('report').hidden, false);
+  assert.equal(doc.getElementById('availability').textContent, 'Available');
+  assert.deepEqual(calls.map(([url]) => url), ['/props', '/api/v1/status']);
+  for (const [,opts] of calls) {
+    assert.equal(opts.credentials, 'same-origin');
+    assert.equal(opts.redirect, 'error');
+    assert.equal(opts.cache, 'no-store');
+  }
+  const form = doc.getElementById('settings').children[1];
+  form.children[1].value = '45';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.equal(calls[2][0], '/prop/video_fps');
+  assert.equal(calls[2][1].method, 'PUT');
+  assert.equal(calls[2][1].signal instanceof AbortSignal, true);
+  assert.equal(calls[2][1].body, '45');
+  assert.equal(calls[2][1].headers['Content-Type'], 'text/plain; charset=utf-8');
+  session.stop();
+});
+
+test('unavailable status immediately hides old green state; existing /props can still work', async () => {
+  const doc = document();
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
+  fixture.captured_at = new Date().toISOString();
+  let works = true;
+  const fake = async (url) => url === '/props' ? response('[]') : response(JSON.stringify(fixture), works);
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  assert.equal(doc.getElementById('report').hidden, false);
+  works = false;
+  await session.loadStatus();
+  assert.equal(doc.getElementById('report').hidden, true);
+  assert.match(doc.getElementById('statusMessage').textContent, /unavailable/);
+  assert.match(doc.getElementById('settings').children[0].textContent, /No properties/);
+  session.stop();
+});
+
+test('firmware absent or invalid response never creates editable controls', async () => {
+  const doc = document();
+  let mode = 'invalid';
+  const fake = async (url) => url === '/props' ?
+    mode === 'invalid' ? response('{"secret":"x"}') : response('unauthorized', false) : response('', false);
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  assert.equal(doc.getElementById('settings').children.length, 0);
+  assert.match(doc.getElementById('settingsMessage').textContent, /unavailable/);
+  mode = 'unauthorized';
+  await session.loadSettings();
+  assert.equal(doc.getElementById('settings').children.length, 0);
+  session.stop();
+});
+
+test('local name filtering hides nonmatches without issuing writes or discarding edits', async () => {
+  const doc = document();
+  const calls = [];
+  const fake = async (url, options) => {
+    calls.push([url, options.method]);
+    return url === '/props' ? response(JSON.stringify(props())) : response('Not found', false);
+  };
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  const filter = doc.getElementById('settingsFilter');
+  const forms = doc.getElementById('settings').children;
+  assert.equal(filter.disabled, false);
+  forms[1].children[1].value = '44';
+  filter.value = 'theme';
+  filter.events.get('input')();
+  assert.deepEqual(forms.map((x) => x.hidden), [true, true, false, true]);
+  assert.match(doc.getElementById('settingsMessage').textContent, /1 of 4 settings match/);
+  filter.value = '';
+  filter.events.get('input')();
+  assert.equal(forms[1].children[1].value, '44', 'unsaved edit should survive filtering');
+  assert.ok(forms.every((x) => !x.hidden));
+  assert.deepEqual(calls.map((c) => c[1]), ['GET', 'GET']);
+  session.stop();
+});
+
+test('mobile refresh polls pause when document hidden and resume on visible page', async () => {
+  const doc = document();
+  let tick;
+  const calls = [];
+  const network = async (url) => { calls.push(url); return response('unavailable', false); };
+  const session = init(doc, network, status, { setInterval: (f) => { tick = f; return 3; }, clearInterval: () => {} });
+  await flush();
+  const before = calls.length;
+  doc.hidden = true;
+  tick();
+  await flush();
+  assert.equal(calls.length, before);
+  doc.hidden = false;
+  tick();
+  await flush();
+  assert.equal(calls.length, before + 1);
+  session.stop();
+});
+
+test('firmware 403 locks settings without exposing edit controls or retrying writes', async () => {
+  const doc = document(), calls = [];
+  const network = async (url, opts) => {
+    calls.push([url, opts.method]);
+    if (url === '/props') return { ok: false, status: 403, text: async () => 'secret-error-body' };
+    return response('Not installed', false);
+  };
+  const session = init(doc, network, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  assert.deepEqual(doc.getElementById('settings').children, []);
+  assert.equal(doc.getElementById('settingsFilter').disabled, true);
+  assert.match(doc.getElementById('settingsMessage').textContent, /Local property writes are not enabled/);
+  assert.doesNotMatch(doc.getElementById('settingsMessage').textContent, /secret/);
+  assert.ok(calls.every(([, method]) => method === 'GET'));
+  session.stop();
+});
+
+test('admin HTML uses same-origin-only CSP and no remote assets or hidden write automation', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, 'admin.js'), 'utf8');
+  assert.match(html, /connect-src 'self'/);
+  assert.match(html, /form-action 'none'/);
+  assert.match(html, /script type="module" src="\.\/spa-entry\.ts"/);
+  const entry = fs.readFileSync(path.join(__dirname, 'spa-entry.ts'), 'utf8');
+  for (const source of ['viewer.js', 'admin.js', 'diagnostics.js']) {
+    assert.ok(entry.includes(`./${source}`));
+  }
+  assert.doesNotMatch(html, /https?:\/\//);
+  assert.doesNotMatch(source, /\.innerHTML\s*=|\beval\s*\(/);
+  assert.doesNotMatch(source, /\blocalStorage\b|\bWebSocket\b/);
+  assert.match(source, /addEventListener\('submit'/);
+});
+
+test('dirty setting highlights only modified values, avoids no-op PUT, and clears on Save', async () => {
+  const doc = document(), saved = [];
+  renderProps(props(), doc, async (p, v) => { saved.push([p.name, v]); return v; });
+  const form = doc.getElementById('settings').children[1];
+  const field = form.children[1], button = form.children[2];
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.deepEqual(saved, [], 'unchanged properties must not send writes');
+  assert.equal(form.children[3].textContent, 'Already saved');
+  field.value = '50';
+  field.events.get('input')();
+  assert.match(form.className, /is-dirty/);
+  assert.equal(button.textContent, 'Save change');
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.deepEqual(saved, [['video_fps', '50']]);
+  assert.equal(form.className, 'setting');
+  assert.equal(button.textContent, 'Save');
+});
+
+test('changed-only setting filter and two-step reload protect unsaved edits', async () => {
+  const doc = document(), calls = [];
+  const fake = async (url, options) => {
+    calls.push([url, options.method]);
+    return url === '/props' ? response(JSON.stringify(props())) : response('Unavailable', false);
+  };
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  const forms = doc.getElementById('settings').children;
+  const changedOnly = doc.getElementById('changedOnly');
+  assert.equal(changedOnly.disabled, false);
+  assert.match(doc.getElementById('settingsDirtyCount').textContent, /No unsaved/);
+  forms[1].children[1].value = '50';
+  forms[1].children[1].events.get('input')();
+  assert.match(doc.getElementById('settingsDirtyCount').textContent, /1 unsaved/);
+  changedOnly.checked = true;
+  changedOnly.events.get('change')();
+  assert.deepEqual(forms.map((form) => form.hidden), [true, false, true, true]);
+  doc.getElementById('reloadSettings').events.get('click')();
+  await flush();
+  assert.match(doc.getElementById('settingsMessage').textContent, /Select Reload settings again/);
+  assert.equal(calls.filter(([path]) => path === '/props').length, 1);
+  assert.equal(forms[1].children[1].value, '50', 'first Reload must preserve unsaved value');
+  doc.getElementById('reloadSettings').events.get('click')();
+  await flush();
+  assert.equal(calls.filter(([path]) => path === '/props').length, 2);
+  assert.equal(doc.getElementById('settings').children[1].children[1].value, '30');
+  assert.match(doc.getElementById('settingsDirtyCount').textContent, /No unsaved/);
+  assert.ok(calls.every(([, method]) => method === 'GET'), 'filter and reload cannot write');
+  session.stop();
+});

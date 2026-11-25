@@ -21,6 +21,7 @@ impl AudioProxyUtil {
         audio_format: AudioFormat,
         pcm_format: AudioStreamBasicDescription,
         duplex: bool,
+        audio_observer: Option<crate::status::AudioStatusHandle>,
     ) -> RtspResult<(AudioPlayerBox<i16>, Option<AudioRecorderBox<i16>>)> {
         debug!(
             "Starting stream {stream_type:?} with {audio_format:?}; mapped pcm is {:?}",
@@ -30,7 +31,7 @@ impl AudioProxyUtil {
 
         // Open a proxy audio stream towards the car
 
-        let audio_pair = PcmProxyPlayer::pair();
+        let audio_pair = PcmProxyPlayer::pair_with_audio(audio_observer.clone());
         let mut mic_player = None;
         let mut pending_mic = None;
 
@@ -68,6 +69,11 @@ impl AudioProxyUtil {
             .inspect_err(|err| error!("Failed to setup audio transmitter? {err}"))?;
         player_guard.lock().unwrap().replace(guard);
 
+        // Car SETUP succeeded; this is now a real negotiated output route,
+        // but playback remains "starting" until AudioPlayerEvent::Start.
+        if let Some(status) = audio_observer.as_ref() {
+            status.configured(pcm_format.sample_rate, pcm_format.channels_per_frame);
+        }
         Ok((Box::new(audio_pair.0), pending_mic))
     }
 }

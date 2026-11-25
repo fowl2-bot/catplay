@@ -1,0 +1,65 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { validateWifi, validateFirmware, status, init } = require('./device-features.js');
+const now = Date.parse('2026-11-23T09:00:00Z');
+const wifi = () => ({schema_version:1, sampled_at:'2026-11-23T09:00:00Z', state:'connected', mode:'ap',
+  channel:36, frequency_mhz:5180, signal_dbm:null, client_count:1,tx_retries:12,disconnects:2});
+const firmware = () => ({schema_version:1, sampled_at:'2026-11-23T09:00:00Z', firmware_version:'v1.0',
+  kernel_release:'5.4.0', rootfs_version:'2026-11-01', build_id:'abc123', storage_total_bytes:1073741824,
+  storage_free_bytes:536870912, update_state:'unknown'});
+function fakeDoc() {
+  const nodes = new Map();
+  function elem(tag='div') { return {tag, textContent:'',children:[],className:'',events:new Map(),
+    append(...xs){this.children.push(...xs);}, replaceChildren(){this.children=[];},
+    addEventListener(event,fn){this.events.set(event,fn);}}; }
+  return { createElement:elem, getElementById(id){if(!nodes.has(id)) nodes.set(id,elem());return nodes.get(id);} };
+}
+const flush = () => new Promise((r)=>setImmediate(r));
+test('Wi-Fi diagnostic payload is strict and never fabricates AP RSSI', () => {
+  assert.deepEqual(validateWifi(JSON.stringify(wifi())),wifi());
+  for(const mutate of [
+    d=>d.serial='secret', d=>d.signal_dbm=-40, d=>d.channel=0, d=>d.client_count=65,
+    d=>d.frequency_mhz=99999, d=>d.schema_version=2, d=>d.mode='<script>',
+    d=>d.sampled_at='yesterday', d=>d.tx_retries=-1,
+  ]) { const d=wifi();mutate(d);assert.throws(()=>validateWifi(JSON.stringify(d)),/Invalid|invalid|Unsupported/); }
+  const sta=wifi();sta.mode='station';sta.signal_dbm=-50;
+  assert.equal(validateWifi(JSON.stringify(sta)).signal_dbm,-50);
+});
+test('firmware metadata validation refuses unknown keys, identifiers and inconsistent storage',()=>{
+  assert.deepEqual(validateFirmware(JSON.stringify(firmware())),firmware());
+  for(const mutate of [
+    d=>d.password='unsafe',d=>d.build_id='<script>',d=>d.storage_free_bytes=2**50,
+    d=>d.storage_free_bytes=-1,d=>d.update_state='successfully_flashed',d=>d.kernel_release='x'.repeat(73),
+    d=>d.schema_version=0,d=>d.firmware_version={value:'v1'},
+  ]) {const d=firmware();mutate(d);assert.throws(()=>validateFirmware(JSON.stringify(d)),/Invalid|invalid|Unsupported/);}
+});
+test('firmware and Wi-Fi always display actual status-v1 fields or Unknown',()=>{
+  const doc=fakeDoc();const data=JSON.parse(fs.readFileSync(path.join(__dirname,'sample-status-v1.json'),'utf8'));
+  status(data,doc);
+  assert.equal(doc.getElementById('firmwareEngine').textContent,data.revisions.engine || 'Unknown');
+  assert.equal(doc.getElementById('firmwareVersion').textContent,data.revisions.firmware || 'Unknown');
+  assert.equal(doc.getElementById('wifiLinkState').textContent,data.links.wifi);
+  status(null,doc);
+  assert.equal(doc.getElementById('wifiLinkState').textContent,'Unknown');
+  assert.equal(doc.getElementById('firmwareEngine').textContent,'Unknown');
+});
+test('optional Wi-Fi and firmware GETs render only fresh data and clear on failure',async()=>{
+  const doc=fakeDoc();let healthy=true;const seen=[];
+  const fetcher=async (url,options)=>{ seen.push([url,options.method,options.credentials,options.redirect]);
+    return healthy ? {ok:true,text:async()=>JSON.stringify(url.includes('wifi')?wifi():firmware())} : {ok:false}; };
+  const service=init(doc,fetcher,()=>now);await flush();
+  assert.deepEqual(seen.map(x=>x[0]),['/api/v1/diagnostics/wifi','/api/v1/firmware']);
+  assert.ok(seen.every(x=>x[1]==='GET'&&x[2]==='same-origin'&&x[3]==='error'));
+  assert.match(doc.getElementById('wifiDetailsMessage').textContent,/Observed/);
+  assert.equal(doc.getElementById('wifiDetails').children[2].children[1].textContent,'36');
+  assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/observed/);
+  assert.equal(doc.getElementById('firmwareDetails').children[1].children[1].textContent,'5.4.0');
+  assert.equal(doc.getElementById('firmwareDetails').children[0].children[1].textContent,'v1.0');
+  healthy=false;await service.wifi();await service.firmware();
+  assert.equal(doc.getElementById('wifiDetails').children.length,0);
+  assert.equal(doc.getElementById('firmwareDetails').children.length,0);
+  assert.match(doc.getElementById('wifiDetailsMessage').textContent,/unavailable/);
+});

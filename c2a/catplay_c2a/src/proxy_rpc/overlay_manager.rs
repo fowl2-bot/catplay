@@ -305,7 +305,7 @@ impl OverlayManager {
         self.schedule_overlay();
     }
 
-    async fn reconcile_overlay_next(&mut self, owns_screen: bool) {
+    async fn reconcile_overlay_next(&mut self, owns_screen: bool, phone_state: Option<PhoneState>) {
         self.policy.set_peer_state(self.peer_state());
         let _ = self.policy.reconcile().await;
         let mut next = if owns_screen && self.lazy_screen.is_some() {
@@ -315,11 +315,11 @@ impl OverlayManager {
         };
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.set_status(Status {
-                phone: if self.iphone_peer.is_some() {
+                phone: phone_state.unwrap_or(if self.iphone_peer.is_some() {
                     PhoneState::Connected
                 } else {
                     PhoneState::Disconnected
-                },
+                }),
                 bluetooth: match self.policy.pairing_agent_available() {
                     Some(true) => Availability::Ready,
                     Some(false) => Availability::Unavailable,
@@ -442,8 +442,8 @@ impl OverlayManager {
         }
     }
 
-    pub async fn reconcile(&mut self, owns_screen: bool) {
-        self.reconcile_overlay_next(owns_screen).await;
+    pub async fn reconcile(&mut self, owns_screen: bool, phone_state: Option<PhoneState>) {
+        self.reconcile_overlay_next(owns_screen, phone_state).await;
         self.reconcile_overlay_frame().await;
         self.reconcile_screen_iphone().await;
     }

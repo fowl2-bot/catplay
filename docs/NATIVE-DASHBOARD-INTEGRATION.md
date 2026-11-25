@@ -57,3 +57,16 @@ Test default (native disabled), native enabled, and mirror admission
 without verified stationary authority. Keep unsupported configurations
 fail-closed. Real i30 HID descriptors and frame timing require separate
 authorized hardware evidence; no flashing or enablement in this task.
+
+## ISSUE-236: native + reviewed web source candidate
+Merged exact published web tip 84f95b5f420977eb6276ae17634cbf078037ccc2
+with native documentation tip 9b0762966389cccf3b325a65d3af2e679308b738
+on the native-owned branch. No textual conflicts. The native status view
+now reads the shared in-process, generation-scoped phone invitation state.
+Stale sessions return Unknown; Wi-Fi and vehicle telemetry remain Unknown.
+The native renderer, input fences and status publisher remain intact.
+Combined C2A host suite: 116 passed, zero failed, one ignored (preview export).
+AirPlay not merged: its published tip remains under active development and
+requires independent review before combined integration. The later audio
+pipeline producer work is not included in the pinned web tip.
+No firmware repin, production activation, target or hardware tests.

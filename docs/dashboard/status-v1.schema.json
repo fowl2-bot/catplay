@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rhizome:catplay:status:v1",
+  "title": "Experimental CatPlay offline status snapshot v1 (not an engine API)",
+  "description": "Allowlisted, read-only, transport-independent diagnostic snapshot; source unavailable, link disconnected, freshness stale and display unsupported are independent facts. No arbitrary configuration, PIN, pairing material, credentials, log bodies or write operations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "captured_at", "source", "revisions", "links", "displays", "platform", "acceptance", "last_error"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "captured_at": {"type": "string", "format": "date-time", "maxLength": 35},
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["availability", "last_transition_at"],
+      "properties": {
+        "availability": {"enum": ["available", "unavailable", "unknown"]},
+        "last_transition_at": {"anyOf": [{"type": "string", "format": "date-time", "maxLength": 35}, {"type": "null"}]}
+      }
+    },
+    "revisions": {
+      "type": "object", "additionalProperties": false,
+      "required": ["engine", "firmware"],
+      "properties": {
+        "engine": {"$ref": "#/$defs/optional_identifier"},
+        "firmware": {"$ref": "#/$defs/optional_identifier"}
+      }
+    },
+    "links": {
+      "type": "object", "additionalProperties": false,
+      "required": ["car_usb", "phone_session", "bluetooth", "wifi"],
+      "properties": {
+        "car_usb": {"$ref": "#/$defs/link_state"},
+        "phone_session": {"$ref": "#/$defs/link_state"},
+        "bluetooth": {"$ref": "#/$defs/link_state"},
+        "wifi": {"$ref": "#/$defs/link_state"}
+      }
+    },
+    "displays": {
+      "type": "object", "additionalProperties": false,
+      "required": ["main", "alternate", "negotiated"],
+      "properties": {
+        "main": {"$ref": "#/$defs/display_state"},
+        "alternate": {"$ref": "#/$defs/display_state"},
+        "negotiated": {
+          "type": "object", "additionalProperties": false,
+          "required": ["width_px", "height_px", "max_fps", "dpi"],
+          "properties": {
+            "width_px": {"$ref": "#/$defs/optional_dimension"},
+            "height_px": {"$ref": "#/$defs/optional_dimension"},
+            "max_fps": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 240}, {"type": "null"}]},
+            "dpi": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 2000}, {"type": "null"}]}
+          }
+        }
+      }
+    },
+    "platform": {
+      "type": "object", "additionalProperties": false,
+      "required": ["board_id", "soc", "radio", "ram_bytes"],
+      "properties": {
+        "board_id": {"$ref": "#/$defs/optional_identifier"},
+        "soc": {"$ref": "#/$defs/optional_identifier"},
+        "radio": {"$ref": "#/$defs/optional_identifier"},
+        "ram_bytes": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 1099511627776}, {"type": "null"}]}
+      }
+    },
+    "acceptance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target_artifacts_verified", "root_medium_verified", "recovery_verified"],
+      "properties": {
+        "target_artifacts_verified": {"$ref": "#/$defs/optional_bool"},
+        "root_medium_verified": {"$ref": "#/$defs/optional_bool"},
+        "recovery_verified": {"$ref": "#/$defs/optional_bool"}
+      }
+    },
+    "last_error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "origin"],
+      "properties": {
+        "code": {"anyOf": [{"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"}, {"type": "null"}]},
+        "origin": {"enum": [null, "engine", "firmware", "usb", "phone", "bluetooth", "wifi", "display", "platform"]}
+      }
+    }
+  },
+  "$defs": {
+    "optional_identifier": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}, {"type": "null"}]},
+    "link_state": {"enum": ["unknown", "unavailable", "disconnected", "connecting", "paired", "connected"]},
+    "display_state": {"enum": ["unknown", "unsupported", "inactive", "offered", "negotiated", "active"]},
+    "optional_dimension": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 16384}, {"type": "null"}]},
+    "optional_bool": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+  }
+}

@@ -29,6 +29,15 @@ pub enum PhoneState {
     Connected,
 }
 impl PhoneState {
+    pub(crate) fn from_link(link: crate::status::LinkState) -> Self {
+        use crate::status::LinkState;
+        match link {
+            LinkState::Connected => Self::Connected,
+            LinkState::Connecting => Self::Connecting,
+            LinkState::Disconnected => Self::Disconnected,
+            _ => Self::Unknown,
+        }
+    }
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unknown => "Unknown",

@@ -1,0 +1,16 @@
+// A tiny typed build entry: import order matters because legacy IIFE modules
+// intentionally attach read-only helpers to window.CatPlayStatus.
+// No framework runtime, virtual DOM, hydration, router, or dynamic import.
+import "./viewer.js";
+import "./overview.js";
+import "./activity.js";
+import "./device-events.js";
+import "./device-features.js";
+import "./admin.js";
+import "./diagnostics.js";
+import "./support.js";
+import "./quick-actions.js";
+
+import "./deep-tools.js";
+import "./wifi-history.js";
+import "./phone-identifiers.js";

@@ -9,6 +9,7 @@ use catplay_util::{EventReconciler, EventSleeper, Reconciler};
 #[reconcile_error[()]]
 pub struct CarPlayOutputManager {
     enabled: bool,
+    status: Option<crate::status::StatusPublisher>,
     #[sleep]
     #[reconcile]
     gadget_manager: Option<Reconciler<ProdGadget>>,
@@ -18,13 +19,24 @@ impl CarPlayOutputManager {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            status: None,
             gadget_manager: None,
+        }
+    }
+
+    pub(crate) fn new_with_status(status: crate::status::StatusPublisher) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::new()
         }
     }
 
     pub fn start(&mut self, config: &AppConfig, _mfi: &MfiManager, homekit: &HomeKitManager) -> Result<(), Box<dyn Error>> {
         let gadget = &config.gadget;
         if !gadget.enabled {
+            if let Some(status) = self.status.as_ref() {
+                status.disabled();
+            }
             info!("Gadget manager is disabled");
             return Ok(());
         }
@@ -58,7 +70,7 @@ impl CarPlayOutputManager {
             bt_cache_file: bt_cache_file.to_str().expect("corrupted file path").into(),
             persist_dir,
         };
-        let g = ProdGadget::new(cfg);
+        let g = ProdGadget::new_with_status(cfg, self.status.clone());
         info!("GadgetManager output configured");
 
         self.gadget_manager = Some(g);

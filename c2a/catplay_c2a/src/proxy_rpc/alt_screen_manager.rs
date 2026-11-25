@@ -24,6 +24,20 @@ pub struct AltScreenManager {
 }
 
 impl AltScreenManager {
+    /// Observation only: no SETUP/TEARDOWN or rendering side effects.
+    pub(crate) fn status_state(&self) -> crate::status::DisplayState {
+        use crate::status::DisplayState;
+        if self.iphone_screen_rx.is_none() {
+            DisplayState::Inactive
+        } else if self.car_screen.is_some() {
+            DisplayState::Active
+        } else if self.pending_setup.is_some() {
+            DisplayState::Negotiated
+        } else {
+            DisplayState::Inactive
+        }
+    }
+
     /// Start proxying a new iPhone alt screen stream, which completes once the car SETUP (see [Self::set_pending_setup]) completes.
     ///
     /// Returns the previous car stream, if any, which should be torn down.
@@ -172,15 +186,18 @@ mod tests {
                 .is_none()
         );
         manager.set_pending_setup(setup_rx);
+        assert_eq!(manager.status_state(), crate::status::DisplayState::Negotiated);
 
         let _ = setup_tx.send(car_screen(&torn_down));
         assert!(step(&mut manager).is_none());
         assert!(!torn_down.load(Ordering::SeqCst));
+        assert_eq!(manager.status_state(), crate::status::DisplayState::Active);
 
         let _ = iphone_tx.unbounded_send(ScreenProxyOp::IphoneStreamFinish);
         let screen = step(&mut manager).expect("car screen should be returned for teardown");
         drop(screen);
         assert!(torn_down.load(Ordering::SeqCst));
+        assert_eq!(manager.status_state(), crate::status::DisplayState::Inactive);
     }
 
     #[test]
