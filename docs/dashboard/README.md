@@ -516,3 +516,12 @@ speaker latency, hardware XRUNs or audible dropout detection. The firmware
 GET route is separately owned and not yet live; host and compiled Chromium
 tests pass. See
 [AUDIO-PIPELINE-OBSERVABILITY-2026-11-25.md](AUDIO-PIPELINE-OBSERVABILITY-2026-11-25.md).
+
+## Single-iPhone latency prior art (ISSUE-232)
+
+Research and independent source audit completed. Existing MIT-licensed
+MLS loopback measurement is promising, but iOS Safari microphone capture
+can reroute CarPlay audio, making on-device **route feasibility** the first
+gate. Camera-only and same-phone record-then-analyse are documented
+fallbacks. Absolute CarPlay speaker latency has not been measured. See
+[LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md](LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md).

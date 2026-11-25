@@ -82,3 +82,44 @@ Combined C2A host suite: 125 passed, zero failed, one ignored (preview export).
 Targeted Node audio-pipeline tests passed. Snapshot export stays opt-in.
 This source candidate does not repin the separately owned firmware route or
 assets. AirPlay ISSUE-198 remains separate pending review.
+
+## ISSUE-242: reviewed latency research and updated AirPlay integration preflight
+
+Merged exact approved research-only web tip
+8c42092731337e64ad3bd432df1ff9051be1e79d (ISSUE-232) into approved
+native/web/audio tip 29b351ad23779d434df02291531e00997e41fc2e.
+The web delta is only LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md and its README
+link. No microphone probe code or firmware changes are included.
+
+Read-only comparison of published AirPlay tip
+685446060afaebb472c524a4c114c35d74d2e9d4 against 29b351a, common base
+490b7a9ebc4ba6cf2bd4a2a8fb9935130ef7a960:
+three overlapping files (lib.rs, car_manager.rs, overlay_manager.rs);
+five textual conflict blocks (one in car_manager, four in overlay_manager).
+ISSUE-198 is not approved; this is a preflight, not a reviewed merge.
+
+The latest AirPlay transaction adds admitted-source retention, normal
+TEARDOWN drain, exclusive SETUP, delayed-result fencing and independent
+restoration acknowledgment. Combined reconciliation must preserve those
+transaction receivers and matching epoch checks, including uncertain
+SETUP cleanup. Normal output is blocked for the entire non-normal
+ownership phase, including RestoreRequired. On reservation invalidate
+native capture, render policy and cache immediately, but retain and drain
+the actual in-flight encoder completion without scheduling another job
+or awaiting a legacy sink. Do not copy AirPlay's clear_render_queue:
+that would drop observation of an already-running blocking encoder.
+Preserve mirror revocation on HID activity before normal HID routing;
+while normal output is forbidden, do not process local menu or pairing
+confirmation. Only restore ordinary input/rendering once the authoritative
+restoration gate passes and normal screen setup succeeds. A phone
+keyframe request is not itself proof of restoration.
+
+Combined regressions should exercise late normal encoder completion during
+exclusive SETUP, delayed exclusive SETUP after revoke, HID-triggered
+revoke without pairing approval, cleanup acknowledgment without
+independent restore, and restoration while a prior native encode is
+still outstanding. Recheck all exact source pins after AirPlay approval.
+
+Documentation-only convergence; no Rust or Node code delta, no new host
+test execution. Previous combined result remains 125 Rust tests and four
+targeted Node tests. No target action.
