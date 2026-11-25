@@ -485,4 +485,28 @@ pub(crate) mod tests {
         assert!(f.tx.is_idle().await);
         assert!(f.requests.try_recv().is_err());
     }
+    #[tokio::test]
+    async fn transmitter_proxy_closed_returns_cached_error_to_late_subscribers() {
+        use catplay_carplay::{
+            carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxy},
+            events::CommandQueue,
+        };
+        let mut f = fixture().await;
+        let (_command_queue, drain) = CommandQueue::new();
+        f.tx.raw_streams().cmd_drain = Some(drain);
+        let proxy = AirPlayTransmitterProxy::new(f.tx);
+        proxy.shutdown().await;
+        for _ in 0..2 {
+            let result = timeout(Duration::from_millis(100), proxy.closed()).await;
+            assert!(
+                matches!(
+                    result,
+                    Ok(catplay_carplay::carplay_tx::AirPlayTransmitterSessionError::Disconnected(
+                        RtspError::Closed
+                    ))
+                ),
+                "closed watcher must return its cached error"
+            );
+        }
+    }
 }

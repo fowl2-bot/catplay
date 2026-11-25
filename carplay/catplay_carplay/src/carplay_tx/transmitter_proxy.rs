@@ -144,7 +144,13 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
         let handle = self.task.lock().unwrap().take();
         if let Some(handle) = handle {
             handle.abort();
-            handle.await.unwrap();
+            // Aborting a live Tokio task normally returns Cancelled.
+            // Preserve the published closed state, not a shutdown panic.
+            if let Err(error) = handle.await
+                && !error.is_cancelled()
+            {
+                error!("Transmitter worker failed during shutdown: {error}");
+            }
         }
     }
 

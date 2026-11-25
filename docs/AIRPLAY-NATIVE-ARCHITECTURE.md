@@ -865,3 +865,14 @@ loop and the cached-close fix have not been independently
 exercised. No Bluetooth, hardware, discovery or live media
 was activated. Real timing-anchor and vehicle authority
 evidence remain separate blockers.
+
+### Transmitter shutdown regression
+
+Actual loopback transmitter proxy shutdown previously panicked
+on the expected Tokio JoinError::Cancelled, before a late
+subscriber could inspect its closed notification. Treat the
+expected cancellation as normal shutdown; log unexpected task
+failure. The real proxy test now shuts down its worker and
+checks that two subsequent closed() calls immediately return
+the cached disconnect error. 118/118 linked tests pass.
+The full CarManager event-loop test remains outstanding.
