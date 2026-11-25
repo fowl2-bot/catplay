@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod authority_feed;
 mod clock;
 mod h264;
 mod handoff;
@@ -83,3 +84,5 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+pub use authority_feed::{AuthorityPublisher, AuthorityReader};

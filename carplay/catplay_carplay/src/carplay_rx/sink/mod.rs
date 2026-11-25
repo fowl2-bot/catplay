@@ -10,3 +10,6 @@ pub use receiver::*;
 pub use server::*;
 pub use session_guard::*;
 pub use session_handle::*;
+
+mod verified_mirror;
+pub use verified_mirror::{MirrorControlTrust, VerifiedMirrorOffer, VerifiedMirrorTransport};

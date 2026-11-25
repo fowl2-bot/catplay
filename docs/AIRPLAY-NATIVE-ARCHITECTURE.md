@@ -476,3 +476,63 @@ passes. CarManager transaction itself is compile-checked, not
 exercised against a peer. No new dependencies or hardware actions.
 Native dashboard and web source convergence are separate owner
 branches; do not merge unreviewed AirPlay work into them.
+
+## Restricted receiver and bounded local owner admission
+
+A separately constructed AppleTV receiver can now opt into one
+`VerifiedMirrorOffer` handoff. The ordinary receiver constructor
+and earlier verify-only control constructor still cannot negotiate
+media. The explicit offer path requires the actual encrypted
+PairVerify identity and pins the exact verified key, not a later
+lookup. Restricted initial SETUP accepts NTP timing and mirror
+session metadata only, rejects legacy media keys/updates and
+does not initialize the CarPlay sink. A second SETUP allows one
+nonzero-ID main screen; it creates one ephemeral TCP listener
+on the concrete control interface. The one-shot offer owns the
+listener, has a two-second absolute accept deadline, checks the
+exact bound local and peer IP/scope and admits at most one socket.
+The verified transport is opaque and single-use. Control TEARDOWN,
+EOF, drop or observed pairing removal/replacement invalidates a
+shared liveness capability. Media polling, taking and the actual
+writer boundary recheck that capability. The restricted branch
+does not send audio, legacy media or commands to the existing sink.
+
+CarManager can explicitly attach a small, single-producer local
+`MirrorOwnerPort` before starting its worker. Admission consumes
+the verified transport and a trusted local authority reader,
+checks the live generation and negotiates the existing exclusive
+screen transaction. The channel is bounded; restoration requests
+require the matching completed RTSP cleanup and independent
+safe-display evidence. `AuthorityPublisher` publishes actual
+observation timestamps, not heartbeats, with a fixed 250 ms
+freshness limit. Denial, unknown, expiry, future/regressed data,
+wrong generation or provider drop is terminal. The shared feed
+is checked independently of the owner's poll at the actual
+write boundary. A denial cannot be overwritten by a subsequent
+eligible update before the owner observes it. The publisher's
+revoke method is independent of request-queue backpressure.
+
+Validation: the isolated linked CatPlay harness passes 88/88,
+including signed real PairVerify, real restricted SETUP handler
+dispatch, one reverse TCP accept, duplicate SETUP rejection and
+TEARDOWN revocation, exact endpoint binding and pairing replacement,
+authority feed and bounded request tests. Standalone media tests
+69/69; locked offline C2A no-default-features check passes.
+PairVerify test exercises the real signed handshake and encryption
+transition signal, not the encrypted control wire framing. The
+actual car SETUP/TEARDOWN peer and full CarManager event loop still
+need independent mock-peer and device validation. No new runtime
+dependencies or hardware changes.
+
+Offline ISSUE198 scope is ready for independent review and source
+convergence. Runtime activation is intentionally absent: the
+existing production gadget creates no owner port or restricted
+listener. A verified source of parked state, explicit focus,
+remote safe-display restoration and accurate negotiated receiver
+features must be established before enabling it. NTP timing
+freshness/authenticity, clear configuration provenance, actual
+iOS protocol compatibility, audio forwarding/A-V synchronization,
+discovery, and measured timer/latency/target behavior remain
+follow-on work. Do not infer parking from an IP, user setting,
+connection, CarPlay screen mode or limited-UI hint. No advertising,
+device deployment, firmware repin or external publication.

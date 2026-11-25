@@ -345,3 +345,14 @@ Revocation rejects late results and requires teardown plus separate
 safe restoration acknowledgment. Linked harness 77/77, including
 expiry-only pending source tests; C2A no-default-features check
 passed. No live receiver activation or actual RTSP peer tests.
+
+## Verified receiver and owner handoff checkpoint
+
+The linked real CatPlay harness passes 88/88 (69 standalone core
+tests). Includes actual signed PairVerify and restricted SETUP
+dispatch through the real receiver, bounded single reverse TCP
+offer, control revocation, sticky authority feed and bounded
+local owner port. Locked offline C2A no-default-features check
+passes. No default listener, advertisement or live activation.
+Real car RTSP peer, trusted parking/restoration and audio/device
+compatibility remain follow-on validation and implementation.

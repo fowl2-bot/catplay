@@ -204,6 +204,8 @@ pub struct AuthenticatedMirrorSocket {
     socket: MediaSocket,
     ingress: AuthenticatedMirrorIngress,
     input: BytesMut,
+    control: Option<catplay_carplay::carplay_rx::sink::MirrorControlTrust>,
+    authority_feed: Option<crate::airplay::AuthorityReader>,
 }
 
 impl AuthenticatedMirrorSocket {
@@ -228,7 +230,51 @@ impl AuthenticatedMirrorSocket {
             socket,
             ingress,
             input: BytesMut::new(),
+            control: None,
+            authority_feed: None,
         })
+    }
+    /// Production admission uses the verified, one-shot receiver offer.
+    pub fn from_verified_transport(
+        transport: catplay_carplay::carplay_rx::sink::VerifiedMirrorTransport,
+        config: SessionConfig,
+        authority: Authority,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        let (socket, binding, trust, secret, stream_id, clock) = transport.into_parts();
+        if !trust.valid() {
+            return Err(Error::Permission);
+        }
+        let ingress = AuthenticatedMirrorIngress::new(config, authority, now, secret, stream_id, clock)?;
+        let mut owner = Self::adopt(socket, binding, ingress, now)?;
+        owner.control = Some(trust);
+        Ok(owner)
+    }
+    pub fn has_verified_control(&self) -> bool {
+        self.control.as_ref().is_some_and(|t| t.valid())
+    }
+    pub fn bind_authority_feed(&mut self, feed: crate::airplay::AuthorityReader) -> Result<(), Error> {
+        if self.authority_feed.is_some() || feed.current(Instant::now())?.epoch != self.epoch() {
+            return Err(Error::Permission);
+        }
+        self.authority_feed = Some(feed);
+        Ok(())
+    }
+    fn check_control(&mut self) -> Result<(), Error> {
+        if self
+            .authority_feed
+            .as_ref()
+            .is_some_and(|feed| feed.current(Instant::now()).is_err())
+        {
+            self.revoke();
+            return Err(Error::Permission);
+        }
+
+        if self.control.as_ref().is_some_and(|t| !t.valid()) {
+            self.revoke();
+            return Err(Error::Permission);
+        }
+        Ok(())
     }
     pub fn epoch(&self) -> u64 {
         self.ingress.epoch
@@ -253,6 +299,7 @@ impl AuthenticatedMirrorSocket {
     /// and existing buffered data are checked.
     /// Expiry-only check while exclusive output SETUP is pending.
     pub fn tick(&mut self, now: Instant) -> Result<(), Error> {
+        self.check_control()?;
         let result = self.ingress.tick(now);
         self.checked(result)
     }
@@ -262,6 +309,7 @@ impl AuthenticatedMirrorSocket {
         self.checked(result)
     }
     fn poll_inner(&mut self, now: Instant) -> Result<SocketPoll, Error> {
+        self.check_control()?;
         self.ingress.tick(now)?;
         if !self.input.is_empty() {
             let event = self.ingress.decode(&mut self.input, now)?;
@@ -292,6 +340,7 @@ impl AuthenticatedMirrorSocket {
         }
     }
     pub fn update_authority(&mut self, a: Authority, now: Instant) -> Result<(), Error> {
+        self.check_control()?;
         let result = self.ingress.update_authority(a, now);
         if self.ingress.terminal().is_some() {
             self.revoke();
@@ -299,10 +348,12 @@ impl AuthenticatedMirrorSocket {
         result
     }
     pub fn take(&mut self, now: Instant) -> Result<Option<TimedFrame>, Error> {
+        self.check_control()?;
         let result = self.ingress.take(now);
         self.checked(result)
     }
     pub fn check_write(&mut self, epoch: u64, pts: Instant, now: Instant) -> Result<(), Error> {
+        self.check_control()?;
         let result = self.ingress.check_write(epoch, pts, now);
         self.checked(result)
     }

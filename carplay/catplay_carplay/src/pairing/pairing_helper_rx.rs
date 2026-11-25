@@ -83,6 +83,10 @@ impl PairingHelperRx {
     /// Available only once successful PairVerify has transitioned the
     /// control connection to encrypted mode. Never infer identity from IP.
     pub fn verified_controller(&self) -> Option<Uuid> {
+        self.verified_identity().map(|(id, _)| id)
+    }
+
+    pub(crate) fn verified_identity(&self) -> Option<(Uuid, [u8; 32])> {
         if !matches!(self.state, PairingStateRx::Encrypted { .. }) || self.verify_only.as_ref().is_some_and(|p| !p.verified()) {
             return None;
         }
@@ -93,7 +97,7 @@ impl PairingHelperRx {
         if verified_key != current_key || self.expected_key.is_some_and(|key| key != current_key) {
             return None;
         }
-        Some(id)
+        Some((id, verified_key))
     }
 
     pub fn transition_pending_to_encrypted(&mut self) -> Option<[u8; 32]> {
