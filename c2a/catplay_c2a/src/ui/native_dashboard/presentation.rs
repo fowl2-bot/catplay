@@ -8,6 +8,7 @@ use super::{
 pub enum Availability {
     Unknown,
     Unavailable,
+    Inactive,
     Ready,
 }
 impl Availability {
@@ -15,6 +16,7 @@ impl Availability {
         match self {
             Self::Unknown => "Unknown",
             Self::Unavailable => "Unavailable",
+            Self::Inactive => "Inactive",
             Self::Ready => "Ready",
         }
     }
@@ -155,7 +157,7 @@ impl View {
             Page::Connections => {
                 for (i, (label, value)) in [
                     ("Phone", s.phone.label()),
-                    ("Bluetooth", s.bluetooth.label()),
+                    ("Pairing agent", s.bluetooth.label()),
                     ("Wi-Fi", s.wifi.label()),
                     ("Projection", s.projection.label()),
                 ]
@@ -169,7 +171,7 @@ impl View {
                 for (i, (label, value)) in [
                     ("Projection", s.projection.label()),
                     ("Vehicle data", s.vehicle_data.label()),
-                    ("Bluetooth", s.bluetooth.label()),
+                    ("Pairing agent", s.bluetooth.label()),
                     ("Wi-Fi", s.wifi.label()),
                 ]
                 .into_iter()

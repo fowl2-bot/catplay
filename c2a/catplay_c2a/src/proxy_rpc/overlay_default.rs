@@ -24,6 +24,13 @@ impl OverlayPolicyDefault {
             overlay: None,
         }
     }
+    pub fn pairing_agent_available(&self) -> Option<bool> {
+        self.bluez
+            .as_ref()
+            .as_ref()
+            .map(|mgr| mgr.is_pin_agent_active())
+    }
+
     pub fn pending_pairing(&self) -> Option<catplay_bt::PairingRequest> {
         if self.peer != OverlayPeerState::Unconnected {
             return None;

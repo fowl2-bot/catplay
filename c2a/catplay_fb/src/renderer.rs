@@ -19,6 +19,11 @@ pub enum RenderOp {
         rgba: u32,
     },
 
+    FillRect {
+        rect: DirtyRect,
+        rgba: u32,
+    },
+
     LoadAsset {
         id: String,
         path: PathBuf,
@@ -61,6 +66,11 @@ impl fmt::Debug for RenderOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SetBackground { rgba } => f.debug_struct("SetBackground").field("rgba", rgba).finish(),
+            Self::FillRect { rect, rgba } => f
+                .debug_struct("FillRect")
+                .field("rect", rect)
+                .field("rgba", rgba)
+                .finish(),
             Self::LoadAsset { id, path, asset_type } => f
                 .debug_struct("LoadAsset")
                 .field("id", id)
@@ -162,6 +172,32 @@ impl Renderer {
                     };
                     debug!("Background dirty: {dirty:?}");
                     self.fb.add_dirty(dirty);
+                }
+                RenderOp::FillRect { rect, rgba } => {
+                    let width = self.fb.width.max(0) as u32;
+                    let height = self.fb.height.max(0) as u32;
+                    let x = rect.x.min(width);
+                    let y = rect.y.min(height);
+                    let right = rect.x.saturating_add(rect.w).min(width);
+                    let bottom = rect.y.saturating_add(rect.h).min(height);
+                    if right > x && bottom > y {
+                        let pixel = crate::canvas::rgba8_to_pixman_a8b8g8r8(*rgba);
+                        for row in self
+                            .fb
+                            .as_rgba_u32()
+                            .chunks_exact_mut(width as usize)
+                            .skip(y as usize)
+                            .take((bottom - y) as usize)
+                        {
+                            row[x as usize..right as usize].fill(pixel);
+                        }
+                        self.fb.add_dirty(DirtyRect {
+                            x,
+                            y,
+                            w: right - x,
+                            h: bottom - y,
+                        });
+                    }
                 }
                 RenderOp::LoadAsset { id, path, asset_type } => match asset_type {
                     AssetType::Image => {

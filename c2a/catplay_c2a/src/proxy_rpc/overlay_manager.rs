@@ -5,6 +5,7 @@ use crate::{
         UiRenderer, UiResult, UiState,
         native_dashboard::{
             controller::Controller,
+            presentation::{Availability, PhoneState, Status},
             render_policy::{Completion, RenderPolicy, Ticket},
         },
     },
@@ -312,6 +313,24 @@ impl OverlayManager {
             None
         };
         if let Some(dashboard) = self.dashboard.as_mut() {
+            dashboard.set_status(Status {
+                phone: if self.iphone_peer.is_some() {
+                    PhoneState::Connected
+                } else {
+                    PhoneState::Disconnected
+                },
+                bluetooth: match self.policy.pairing_agent_available() {
+                    Some(true) => Availability::Ready,
+                    Some(false) => Availability::Unavailable,
+                    None => Availability::Unknown,
+                },
+                projection: if self.iphone_screen_active {
+                    Availability::Ready
+                } else {
+                    Availability::Inactive
+                },
+                ..Status::default()
+            });
             if matches!(next, Some(UiState::Pairing { .. })) && self.iphone_peer.is_none() {
                 if let Some(request) = self
                     .policy

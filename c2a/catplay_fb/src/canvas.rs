@@ -235,7 +235,7 @@ pub(crate) fn blend_argb(dst: u32, src: u32) -> u32 {
 }
 
 #[inline(always)]
-fn rgba8_to_pixman_a8b8g8r8(rgba: u32) -> u32 {
+pub(crate) fn rgba8_to_pixman_a8b8g8r8(rgba: u32) -> u32 {
     let r = ((rgba >> 24) & 0xFF) as u8;
     let g = ((rgba >> 16) & 0xFF) as u8;
     let b = ((rgba >> 8) & 0xFF) as u8;

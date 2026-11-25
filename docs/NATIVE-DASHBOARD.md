@@ -79,3 +79,18 @@ The UI does not persist pairing frames and redacts rendered text from operation
 debug logs; this is not a general audit of every upstream log source.
 Default mode remains unchanged. 34 targeted dashboard tests and two BlueZ
 request identity tests passed on host. No live pairing or device deployment.
+
+## Dashboard visual and status improvements
+Native cards have separate label/value columns, consistent padding and a
+high-contrast teal focus rail. Pairing has a highlighted confirmation target.
+The renderer uses a clipped pixel rectangle operation and the existing font,
+without allocating decorative assets or adding a graphics dependency.
+Pixel regressions verify card edges against the hit regions at 320x240,
+800x480, 1280x720 and 1920x720, and overflow-safe fill clipping.
+Runtime status uses existing phone-peer, projection-stream and registered
+BlueZ pairing-agent state (not inferred radio connectivity). Wi-Fi and vehicle
+data remain Unknown. Changes not visible on the active page do not redraw it.
+37 dashboard tests pass, including pixel tests through the C2A host build.
+The standalone framebuffer crate test target additionally needs uncached
+nasm-rs; no download was performed, and equivalent tests ran in C2A.
+No vehicle access or human visual inspection was performed.

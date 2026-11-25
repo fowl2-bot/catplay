@@ -22,6 +22,7 @@ pub struct Controller {
     height: u32,
     active: Option<Active>,
     epoch: u64,
+    status: Status,
 }
 struct Active {
     decoder: Decoder,
@@ -74,6 +75,10 @@ impl Controller {
             height: h,
             active: None,
             epoch: 0,
+            status: Status {
+                phone: PhoneState::Disconnected,
+                ..Status::default()
+            },
         })
     }
     pub fn activate(&mut self) {
@@ -179,11 +184,8 @@ impl Controller {
     pub fn deactivate(&mut self) {
         self.active = None;
     }
-    fn status() -> Status {
-        Status {
-            phone: PhoneState::Disconnected,
-            ..Status::default()
-        }
+    pub fn set_status(&mut self, status: Status) {
+        self.status = status;
     }
     pub fn view(&self) -> Option<View> {
         let active = self.active.as_ref()?;
@@ -191,7 +193,7 @@ impl Controller {
             return None;
         }
         let (page, focus) = active.menu.view();
-        Some(View::new(page, focus, Self::status()))
+        Some(View::new(page, focus, self.status))
     }
     pub fn presented(&mut self, view: View, now: Instant) {
         if self.view() != Some(view) {
@@ -376,5 +378,46 @@ mod tests {
         let next = t + Duration::from_millis(1);
         c.input("knob", &[1, 0], Some(next), next);
         assert_eq!(c.view().unwrap().page, Page::Home);
+    }
+}
+
+#[cfg(test)]
+mod native_dashboard_status_tests {
+    use super::super::presentation::Availability;
+    use super::*;
+    #[test]
+    fn status_updates_are_visible_only_on_relevant_pages() {
+        let display = Display {
+            uuid: "main".into(),
+            width_pixels: 800,
+            height_pixels: 480,
+            ..Default::default()
+        };
+        let device = HidDevice {
+            uuid: "knob".into(),
+            display_uuid: "main".into(),
+            hid_descriptor: catplay_hid::KnobMinimalReport::descriptor().into(),
+            ..Default::default()
+        };
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        c.activate();
+        let before = c.view().unwrap();
+        let status = Status {
+            phone: PhoneState::Disconnected,
+            bluetooth: Availability::Ready,
+            projection: Availability::Inactive,
+            ..Status::default()
+        };
+        c.set_status(status);
+        assert_eq!(c.view(), Some(before));
+        let t = Instant::now();
+        c.presented(before, t);
+        c.input("knob", &[0, 0], Some(t), t);
+        let next = t + Duration::from_millis(1);
+        c.input("knob", &[1, 0], Some(next), next);
+        let v = c.view().unwrap();
+        assert_eq!(v.lines[2].unwrap().label, "Pairing agent");
+        assert_eq!(v.lines[2].unwrap().value, "Ready");
+        assert_eq!(v.lines[4].unwrap().value, "Inactive");
     }
 }

@@ -1,5 +1,5 @@
 use super::native_dashboard::presentation::{Tone, View};
-use catplay_fb::{Anchor, AssetType, RenderOp, TextAlign, UiRect, Unit};
+use catplay_fb::{Anchor, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
 use std::fmt::{Display, Formatter};
 
 const ASSET_LOGO: &[u8] = include_bytes!("../../assets/logo.jpg");
@@ -196,39 +196,102 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
         let Some((x, y, w, h)) = geometry.pixels(line.bounds) else {
             continue;
         };
-        let (color, prefix) = match line.tone {
-            Tone::Title => (0xF5F8FCFF, ""),
-            Tone::Focus => (0x80E3D5FF, "> "),
-            Tone::Muted => (0xA6B3C2FF, ""),
-            Tone::Normal => (0xE0E7EFFF, ""),
-        };
-        let text = if line.value.is_empty() {
-            format!("{prefix}{}", line.label)
-        } else {
-            format!("{prefix}{}  |  {}", line.label, line.value)
-        };
-        // Conservative fit bound for the bundled font; size is also limited by row height.
-        let size_px = (h as f32 * 0.45).min(w as f32 / text.chars().count().max(1) as f32);
-        if size_px < 1.0 {
-            continue;
+        let rect = DirtyRect { x, y, w, h };
+        let pad = (w / 25).max(1);
+        let focused = line.tone == Tone::Focus;
+        let card = matches!(line.tone, Tone::Normal | Tone::Focus);
+        if card {
+            ops.push(RenderOp::FillRect {
+                rect,
+                rgba: if focused { 0x214B4BFF } else { 0x1C2937FF },
+            });
+            if focused {
+                ops.push(RenderOp::FillRect {
+                    rect: DirtyRect {
+                        x,
+                        y,
+                        w: (w / 90).max(2),
+                        h,
+                    },
+                    rgba: 0x80E3D5FF,
+                });
+            }
         }
-        ops.push(RenderOp::DrawText {
-            text,
-            rect: UiRect {
-                x: Unit::Px(x as f32),
-                y: Unit::Px(y as f32 + h as f32 * 0.65),
-                w: Unit::Px(w as f32),
-                h: Unit::Px(0.0),
-                anchor: Anchor::BaselineLeft,
-            },
-            align: TextAlign::Left,
-            font_id: "font".into(),
-            font_size_pt: size_px * 72.0 / dpi,
-            color,
-        });
+        let color = match line.tone {
+            Tone::Title | Tone::Focus => 0xF5F8FCFF,
+            Tone::Normal => 0xE0E7EFFF,
+            Tone::Muted => 0xA6B3C2FF,
+        };
+        let content = DirtyRect {
+            x: x + pad,
+            y,
+            w: w.saturating_sub(2 * pad),
+            h,
+        };
+        if line.value.is_empty() {
+            push_text(
+                &mut ops,
+                line.label,
+                content,
+                dpi,
+                color,
+                if line.tone == Tone::Title { 0.65 } else { 0.46 },
+                TextAlign::Left,
+            );
+        } else {
+            // Separate label and value columns; no string concatenation or overlap.
+            let label_w = content.w * 55 / 100;
+            let gap = content.w / 25;
+            push_text(
+                &mut ops,
+                line.label,
+                DirtyRect { w: label_w, ..content },
+                dpi,
+                color,
+                0.46,
+                TextAlign::Left,
+            );
+            push_text(
+                &mut ops,
+                line.value,
+                DirtyRect {
+                    x: content.x + label_w + gap,
+                    w: content.w - label_w - gap,
+                    ..content
+                },
+                dpi,
+                if focused { 0xB5F5ECFF } else { 0xA6B3C2FF },
+                0.36,
+                TextAlign::Right,
+            );
+        }
     }
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
+}
+
+fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, color: u32, scale: f32, align: TextAlign) {
+    let size_px = (rect.h as f32 * scale).min(rect.w as f32 / text.chars().count().max(1) as f32);
+    if size_px < 1.0 {
+        return;
+    }
+    // Existing renderer aligns around a baseline anchor; the right edge is
+    // provided explicitly for right-aligned value text.
+    let x = if align == TextAlign::Right { rect.x + rect.w } else { rect.x };
+    ops.push(RenderOp::DrawText {
+        text: text.to_owned(),
+        rect: UiRect {
+            x: Unit::Px(x as f32),
+            y: Unit::Px(rect.y as f32 + rect.h as f32 * 0.5 + size_px * 0.3),
+            w: Unit::Px(0.0),
+            h: Unit::Px(0.0),
+            anchor: Anchor::BaselineLeft,
+        },
+        align,
+        font_id: "font".into(),
+        font_size_pt: size_px * 72.0 / dpi,
+        color,
+    });
 }
 
 fn native_pairing_ops(device: &str, pin: u32, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
@@ -290,25 +353,106 @@ fn native_pairing_ops(device: &str, pin: u32, width: i32, height: i32, dpi: f32)
         let Some((x, y, w, h)) = geometry.pixels(bounds) else {
             continue;
         };
-        let size_px = (h as f32 * 0.45).min(w as f32 / text.chars().count().max(1) as f32);
-        if size_px < 1.0 {
-            continue;
+        let rect = DirtyRect { x, y, w, h };
+        if bounds == PAIR_CONFIRM {
+            ops.push(RenderOp::FillRect { rect, rgba: 0x214B4BFF });
+            ops.push(RenderOp::FillRect {
+                rect: DirtyRect {
+                    w: (w / 90).max(2),
+                    ..rect
+                },
+                rgba: 0x80E3D5FF,
+            });
         }
-        ops.push(RenderOp::DrawText {
-            text,
-            rect: UiRect {
-                x: Unit::Px(x as f32),
-                y: Unit::Px(y as f32 + h as f32 * 0.65),
-                w: Unit::Px(w as f32),
-                h: Unit::Px(0.0),
-                anchor: Anchor::BaselineLeft,
+        let pad = (w / 25).max(1);
+        push_text(
+            &mut ops,
+            &text,
+            DirtyRect {
+                x: x + pad,
+                w: w.saturating_sub(2 * pad),
+                ..rect
             },
-            align: TextAlign::Left,
-            font_id: "font".into(),
-            font_size_pt: size_px * 72.0 / dpi,
+            dpi,
             color,
-        });
+            0.5,
+            TextAlign::Left,
+        );
     }
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
+}
+
+#[cfg(test)]
+mod native_dashboard_visual_tests {
+    use super::super::native_dashboard::{
+        layout::{Geometry, ROWS},
+        menu::Page,
+        presentation::Status,
+    };
+    use super::*;
+    use catplay_fb::{Canvas, Renderer};
+
+    #[test]
+    fn native_dashboard_fill_rect_clips_at_surface_edges() {
+        let mut r = Renderer::new(4, 3, 160.0);
+        r.execute(&[
+            RenderOp::SetBackground { rgba: 0x101923FF },
+            RenderOp::FillRect {
+                rect: DirtyRect {
+                    x: 2,
+                    y: 1,
+                    w: u32::MAX,
+                    h: u32::MAX,
+                },
+                rgba: 0x80E3D5FF,
+            },
+            RenderOp::FillRect {
+                rect: DirtyRect {
+                    x: u32::MAX,
+                    y: 0,
+                    w: 2,
+                    h: 2,
+                },
+                rgba: 0xFFFFFFFF,
+            },
+        ])
+        .unwrap();
+        let pixels = r.framebuffer().rgba();
+        for y in 0..3 {
+            for x in 0..4 {
+                let expected = if x >= 2 && y >= 1 {
+                    [0x80, 0xE3, 0xD5, 0xFF]
+                } else {
+                    [0x10, 0x19, 0x23, 0xFF]
+                };
+                let i = (y * 4 + x) * 4;
+                assert_eq!(&pixels[i..i + 4], &expected);
+            }
+        }
+    }
+    #[test]
+    fn native_dashboard_cards_match_shared_hit_geometry() {
+        for (w, h) in [(320, 240), (800, 480), (1280, 720), (1920, 720)] {
+            let mut r = Renderer::new(w, h, 160.0);
+            let state = UiState::NativeDashboard(View::new(Page::Home, 1, Status::default()));
+            r.execute(&state.as_ops(w, h, 160.0)).unwrap();
+            let g = Geometry::new(w as u32, h as u32, 0, 0, w as u32, h as u32).unwrap();
+            let pixels = r.framebuffer().rgba();
+            let at = |x: u32, y: u32| {
+                let i = ((y * w as u32 + x) * 4) as usize;
+                &pixels[i..i + 4]
+            };
+            for (i, row) in ROWS.iter().enumerate() {
+                let (x, y, rw, rh) = g.pixels(*row).unwrap();
+                let color = if i == 1 {
+                    [0x80, 0xE3, 0xD5, 0xFF]
+                } else {
+                    [0x1C, 0x29, 0x37, 0xFF]
+                };
+                assert_eq!(at(x, y + rh / 2), &color);
+                assert_eq!(at(x + rw, y + rh / 2), &[0x10, 0x19, 0x23, 0xFF]);
+            }
+        }
+    }
 }
