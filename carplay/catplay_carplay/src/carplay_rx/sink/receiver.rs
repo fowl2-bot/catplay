@@ -1,3 +1,4 @@
+use super::verified_audio::VerifiedAudioOffer;
 use super::verified_mirror::{MirrorControlOwner, VerifiedMirrorOffer};
 use async_trait::async_trait;
 use catplay_hap::{HomekitStorage, HomekitStorageRef};
@@ -92,6 +93,8 @@ pub struct AirPlayReceiver {
     state: AirPlayReceiverState,
     mirror_offer: Option<tokio::sync::oneshot::Sender<VerifiedMirrorOffer>>,
     mirror_control: Option<MirrorControlOwner>,
+    audio_offer: Option<tokio::sync::oneshot::Sender<VerifiedAudioOffer>>,
+    mirror_stream_id: Option<u64>,
     stream_encryption: AirPlayStreamEncryption,
     #[sleep]
     #[reconcile(|e: AirPlayReceiverSessionError| RtspError::foreign(e))]
@@ -185,6 +188,7 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiv
                 warn!("Observed EOF on RTSP stream! {err:?}");
                 self.mirror_control.take();
                 self.mirror_offer.take();
+                self.audio_offer.take();
                 self.shutdown().await;
             }
         }
@@ -247,6 +251,8 @@ impl AirPlayReceiver {
             state: AirPlayReceiverState::InitialSetup, /*Pairing*/
             mirror_offer: None,
             mirror_control: None,
+            audio_offer: None,
+            mirror_stream_id: None,
             stream_encryption: AirPlayStreamEncryption::Unconfigured,
             close_pending_rx,
             close_pending_tx,
@@ -287,8 +293,18 @@ impl AirPlayReceiver {
         Ok(self)
     }
 
+    /// Optional, separate one-shot audio offer, only alongside a
+    /// configured verified mirror owner. Default remains video-only.
+    pub fn with_verified_audio_offer(mut self, offer: tokio::sync::oneshot::Sender<VerifiedAudioOffer>) -> RtspResult<Self> {
+        if !self.pairing.is_verify_only() || self.mirror_offer.is_none() || self.audio_offer.is_some() {
+            return Err(RtspError::ProtocolViolation("audio requires verified mirror owner"));
+        }
+        self.audio_offer = Some(offer);
+        Ok(self)
+    }
+
     async fn restricted_setup(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
-        if self.mirror_offer.is_none() {
+        if self.mirror_offer.is_none() && self.audio_offer.is_none() {
             return Err(HttpStatus::NotImplemented.into());
         }
         let (controller, key) = self
@@ -339,6 +355,35 @@ impl AirPlayReceiver {
             return Err(RtspError::ProtocolViolation("restricted SETUP state"));
         }
         let setup: Setup = req.get_plist()?;
+        if let [StreamDescription::Audio(audio)] = setup.streams.as_slice() {
+            if self.audio_offer.is_none() || self.mirror_stream_id.is_none() || self.mirror_stream_id == Some(audio.stream_connection_id) {
+                return Err(RtspError::ProtocolViolation("audio requires distinct verified mirror stream"));
+            }
+            let trust = self
+                .mirror_control
+                .as_ref()
+                .ok_or(RtspError::NotEncrypted)?
+                .trust();
+            let clock = self
+                .streams
+                .media_clock
+                .as_ref()
+                .ok_or(RtspError::Closed)?
+                .boxed();
+            let offer = VerifiedAudioOffer::bind(self.bind_ip, self.peer_ip, trust, secret, audio, clock)?;
+            resp.set_plist(SetupResponse {
+                streams: vec![offer.response()?],
+            })?;
+            self.audio_offer
+                .take()
+                .ok_or(RtspError::Closed)?
+                .send(offer)
+                .map_err(|_| RtspError::Closed)?;
+            return Ok(());
+        }
+        if self.mirror_offer.is_none() || self.mirror_stream_id.is_some() {
+            return Err(HttpStatus::NotImplemented.into());
+        }
         let [StreamDescription::Screen(screen)] = setup.streams.as_slice() else {
             return Err(RtspError::ProtocolViolation("one mirror screen required"));
         };
@@ -366,6 +411,7 @@ impl AirPlayReceiver {
             .ok_or(RtspError::Closed)?
             .send(offer)
             .map_err(|_| RtspError::Closed)?;
+        self.mirror_stream_id = Some(screen.stream_connection_id);
         Ok(())
     }
 
@@ -412,6 +458,7 @@ impl AirPlayReceiver {
             if !self.pairing.allow_unpaired(req) {
                 self.mirror_control.take();
                 self.mirror_offer.take();
+                self.audio_offer.take();
                 return Err(RtspError::NotEncrypted);
             }
             return match (method, url.as_str()) {
@@ -426,6 +473,7 @@ impl AirPlayReceiver {
                 (Teardown, _) if self.mirror_control.is_some() => {
                     self.mirror_control.take();
                     self.mirror_offer.take();
+                    self.audio_offer.take();
                     self.state
                         .change(AirPlayReceiverState::Closed(RtspError::Closed));
                     Ok(())

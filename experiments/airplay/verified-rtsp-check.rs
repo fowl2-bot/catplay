@@ -150,4 +150,77 @@ mod tests {
         drop(receiver);
         assert!(!trust.valid());
     }
+    #[tokio::test]
+    async fn verified_audio_offer_binds_exact_peer_and_revokes_with_control() {
+        use catplay_carplay::{
+            carplay_rx::sink::VerifiedAudioOffer,
+            msg::{AudioFormat, AudioType, StreamDescriptionAudio},
+        };
+        let (receiver, _store, client, video) = fixture();
+        let (audio_tx, audio_rx) = tokio::sync::oneshot::channel::<VerifiedAudioOffer>();
+        let mut receiver = receiver.with_verified_audio_offer(audio_tx).unwrap();
+        verify(&mut receiver, &*client).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        initial(&mut receiver, timing.local_addr().unwrap().port()).await;
+        let data = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let control = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut desc = StreamDescriptionAudio::new(
+            7,
+            Duration::from_millis(75),
+            StreamType::MainAudio,
+            AudioFormat::PCM_48000_STEREO,
+            AudioType::Media,
+            Some(data.local_addr().unwrap().port()),
+            Some(control.local_addr().unwrap().port()),
+            false,
+            false,
+            false,
+        );
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        req.set_plist(Setup::new(&[desc.clone().into()])).unwrap();
+        assert!(receiver.process_request(&req, &mut resp).await.is_err(), "video first");
+        req.set_plist(Setup::new(&[StreamDescriptionScreen::new(
+            7,
+            StreamType::Screen,
+            Duration::from_millis(75),
+            "fixture",
+        )
+        .into()]))
+            .unwrap();
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        let _video_socket = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let (_, _, video_trust, _, _, _) = video.await.unwrap().accept().await.unwrap().into_parts();
+        req.set_plist(Setup::new(&[desc.clone().into()])).unwrap();
+        assert!(
+            receiver.process_request(&req, &mut resp).await.is_err(),
+            "no cross-stream nonce domain reuse"
+        );
+        desc.stream_connection_id = 8;
+        let port = desc.data_port.take();
+        req.set_plist(Setup::new(&[desc.clone().into()])).unwrap();
+        assert!(receiver.process_request(&req, &mut resp).await.is_err(), "no unknown data port");
+        desc.data_port = port;
+        req.set_plist(Setup::new(&[desc.into()])).unwrap();
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        let (rx, ctrl, binding, trust, _secret, id, format, _clock) = audio_rx.await.unwrap().accept().unwrap().into_parts();
+        assert_eq!(id, 8);
+        assert_eq!(format, AudioFormat::PCM_48000_STEREO);
+        assert_eq!(rx.peer_addr().unwrap(), data.local_addr().unwrap());
+        assert_eq!(ctrl.peer_addr().unwrap(), control.local_addr().unwrap());
+        assert!(binding.matches(rx.local_addr().unwrap(), rx.peer_addr().unwrap()));
+        assert_eq!(rx.local_addr().unwrap().port(), setup.streams[0].data_port);
+        assert!(trust.valid() && video_trust.valid());
+        assert!(receiver.process_request(&req, &mut resp).await.is_err(), "single offer");
+        let teardown = RtspRequest::new(RtspMethod::Teardown, "rtsp://fixture");
+        receiver
+            .process_request(&teardown, &mut resp)
+            .await
+            .unwrap();
+        assert!(!trust.valid() && !video_trust.valid());
+    }
 }

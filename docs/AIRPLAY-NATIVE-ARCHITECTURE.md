@@ -707,3 +707,33 @@ restricted receiver audio negotiation and integrated A/V owner
 lifecycle remain outstanding. No device, advertising or live
 activation. Follow-on work remains locally committed while the
 published ISSUE198 review boundary is pending.
+
+## ISSUE246 verified receiver-side audio offer
+
+A separate opt-in one-shot MainAudio offer is available only
+alongside verified mirror control, after screen SETUP. It
+requires a distinct nonzero stream ID, explicit concrete
+remote data/control ports, matching 44.1/48 kHz stereo PCM,
+one-way media, 32–100 ms latency, and no legacy or extended
+audio features. Both UDP sockets bind the control interface
+and connect the exact negotiated ports. The offer expires
+after two seconds and carries the same pinned controller
+trust and receiver clock as video. No automatic discovery
+or default receiver callsite is added.
+
+The bridge can consume this opaque transport together with a
+negotiated car output, explicit trusted audio anchor and SSRC.
+It retains both sockets, checks the shared control trust on
+poll and immediately before sending PCM, and revokes the
+whole audio path on failure. Teardown invalidates the control
+trust for video and audio. The source anchor is still an
+explicit caller obligation; neither undocumented RTCP data
+nor arrival time is accepted as proof. Actual iOS senders may
+not provide the required data port or supported PCM profile.
+
+The signed PairVerify/RTSP fixture tests video-first admission,
+stream-ID collision rejection, missing-port rejection, exact
+peer binding, single-use offers and shared control revocation.
+109/109 linked tests, 73/73 standalone, and locked offline C2A
+check pass. No real iOS, vehicle timing, integrated A/V owner
+or hardware activation is proven.

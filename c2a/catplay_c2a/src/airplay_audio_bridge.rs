@@ -16,6 +16,8 @@ pub struct AudioBridgePoll {
 }
 pub struct NativeAudioBridge {
     socket: Option<UdpSocket>,
+    control_socket: Option<UdpSocket>,
+    control_trust: Option<catplay_carplay::carplay_rx::sink::MirrorControlTrust>,
     input: NativeAudioIngress,
     output: NativeAudioOutput,
     // One extra byte detects truncated over-limit UDP datagrams.
@@ -46,16 +48,61 @@ impl NativeAudioBridge {
         }
         Ok(Self {
             socket: Some(socket),
+            control_socket: None,
+            control_trust: None,
             input,
             output,
             scratch: [0; RTP_PACKET_MAX + 1],
         })
+    }
+    /// Construct from a negotiated, single-use receiver offer. Anchor
+    /// must be independently established in the verified sender domain.
+    pub fn from_verified_transport(
+        transport: catplay_carplay::carplay_rx::sink::VerifiedAudioTransport,
+        output: NativeAudioOutput,
+        anchor: crate::airplay_audio::AudioAnchor,
+        ssrc: u32,
+        now: Instant,
+        max_age: std::time::Duration,
+    ) -> Result<Self, Error> {
+        use crate::{airplay::PcmFormat, airplay_audio::PcmByteOrder};
+        use catplay_carplay::msg::AudioFormat;
+        let (socket, control, binding, trust, secret, id, format, clock) = transport.into_parts();
+        if !trust.valid() {
+            return Err(Error::Permission);
+        }
+        let rate = match format {
+            AudioFormat::PCM_44100_STEREO => 44100,
+            AudioFormat::PCM_48000_STEREO => 48000,
+            _ => return Err(Error::Unsupported),
+        };
+        let peer = socket.peer_addr().map_err(|_| Error::Permission)?;
+        let input = NativeAudioIngress::new(
+            secret,
+            id,
+            ssrc,
+            catplay_carplay::msg::StreamType::MainAudio as u8,
+            PcmFormat { rate, channels: 2 },
+            output.format(),
+            PcmByteOrder::BigEndian,
+            anchor,
+            clock,
+            output.authority().clone(),
+            now,
+            max_age,
+        )?;
+        let mut bridge = Self::adopt(socket, binding, peer, input, output)?;
+        bridge.control_socket = Some(control);
+        bridge.control_trust = Some(trust);
+        Ok(bridge)
     }
     pub fn terminal(&self) -> bool {
         self.socket.is_none()
     }
     pub fn revoke(&mut self) {
         self.socket.take();
+        self.control_socket.take();
+        self.control_trust.take();
         self.input.revoke();
         self.output.revoke();
     }
@@ -67,13 +114,20 @@ impl NativeAudioBridge {
         result
     }
     fn poll_inner(&mut self) -> Result<AudioBridgePoll, Error> {
+        if self.control_trust.as_ref().is_some_and(|t| !t.valid()) {
+            return Err(Error::Permission);
+        }
         self.input.tick(Instant::now())?;
         self.output.tick(Instant::now())?;
         // Drain one due packet before accepting a new one. Preserve
         // bounded work per poll even when the socket is flooded.
-        let sent = self
-            .input
-            .deliver_due(Instant::now(), |epoch, block| self.output.write(epoch, block))?;
+        let sent = self.input.deliver_due(Instant::now(), |epoch, block| {
+            if self.control_trust.as_ref().is_some_and(|t| !t.valid()) {
+                return Err(Error::Permission);
+            }
+            self.output
+                .write_guarded(epoch, block, || self.control_trust.as_ref().is_none_or(|t| t.valid()))
+        })?;
         let received = match self
             .socket
             .as_ref()

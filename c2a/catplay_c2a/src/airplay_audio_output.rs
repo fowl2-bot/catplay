@@ -148,15 +148,21 @@ impl NativeAudioOutput {
     /// One bounded datagram per due block. WouldBlock is terminal, not
     /// an unbounded retry/queue or a silent timeline discontinuity.
     pub fn write(&mut self, epoch: u64, block: &TimedPcm) -> Result<(), Error> {
-        let result = self.write_inner(epoch, block);
+        self.write_guarded(epoch, block, || true)
+    }
+    pub(crate) fn write_guarded(&mut self, epoch: u64, block: &TimedPcm, allow: impl Fn() -> bool) -> Result<(), Error> {
+        let result = self.write_inner(epoch, block, allow);
         if result.is_err() {
             self.revoke();
         }
         result
     }
-    fn write_inner(&mut self, epoch: u64, block: &TimedPcm) -> Result<(), Error> {
+    fn write_inner(&mut self, epoch: u64, block: &TimedPcm, allow: impl Fn() -> bool) -> Result<(), Error> {
         let now = Instant::now();
         self.tick(now)?;
+        if !allow() {
+            return Err(Error::Permission);
+        }
         if epoch != self.epoch {
             return Err(Error::Epoch);
         }
@@ -203,7 +209,7 @@ impl NativeAudioOutput {
             lease
                 .send_pcm(&mut packet, len, &header, || {
                     let now = Instant::now();
-                    now.saturating_duration_since(block.pts) < max_age && authority.current(now).is_ok_and(|a| a.epoch == epoch)
+                    allow() && now.saturating_duration_since(block.pts) < max_age && authority.current(now).is_ok_and(|a| a.epoch == epoch)
                 })
                 .map_err(|_| Error::Permission)?;
         } else {
@@ -217,6 +223,9 @@ impl NativeAudioOutput {
             self.tick(Instant::now())?;
             if Instant::now().saturating_duration_since(block.pts) >= self.max_age {
                 return Err(Error::Clock);
+            }
+            if !allow() {
+                return Err(Error::Permission);
             }
             let n = self
                 .socket
