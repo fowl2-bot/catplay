@@ -1,0 +1,112 @@
+/* Optional, source-observed PCM forwarding queue metrics. Read-only;
+ * queue occupancy is not end-to-end playback latency or an audio XRUN. */
+(function (root) {
+  'use strict';
+  const URL='/api/v1/diagnostics/audio/pipeline';
+  const MAX_AGE=10000;
+  const FIELDS=['schema_version','sampled_at','sample_rate_hz','channels','source_queued_ms',
+    'output_queued_ms','source_capacity_ms','output_capacity_ms','source_overflow_samples',
+    'output_overflow_samples','transferred_timeline_samples','transfer_ready'];
+  const fail=()=>{throw new Error('Invalid audio queue sample');};
+  function validate(raw,now=Date.now()) {
+    if(typeof raw!=='string'||new TextEncoder().encode(raw).length>4096) fail();
+    let d;try{d=JSON.parse(raw);}catch{fail();}
+    if(!d||typeof d!=='object'||Array.isArray(d)||Object.keys(d).length!==FIELDS.length ||
+       FIELDS.some(key=>!Object.hasOwn(d,key)))fail();
+    if(d.schema_version!==1)fail();
+    if(typeof d.sampled_at!=='string'||d.sampled_at.length>35||
+       !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(d.sampled_at))fail();
+    const t=Date.parse(d.sampled_at);
+    const [y,m,day]=d.sampled_at.slice(0,10).split('-').map(Number);
+    if(!Number.isFinite(t)||y<2000||y>2200||m<1||m>12||day<1||
+       day>new Date(Date.UTC(y,m,0)).getUTCDate()||now-t>MAX_AGE||now-t< -5000)fail();
+    for(const field of ['sample_rate_hz','channels','source_queued_ms','output_queued_ms',
+      'source_capacity_ms','output_capacity_ms','source_overflow_samples','output_overflow_samples',
+      'transferred_timeline_samples']) {
+      if(!Number.isSafeInteger(d[field])||d[field]<0)fail();
+    }
+    if(d.sample_rate_hz<8000||d.sample_rate_hz>192000||d.channels<1||d.channels>8 ||
+       ['source_queued_ms','output_queued_ms','source_capacity_ms','output_capacity_ms'].some(k=>d[k]>20000)||
+       d.source_overflow_samples>1000000000||d.output_overflow_samples>1000000000||
+       d.transferred_timeline_samples>1000000000000)fail();
+    if(d.source_queued_ms>d.source_capacity_ms||d.output_queued_ms>d.output_capacity_ms||
+       typeof d.transfer_ready!=='boolean')fail();
+    return d;
+  }
+  function init(doc,fetcher=root.fetch,clock=Date.now) {
+    const queues=doc.getElementById('audioPipelineQueues');
+    const stats=doc.getElementById('audioPipelineStats');
+    const status=doc.getElementById('audioPipelineMessage');
+    let pending=false;
+    function clear(message) {
+      queues.replaceChildren();stats.replaceChildren();status.textContent=message;
+    }
+    const create=(tag,text,className)=>{
+      const el=doc.createElement(tag);el.textContent=text;
+      if(className)el.className=className;
+      return el;
+    };
+    function render(d) {
+      queues.replaceChildren();stats.replaceChildren();
+      for(const [label,value,capacity] of [
+        ['Phone-side PCM ring',d.source_queued_ms,d.source_capacity_ms],
+        ['Car-bound PCM ring',d.output_queued_ms,d.output_capacity_ms],
+      ]) {
+        const box=create('article','','pcm-queue');
+        const heading=create('div','','pcm-queue-head');
+        heading.append(create('span',label),create('strong',`${value} / ${capacity} ms`));
+        const track=create('div','','pcm-track');
+        track.setAttribute('role','progressbar');
+        track.setAttribute('aria-label',`${label} queue occupancy`);
+        track.setAttribute('aria-valuemin','0');
+        track.setAttribute('aria-valuenow',String(value));
+        track.setAttribute('aria-valuemax',String(capacity));
+        const bar=create('div','','pcm-track-fill');
+        bar.setAttribute('style',`width:${capacity===0?0:Math.round(100*value/capacity)}%`);
+        track.append(bar);box.append(heading,track);queues.append(box);
+      }
+      for(const [name,value] of [
+        ['PCM format',`${d.sample_rate_hz.toLocaleString('en-AU')} Hz · ${d.channels} channels`],
+        ['Forwarding ready',d.transfer_ready?'Yes':'No'],
+        ['Source overflow backlog',`${d.source_overflow_samples.toLocaleString('en-AU')} samples`],
+        ['Output overflow backlog',`${d.output_overflow_samples.toLocaleString('en-AU')} samples`],
+        ['Timeline positions advanced',d.transferred_timeline_samples.toLocaleString('en-AU')],
+      ]) {
+        const card=create('div','','metric');
+        card.append(create('span',name,'metric-label'),create('span',value,'value'));
+        stats.append(card);
+      }
+      status.textContent=`PCM queue observation at ${d.sampled_at} (event-driven; not speaker latency)`;
+    }
+    async function refresh() {
+      if(pending||doc.hidden===true)return;
+      pending=true;
+      const controller=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),4000);
+      try {
+        const reply=await fetcher(URL,{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
+        if(!reply.ok||reply.status!==200)fail();
+        const bounded=root.CatPlayDeepTools?.readBounded;
+        if(!bounded)fail();
+        const data=validate(await bounded(reply),clock());
+        if(doc.hidden===true)fail();
+        render(data);
+      } catch {
+        clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
+      } finally {clearTimeout(timeout);pending=false;}
+    }
+    doc.getElementById('reloadAudioPipeline').addEventListener('click',()=>{void refresh();});
+    doc.getElementById('reloadAudioDeep').addEventListener('click',()=>{void refresh();});
+    if(typeof doc.addEventListener==='function')doc.addEventListener('visibilitychange',()=>{
+      if(doc.hidden===true)clear('PCM queue measurements hidden while the tab is not visible.');
+    });
+    void refresh();
+    return {refresh,clear};
+  }
+  const api={URL,validate,init};
+  if(typeof module!=='undefined'&&module.exports)module.exports=api;
+  root.CatPlayAudioPipeline=api;
+  if(typeof document!=='undefined'&&document.getElementById('audioPipelineQueues')) {
+    root.CatPlayAudioPipelineSession=init(document);
+  }
+})(typeof window==='undefined'?globalThis:window);

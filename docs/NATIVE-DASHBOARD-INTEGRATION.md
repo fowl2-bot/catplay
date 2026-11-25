@@ -70,3 +70,15 @@ AirPlay not merged: its published tip remains under active development and
 requires independent review before combined integration. The later audio
 pipeline producer work is not included in the pinned web tip.
 No firmware repin, production activation, target or hardware tests.
+
+## ISSUE-239: reviewed audio telemetry convergence
+
+Merged the exact independently approved ISSUE-229 commit
+ce8eaefe88d21e42404a0df048c3dbccda8a55a5 from the web owner's local Git
+objects into the reviewed native/web candidate
+7a8cba0dad9315c9dd8f0a98da507970a6a5a26f. No textual conflict;
+no changes to the web owner's branch, no later unreviewed commits imported.
+Combined C2A host suite: 125 passed, zero failed, one ignored (preview export).
+Targeted Node audio-pipeline tests passed. Snapshot export stays opt-in.
+This source candidate does not repin the separately owned firmware route or
+assets. AirPlay ISSUE-198 remains separate pending review.

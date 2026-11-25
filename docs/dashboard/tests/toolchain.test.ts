@@ -20,6 +20,7 @@ test("build entry remains a framework-free static SPA", () => {
     "./deep-tools.js",
     "./wifi-history.js",
     "./phone-identifiers.js",
+    "./audio-pipeline.js",
   ]);
   expect(entry).not.toMatch(/react|angular|vue|preact|svelte/i);
 });

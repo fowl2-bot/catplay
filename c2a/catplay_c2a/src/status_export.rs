@@ -22,6 +22,7 @@ pub const STATUS_FILENAME: &str = "status-v1.json";
 pub const EVENTS_FILENAME: &str = "events-v1.json";
 pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
 pub const AUDIO_FILENAME: &str = "audio-v1.json";
+pub const AUDIO_PIPELINE_FILENAME: &str = "audio-pipeline-v1.json";
 pub const MAX_AUDIO_BYTES: usize = 4096;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
@@ -240,6 +241,38 @@ impl AudioFileExporter {
     }
 }
 
+/// Real ring-buffer occupancy sampled by the existing forwarding worker.
+/// Unlike audio-v1 lifecycle, a status heartbeat does not refresh this file.
+pub struct AudioPipelineFileExporter {
+    reader: StatusReader,
+    dir: PathBuf,
+    max_age: Duration,
+}
+impl AudioPipelineFileExporter {
+    pub fn new(reader: StatusReader, dir: impl AsRef<Path>, max_age: Duration) -> Result<Self, StatusExportError> {
+        let dir = dir.as_ref().to_path_buf();
+        private_dir(&dir)?;
+        Ok(Self { reader, dir, max_age })
+    }
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(AUDIO_PIPELINE_FILENAME)
+    }
+    pub fn publish_once(&self) -> Result<usize, StatusExportError> {
+        private_dir(&self.dir)?;
+        let Some(read) = self.reader.read_audio_pipeline(self.max_age) else {
+            invalidate(&self.dir, AUDIO_PIPELINE_FILENAME)?;
+            return Err(StatusExportError::Unavailable);
+        };
+        if read.freshness != Freshness::Fresh {
+            invalidate(&self.dir, AUDIO_PIPELINE_FILENAME)?;
+            return Err(StatusExportError::Stale);
+        }
+        let mut body = Vec::with_capacity(320);
+        serde_json::to_writer(&mut body, &read.snapshot).map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        publish_bytes(&self.dir, AUDIO_PIPELINE_FILENAME, &body, MAX_AUDIO_BYTES)
+    }
+}
+
 /// An EXPLICIT opt-in, cooperative publisher run by the existing engine
 /// reconcile loop. No background thread, listener or directory creation.
 /// The file lock prevents overlapping publisher processes from clobbering
@@ -250,6 +283,7 @@ pub struct RuntimeSnapshotPublisher {
     events: EventsFileExporter,
     headunit: HeadUnitFileExporter,
     audio: AudioFileExporter,
+    audio_pipeline: AudioPipelineFileExporter,
     _lock: File,
     next_due: Instant,
 }
@@ -277,7 +311,8 @@ impl RuntimeSnapshotPublisher {
             status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             headunit: HeadUnitFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
-            audio: AudioFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
+            audio: AudioFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
+            audio_pipeline: AudioPipelineFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
             _lock: file,
             next_due: now,
         };
@@ -293,6 +328,7 @@ impl RuntimeSnapshotPublisher {
         invalidate(&self.events.dir, EVENTS_FILENAME)?;
         invalidate(&self.headunit.dir, HEADUNIT_FILENAME)?;
         invalidate(&self.audio.dir, AUDIO_FILENAME)?;
+        invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME)?;
         Ok(())
     }
 
@@ -323,6 +359,13 @@ impl RuntimeSnapshotPublisher {
             Err(err) => {
                 let _ = invalidate(&self.audio.dir, AUDIO_FILENAME);
                 log::warn!("CatPlay private audio observation unavailable: {err}");
+            }
+        }
+        match self.audio_pipeline.publish_once() {
+            Ok(_) | Err(StatusExportError::Unavailable) => {}
+            Err(err) => {
+                let _ = invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME);
+                log::warn!("CatPlay private PCM pipeline observation unavailable: {err}");
             }
         }
         true
@@ -761,5 +804,54 @@ mod tests {
         );
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(exporter.publish_once(), Err(StatusExportError::UnsafeDirectory)));
+    }
+    #[test]
+    fn audio_pipeline_private_file_is_actual_queued_data_and_stale_clears() {
+        let dir = TestDir::new();
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let exporter = AudioPipelineFileExporter::new(reader, &dir.0, Duration::from_secs(60)).unwrap();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::Unavailable)));
+        let car = runtime
+            .publisher()
+            .car_connected(crate::status::Dimensions::default(), false);
+        let audio = car.begin_audio().unwrap();
+        audio.configured(48000, 2);
+        audio.observe_pipeline(crate::audio_pipeline::QueueObservation {
+            source_queued: 1920,
+            output_queued: 960,
+            source_capacity: 9600,
+            output_capacity: 4800,
+            source_overflow: 24,
+            output_overflow: 0,
+            transferred: 960,
+            ready: true,
+        });
+        let count = exporter.publish_once().unwrap();
+        assert!(count < MAX_AUDIO_BYTES);
+        assert_eq!(fs::metadata(exporter.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(exporter.path()).unwrap()).unwrap();
+        assert_eq!(doc["source_queued_ms"], 20);
+        assert_eq!(doc["output_queued_ms"], 10);
+        assert_eq!(doc["source_overflow_samples"], 24);
+        assert_eq!(doc["transferred_timeline_samples"], 960);
+        assert!(doc.get("microphone").is_none() && doc.get("audio_payload").is_none());
+        audio.stopped();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::Unavailable)));
+        assert!(!exporter.path().exists());
+    }
+
+    #[test]
+    fn pipeline_takeover_invalidates_previous_file_even_when_no_observation() {
+        let dir = TestDir::new();
+        let runtime = RuntimeStatus::new();
+        fs::write(dir.0.join(AUDIO_PIPELINE_FILENAME), b"stale previous car").unwrap();
+        let now = Instant::now();
+        let mut publisher = RuntimeSnapshotPublisher::new(runtime.reader(), &dir.0, now).unwrap();
+        assert!(!dir.0.join(AUDIO_PIPELINE_FILENAME).exists());
+        assert!(publisher.tick(now));
+        assert!(!dir.0.join(AUDIO_PIPELINE_FILENAME).exists());
+        drop(publisher);
+        assert!(!dir.0.join(AUDIO_PIPELINE_FILENAME).exists());
     }
 }

@@ -104,6 +104,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         deep_writes = []
         identifier_mode = ['unavailable']
         identifier_requests = []
+        pipeline_mode=['unavailable']
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         action_writes = []
@@ -165,9 +166,20 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
+            elif path == "/api/v1/diagnostics/audio/pipeline":
+                if pipeline_mode[0] == 'fresh':
+                    stamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+                    d={"schema_version":1,"sampled_at":stamp,"sample_rate_hz":48000,"channels":2,
+                       "source_queued_ms":61,"output_queued_ms":42,"source_capacity_ms":171,
+                       "output_capacity_ms":42,"source_overflow_samples":0,
+                       "output_overflow_samples":0,"transferred_timeline_samples":4096,"transfer_ready":True}
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(d))
+                else:
+                    route.fulfill(status=503,content_type='application/json',body='{"error":"source unavailable"}')
             elif path in (
                 "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
-                "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery", "/api/v1/phones",
+                "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
+            "/api/v1/diagnostics/audio/pipeline", "/api/v1/phones",
             ):
                 if deep_mode[0] != 'fresh':
                     route.fulfill(status=404, content_type='application/json', body='{"error":"not installed"}')
@@ -292,6 +304,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             assert page.locator('#'+kind+'DeepData').locator('.metric, .phone-slot').count()==0
         assert 'Head-unit USB link: Connected' in page.locator('#usbDeepFallback').inner_text()
         assert 'Phone session: Connected' in page.locator('#phoneDeepFallback').inner_text()
+        page.wait_for_function("() => document.querySelector('#audioPipelineMessage')?.textContent.includes('unavailable')")
+        assert page.locator('#audioPipelineQueues .pcm-queue').count()==0
         assert page.locator('#wifiDetails .metric').count() == 0
         assert page.locator('#firmwareDetails .metric').count() == 0
         assert page.locator('#wifiLinkState').inner_text().lower() in ('unknown','connected','disconnected','connecting','unavailable')
@@ -358,6 +372,22 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
         assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
         assert 'Head unit' in page.locator('#audioDeepVisual').inner_text()
+        pipeline_mode[0]='fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio/pipeline'):
+            page.locator('#reloadAudioPipeline').click()
+        page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 2")
+        assert '61 / 171 ms' in page.locator('#audioPipelineQueues').inner_text()
+        assert '42 / 42 ms' in page.locator('#audioPipelineQueues').inner_text()
+        assert '4,096' in page.locator('#audioPipelineStats').inner_text()
+        assert page.locator('#audioPipelineQueues [role="progressbar"]').count()==2
+        assert page.locator('#audioPipelineQueues [role="progressbar"]').nth(1).get_attribute('aria-valuemax')=='42'
+        assert 'not speaker latency' in page.locator('#audioPipelineMessage').inner_text()
+        pipeline_mode[0]='unavailable'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio/pipeline'):
+            page.locator('#reloadAudioPipeline').click()
+        page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 0")
+        assert page.locator('#audioPipelineStats .metric').count()==0
+        assert 'unavailable' in page.locator('#audioPipelineMessage').inner_text()
         assert '53.0 °C' in page.locator('#healthDeepVisual').inner_text()
         assert 'Not Tested' in page.locator('#recoveryDeepVisual').inner_text()
         assert not page.locator('#recoveryDeepVisual button').count(), 'recovery path is always read only'
@@ -652,6 +682,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/events", "/api/v1/actions/reconnect-phone",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
+            "/api/v1/diagnostics/audio/pipeline",
             "/api/v1/phones", "/api/v1/phones/select", "/api/v1/phones/identifiers",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 1, seen

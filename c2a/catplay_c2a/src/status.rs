@@ -2,6 +2,7 @@
 //! errors enter this module. One bounded latest value; serialization is outside
 //! the lock. Physical radio, firmware acceptance and recovery remain unknown.
 use crate::audio_diagnostics::AudioDiagnosticsV1;
+use crate::audio_pipeline::{AudioPipelineV1, QueueObservation};
 use crate::event_history::{EventRing, EventsDocument};
 use crate::headunit_diagnostics::{ControllerCapabilities, HeadUnitDiagnosticsV1};
 use catplay_carplay::msg::{ControllerFeature, InfoMessageResponse};
@@ -165,6 +166,7 @@ struct State {
     snapshot: StatusSnapshot,
     headunit: Option<HeadUnitDiagnosticsV1>,
     audio: Option<AudioDiagnosticsV1>,
+    audio_pipeline: Option<(AudioPipelineV1, Instant)>,
     audio_generation: u64,
     captured: Instant,
     wall: SystemTime,
@@ -230,6 +232,7 @@ impl RuntimeStatus {
             },
             headunit: None,
             audio: None,
+            audio_pipeline: None,
             audio_generation: 0,
             captured: mono,
             wall,
@@ -259,6 +262,7 @@ impl Drop for RuntimeStatus {
             s.session = false;
             s.headunit = None;
             s.audio = None;
+            s.audio_pipeline = None;
             s.snapshot.source.availability = Availability::Unavailable;
             s.snapshot.links = Links {
                 car_usb: LinkState::Unavailable,
@@ -290,6 +294,11 @@ pub struct AudioRead {
     pub snapshot: AudioDiagnosticsV1,
     pub freshness: Freshness,
 }
+#[derive(Clone, Debug)]
+pub struct AudioPipelineRead {
+    pub snapshot: AudioPipelineV1,
+    pub freshness: Freshness,
+}
 #[derive(Clone)]
 pub struct StatusReader(Arc<Mutex<State>>);
 impl StatusReader {
@@ -316,6 +325,24 @@ impl StatusReader {
         state.headunit.clone().map(|snapshot| HeadUnitRead {
             snapshot,
             freshness: if Instant::now().saturating_duration_since(state.captured) > max_age {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            },
+        })
+    }
+    /// The pipeline is fresh only after an actual proxy worker observation.
+    /// Unlike the audio lifecycle DTO, a heartbeat does not refresh this.
+    pub fn read_audio_pipeline(&self, max_age: Duration) -> Option<AudioPipelineRead> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.alive || !state.session || state.audio.is_none() {
+            return None;
+        }
+        let (snapshot, observed) = state.audio_pipeline.as_ref()?;
+        let age = Instant::now().saturating_duration_since(*observed);
+        Some(AudioPipelineRead {
+            snapshot: snapshot.clone(),
+            freshness: if age > max_age || Instant::now().saturating_duration_since(state.captured) > max_age {
                 Freshness::Stale
             } else {
                 Freshness::Fresh
@@ -394,6 +421,7 @@ impl StatusPublisher {
                 s.session = false;
                 s.headunit = None;
                 s.audio = None;
+                s.audio_pipeline = None;
                 s.snapshot.links.phone_session = if car == LinkState::Unavailable {
                     LinkState::Unavailable
                 } else {
@@ -423,7 +451,8 @@ impl StatusPublisher {
             let before = s.snapshot.clone();
             s.session = true;
             s.headunit = None; // Never retain the previous car's capabilities.
-            s.audio = None; // Never retain previous phone's route.
+            s.audio = None;
+            s.audio_pipeline = None; // Never retain the previous phone's audio observations.
             s.alternate_supported = alternate_supported;
             s.snapshot.links.car_usb = LinkState::Connected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
@@ -482,6 +511,34 @@ impl AudioStatusHandle {
             }
         });
     }
+    /// Called by the existing PCM forwarding task only when both ring ends
+    /// are present. No extra timer, media inspection, or inferred XRUNs.
+    pub(crate) fn observe_pipeline(&self, observation: QueueObservation) {
+        let owner = &self.0;
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        let Some(stamp) = timestamp(wall) else {
+            return;
+        };
+        owner.publisher.update(Some(owner.car_generation), |s| {
+            if s.audio_generation != owner.stream_generation {
+                return;
+            }
+            let Some(audio) = s.audio.as_ref() else {
+                return;
+            };
+            if audio.output_route != "headunit" {
+                return;
+            }
+            let (Some(rate), Some(channels)) = (audio.sample_rate_hz, audio.channels) else {
+                return;
+            };
+            // The PCM worker reports a cumulative timeline count. Do not
+            // add it to the previous published value after a throttled tick.
+            let total = observation.transferred;
+            s.audio_pipeline = AudioPipelineV1::from_observation(stamp, rate, channels, observation, total).map(|doc| (doc, mono));
+        });
+    }
     pub(crate) fn configured(&self, rate: u32, channels: u32) {
         self.update(|v| v.configured(rate, channels));
     }
@@ -500,6 +557,7 @@ impl AudioObservation {
         self.publisher.update(Some(self.car_generation), |s| {
             if s.audio_generation == self.stream_generation {
                 s.audio = None;
+                s.audio_pipeline = None;
             }
         });
     }
@@ -521,6 +579,7 @@ impl CarStatusSession {
         let serial = s.audio_generation.checked_add(1)?;
         s.audio_generation = serial;
         s.audio = Some(AudioDiagnosticsV1::starting(observed));
+        s.audio_pipeline = None;
         drop(s);
         Some(AudioStatusHandle(Arc::new(AudioObservation {
             publisher: self.publisher.clone(),
@@ -588,6 +647,7 @@ impl CarStatusSession {
             s.inviting = false;
             s.snapshot.links.phone_session = LinkState::Disconnected;
             s.audio = None;
+            s.audio_pipeline = None;
             if let Some(car) = s.headunit.as_mut() {
                 car.phone_negotiated = None;
             }
@@ -619,6 +679,7 @@ impl Drop for CarStatusSession {
             s.session = false;
             s.headunit = None;
             s.audio = None;
+            s.audio_pipeline = None;
             s.snapshot.links.car_usb = LinkState::Disconnected;
             s.snapshot.links.phone_session = LinkState::Disconnected;
             s.snapshot.displays = Displays::default();
@@ -1117,6 +1178,126 @@ mod tests {
         assert!(timestamp.contains('T') && timestamp.ends_with('Z'));
         drop(runtime);
         assert!(reader.read_audio(Duration::from_secs(60)).is_none());
+    }
+    #[test]
+    fn pipeline_read_tracks_real_worker_samples_and_does_not_refresh_on_heartbeat() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
+        let car = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let audio = car.begin_audio().unwrap();
+        let observation = crate::audio_pipeline::QueueObservation {
+            source_queued: 1920,
+            output_queued: 960,
+            source_capacity: 9600,
+            output_capacity: 4800,
+            source_overflow: 32,
+            output_overflow: 0,
+            transferred: 960,
+            ready: true,
+        };
+        audio.observe_pipeline(observation);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none(),
+            "no pipeline proof until actual car SETUP succeeds"
+        );
+        audio.configured(48000, 2);
+        audio.observe_pipeline(observation);
+        let first = reader.read_audio_pipeline(Duration::from_secs(60)).unwrap();
+        assert_eq!(first.freshness, Freshness::Fresh);
+        assert_eq!(first.snapshot.source_queued_ms, 20);
+        assert_eq!(first.snapshot.output_queued_ms, 10);
+        assert_eq!(first.snapshot.source_overflow_samples, 32);
+        assert!(first.snapshot.transfer_ready);
+        audio.observe_pipeline(crate::audio_pipeline::QueueObservation {
+            transferred: 1920,
+            ..observation
+        });
+        assert_eq!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .transferred_timeline_samples,
+            1920
+        );
+        std::thread::sleep(Duration::from_millis(3));
+        runtime.heartbeat();
+        assert_eq!(
+            reader
+                .read_audio_pipeline(Duration::ZERO)
+                .unwrap()
+                .freshness,
+            Freshness::Stale,
+            "fresh engine heartbeat must not claim a new PCM sample"
+        );
+        audio.stopped();
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pipeline_is_cleared_on_replacement_and_stale_car_cannot_reanimate() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let car = runtime
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let old = car.begin_audio().unwrap();
+        old.configured(48000, 2);
+        let sample = crate::audio_pipeline::QueueObservation {
+            source_queued: 960,
+            source_capacity: 9600,
+            output_capacity: 4800,
+            ..Default::default()
+        };
+        old.observe_pipeline(sample);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_some()
+        );
+        let newer = car.begin_audio().unwrap();
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
+        newer.configured(44100, 2);
+        newer.observe_pipeline(sample);
+        old.observe_pipeline(sample);
+        drop(old);
+        assert_eq!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .sample_rate_hz,
+            44100
+        );
+        drop(car);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
+        newer.observe_pipeline(sample);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
     }
 }
 
