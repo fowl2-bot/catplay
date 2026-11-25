@@ -275,14 +275,15 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
     if size_px < 1.0 {
         return;
     }
-    // Existing renderer aligns around a baseline anchor; the right edge is
-    // provided explicitly for right-aligned value text.
+    // FontRenderer adds ascent to its supplied y coordinate. Account for
+    // that offset when centering glyphs within the row, rather than placing
+    // the nominal baseline below the midpoint.
     let x = if align == TextAlign::Right { rect.x + rect.w } else { rect.x };
     ops.push(RenderOp::DrawText {
         text: text.to_owned(),
         rect: UiRect {
             x: Unit::Px(x as f32),
-            y: Unit::Px(rect.y as f32 + rect.h as f32 * 0.5 + size_px * 0.3),
+            y: Unit::Px(rect.y as f32 + rect.h as f32 * 0.5 - size_px * 0.4),
             w: Unit::Px(0.0),
             h: Unit::Px(0.0),
             anchor: Anchor::BaselineLeft,
@@ -290,7 +291,9 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
         align,
         font_id: "font".into(),
         font_size_pt: size_px * 72.0 / dpi,
-        color,
+        // The legacy glyph blender consumes the low RGB bytes in framebuffer
+        // byte order, not RRGGBBAA as documented on DrawText.
+        color: color.swap_bytes() & 0x00FF_FFFF,
     });
 }
 

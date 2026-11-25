@@ -93,7 +93,7 @@ impl Decoder {
         })
     }
 
-    fn cancel(&mut self) -> Input {
+    pub(super) fn cancel(&mut self) -> Input {
         self.armed = false;
         self.pressed = false;
         self.buttons = 0;

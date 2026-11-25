@@ -244,17 +244,18 @@ impl OverlayManager {
                         match sink.push_frame(frame.clone()).await {
                             Ok(()) => {
                                 if self.render_policy.delivered(ticket) {
+                                    let visible_at = frame.pts.0.max(Instant::now());
                                     self.overlay_last_keyframe = Some(frame);
                                     if let Some(UiState::NativeDashboard(view)) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
-                                        dashboard.presented(view, Instant::now());
+                                        dashboard.presented(view, visible_at);
                                     }
                                     if let Some(UiState::NativePairing { token, .. }) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
                                         // A submitted frame is not a hardware display ACK.
-                                        dashboard.pairing_presented(token, Instant::now() + Duration::from_millis(75));
+                                        dashboard.pairing_presented(token, visible_at);
                                     }
                                 }
                             }

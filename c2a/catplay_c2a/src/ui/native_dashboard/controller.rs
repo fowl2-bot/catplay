@@ -31,6 +31,8 @@ struct Active {
     since: Option<Instant>,
     last: Option<Instant>,
     visible: Option<View>,
+    visible_since: Option<Instant>,
+    page_since: Option<Instant>,
     pairing: Option<u64>,
     confirm_pressed: bool,
 }
@@ -116,6 +118,8 @@ impl Controller {
             since: None,
             last: None,
             visible: None,
+            visible_since: None,
+            page_since: None,
             pairing: None,
             confirm_pressed: false,
         });
@@ -201,6 +205,12 @@ impl Controller {
         }
         if let Some(a) = self.active.as_mut() {
             a.since.get_or_insert(now);
+            if a.visible.is_none_or(|old| old.page != view.page) {
+                a.page_since = Some(now);
+            }
+            if a.visible != Some(view) {
+                a.visible_since = Some(now);
+            }
             a.visible = Some(view);
         }
     }
@@ -209,11 +219,21 @@ impl Controller {
         if uuid != self.device.uuid {
             return None;
         }
-        let t = timestamp?;
         let since = a.since?;
-        if t < since || t > now || now.duration_since(t) > Duration::from_secs(2) || a.last.is_some_and(|last| t <= last) {
+        let valid = timestamp.filter(|t| {
+            *t >= since && *t <= now && now.duration_since(*t) <= Duration::from_secs(2) && a.last.is_none_or(|last| *t > last)
+        });
+        let Some(t) = valid else {
+            // A missing or stale report from this bound device can hide a release
+            // or movement. Cancel capture; require neutral again.
+            a.decoder.cancel();
+            a.confirm_pressed = false;
+            a.menu.apply(Event {
+                context: a.context,
+                input: Input::Cancel,
+            });
             return None;
-        }
+        };
         a.last = Some(t);
         a.decoder
             .decode(a.context, uuid, &self.device.display_uuid, report)
@@ -236,9 +256,16 @@ impl Controller {
             .visible
             .zip(desired)
             .is_some_and(|(visible, desired)| visible.page == desired.page);
-        let allowed = a.visible == desired
-            || matches!(event.input, Input::Next | Input::Previous | Input::Cancel)
-            || (same_page && matches!(event.input, Input::Down(..) | Input::Move(..) | Input::Up(..)));
+        let t = timestamp.expect("decoded timestamp");
+        let current_view = a.visible == desired && a.visible_since.is_some_and(|since| t >= since);
+        let current_page = same_page && a.page_since.is_some_and(|since| t >= since);
+        let allowed = current_view
+            || matches!(event.input, Input::Cancel)
+            || (current_page
+                && matches!(
+                    event.input,
+                    Input::Next | Input::Previous | Input::Down(..) | Input::Move(..) | Input::Up(..)
+                ));
         if allowed {
             a.menu.apply(event);
         } else {
@@ -363,6 +390,41 @@ mod tests {
                 if i == 5 { Some(true) } else { None }
             );
         }
+    }
+    #[test]
+    fn delayed_select_cannot_activate_newly_submitted_focus() {
+        let (display, device) = fixture();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let when = |n| t + Duration::from_millis(n);
+        c.activate();
+        c.presented(c.view().unwrap(), t);
+        c.input("knob", &[0, 0], Some(t), t);
+        c.input("knob", &[0, 1], Some(when(1)), when(1));
+        c.presented(c.view().unwrap(), when(10));
+        c.input("knob", &[1, 0], Some(when(2)), when(11));
+        assert_eq!(c.view().unwrap().page, Page::Home);
+        c.input("knob", &[0, 0], Some(when(12)), when(12));
+        c.input("knob", &[1, 0], Some(when(13)), when(13));
+        assert_eq!(c.view().unwrap().page, Page::Diagnostics);
+    }
+
+    #[test]
+    fn missing_timestamp_during_pairing_touch_cancels_capture() {
+        let (display, mut device) = fixture();
+        device.hid_descriptor = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let when = |n| t + Duration::from_millis(n);
+        c.activate_pairing(1);
+        c.pairing_presented(1, t);
+        let r = |down, y| catplay_hid::TouchScreenSingleReport::new(down, 100, y).to_bytes();
+        c.pairing_input(1, "knob", &r(false, 350), Some(t), t);
+        c.pairing_input(1, "knob", &r(true, 350), Some(when(1)), when(1));
+        c.pairing_input(1, "knob", &r(true, 100), None, when(2));
+        assert_eq!(c.pairing_input(1, "knob", &r(false, 350), Some(when(3)), when(3)), None);
+        c.pairing_input(1, "knob", &r(true, 350), Some(when(4)), when(4));
+        assert_eq!(c.pairing_input(1, "knob", &r(false, 350), Some(when(5)), when(5)), Some(true));
     }
     #[test]
     fn wrong_source_missing_and_replayed_timestamp_are_rejected() {

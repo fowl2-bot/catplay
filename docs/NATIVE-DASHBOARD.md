@@ -94,3 +94,24 @@ data remain Unknown. Changes not visible on the active page do not redraw it.
 The standalone framebuffer crate test target additionally needs uncached
 nasm-rs; no download was performed, and equivalent tests ran in C2A.
 No vehicle access or human visual inspection was performed.
+
+## Input timing and rendered preview
+Selection requires a timestamp at or after the submitted view's presentation
+time; touch capture may span a focus redraw on the same page, but cannot
+cross a page transition. Malformed timestamps from the bound device cancel
+capture and require neutral again. Presentation uses the later of submission
+completion and frame PTS, not an actual hardware presentation acknowledgement.
+An integrated host regression encodes a frame, invalidates its ownership,
+rejects the stale completion, and serializes the next native frame.
+Five synthetic 800x480 PNG previews are in [native-dashboard-preview](native-dashboard-preview/).
+Home and pairing images were visually inspected and exposed a legacy font
+baseline and channel packing discrepancy. Native text compensates locally,
+leaving legacy screens untouched. Regenerate using the explicit ignored test
+native_dashboard_export_preview with CATPLAY_NATIVE_PREVIEW_DIR set to an
+existing output directory. All preview data is fictional.
+40 normal dashboard tests passed; the explicit preview test also passed.
+The shared status producer is available on the separate dashboard branch
+(84f95b5f420977eb6276ae17634cbf078037ccc2), not this pinned branch.
+Map its typed observations directly after integration rather than adding
+another file reader or duplicating runtime state. Vehicle and Wi-Fi data
+remain unknown without authoritative observations.

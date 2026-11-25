@@ -362,3 +362,103 @@ fn native_dashboard_pairing_encodes_and_redacts_debug() {
         .unwrap();
     ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).expect("pairing frame serializes");
 }
+
+#[test]
+#[ignore = "explicit host-only preview export"]
+fn native_dashboard_export_preview() {
+    use crate::ui::native_dashboard::{
+        menu::Page,
+        presentation::{Availability, PhoneState, Status, View},
+    };
+    let out = PathBuf::from(std::env::var_os("CATPLAY_NATIVE_PREVIEW_DIR").expect("preview directory required"));
+    assert!(out.is_dir());
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    let status = Status {
+        phone: PhoneState::Disconnected,
+        bluetooth: Availability::Ready,
+        projection: Availability::Inactive,
+        ..Status::default()
+    };
+    for (name, page) in [
+        ("home", Page::Home),
+        ("connections", Page::Connections),
+        ("diagnostics", Page::Diagnostics),
+        ("about", Page::About),
+    ] {
+        renderer
+            .update(UiState::NativeDashboard(View::new(page, 1, status)))
+            .unwrap();
+        renderer
+            .export_img_to_disk(out.join(format!("{name}.png")))
+            .unwrap();
+    }
+    renderer
+        .update(UiState::NativePairing {
+            token: 1,
+            device: "Demo phone".into(),
+            pin: 123456,
+        })
+        .unwrap();
+    renderer
+        .export_img_to_disk(out.join("pairing.png"))
+        .unwrap();
+}
+
+#[test]
+fn native_dashboard_simulated_handoff_rejects_encoded_stale_frame() {
+    use crate::ui::native_dashboard::{
+        controller::Controller,
+        render_policy::{Completion, RenderPolicy},
+    };
+    use catplay_carplay::{
+        clock::MediaClockSession,
+        msg::{Display, HidDevice},
+        screen::ScreenFrame,
+    };
+    let display = Display {
+        uuid: "main".into(),
+        width_pixels: 800,
+        height_pixels: 480,
+        ..Default::default()
+    };
+    let hid = HidDevice {
+        uuid: "fixture".into(),
+        display_uuid: "main".into(),
+        hid_descriptor: catplay_hid::KnobMinimalReport::descriptor().into(),
+        ..Default::default()
+    };
+    let mut controller = Controller::negotiate(&display, &[hid]).unwrap();
+    let mut policy = RenderPolicy::new(1);
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    let t = Instant::now();
+    controller.activate();
+    policy.request(1, UiState::NativeDashboard(controller.view().unwrap()));
+    let old = policy.next().unwrap();
+    let old_frame = renderer
+        .render_and_encode_frame(old.view, Duration::ZERO, false)
+        .unwrap();
+    // Phone ownership changes while the worker's completion is outstanding.
+    controller.deactivate();
+    policy.set_epoch(2);
+    assert_eq!(policy.complete(old.ticket, true), Completion::Discard);
+    assert!(!policy.can_present(old.ticket));
+    drop(old_frame);
+    // The old input and old ticket cannot affect the new native session.
+    controller.activate();
+    policy.set_epoch(3);
+    policy.request(3, UiState::NativeDashboard(controller.view().unwrap()));
+    let job = policy.next().unwrap();
+    let view = controller.view().unwrap();
+    let frame = renderer
+        .render_and_encode_frame(job.view, Duration::ZERO, false)
+        .unwrap();
+    assert_eq!(policy.complete(job.ticket, true), Completion::Present);
+    ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).unwrap();
+    assert!(policy.delivered(job.ticket));
+    let visible = t + Duration::from_millis(10);
+    controller.presented(view, visible);
+    controller.input("fixture", &[0, 0], Some(t), visible);
+    controller.input("fixture", &[1, 0], Some(visible), visible);
+    assert_eq!(controller.view(), Some(view));
+    assert!(!policy.can_present(old.ticket));
+}
