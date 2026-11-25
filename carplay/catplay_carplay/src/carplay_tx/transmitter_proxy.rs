@@ -123,13 +123,16 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
     async fn closed(&self) -> AirPlayTransmitterSessionError {
         let mut closed = self.closed.subscribe();
 
-        while closed.changed().await.is_ok() {
-            if let Some(err) = closed.borrow().clone() {
-                return err.clone();
+        // Subscribe can happen after the last state change. Check the
+        // cached value before waiting, including after re-created polls.
+        loop {
+            if let Some(err) = closed.borrow_and_update().clone() {
+                return err;
+            }
+            if closed.changed().await.is_err() {
+                return AirPlayTransmitterSessionError::Disconnected(RtspError::Closed);
             }
         }
-
-        AirPlayTransmitterSessionError::Disconnected(RtspError::Closed)
     }
 
     async fn shutdown(&self) {

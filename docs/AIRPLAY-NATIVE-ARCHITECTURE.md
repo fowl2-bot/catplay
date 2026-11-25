@@ -839,3 +839,29 @@ CarManager event loop has not been exercised by these fixtures.
 Anchor authenticity, actual iOS negotiation, vehicle-state
 authority and physical display/audio restoration remain
 unproven; no deployment or firmware repin.
+
+## ISSUE246 owner-port loss and manager cancellation
+
+Bind each admission's shared authority generation to the
+non-clonable local port's lifetime. Every authority read and
+publication rejects a dead port, even if the evidence
+publisher is still alive and fresh. A failed queue attempt
+may retry on the same port, never transfer an existing grant
+to another port. This makes port loss independent of the
+bounded command queue and denies the actual setup and write
+guards. Manager drop and direct normal-phone connection
+explicitly revoke the mirror; an overlay-initiated restoration
+phase drops the pending source before evaluating any late
+SETUP completion. The transmitter's closed watcher checks
+the cached error before waiting for another change.
+
+Two standalone authority tests and a signed PairVerify /
+owner-port queue test cover owner loss with a still-live
+publisher, competing port identities and the dispatch fence.
+117/117 linked tests, 75/75 standalone and locked offline C2A
+compile passed. Full C2A library test build preflight timed
+out compiling dependencies; the complete CarManager event
+loop and the cached-close fix have not been independently
+exercised. No Bluetooth, hardware, discovery or live media
+was activated. Real timing-anchor and vehicle authority
+evidence remain separate blockers.

@@ -65,13 +65,21 @@ impl Drop for SetupFence {
 /// of accumulating a backlog of permissions.
 pub struct MirrorOwnerPort {
     sender: mpsc::Sender<MirrorOwnerRequest>,
+    lifetime: std::sync::Arc<()>,
 }
 impl MirrorOwnerPort {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<MirrorOwnerRequest>) {
         let (sender, receiver) = mpsc::channel(1);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                lifetime: std::sync::Arc::new(()),
+            },
+            receiver,
+        )
     }
     pub fn try_admit(&mut self, admission: MirrorAdmission) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
+        admission.authority.bind_owner(&self.lifetime)?;
         let (tx, rx) = oneshot::channel();
         self.sender
             .try_send(MirrorOwnerRequest::Admit(Box::new(admission), tx))

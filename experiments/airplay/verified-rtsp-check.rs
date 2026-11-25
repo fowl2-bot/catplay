@@ -528,4 +528,80 @@ mod tests {
         drop(publisher);
         task.abort();
     }
+    #[tokio::test]
+    async fn dropped_owner_port_fences_queued_admission_even_with_live_publisher() {
+        use crate::airplay::{Authority, AuthorityPublisher, Eligibility, Error, SessionConfig};
+        use crate::airplay_adapter::H264Capabilities;
+        use crate::airplay_owner_port::{MirrorAdmission, MirrorOwnerPort, MirrorOwnerRequest, SetupFence};
+        use std::time::Instant;
+        let (mut receiver, _store, client, offer) = fixture();
+        verify(&mut receiver, &*client).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        initial(&mut receiver, timing.local_addr().unwrap().port()).await;
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        req.set_plist(Setup::new(&[StreamDescriptionScreen::new(
+            7,
+            StreamType::Screen,
+            Duration::from_millis(75),
+            "fixture",
+        )
+        .into()]))
+            .unwrap();
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        let _peer = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let transport = offer.await.unwrap().accept().await.unwrap();
+        let now = Instant::now();
+        let authority = Authority {
+            epoch: 11,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        };
+        let (mut publisher, reader) = AuthorityPublisher::new(authority, now).unwrap();
+        let (mut port, mut owner) = MirrorOwnerPort::channel();
+        let _reply = port
+            .try_admit(MirrorAdmission {
+                transport,
+                authority: reader.clone(),
+                config: SessionConfig::default(),
+                capabilities: H264Capabilities {
+                    max_width: 1920,
+                    max_height: 1080,
+                    max_level: 42,
+                    baseline: true,
+                    main: true,
+                    high: true,
+                },
+                latency: Duration::from_millis(75),
+                audio: None,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), owner.sleep())
+            .await
+            .unwrap();
+        let Some(MirrorOwnerRequest::Admit(admission, _reply)) = owner.take() else {
+            panic!("missing admission");
+        };
+        let (_, _, trust, _, _, _) = admission.transport.into_parts();
+        let fence = SetupFence::new();
+        let allow = fence.predicate(reader.clone(), trust, 11);
+        assert!(allow());
+        drop(port);
+        assert!(!allow());
+        assert!(matches!(reader.current(Instant::now()), Err(Error::Permission)));
+        assert!(
+            publisher
+                .publish(
+                    Authority {
+                        observed_at: Instant::now(),
+                        ..authority
+                    },
+                    Instant::now()
+                )
+                .is_err()
+        );
+    }
 }

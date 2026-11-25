@@ -348,6 +348,11 @@ impl CarManager {
             self.revoke_airplay();
         }
         let phase = self.overlay.mirror_phase();
+        if phase == DisplayPhase::RestoreRequired {
+            // Cancel queued transmitter work before observing late
+            // completions, including revocation by the overlay itself.
+            self.pending_mirror_source.take();
+        }
         let epoch = self.overlay.mirror_epoch();
         // A delayed SETUP completion can never activate a revoked epoch.
         // Keep the completion receiver until the transaction ends, so
@@ -756,7 +761,6 @@ impl CarManager {
     pub fn dispatch_tx_op(&mut self, op: TxAdapterOp) {
         match op {
             TxAdapterOp::IphoneConnected { handle } => {
-                self.revoke_airplay();
                 self.on_peer_connected(handle);
             }
             TxAdapterOp::IphoneDisconnected => {
@@ -812,6 +816,7 @@ impl CarManager {
     }
 
     pub fn on_peer_connected(&mut self, handle: AirPlayReceiverHandleRef) {
+        self.revoke_airplay();
         debug!("iPhone: peer");
 
         self.iphone_peer.replace(IphonePeer {
@@ -1124,6 +1129,7 @@ fn restrict_to_main_display(displays: &mut Vec<Display>, hid_devices: &mut Vec<H
 
 impl Drop for CarManager {
     fn drop(&mut self) {
+        self.revoke_airplay();
         // TODO ensure closed in all cases
         if let Some(phone) = self.iphone_peer.take() {
             phone
