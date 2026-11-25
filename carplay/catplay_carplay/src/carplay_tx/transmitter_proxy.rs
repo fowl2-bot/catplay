@@ -13,7 +13,7 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox},
     carplay_tx::{
         AirPlayRtspClient, AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterImpl,
-        AirPlayTransmitterSessionError, TeardownGuard,
+        AirPlayTransmitterSessionError, ExclusiveScreenTransport, TeardownGuard,
     },
     clock::{MediaClockBox, MediaClockProxy},
     events::CommandPending,
@@ -178,6 +178,16 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
             Err(_) => Err(RtspError::Closed),
             Ok(v) => v,
         }
+    }
+
+    async fn setup_exclusive_screen(&self, latency: Duration) -> RtspResult<ExclusiveScreenTransport> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.schedule(move |t| {
+            Box::pin(async move {
+                let _ = tx.send(t.do_setup_exclusive_screen(latency).await);
+            })
+        });
+        rx.await.map_err(|_| RtspError::Closed)?
     }
 
     async fn setup_alt_screen(&self, latency: Duration, uuid: Option<String>) -> RtspResult<TeardownGuard<ScreenTransmitProxy>> {

@@ -328,3 +328,11 @@ short timeouts restarted native compilation. Reproduction:
 environment. Existing C2A no-default-features check passes. Four
 display ownership state tests are included. Real RTSP negotiation
 and authority/remote-restoration integration remain disabled.
+
+## Exclusive transmitter transport checkpoint
+
+The opt-in transmitter SETUP returns a fresh negotiated exclusive
+socket/codec/clock/lease. Release and transmitter destruction close
+the actual TCP stream. Real-codec harness 76/76 passed; C2A
+no-default-features locked offline check passed. RTSP peer transaction
+tests, CarManager scheduling and live activation are outstanding.

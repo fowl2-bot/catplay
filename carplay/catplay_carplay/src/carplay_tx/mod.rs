@@ -1,4 +1,5 @@
 mod client;
+mod exclusive_screen;
 mod stream_state;
 mod teardown_guard;
 mod teardown_task;
@@ -8,6 +9,7 @@ mod transmitter_impl;
 mod transmitter_proxy;
 
 pub use client::*;
+pub use exclusive_screen::{ExclusiveScreenLease, ExclusiveScreenTransport};
 pub use stream_state::*;
 pub use teardown_guard::*;
 pub use teardown_task::*;

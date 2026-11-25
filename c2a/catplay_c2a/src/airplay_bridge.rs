@@ -37,6 +37,7 @@ pub struct AuthenticatedMirrorBridge {
     latency: Duration,
     epoch: u64,
     configured: bool,
+    lease: Option<catplay_carplay::carplay_tx::ExclusiveScreenLease>,
 }
 
 impl AuthenticatedMirrorBridge {
@@ -67,7 +68,21 @@ impl AuthenticatedMirrorBridge {
             latency,
             epoch,
             configured: false,
+            lease: None,
         })
+    }
+
+    /// Adopt the transmitter-negotiated exclusive lease. Its shutdown
+    /// FD cannot write, and release follows actual writer closure.
+    pub fn from_transport(
+        source: AuthenticatedMirrorSocket,
+        transport: catplay_carplay::carplay_tx::ExclusiveScreenTransport,
+        capabilities: H264Capabilities,
+        latency: Duration,
+    ) -> Result<Self, Error> {
+        let mut bridge = Self::new(source, transport.socket, transport.codec, transport.clock, capabilities, latency)?;
+        bridge.lease = Some(transport.lease);
+        Ok(bridge)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -81,6 +96,7 @@ impl AuthenticatedMirrorBridge {
     pub fn revoke(&mut self) -> Invalidation {
         self.writer.close();
         self.codec.take();
+        self.lease.take();
         self.source.revoke()
     }
 

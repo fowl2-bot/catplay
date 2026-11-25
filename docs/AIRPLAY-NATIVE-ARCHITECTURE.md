@@ -415,3 +415,35 @@ transmitter transaction machinery, connect the restricted verified
 AppleTV receiver's SETUP to a bounded reverse socket accept and trusted
 authority provider, and prove safe restoration before enabling a live
 endpoint.
+
+## Transmitter-negotiated exclusive main-screen lease
+
+The existing transmitter now exposes an opt-in exclusive screen SETUP
+operation. It first drains normal teardown, refuses an existing main
+screen or exclusive reservation, requires a configured cipher and
+synchronized clock, negotiates the actual display UUID/stream ID using
+the existing RTSP client, validates the response, and connects with a
+bounded TCP timeout. The returned transport contains the sole writer
+socket, new stream codec, negotiated clock and non-cloneable lease.
+No independent ScreenTransmitSession is started. The transmitter
+retains a shutdown-only duplicate descriptor to revoke the connection
+if its control session is destroyed. Lease drop shuts down the socket
+before marking it released. Ordinary main-screen SETUP conflicts with
+a retained exclusive reservation. An uncertain exclusive SETUP keeps
+its reservation until the existing teardown drain acknowledges RTSP
+TEARDOWN. The teardown future is stored across cancelled polls; errors
+are sticky rather than silently releasing the reservation.
+
+AuthenticatedMirrorBridge::from_transport takes the negotiated lease
+and closes its writer before dropping it on revocation. A shutdown-only
+duplicate descriptor is not a second writer. No live reservation or
+SETUP caller is enabled yet; CarManager still needs to schedule this
+transaction, accept only its matching generation, and coordinate
+remote restoration. No claim that socket close proves blanking.
+
+Actual C2A no-default-features locked offline check passed. Linked
+real-codec harness: 76/76 passed, including two new loopback lease
+tests (release and transmitter destruction). These tests exercise
+actual shutdown and reservation ownership, not a simulated RTSP
+peer; SETUP/TEARDOWN cancellation and response paths are compile-
+checked but not exercised with a live peer. No new runtime dependency.
