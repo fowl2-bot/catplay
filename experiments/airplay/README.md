@@ -306,3 +306,13 @@ tests). The owner tests need the actual codec library. Run
 toolchain environment. The isolated probe resolves without the
 uncached dev dependencies but native compilation timed out in the
 bounded runs; retained private cache, tests not yet executed.
+
+## Car-facing write boundary
+
+The exclusive bridge uses the existing CatPlay output codec and
+ScreenWireWriter to check the exact in-flight identity at every real
+TCP write. Four new writer loopback tests pass (61 standalone media
+tests total), C2A no-default-features cargo check passes. Added a
+two-socket actual-cipher fixture to test-real-codec.sh; full linked
+harness tests remain unexecuted due to bounded native build time.
+The live RTSP and screen ownership integration remains disabled.

@@ -230,6 +230,9 @@ impl AuthenticatedMirrorSocket {
             input: BytesMut::new(),
         })
     }
+    pub fn epoch(&self) -> u64 {
+        self.ingress.epoch
+    }
     pub fn terminal(&self) -> Option<Invalidation> {
         self.ingress.terminal()
     }
@@ -473,5 +476,88 @@ mod socket_tests {
         assert_eq!(s.poll(now + Duration::from_millis(250)), Err(Error::Permission));
         assert_eq!(s.terminal(), Some(Invalidation::TransportResetRequired));
         closed(&mut tx);
+    }
+
+    #[test]
+    fn bridge_emits_real_ciphertext_and_closes_both_sockets_on_revocation() {
+        use crate::airplay::WriteProgress;
+        use crate::airplay_adapter::H264Capabilities;
+        use crate::airplay_bridge::AuthenticatedMirrorBridge;
+        use catplay_carplay::screen::{AuthenticatedScreenDecoder, RestrictedScreenEvent};
+
+        let now = Instant::now();
+        let (rx, mut sender_socket, binding) = pair();
+        let source = AuthenticatedMirrorSocket::adopt(rx, binding, ingress(now), now).unwrap();
+        let (car_tx, mut car_rx, _) = pair();
+        let car_secret = [19; 32];
+        let car_stream = 43;
+        let mut bridge = AuthenticatedMirrorBridge::new(
+            source,
+            car_tx,
+            ScreenFrameCodec::chacha(car_secret, car_stream, false),
+            Box::new(FixtureClock(now)),
+            H264Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                max_level: 42,
+                baseline: true,
+                main: true,
+                high: true,
+            },
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let (config, picture) = fixture();
+        let mut sender = ScreenFrameCodec::chacha(SECRET, STREAM, false);
+        let mut bytes = BytesMut::new();
+        sender
+            .encode(
+                ScreenFrame::new(
+                    ScreenFrameHeader {
+                        opcode: ScreenOpCode::VideoConfig,
+                        ..Default::default()
+                    },
+                    BytesMut::from(config.as_slice()),
+                ),
+                &mut bytes,
+            )
+            .unwrap();
+        let mut h = ScreenFrameHeader {
+            opcode: ScreenOpCode::VideoFrame,
+            ..Default::default()
+        };
+        h.params[0] = Value64::from_u64(0);
+        sender
+            .encode(ScreenFrame::new(h, BytesMut::from(picture.as_slice())), &mut bytes)
+            .unwrap();
+        sender_socket.write_all(&bytes).unwrap();
+        let deadline = now + Duration::from_millis(200);
+        loop {
+            match bridge.poll().unwrap().output {
+                WriteProgress::Complete(_) => break,
+                _ if Instant::now() < deadline => std::thread::yield_now(),
+                _ => panic!("no bridge output"),
+            }
+        }
+        // Explicit revoke closes both endpoints. Any already accepted
+        // kernel bytes remain observable, not retractable.
+        assert_eq!(bridge.revoke(), Invalidation::TransportResetRequired);
+        closed(&mut sender_socket);
+        car_rx
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut received = Vec::new();
+        car_rx.read_to_end(&mut received).unwrap();
+        let mut wire = BytesMut::from(received.as_slice());
+        let mut decoder = AuthenticatedScreenDecoder::new(car_secret, car_stream, 512 * 1024).unwrap();
+        assert!(matches!(
+            decoder.decode(&mut wire).unwrap(),
+            Some(RestrictedScreenEvent::Configuration(_))
+        ));
+        match decoder.decode(&mut wire).unwrap() {
+            Some(RestrictedScreenEvent::Picture(p)) => assert_eq!(&p.into_payload()[..], picture.as_slice()),
+            _ => panic!("missing authenticated picture"),
+        }
+        assert!(wire.is_empty());
     }
 }

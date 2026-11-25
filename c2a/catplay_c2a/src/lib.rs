@@ -13,6 +13,7 @@ pub mod audiov2;
 pub mod airplay;
 pub mod airplay_adapter;
 pub mod airplay_authenticated;
+pub mod airplay_bridge;
 
 pub use config::*;
 pub use cp_output_manager::*;

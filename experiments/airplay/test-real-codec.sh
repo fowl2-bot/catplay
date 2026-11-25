@@ -23,6 +23,8 @@ pub mod airplay;
 pub mod airplay_adapter;
 #[path="$ROOT/c2a/catplay_c2a/src/airplay_authenticated.rs"]
 pub mod airplay_authenticated;
+#[path="$ROOT/c2a/catplay_c2a/src/airplay_bridge.rs"]
+pub mod airplay_bridge;
 EOF
 # Seed resolution from the main workspace lock. The isolated probe adds
 # its own root package and does not rewrite the main lock.

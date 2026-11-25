@@ -327,3 +327,47 @@ socket_tests using the existing native-host toolchain environment.
 Next: finish the real-codec harness, wire a single bounded socket
 owner into restricted RTSP setup with a real scheduling timer,
 then enforce source arbitration and actual write-side revocation.
+
+## Exclusive car-facing TCP write boundary
+
+`ScreenWireWriter` owns a dedicated, nonblocking car-facing TCP
+connection. It permits one serialized batch at a time, caps its
+allocation at 2 MiB and makes at most one 16 KiB write syscall per
+poll. A supplied owner callback validates the exact epoch/PTS and
+fresh monotonic time immediately before each write. Any failed check,
+bad identity, invalid batch or I/O error closes the socket and
+discards the remaining ciphertext. A completed batch reports its
+identity, not a remote presentation acknowledgment.
+
+`AuthenticatedMirrorBridge` exclusively owns the input socket, output
+writer and fresh car-facing negotiated ScreenFrameCodec. It first polls
+input/authority, validates the current in-flight picture, uses the
+actual prepare_video and ScreenFrame configuration/video serializers,
+and checks ownership again after serialization and at each write.
+Only the first picture batch includes configuration; the authenticated
+input path does not permit mid-generation reconfiguration. It releases
+the source frame only on the final accepted TCP write. EOF,
+unsynchronized clock, capability rejection or terminal source status
+closes both sockets and discards codec state. Bounded output
+serialization copies ciphertext into a single batch; it is not a
+zero-copy or measured latency claim.
+
+No active CarPlay socket/cipher may be cloned or borrowed for this
+bridge. The actual display arbiter must first negotiate and transfer a
+fresh exclusive transport, schedule this bridge while idle, supply
+trusted parked/focus evidence, and reestablish the normal display
+transport before another source takes over. TCP shutdown cannot recall
+bytes already accepted by the kernel or prove head-unit blanking.
+Keepalive handling and actual RTSP SETUP and transport arbitration are
+still outstanding. The standalone writer and bridge do not enable any
+live mirroring path.
+
+Four loopback writer tests pass, including rejection before first write,
+revocation after a partial write (only the bytes already written are
+observed by the peer), exact completion identity and stale/double batch
+rejection. Standalone media suite now passes 61 tests. Actual C2A
+no-default-features Cargo check passes. A real two-socket encrypted
+bridge test was added to the isolated harness. Native dependency
+compilation and the test-target check hit their bounded time limits;
+the four complete socket/bridge tests remain unexecuted. Do not claim
+end-to-end runtime validation.

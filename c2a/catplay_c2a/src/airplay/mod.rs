@@ -14,6 +14,7 @@ mod ipc;
 mod mirror;
 mod mirror_session;
 mod native;
+mod output;
 #[cfg(unix)]
 mod receiver;
 mod rtp;
@@ -30,6 +31,7 @@ pub use ipc::{FramedRtp, ReadEvent};
 pub use mirror::{MirrorDecoder, MirrorRecord};
 pub use mirror_session::{MirrorEvent, MirrorMedia, NativeMirrorSession};
 pub use native::NativeVideoIngress;
+pub use output::{ScreenWireWriter, WriteIdentity, WriteProgress};
 #[cfg(unix)]
 pub use receiver::{ReceiverChild, UxPlayPlan};
 pub use rtp::{Depacketizer, Limits, Packet, StreamId};
