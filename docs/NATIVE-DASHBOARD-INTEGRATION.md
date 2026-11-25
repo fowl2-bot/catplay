@@ -206,3 +206,22 @@ approved firmware 45f33e57693406ea82a1074b7d6e33343bc57073, dashboard
 this source merge. Firmware repin and artifact validation remain with
 integration owner. AirPlay full manager loop ISSUE-271 remains separate;
 no hardware, endpoint staging, advertising or activation.
+
+## ISSUE-282: reviewed CarManager transaction regressions
+
+Merged exact approved ISSUE-271 test-only tip
+11c609528a922ebe765ebf483fa9d7eae7e1bc5f into approved convergence
+4c9131a45c2e012b2e60b4c42314f2414b426a1d. Resolved the sole Cargo.toml
+conflict by retaining both existing offline postcard benchmark and local
+catplay_tokio test dependencies. No production behavior changes.
+
+Combined locked offline C2A host suite: 227 passed, zero failed, one
+ignored (preview export). This independently reruns all five new
+CarManager loopback transaction tests on the combined dashboard runtime:
+normal display drain before mirror setup, revocation while draining
+or negotiating, queued setup cancellation on normal phone arrival,
+and explicit restoration after teardown acknowledgment. Tests drive
+actual manager reconciliation and serialized transactions with synthetic
+authority and loopback peers, not a physical head unit or the complete
+production scheduler. Previous WebUI 124 Node and five Python tests
+remain applicable (no web delta). No firmware repin or activation.

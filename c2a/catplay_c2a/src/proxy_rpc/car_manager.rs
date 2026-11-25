@@ -1359,3 +1359,7 @@ mod runtime_adapter_tests {
         assert!(bluetooth_disconnect_target("hci2", "not a mac").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "car_manager_airplay_tests.rs"]
+mod airplay_transaction_tests;
