@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>CatPlay Latency Lab — iPhone route feasibility</title>
+  <link rel="stylesheet" href="./latency-route-probe.css">
+  <script src="./latency-route-probe.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><p class="eyebrow">CatPlay · Latency Lab · Phase 0</p>
+      <h1>Can one iPhone play through CarPlay and use its microphone?</h1>
+      <p class="lede">This checks <strong>audio routing only</strong>. It does not measure latency, identify which microphone is used, or capture recordings. No media leaves this browser.</p>
+    </header>
+    <section aria-labelledby="safetyTitle">
+      <h2 id="safetyTitle">Before you begin</h2>
+      <p>The vehicle must be <strong>parked</strong>. Use a comfortable speaker volume. Microphone permission or an AudioContext can interrupt CarPlay, radio, Siri or calls; stop immediately if that happens. Do not run this while driving.</p>
+      <label class="confirm"><input type="checkbox" id="parked"> I'm parked, with no active calls, Siri, navigation instructions or radio to interrupt.</label>
+      <p id="environment" role="status">Checking browser access…</p>
+    </section>
+    <section aria-labelledby="firstTitle">
+      <h2 id="firstTitle">1. Play before microphone permission</h2>
+      <p>Connect CarPlay, then play a quiet 0.35-second test tone. Listen where it comes from. The page cannot determine the audio route itself.</p>
+      <button type="button" id="playBefore" disabled>Play test tone</button>
+      <fieldset id="beforeChoices" disabled><legend>Where did you hear it?</legend>
+        <button type="button" data-before="car">Car speakers</button>
+        <button type="button" data-before="phone">iPhone</button>
+        <button type="button" data-before="unknown">Didn't hear / unsure</button>
+      </fieldset>
+    </section>
+    <section aria-labelledby="secondTitle">
+      <h2 id="secondTitle">2. Request microphone</h2>
+      <p>Only proceed if the first tone came from the car. The browser will ask permission; microphone capture can change playback routing. We show an activity level only—no recording or device identifiers.</p>
+      <button type="button" id="requestMic" disabled>Request microphone access</button>
+      <p id="micStatus" role="status">Microphone not requested.</p>
+      <div class="meter"><label for="micLevel">Live mic activity (not proof of which microphone)</label>
+        <progress id="micLevel" max="100" value="0">0%</progress></div>
+    </section>
+    <section aria-labelledby="thirdTitle">
+      <h2 id="thirdTitle">3. Play again, with microphone active</h2>
+      <p>While the microphone is open, replay the tone. The page automatically releases microphone access immediately after this short test.</p>
+      <button type="button" id="playAfter" disabled>Play while microphone is active</button>
+      <fieldset id="afterChoices" disabled><legend>Where did this tone come from?</legend>
+        <button type="button" data-after="car">Still car speakers</button>
+        <button type="button" data-after="phone">Now iPhone</button>
+        <button type="button" data-after="unknown">Didn't hear / unsure</button>
+      </fieldset>
+    </section>
+    <section aria-labelledby="resultTitle"><h2 id="resultTitle">Result</h2>
+      <p id="result" role="status" aria-live="polite">No test performed.</p>
+      <p class="muted">Even if both tones come from the car, this does not establish that the input is the iPhone's built-in microphone, or that usable CarPlay loopback timing is possible. The next experiment must validate that separately.</p>
+      <button type="button" id="stop" class="stop">Stop / clear all media</button>
+    </section>
+    <footer><p>This page is a <strong>standalone local HTTPS/localhost experiment</strong>, not included in the V851SE firmware dashboard. A raw HTTP dongle IP is not a secure microphone origin. Source: <a href="../LATENCY-LAB-ONE-IPHONE-PRIOR-ART.md">Latency Lab prior-art study</a>.</p></footer>
+  </main>
+</body>
+</html>

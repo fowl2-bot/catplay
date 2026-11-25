@@ -1,0 +1,154 @@
+:root {
+  color-scheme: dark;
+  --bg: #111f28;
+  --panel: #1a303b;
+  --line: #46616a;
+  --ink: #e9f5f4;
+  --muted: #b5c9cc;
+  --accent: #8fe1c3;
+  --warn: #f6ba7e;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font:
+    16px/1.5 system-ui,
+    -apple-system,
+    Segoe UI,
+    sans-serif;
+}
+main {
+  max-width: 800px;
+  margin: auto;
+  padding: 24px 16px 56px;
+}
+header {
+  padding: 18px 0;
+}
+.eyebrow {
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+  font-size: 12px;
+}
+h1 {
+  font-size: clamp(25px, 5vw, 38px);
+  line-height: 1.17;
+  margin: 12px 0;
+}
+h2 {
+  font-size: 19px;
+  margin: 0 0 10px;
+}
+.lede {
+  font-size: 17px;
+}
+section {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  padding: 20px;
+  margin: 15px 0;
+}
+p {
+  margin: 9px 0 15px;
+}
+.muted,
+footer {
+  color: var(--muted);
+  font-size: 13px;
+}
+button {
+  font: inherit;
+  color: var(--bg);
+  background: var(--accent);
+  border: 0;
+  border-radius: 9px;
+  min-height: 44px;
+  padding: 10px 15px;
+  cursor: pointer;
+  font-weight: 650;
+}
+button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+button:focus-visible,
+input:focus-visible {
+  outline: 3px solid var(--warn);
+  outline-offset: 3px;
+}
+fieldset {
+  border: 0;
+  padding: 8px 0 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+fieldset legend {
+  font-size: 14px;
+  color: var(--muted);
+  padding-bottom: 7px;
+}
+fieldset button {
+  flex: 1 1 140px;
+}
+.confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.confirm input {
+  width: 21px;
+  height: 21px;
+  flex: none;
+  margin: 2px 0;
+  accent-color: var(--accent);
+}
+.meter label {
+  display: block;
+  margin: 10px 0 5px;
+  font-size: 13px;
+}
+progress {
+  width: 100%;
+  height: 14px;
+  accent-color: var(--accent);
+}
+#environment,
+#micStatus,
+#result {
+  overflow-wrap: anywhere;
+}
+.stop {
+  background: var(--warn);
+  margin-top: 8px;
+}
+a {
+  color: var(--accent);
+}
+@media (max-width: 420px) {
+  main {
+    padding: 16px 12px 32px;
+  }
+  section {
+    padding: 14px;
+  }
+  fieldset {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button:not(:disabled):hover {
+    filter: brightness(1.1);
+  }
+}

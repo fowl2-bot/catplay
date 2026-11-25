@@ -1,0 +1,256 @@
+/* CatPlay single-iPhone route experiment, NOT an audio-latency estimator.
+ * Media and analysis stay in the browser; the page makes no network requests.
+ * No source samples, device IDs, logs or browser storage are retained.
+ */
+(function (root) {
+  'use strict';
+  const MAX_CAPTURE_MS = 15000;
+  const TONE_SECONDS = 0.35;
+  const TONE_HZ = 660;
+  function makeProbe(doc, options = {}) {
+    const nodes = Object.fromEntries([
+      'parked', 'environment', 'playBefore', 'beforeChoices', 'requestMic',
+      'micStatus', 'micLevel', 'playAfter', 'afterChoices', 'result', 'stop',
+    ].map(id => [id, doc.getElementById(id)]));
+    const media = options.mediaDevices ?? root.navigator?.mediaDevices;
+    const Audio = options.AudioContext ?? root.AudioContext ?? root.webkitAudioContext;
+    const location = options.location ?? root.location;
+    const timers = options.timers ?? root;
+    const events = options.events ?? root;
+    const secure = options.secure ?? root.isSecureContext;
+    const protocolOkay = location?.protocol === 'https:' ||
+      (location?.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(location?.hostname));
+    const supported = secure === true && protocolOkay && typeof Audio === 'function' &&
+      typeof media?.getUserMedia === 'function';
+    let mode = 'idle';
+    let serial = 0;
+    let before = null;
+    let mic = null;
+    let micContext = null;
+    let analyzer = null;
+    let meterInterval = null;
+    let captureLimit = null;
+    let cancelTone = null;
+    const contexts = new Set();
+
+    function status(message) { nodes.result.textContent = message; }
+    function update() {
+      const parked = supported && nodes.parked.checked;
+      nodes.playBefore.disabled = !parked || mode !== 'idle';
+      nodes.beforeChoices.disabled = mode !== 'beforeResult';
+      nodes.requestMic.disabled = !parked || mode !== 'beforeCar';
+      nodes.playAfter.disabled = !parked || mode !== 'micReady';
+      nodes.afterChoices.disabled = mode !== 'afterResult';
+    }
+    function closeContext(ctx) {
+      if (!ctx) return;
+      contexts.delete(ctx);
+      try { const promise = ctx.close(); promise?.catch?.(() => {}); } catch { /* already closed */ }
+    }
+    function stopMedia() {
+      if (captureLimit !== null) timers.clearTimeout(captureLimit);
+      if (meterInterval !== null) timers.clearInterval(meterInterval);
+      captureLimit = null; meterInterval = null;
+      nodes.micLevel.value = 0;
+      analyzer = null;
+      if (mic) {
+        for (const track of mic.getTracks()) {
+          try { track.stop(); } catch { /* already stopped */ }
+        }
+      }
+      mic = null;
+      closeContext(micContext);
+      micContext = null;
+      for (const ctx of contexts) closeContext(ctx);
+    }
+    function stop(reason = 'Stopped. No microphone stream or active audio contexts retained.') {
+      serial++;
+      if (cancelTone) {const cancel = cancelTone;cancelTone = null;cancel();}
+      stopMedia();
+      mode = 'idle'; before = null;
+      nodes.parked.checked = false;
+      nodes.micStatus.textContent = 'Microphone not requested.';
+      status(reason);
+      update();
+    }
+    function makeContext() {
+      const ctx = new Audio();
+      contexts.add(ctx);
+      return ctx;
+    }
+    function deadline(promise, milliseconds) {
+      let timer;
+      return Promise.race([promise, new Promise((_, reject) => {
+        timer = timers.setTimeout(() => reject(Error('Audio activation timed out')), milliseconds);
+      })]).finally(() => timers.clearTimeout(timer));
+    }
+    async function tone(ctx, generation) {
+      if (ctx.state === 'suspended') await deadline(ctx.resume(), 3500);
+      if (serial !== generation) return false;
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.value = TONE_HZ;
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      const t = ctx.currentTime;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.045, t + 0.025);
+      gain.gain.setValueAtTime(0.045, t + TONE_SECONDS - 0.035);
+      gain.gain.linearRampToValueAtTime(0, t + TONE_SECONDS);
+      return await new Promise(resolve => {
+        let finished = false;
+        let deadline = null;
+        const finish = ok => {
+          if (finished) return;
+          finished = true;
+          if (deadline !== null) timers.clearTimeout(deadline);
+          cancelTone = null;
+          oscillator.onended = null;
+          try {oscillator.disconnect();gain.disconnect();} catch { /* disposed */ }
+          resolve(ok);
+        };
+        cancelTone = () => {
+          try {oscillator.stop();} catch { /* already stopped */ }
+          finish(false);
+        };
+        oscillator.onended = () => finish(true);
+        deadline = timers.setTimeout(() => cancelTone?.(), 2000);
+        try {
+          oscillator.start(t);
+          oscillator.stop(t + TONE_SECONDS);
+        } catch {
+          finish(false);
+        }
+      });
+    }
+    async function playBefore() {
+      if (!supported || !nodes.parked.checked || mode !== 'idle') return;
+      const own = ++serial;
+      mode = 'playingBefore'; update();
+      status('Playing a short, quiet tone. Listen for the source.');
+      let ctx;
+      try {
+        ctx = makeContext();
+        if (!(await tone(ctx, own))) throw Error('Tone interrupted');
+        if (serial !== own) return;
+        mode = 'beforeResult';
+        status('Where did the first tone come from? Choose an observation above.');
+      } catch {
+        if (serial === own) {mode = 'failed';status('Audio playback unavailable or interrupted. Stop to reset.');}
+      } finally {closeContext(ctx);update();}
+    }
+    function reportBefore(value) {
+      if (mode !== 'beforeResult') return;
+      before = value;
+      mode = value === 'car' ? 'beforeCar' : 'finished';
+      status(value === 'car'
+        ? 'Car speakers reported. Next: ask permission; a route change may occur.'
+        : 'Car-speaker playback was not confirmed. Stop here; microphone access is unnecessary.');
+      update();
+    }
+    async function requestMic() {
+      if (!supported || !nodes.parked.checked || mode !== 'beforeCar') return;
+      const own = ++serial;
+      mode = 'requesting';update();
+      nodes.micStatus.textContent = 'Awaiting microphone permission. Audio may reroute.';
+      let stream;
+      try {
+        // On iOS an AudioContext must be resumed in the ORIGINAL click
+        // activation, not after an asynchronous microphone permission sheet.
+        // Start both APIs before the first await. Neither records to storage.
+        const ctx = makeContext();
+        micContext = ctx;
+        const resumed = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
+        const requested = media.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,
+          autoGainControl:false},video:false});
+        stream = await requested;
+        if (serial !== own || doc.hidden || !nodes.parked.checked) {
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        mic = stream;
+        // Start privacy timer immediately on stream acquisition, even if
+        // WebKit stalls a resumed audio context after the permission sheet.
+        captureLimit = timers.setTimeout(() => {
+          stop('Microphone access automatically stopped after 15 seconds. Stop/reset to retry.');
+        }, MAX_CAPTURE_MS);
+        await deadline(resumed, 3500);
+        if (serial !== own) return;
+        const source = ctx.createMediaStreamSource(stream);
+        analyzer = ctx.createAnalyser();
+        analyzer.fftSize = 256;
+        source.connect(analyzer); // NOT connected to speakers; prevents feedback.
+        const values = new Uint8Array(analyzer.fftSize);
+        meterInterval = timers.setInterval(() => {
+          if (!analyzer || mode !== 'micReady') return;
+          analyzer.getByteTimeDomainData(values);
+          let sum = 0;
+          for (const value of values) {const v = (value - 128) / 128;sum += v * v;}
+          nodes.micLevel.value = Math.min(100, Math.round(Math.sqrt(sum / values.length) * 300));
+        }, 150);
+        for (const track of stream.getAudioTracks()) {
+          track.addEventListener?.('ended', () => {
+            if (mic === stream && (mode === 'micReady' || mode === 'playingAfter'))
+              stop('Microphone track ended. No route result inferred.');
+          }, {once:true});
+        }
+        mode = 'micReady';
+        nodes.micStatus.textContent = 'Microphone active (source unknown). Only live signal level is examined; no recording.';
+        status('Now play again while microphone access is active. Stop if radio/calls/Siri are interrupted.');
+      } catch {
+        if (serial === own) {
+          mode = 'failed';stopMedia();
+          nodes.micStatus.textContent = 'Microphone permission or audio setup failed. Nothing retained.';
+          status('Microphone access failed or was denied. Stop/reset; do not infer a latency result.');
+        }
+      } finally {update();}
+    }
+    async function playAfter() {
+      if (!mic || !micContext || mode !== 'micReady' || !nodes.parked.checked) return;
+      const own = ++serial;
+      mode = 'playingAfter';update();
+      status('Playing a short, quiet tone while microphone capture is open.');
+      let heard = false;
+      try {heard = await tone(micContext, own);} catch { /* fail closed */ }
+      if (serial !== own) return;
+      stopMedia(); // Release microphone as soon as the tone finishes.
+      nodes.micStatus.textContent = 'Microphone released; no recording was kept.';
+      if (heard) {
+        mode = 'afterResult';status('Where was the second tone heard? Select an observation.');
+      } else {mode = 'failed';status('Second tone failed or was interrupted. No result inferred.');}
+      update();
+    }
+    function reportAfter(value) {
+      if (mode !== 'afterResult' || before !== 'car') return;
+      mode = 'finished';
+      if (value === 'car') status('Candidate: car-speaker output remained audible with microphone active (manual observation only). The microphone SOURCE is still unknown. No latency measured.');
+      else if (value === 'phone') status('Possible routing disruption: tone moved to iPhone while microphone was active (manual observation). Do not attempt closed-loop CarPlay calibration yet.');
+      else status('Inconclusive audio routing. Do not attempt closed-loop CarPlay calibration yet.');
+      update();
+    }
+    nodes.parked.addEventListener('change', () => {if (!nodes.parked.checked)stop();else update();});
+    nodes.playBefore.addEventListener('click', () => {void playBefore();});
+    nodes.requestMic.addEventListener('click', () => {void requestMic();});
+    nodes.playAfter.addEventListener('click', () => {void playAfter();});
+    nodes.stop.addEventListener('click', () => stop());
+    for (const element of doc.querySelectorAll('[data-before]'))
+      element.addEventListener('click', () => reportBefore(element.getAttribute('data-before')));
+    for (const element of doc.querySelectorAll('[data-after]'))
+      element.addEventListener('click', () => reportAfter(element.getAttribute('data-after')));
+    doc.addEventListener('visibilitychange', () => {
+      if (doc.hidden) stop('Tab hidden; all audio resources released. Test reset.');
+    });
+    events.addEventListener?.('pagehide', () => stop('Page hidden; all audio resources released.'));
+    nodes.environment.textContent = supported
+      ? 'Secure origin and Web Audio/microphone APIs available. This does NOT prove CarPlay routing.'
+      : 'Unavailable: serve this page over trusted HTTPS or phone-local localhost, in a browser supporting Web Audio and microphone permission.';
+    status('No test performed. Nothing is playing or recording.');
+    update();
+    return {playBefore,reportBefore,requestMic,playAfter,reportAfter,stop,getMode:()=>mode,isSupported:()=>supported};
+  }
+  const api = {makeProbe};
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.CatPlayLatencyRouteProbe = api;
+  if (typeof document !== 'undefined' && document.getElementById('playBefore')) makeProbe(document);
+})(typeof window === 'undefined' ? globalThis : window);
