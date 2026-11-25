@@ -1,5 +1,5 @@
-//! Real signed PairVerify + restricted RTSP handler fixture. Does not
-//! run an advertised service or exercise control ciphertext framing.
+//! Signed PairVerify, restricted RTSP handler and encrypted loopback
+//! control-wire fixtures. No advertised service or real device.
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
@@ -756,5 +756,251 @@ mod tests {
         drop(media);
         second.process_request(&req, &mut resp).await.unwrap();
         assert!(first.process_request(&screen_req, &mut resp).await.is_err());
+    }
+    struct Wire {
+        socket: tokio::net::TcpStream,
+        codec: catplay_carplay::rtsp_transport::AirPlayTransportCodec,
+        buffer: BytesMut,
+        cseq: u32,
+    }
+    impl Wire {
+        async fn connect(addr: std::net::SocketAddr) -> Self {
+            Self {
+                socket: tokio::net::TcpStream::connect(addr).await.unwrap(),
+                codec: catplay_carplay::rtsp_transport::AirPlayTransportCodec::new(false),
+                buffer: BytesMut::new(),
+                cseq: 0,
+            }
+        }
+        fn encode(&mut self, mut req: RtspRequest) -> BytesMut {
+            self.cseq += 1;
+            req.cseq = Some(self.cseq);
+            let mut wire = BytesMut::new();
+            self.codec.encode(vec![req.into()], &mut wire).unwrap();
+            wire
+        }
+        async fn send(&mut self, wire: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            self.socket.write_all(wire).await.unwrap();
+        }
+        async fn response(&mut self) -> RtspResponse {
+            use catplay_carplay::rtsp_transport::RtspFrame;
+            use tokio::io::AsyncReadExt;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(mut frames) = self.codec.decode(&mut self.buffer).unwrap() {
+                        assert_eq!(frames.len(), 1);
+                        let RtspFrame::Response(r) = frames.pop().unwrap() else {
+                            panic!("expected response");
+                        };
+                        assert_eq!(r.cseq, Some(self.cseq));
+                        return r;
+                    }
+                    assert_ne!(self.socket.read_buf(&mut self.buffer).await.unwrap(), 0);
+                }
+            })
+            .await
+            .unwrap()
+        }
+        async fn request(&mut self, req: RtspRequest) -> RtspResponse {
+            let wire = self.encode(req);
+            self.send(&wire).await;
+            self.response().await
+        }
+        async fn m3(&mut self, client: &dyn HomekitStorage) -> (PairVerify, RtspRequest) {
+            let (step, m1) = PairVerify::client().unwrap();
+            let r = self
+                .request(RtspRequest::post("/pair-verify", BytesMut::from(m1.as_slice())))
+                .await;
+            assert_eq!(r.status, HttpStatus::Ok);
+            let (step, m3) = step.handle(client, &r.payload).unwrap();
+            (step, RtspRequest::post("/pair-verify", BytesMut::from(m3.as_slice())))
+        }
+        async fn verify(&mut self, client: &dyn HomekitStorage) {
+            let (step, m3) = self.m3(client).await;
+            let r = self.request(m3).await;
+            assert_eq!(r.status, HttpStatus::Ok);
+            let (finish, _) = step.handle(client, &r.payload).unwrap();
+            let PairVerify::Finish { shared_secret, .. } = finish else {
+                panic!("missing verified secret");
+            };
+            self.codec
+                .encrypt(catplay_carplay::cipher::AirPlayCipherSaltType::Control, shared_secret);
+        }
+        async fn closed(&mut self) {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = [0; 4096];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match self.socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await
+            .expect("control must close");
+        }
+    }
+    fn initial_request(port: u16) -> RtspRequest {
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        req.set_plist(InitialSetup {
+            device_id: "fixture".into(),
+            model: "fixture".into(),
+            name: "fixture".into(),
+            os_build_version: "fixture".into(),
+            session_uuid: "00000000-0000-0000-0000-000000000001".into(),
+            source_version: "fixture".into(),
+            timing_port: port,
+            is_screen_mirroring_session: true,
+            ..Default::default()
+        })
+        .unwrap();
+        req
+    }
+    fn screen_request() -> RtspRequest {
+        let mut req = RtspRequest::new(RtspMethod::Setup, "rtsp://fixture");
+        req.set_plist(Setup::new(&[StreamDescriptionScreen::new(
+            7,
+            StreamType::Screen,
+            Duration::from_millis(75),
+            "fixture",
+        )
+        .into()]))
+            .unwrap();
+        req
+    }
+    #[tokio::test]
+    async fn encrypted_wire_pair_verify_setup_and_eof_revoke() {
+        use catplay_carplay::rtsp_session::RtspReceiver;
+        use catplay_tokio::TcpHelper;
+        let (receiver, _store, client, offer) = fixture();
+        let (_server, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(receiver)).unwrap();
+        let mut wire = Wire::connect(addr).await;
+        wire.verify(&*client).await;
+        let packet = wire.encode(RtspRequest::new(RtspMethod::Get, "/info"));
+        for chunk in packet.chunks(7) {
+            wire.send(chunk).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(wire.response().await.status, HttpStatus::Ok);
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(
+            wire.request(initial_request(timing.local_addr().unwrap().port()))
+                .await
+                .status,
+            HttpStatus::Ok
+        );
+        let r = wire.request(screen_request()).await;
+        assert_eq!(r.status, HttpStatus::Ok);
+        let setup: SetupResponse = r.get_plist().unwrap();
+        let _peer = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let media = tokio::time::timeout(Duration::from_secs(2), offer)
+            .await
+            .unwrap()
+            .unwrap()
+            .accept()
+            .await
+            .unwrap();
+        let (_, _, trust, _, _, _) = media.into_parts();
+        assert!(trust.valid());
+        assert_eq!(
+            wire.request(RtspRequest::new(RtspMethod::Record, "rtsp://fixture"))
+                .await
+                .status,
+            HttpStatus::Ok
+        );
+        drop(wire);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while trust.valid() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("EOF must revoke verified trust");
+    }
+    #[tokio::test]
+    async fn encrypted_wire_tamper_revokes_existing_media() {
+        use catplay_carplay::rtsp_session::RtspReceiver;
+        use catplay_tokio::TcpHelper;
+        let (receiver, _store, client, offer) = fixture();
+        let (_server, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(receiver)).unwrap();
+        let mut wire = Wire::connect(addr).await;
+        wire.verify(&*client).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(
+            wire.request(initial_request(timing.local_addr().unwrap().port()))
+                .await
+                .status,
+            HttpStatus::Ok
+        );
+        let r = wire.request(screen_request()).await;
+        let setup: SetupResponse = r.get_plist().unwrap();
+        let _peer = tokio::net::TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let media = tokio::time::timeout(Duration::from_secs(2), offer)
+            .await
+            .unwrap()
+            .unwrap()
+            .accept()
+            .await
+            .unwrap();
+        let (_, _, trust, _, _, _) = media.into_parts();
+        assert!(trust.valid());
+        let mut packet = wire.encode(RtspRequest::new(RtspMethod::Get, "/info"));
+        *packet.last_mut().unwrap() ^= 1;
+        wire.send(&packet).await;
+        wire.closed().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while trust.valid() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("authentication failure must revoke trust");
+    }
+    #[tokio::test]
+    async fn plaintext_pipeline_after_pair_verify_cannot_admit_media() {
+        use catplay_carplay::rtsp_session::RtspReceiver;
+        use catplay_tokio::TcpHelper;
+        let (receiver, _store, client, offer) = fixture();
+        let (_server, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(receiver)).unwrap();
+        let mut wire = Wire::connect(addr).await;
+        let (_, m3) = wire.m3(&*client).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut batch = wire.encode(m3);
+        batch.extend_from_slice(&wire.encode(initial_request(timing.local_addr().unwrap().port())));
+        batch.extend_from_slice(&wire.encode(screen_request()));
+        wire.send(&batch).await;
+        wire.closed().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), offer)
+                .await
+                .unwrap()
+                .is_err(),
+            "plaintext pipeline must never yield a media offer"
+        );
+    }
+    #[tokio::test]
+    async fn unpaired_wire_setup_denied_and_offer_not_reusable() {
+        use catplay_carplay::rtsp_session::RtspReceiver;
+        use catplay_tokio::TcpHelper;
+        let (receiver, _store, client, offer) = fixture();
+        let (_server, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(receiver)).unwrap();
+        let mut wire = Wire::connect(addr).await;
+        let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = timing.local_addr().unwrap().port();
+        assert_ne!(wire.request(initial_request(port)).await.status, HttpStatus::Ok);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), offer)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        wire.verify(&*client).await;
+        assert_ne!(wire.request(initial_request(port)).await.status, HttpStatus::Ok);
     }
 }

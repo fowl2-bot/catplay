@@ -15,6 +15,7 @@ pub struct AirPlayTransportCodec {
     pub server: bool,
     // Number of leading bytes in `src` that are plaintext and visible to RTSP parser.
     plaintext_prefix_len: usize,
+    strict_control: bool,
 }
 
 impl AirPlayTransportCodec {
@@ -27,7 +28,24 @@ impl AirPlayTransportCodec {
             cipher_codec: None,
             server,
             plaintext_prefix_len: 0,
+            strict_control: false,
         }
+    }
+
+    /// Restricted receivers must never dispatch a batch of plaintext
+    /// requests across the authenticated control encryption transition.
+    pub fn with_strict_control(mut self) -> Self {
+        self.strict_control = true;
+        self
+    }
+
+    pub(crate) fn check_control_transition(&self) -> RtspResult<()> {
+        if self.strict_control && (self.cipher_codec.is_some() || self.plaintext_prefix_len != 0) {
+            return Err(RtspError::ProtocolViolation(
+                "unexpected buffered bytes at control encryption transition",
+            ));
+        }
+        Ok(())
     }
 
     pub fn encrypt(&mut self, channel_type: AirPlayCipherSaltType, shared_secret: [u8; 32]) {
@@ -62,7 +80,12 @@ impl AirPlayTransportCodec {
                 self.plaintext_prefix_len = self.plaintext_prefix_len.saturating_sub(consumed);
             }
             match decoded {
-                Some(frame) => frames.push(frame),
+                Some(frame) => {
+                    frames.push(frame);
+                    if self.strict_control && self.cipher_codec.is_none() {
+                        break;
+                    }
+                }
                 None => break,
             }
         }

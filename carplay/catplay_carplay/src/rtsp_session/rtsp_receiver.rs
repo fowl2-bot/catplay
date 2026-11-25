@@ -97,6 +97,9 @@ impl RtspReceiverEventResult {
 pub trait RtspReceiverCallback:
     for<'a> EventSink<RtspReceiverEvent<'a>, RtspReceiverEventResult> + AsyncShutdown + EventSleeper + EventReconciler<Error = RtspError>
 {
+    fn strict_control(&self) -> bool {
+        false
+    }
 }
 
 impl<T: RtspReceiverCallback> RtspReceiver<T> {
@@ -130,7 +133,12 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
     }
 
     fn init_codec(&mut self) -> RtspResult<AirPlayTransportCodec> {
-        Ok(AirPlayTransportCodec::new(true))
+        let codec = AirPlayTransportCodec::new(true);
+        Ok(if self.callback.strict_control() {
+            codec.with_strict_control()
+        } else {
+            codec
+        })
     }
 
     async fn on_msg(&mut self, sink: &mut dyn TcpSink<Self>, msgs: CItem<Self::Codec>) -> RtspResult<()> {
@@ -149,10 +157,14 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
 
             let start = Instant::now();
 
-            warn!("Received request: \n{req}");
+            if !self.callback.strict_control() {
+                warn!("Received request: \n{req}");
+            }
 
             #[cfg(feature = "tracing")]
-            if let Some(tracer) = self.tracer.as_ref() {
+            if !self.callback.strict_control()
+                && let Some(tracer) = self.tracer.as_ref()
+            {
                 let req_for_trace = req.clone();
                 strace!(tracer, "Received request: \n{}", req_for_trace);
             }
@@ -189,22 +201,33 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             let resp_to_send = match resp.response {
                 None => response,
                 Some(Ok(resp)) => {
-                    warn!("Returning generated response in {took:?} to {req}\n\n{resp}");
+                    if !self.callback.strict_control() {
+                        warn!("Returning generated response in {took:?} to {req}\n\n{resp}");
+                    }
                     resp
                 }
                 Some(Err(err)) => {
-                    warn!("Returning {} in {took:?} because of {err} in response to {req}", err.to_code());
+                    if !self.callback.strict_control() {
+                        warn!("Returning {} in {took:?} because of {err} in response to {req}", err.to_code());
+                    }
                     RtspResponse::new(Some(cseq), err.to_code())
                 }
             };
 
             #[cfg(feature = "tracing")]
-            if let Some(tracer) = self.tracer.as_ref() {
+            if !self.callback.strict_control()
+                && let Some(tracer) = self.tracer.as_ref()
+            {
                 let resp_for_trace = resp_to_send.clone();
                 strace!(tracer, "Sending response: \n{}", resp_for_trace);
             }
 
-            warn!("Sending response: \n{resp_to_send}");
+            if !self.callback.strict_control() {
+                warn!("Sending response: \n{resp_to_send}");
+            }
+            if resp.encrypt_after_response.is_some() {
+                sink.codec_mut().check_control_transition()?;
+            }
 
             sink.write(vec![resp_to_send.into()])?;
 

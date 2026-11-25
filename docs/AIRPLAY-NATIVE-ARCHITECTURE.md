@@ -913,3 +913,23 @@ hypothesis, not verified iOS discovery behavior. No service
 registration, live advertisement or hardware activation.
 Actual encrypted control-wire fixture, iOS selection/negotiation
 and vehicle authority remain outstanding.
+
+### Restricted encrypted RTSP boundary
+
+Real loopback TCP receiver tests now drive signed PairVerify M1–M4,
+then authenticated control framing using the negotiated secret,
+fragmented encrypted info, initial SETUP, screen SETUP and RECORD.
+Unpaired SETUP cannot yield an offer even if the client later pairs.
+EOF and a deliberately corrupted control ciphertext revoke existing
+media trust. The restricted receiver decodes at most one plaintext
+RTSP frame before encryption and rejects a transition with trailing
+buffered plaintext, preventing batched or partially parsed requests
+from crossing the authentication boundary. Legacy receiver batching
+remains unchanged. Restricted receiver-level request/response logging
+and tracing are suppressed; this is not an exhaustive audit of lower
+layer logging.
+
+124/124 linked tests and locked offline C2A compile pass. This is an
+actual CatPlay control-wire fixture with synthetic enrolled identities,
+not evidence of compatibility with an iPhone or of safe live media.
+No advertised service, real devices, or deployment.

@@ -197,7 +197,11 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiv
     }
 }
 
-impl RtspReceiverCallback for AirPlayReceiver {}
+impl RtspReceiverCallback for AirPlayReceiver {
+    fn strict_control(&self) -> bool {
+        self.pairing.is_verify_only()
+    }
+}
 
 impl Drop for AirPlayReceiver {
     fn drop(&mut self) {
