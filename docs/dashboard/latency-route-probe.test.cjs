@@ -21,16 +21,18 @@ const makeHarness=(overrides={})=>{
     addEventListener(type,fn){this.events.set(type,fn);},toggleHidden(value){this.hidden=value;this.events.get('visibilitychange')?.();},};
   const events=new Map();const windowEvents={addEventListener(type,fn){events.set(type,fn);},trigger(type){events.get(type)?.();}};
   const contexts=[],tracks=[],streams=[];
-  class FakeTrack {constructor(){this.stopped=false;this.handlers=[];}
-    stop(){this.stopped=true;}
+  class FakeTrack {constructor(){this.stopped=false;this.readyState='live';this.handlers=[];}
+    stop(){this.stopped=true;this.readyState='ended';}
     addEventListener(type,fn){if(type==='ended')this.handlers.push(fn);}
-    end(){for(const fn of this.handlers)fn();}}
+    end(){this.readyState='ended';for(const fn of this.handlers)fn();}}
   function makeStream(){const track=new FakeTrack();tracks.push(track);
     const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};streams.push(stream);return stream;}
   class AudioContext {
     constructor(){this.closed=false;this.currentTime=0;this.destination={};this.state=overrides.audioState??'running';this.resumeCount=0;this.oscillators=[];contexts.push(this);}
     async resume(){this.resumeCount++;
       if(overrides.hangMicResume && contexts.indexOf(this)===1)return new Promise(()=>{});
+      if(overrides.deferMicResume && contexts.indexOf(this)===1)await overrides.deferMicResume();
+      if(overrides.rejectMicResume && contexts.indexOf(this)===1)throw Error('audio activation rejected');
       this.state='running';}
     close(){this.closed=true;return Promise.resolve();}
     createOscillator(){const o={type:'',frequency:{value:0},onended:null,starts:0,stops:0,
@@ -252,4 +254,73 @@ test('Stop immediately during a playing tone cancels oscillator and ignores late
   assert.match(h.node('result').textContent,/Stopped/);
   assert.equal(h.micRequests.length,0);
   assert.equal(h.timers.timeouts.size,0);
+});
+
+
+test('review regression: microphone track ends while AudioContext activation pending: never micReady',async()=>{
+  let resume;
+  const gate=new Promise(resolve=>{resume=resolve;});
+  const h=makeHarness({audioState:'suspended',deferMicResume:()=>gate});
+  await baseline(h);
+  const pending=h.probe.requestMic();
+  await flush();
+  assert.equal(h.probe.getMode(),'requesting');
+  assert.equal(h.tracks.length,1);
+  h.tracks[0].end();
+  assert.equal(h.probe.getMode(),'idle', 'early ended listener must cancel pending activation');
+  assert.equal(h.tracks[0].stopped,true);
+  assert.equal(h.node('playAfter').disabled,true);
+  assert.equal(h.contexts[1].closed,true);
+  resume();
+  await pending;
+  assert.equal(h.probe.getMode(),'idle');
+  assert.equal(h.timers.timeouts.size,0);
+  assert.equal(h.timers.intervals.size,0);
+  assert.doesNotMatch(h.node('result').textContent,/Candidate|micReady|latency measured/);
+});
+
+test('ended readyState without ended event cannot pass activation or produce a false route result',async()=>{
+  let resume;
+  const gate=new Promise(resolve=>{resume=resolve;});
+  const h=makeHarness({audioState:'suspended',deferMicResume:()=>gate});
+  await baseline(h);
+  const pending=h.probe.requestMic();
+  await flush();
+  assert.equal(h.probe.getMode(),'requesting');
+  h.tracks[0].readyState='ended'; // Simulate browser missing ended event.
+  resume();
+  await pending;
+  assert.equal(h.probe.getMode(),'failed');
+  assert.equal(h.tracks[0].stopped,true);
+  assert.equal(h.node('playAfter').disabled,true);
+  assert.equal(h.contexts.every(c=>c.closed),true);
+});
+
+test('immediate AudioContext resume rejection during delayed microphone permission cannot leak rejection',async()=>{
+  let grant;
+  const mediaDevices={getUserMedia(){return new Promise(resolve=>{grant=resolve;});}};
+  const h=makeHarness({mediaDevices,audioState:'suspended',rejectMicResume:true});
+  await baseline(h);
+  const pending=h.probe.requestMic();
+  await flush(); // rejection happens before getUserMedia permission resolves
+  assert.equal(h.probe.getMode(),'requesting');
+  const track={readyState:'live',stopped:false,stop(){this.readyState='ended';this.stopped=true;},addEventListener(){}};
+  grant({getTracks:()=>[track],getAudioTracks:()=>[track]});
+  await pending;
+  assert.equal(h.probe.getMode(),'failed');
+  assert.equal(track.stopped,true);
+  assert.equal(h.contexts.every(c=>c.closed),true);
+  assert.equal(h.node('playAfter').disabled,true);
+});
+
+test('a stream without any live microphone track fails closed and releases all obtained tracks',async()=>{
+  const track={readyState:'live',stopped:false,stop(){this.readyState='ended';this.stopped=true;}};
+  const mediaDevices={getUserMedia(){return Promise.resolve({getTracks:()=>[track],getAudioTracks:()=>[]});}};
+  const h=makeHarness({mediaDevices});
+  await baseline(h);
+  await h.probe.requestMic();
+  assert.equal(h.probe.getMode(),'failed');
+  assert.equal(track.stopped,true);
+  assert.equal(h.node('playAfter').disabled,true);
+  assert.equal(h.contexts.every(c=>c.closed),true);
 });

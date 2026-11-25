@@ -161,7 +161,10 @@
         // Start both APIs before the first await. Neither records to storage.
         const ctx = makeContext();
         micContext = ctx;
-        const resumed = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
+        // Observe rejection IMMEDIATELY. If permission takes a long time,
+        // an early resume() rejection must never become unhandled.
+        const activation = Promise.resolve(ctx.state === 'suspended' ? ctx.resume() : undefined)
+          .then(() => true, () => false);
         const requested = media.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,
           autoGainControl:false},video:false});
         stream = await requested;
@@ -169,14 +172,29 @@
           for (const track of stream.getTracks()) track.stop();
           return;
         }
+        const tracks = stream.getAudioTracks();
+        if (tracks.length === 0 || tracks.some(track => track.readyState === 'ended'))
+          throw Error('No active microphone track');
         mic = stream;
+        // Register BEFORE waiting for audio activation. WebKit may end a
+        // capture track while resume() is still pending. No stale micReady.
+        for (const track of tracks) {
+          track.addEventListener?.('ended', () => {
+            if (mic === stream && serial === own && mode === 'requesting')
+              stop('Microphone ended during audio activation. No route result inferred.');
+            else if (mic === stream && (mode === 'micReady' || mode === 'playingAfter'))
+              stop('Microphone track ended. No route result inferred.');
+          }, {once:true});
+        }
         // Start privacy timer immediately on stream acquisition, even if
         // WebKit stalls a resumed audio context after the permission sheet.
         captureLimit = timers.setTimeout(() => {
           stop('Microphone access automatically stopped after 15 seconds. Stop/reset to retry.');
         }, MAX_CAPTURE_MS);
-        await deadline(resumed, 3500);
+        if (!(await deadline(activation, 3500))) throw Error('Audio activation failed');
         if (serial !== own) return;
+        if (tracks.some(track => track.readyState === 'ended'))
+          throw Error('Microphone track ended during audio activation');
         const source = ctx.createMediaStreamSource(stream);
         analyzer = ctx.createAnalyser();
         analyzer.fftSize = 256;
@@ -189,16 +207,20 @@
           for (const value of values) {const v = (value - 128) / 128;sum += v * v;}
           nodes.micLevel.value = Math.min(100, Math.round(Math.sqrt(sum / values.length) * 300));
         }, 150);
-        for (const track of stream.getAudioTracks()) {
-          track.addEventListener?.('ended', () => {
-            if (mic === stream && (mode === 'micReady' || mode === 'playingAfter'))
-              stop('Microphone track ended. No route result inferred.');
-          }, {once:true});
-        }
+        if (serial !== own || tracks.some(track => track.readyState === 'ended'))
+          throw Error('Microphone no longer active');
         mode = 'micReady';
         nodes.micStatus.textContent = 'Microphone active (source unknown). Only live signal level is examined; no recording.';
         status('Now play again while microphone access is active. Stop if radio/calls/Siri are interrupted.');
       } catch {
+        // getUserMedia may have succeeded but supplied zero usable audio
+        // tracks. If it wasn't assigned to mic yet, stop its tracks here.
+        // This is also safe when Stop already disposed the same stream.
+        if (stream) {
+          for (const track of stream.getTracks()) {
+            try {track.stop();} catch { /* already stopped */ }
+          }
+        }
         if (serial === own) {
           mode = 'failed';stopMedia();
           nodes.micStatus.textContent = 'Microphone permission or audio setup failed. Nothing retained.';
@@ -208,15 +230,21 @@
     }
     async function playAfter() {
       if (!mic || !micContext || mode !== 'micReady' || !nodes.parked.checked) return;
+      if (!mic.getAudioTracks().length || mic.getAudioTracks().some(track => track.readyState === 'ended')) {
+        stop('Microphone is no longer active; no duplex route result inferred.');
+        return;
+      }
       const own = ++serial;
       mode = 'playingAfter';update();
       status('Playing a short, quiet tone while microphone capture is open.');
       let heard = false;
       try {heard = await tone(micContext, own);} catch { /* fail closed */ }
       if (serial !== own) return;
+      const live = mic?.getAudioTracks().length > 0 &&
+        mic.getAudioTracks().every(track => track.readyState !== 'ended');
       stopMedia(); // Release microphone as soon as the tone finishes.
       nodes.micStatus.textContent = 'Microphone released; no recording was kept.';
-      if (heard) {
+      if (heard && live) {
         mode = 'afterResult';status('Where was the second tone heard? Select an observation.');
       } else {mode = 'failed';status('Second tone failed or was interrupted. No result inferred.');}
       update();

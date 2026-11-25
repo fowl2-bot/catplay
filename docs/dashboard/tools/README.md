@@ -63,13 +63,23 @@ access until explicit parked consent and button presses; strict secure-origin
 gate; audio context unlock in the original permission click activation;
 stream cleanup after playback/permission denial/stop, delayed permission
 resolution, 15-second capture timeout, 3.5-second AudioContext activation
-timeout, page hide and track ended; user-observed route label and no inferred
+timeout, page hide and track ended (including tracks ending before audio
+activation finishes); user-observed route label and no inferred
 latency; responsive Chromium at 320/390/1280px and no outgoing network
-requests beyond these three static assets. **14 dedicated Node tests**, **114
+requests beyond these three static assets. **18 dedicated Node tests**, **118
 Node tests across the dashboard**, 2 Vitest, strict type/lint/format, SHA
 asset-integrity and 5 tamper tests, plus three viewport browser smoke tests
 passed. All media APIs were synthetic Playwright mocks for acceptance;
 **no real browser microphone or speaker was used**.
+
+**Independent review correction (25 Nov 2026):** an audio track can end
+while WebKit's resumed `AudioContext` is still pending. The probe now
+registers `ended` immediately after permission, checks track `readyState`
+before/after activation and the second tone, stops even silently ended
+streams and attaches the audio activation promise's rejection handler
+before waiting for microphone permission. Four new regressions prove no
+false `micReady` result and no leaked tracks/contexts. These are synthetic
+host tests, not proof of iOS route behavior.
 
 **Not validated:** Safari/WebKit native mic permissions, `AudioContext`/
 `getUserMedia` simultaneous use, physical speaker/handset routing, which
