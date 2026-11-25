@@ -8,8 +8,8 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox, codec::AudioEncoder},
     carplay_tx::{
         AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterBootstrapSession, AirPlayTransmitterSessionError,
-        ExclusiveScreenTransport, StreamState, TeardownGuard, exclusive_screen::ExclusiveScreenState,
-        transmitter::AirPlayTransmitterBootstrapStreams,
+        ExclusiveAudioTransport, ExclusiveScreenTransport, StreamState, TeardownGuard, exclusive_audio::ExclusiveAudioState,
+        exclusive_screen::ExclusiveScreenState, transmitter::AirPlayTransmitterBootstrapStreams,
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
@@ -42,6 +42,7 @@ pub struct AirPlayTransmitterImpl {
     teardown_queue_tx: mpsc::UnboundedSender<StreamType>,
     teardown_error: Option<RtspError>,
     exclusive_screen: Option<ExclusiveScreenState>,
+    exclusive_audio: Option<ExclusiveAudioState>,
 
     next_feedback: Instant,
 }
@@ -96,6 +97,7 @@ impl AirPlayTransmitterImpl {
             teardown_queue_tx,
             teardown_error: Default::default(),
             exclusive_screen: None,
+            exclusive_audio: None,
             next_feedback: Instant::now(),
         }
     }
@@ -127,6 +129,18 @@ impl AirPlayTransmitterImpl {
                 .clone();
             state.drain(client).await?;
             self.exclusive_screen.take();
+        }
+        if let Some(state) = self.exclusive_audio.as_mut()
+            && state.released()
+        {
+            let client = self
+                .streams
+                .client
+                .as_ref()
+                .ok_or(RtspError::Closed)?
+                .clone();
+            state.drain(client).await?;
+            self.exclusive_audio.take();
         }
         // This method is cancel-safe
         let media = &mut self.media;
@@ -171,7 +185,7 @@ impl AirPlayTransmitterImpl {
     }
 
     pub async fn is_idle(&mut self) -> bool {
-        if self.exclusive_screen.is_some() {
+        if self.exclusive_screen.is_some() || self.exclusive_audio.is_some() {
             return false;
         }
         let media = &mut self.media;
@@ -228,6 +242,9 @@ impl AirPlayTransmitterImpl {
         // Recorder (required)
         recorder: AudioRecorderBox<i16>,
     ) -> RtspResult<TeardownGuard<StreamType>> {
+        if matches!(stream_type, StreamType::MainAudio | StreamType::MainHighAudio) && self.exclusive_audio.is_some() {
+            return Err(RtspError::StreamConflict(StreamType::MainAudio));
+        }
         // Sanity: clamp to 32..2000ms to prevent insane memory allocations
         latency = latency.clamp(Duration::from_millis(32), Duration::from_millis(2000));
 
@@ -306,6 +323,84 @@ impl AirPlayTransmitterImpl {
 
         stream.connect(rtp, latency);
         Ok(guard)
+    }
+
+    /// Negotiate a fresh restricted main PCM stream. Keep a sticky
+    /// reservation across uncertain responses. Does not establish a
+    /// trusted timestamp anchor or start playback.
+    pub async fn do_setup_exclusive_audio(&mut self, format: AudioFormat, latency: Duration) -> RtspResult<ExclusiveAudioTransport> {
+        use crate::rtp::RtpChaChaDecoder;
+        use std::net::UdpSocket;
+        self.drain_teardown_queue().await?;
+        if self.exclusive_audio.is_some() || self.media.main_audio.is_connected() {
+            return Err(RtspError::StreamConflict(StreamType::MainAudio));
+        }
+        if !matches!(format, AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO)
+            || !(Duration::from_millis(32)..=Duration::from_millis(100)).contains(&latency)
+        {
+            return Err(RtspError::NotSupported);
+        }
+        let AirPlayStreamEncryption::ChaCha { shared_secret } = self.streams.cipher else {
+            return Err(RtspError::NotSupported);
+        };
+        let mut bind = self.streams.bind_ip;
+        let peer = self.streams.peer_ip;
+        if crate::screen::rx::MediaPeerBinding::new(bind, peer).is_none() {
+            return Err(RtspError::ProtocolViolation("invalid exclusive audio endpoints"));
+        }
+        bind.set_port(0);
+        let control = UdpSocket::bind(bind)?;
+        let data = UdpSocket::bind(bind)?;
+        control.set_nonblocking(true)?;
+        data.set_nonblocking(true)?;
+        let id = rand::random::<u64>().saturating_add(1);
+        let desc = StreamDescriptionAudio::new(
+            id,
+            latency,
+            StreamType::MainAudio,
+            format,
+            AudioType::Media,
+            None,
+            Some(control.local_addr()?.port()),
+            false,
+            false,
+            false,
+        );
+        let client = self
+            .streams
+            .client
+            .as_ref()
+            .ok_or(RtspError::Closed)?
+            .clone();
+        self.exclusive_audio = Some(ExclusiveAudioState::pending());
+        let response = client.setup(Setup::new(&[desc.into()])).await?;
+        let [response] = response.streams.as_slice() else {
+            return Err(RtspError::ProtocolViolation("invalid exclusive audio SETUP count"));
+        };
+        if response.stream_type != StreamType::MainAudio
+            || response.stream_connection_id != id
+            || response.data_port == 0
+            || response.control_port.is_none_or(|p| p == 0)
+            || response.supports_rtp_packet_redundancy
+            || response.supports_high_accuracy_timestamps
+        {
+            return Err(RtspError::ProtocolViolation("unsupported exclusive audio SETUP response"));
+        }
+        let mut remote = peer;
+        remote.set_port(response.data_port);
+        data.connect(remote)?;
+        remote.set_port(response.control_port.unwrap());
+        control.connect(remote)?;
+        let lease = self
+            .exclusive_audio
+            .as_mut()
+            .ok_or(RtspError::Closed)?
+            .attach(data, control, RtpChaChaDecoder::new(shared_secret, id, false), client)?;
+        Ok(ExclusiveAudioTransport {
+            lease,
+            format,
+            response: response.clone(),
+        })
     }
 
     fn create_guard<T>(stream: T, stream_type: StreamType, teardown_queue: mpsc::UnboundedSender<StreamType>) -> TeardownGuard<T> {

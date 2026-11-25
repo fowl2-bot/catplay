@@ -672,3 +672,38 @@ control disconnect propagation and audio TEARDOWN before any
 runtime wiring. Neither timing alignment nor audible A/V sync
 has been measured on hardware. No advertising, live activation,
 hardware interaction or new runtime dependency.
+
+## ISSUE246 exclusive negotiated car PCM output
+
+The transmitter has an explicit restricted MainAudio PCM
+SETUP/TEARDOWN reservation. Only negotiated ChaCha stereo
+44.1/48 kHz, one-way media, bounded 32–100 ms latency, concrete
+control endpoints, exact response stream ID/type and nonzero
+data/control ports are accepted. No redundant/high-accuracy
+timestamp extensions are selected. MainAudio/MainHighAudio
+normal setup is excluded while the reservation exists.
+An uncertain SETUP reserves the slot until TEARDOWN succeeds;
+a cancelled drain reuses its pending request. Failed teardown
+remains sticky. Neither setup nor an acknowledged teardown
+proves playback or a cleared remote audio buffer.
+
+ExclusiveAudioLease shares one owner of both UDP sockets and
+the cipher with the transmitter, with no duplicate writable
+FD. Lease or transmitter drop closes both sockets and cipher;
+RTSP queue closure is checked at each send. The leased native
+output requires an explicit sample-domain anchor and checks
+fresh authority immediately before the nonblocking syscall.
+The car's raw SETUP sample-time/timestamp fields are preserved
+as metadata, not treated as verified anchors.
+
+Real loopback RTSP and encrypted UDP tests cover accepted
+negotiation, ciphertext PCM/sample timestamp, exclusive
+conflict, revoke then exact MainAudio TEARDOWN, wrong stream ID
+cleanup, late SETUP response and cancelled drain resumption.
+108/108 linked tests, 73/73 standalone, locked offline C2A
+check passed. No new runtime dependency. The mock supplies an
+explicit synthetic anchor; real car/phone timing semantics,
+restricted receiver audio negotiation and integrated A/V owner
+lifecycle remain outstanding. No device, advertising or live
+activation. Follow-on work remains locally committed while the
+published ISSUE198 review boundary is pending.

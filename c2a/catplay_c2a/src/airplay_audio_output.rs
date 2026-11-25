@@ -19,6 +19,7 @@ pub struct CarAudioAnchor {
 }
 pub struct NativeAudioOutput {
     socket: Option<UdpSocket>,
+    lease: Option<catplay_carplay::carplay_tx::ExclusiveAudioLease>,
     cipher: Option<RtpChaChaDecoder>,
     authority: AuthorityReader,
     epoch: u64,
@@ -66,6 +67,7 @@ impl NativeAudioOutput {
         let next = anchor.sample_time;
         Ok(Self {
             socket: Some(socket),
+            lease: None,
             cipher: Some(RtpChaChaDecoder::new(secret, stream_id, false)),
             authority,
             epoch,
@@ -79,6 +81,44 @@ impl NativeAudioOutput {
             max_age,
         })
     }
+    /// Adopt the actual negotiated lease. Anchor interpretation remains
+    /// the responsibility of the verified control owner.
+    pub fn from_transport(
+        transport: catplay_carplay::carplay_tx::ExclusiveAudioTransport,
+        anchor: CarAudioAnchor,
+        authority: AuthorityReader,
+        now: Instant,
+        max_age: Duration,
+    ) -> Result<Self, Error> {
+        use catplay_carplay::msg::AudioFormat;
+        let rate = match transport.format {
+            AudioFormat::PCM_44100_STEREO => 44100,
+            AudioFormat::PCM_48000_STEREO => 48000,
+            _ => return Err(Error::Unsupported),
+        };
+        if max_age.is_zero() || max_age > Duration::from_millis(100) || !transport.lease.is_live() {
+            return Err(Error::Permission);
+        }
+        let format = PcmFormat { rate, channels: 2 };
+        let epoch = authority.current(now)?.epoch;
+        let timeline = AudioTimeline::new(format, anchor.sample_time, anchor.pts)?;
+        let next = anchor.sample_time;
+        Ok(Self {
+            socket: None,
+            lease: Some(transport.lease),
+            cipher: None,
+            authority,
+            epoch,
+            format,
+            anchor,
+            timeline,
+            seq: 0,
+            next,
+            ssrc: 0,
+            payload_type: catplay_carplay::msg::StreamType::MainAudio as u8,
+            max_age,
+        })
+    }
     pub(crate) fn authority(&self) -> &AuthorityReader {
         &self.authority
     }
@@ -86,11 +126,12 @@ impl NativeAudioOutput {
         self.epoch
     }
     pub fn terminal(&self) -> bool {
-        self.socket.is_none()
+        self.socket.is_none() && self.lease.as_ref().is_none_or(|l| !l.is_live())
     }
     pub fn revoke(&mut self) {
         self.socket.take();
         self.cipher.take();
+        self.lease.take();
     }
     pub fn tick(&mut self, now: Instant) -> Result<(), Error> {
         if self.terminal()
@@ -156,25 +197,36 @@ impl NativeAudioOutput {
             timestamp: self.next,
             ssrc: self.ssrc,
         };
-        let wire = self
-            .cipher
-            .as_mut()
-            .ok_or(Error::Epoch)?
-            .encode_rtp_payload_in_place(&mut packet, len, &header)
-            .map_err(|_| Error::Header)?;
-        // Actual syscall guard, independent of the ingress queue.
-        self.tick(Instant::now())?;
-        if Instant::now().saturating_duration_since(block.pts) >= self.max_age {
-            return Err(Error::Clock);
-        }
-        let n = self
-            .socket
-            .as_ref()
-            .ok_or(Error::Epoch)?
-            .send(wire)
-            .map_err(|_| Error::Budget)?;
-        if n != wire.len() {
-            return Err(Error::Budget);
+        if let Some(lease) = self.lease.as_mut() {
+            let authority = &self.authority;
+            let max_age = self.max_age;
+            lease
+                .send_pcm(&mut packet, len, &header, || {
+                    let now = Instant::now();
+                    now.saturating_duration_since(block.pts) < max_age && authority.current(now).is_ok_and(|a| a.epoch == epoch)
+                })
+                .map_err(|_| Error::Permission)?;
+        } else {
+            let wire = self
+                .cipher
+                .as_mut()
+                .ok_or(Error::Epoch)?
+                .encode_rtp_payload_in_place(&mut packet, len, &header)
+                .map_err(|_| Error::Header)?;
+            // Actual syscall guard, independent of the ingress queue.
+            self.tick(Instant::now())?;
+            if Instant::now().saturating_duration_since(block.pts) >= self.max_age {
+                return Err(Error::Clock);
+            }
+            let n = self
+                .socket
+                .as_ref()
+                .ok_or(Error::Epoch)?
+                .send(wire)
+                .map_err(|_| Error::Budget)?;
+            if n != wire.len() {
+                return Err(Error::Budget);
+            }
         }
         self.next = self.next.wrapping_add(frames as u32);
         self.seq = self.seq.wrapping_add(1);

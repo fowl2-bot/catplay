@@ -240,4 +240,154 @@ mod tests {
         );
         assert!(f.requests.try_recv().is_err(), "no blind retry after rejection");
     }
+    fn accept_audio(req: Request, data: u16, control: u16, wrong_id: bool) -> u64 {
+        use catplay_carplay::msg::AudioFormat;
+        let setup = req.setup.unwrap();
+        let [StreamDescription::Audio(audio)] = setup.streams.as_slice() else {
+            panic!("expected exclusive PCM setup");
+        };
+        assert_eq!(audio.stream_type, StreamType::MainAudio);
+        assert_eq!(audio.audio_format, AudioFormat::PCM_48000_STEREO);
+        assert!(audio.control_port.is_some_and(|p| p != 0));
+        assert!(!audio.input);
+        let id = audio.stream_connection_id;
+        assert_ne!(id, 0);
+        req.answer
+            .send(Ok(Some(SetupResponse {
+                streams: vec![StreamDescriptionResponse::new_audio(
+                    StreamType::MainAudio,
+                    if wrong_id { id ^ 1 } else { id },
+                    data,
+                    control,
+                    false,
+                    false,
+                )],
+            })))
+            .unwrap();
+        id
+    }
+    #[tokio::test]
+    async fn exclusive_audio_real_negotiation_cipher_and_release() {
+        use crate::airplay::{AudioHandoff, Authority, AuthorityPublisher, Eligibility, PcmFormat};
+        use crate::airplay_audio_output::{CarAudioAnchor, NativeAudioOutput};
+        use catplay_carplay::{
+            msg::AudioFormat,
+            rtp::{AsRtpPacket, RtpChaChaDecoder},
+        };
+        use std::time::Instant;
+        let mut f = fixture().await;
+        let data = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (transport, id) = tokio::join!(
+            f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)),
+            async {
+                accept_audio(
+                    request(&mut f.requests, RtspMethod::Setup).await,
+                    data.local_addr().unwrap().port(),
+                    control.local_addr().unwrap().port(),
+                    false,
+                )
+            }
+        );
+        let transport = transport.unwrap();
+        assert_eq!(transport.response.stream_connection_id, id);
+        assert!(!f.tx.is_idle().await);
+        assert!(matches!(
+            f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75))
+                .await,
+            Err(RtspError::StreamConflict(StreamType::MainAudio))
+        ));
+        let now = Instant::now();
+        let (mut auth, reader) = AuthorityPublisher::new(
+            Authority {
+                epoch: 5,
+                observed_at: now,
+                eligibility: Eligibility::Eligible,
+            },
+            now,
+        )
+        .unwrap();
+        let mut q = AudioHandoff::new(
+            PcmFormat { rate: 48000, channels: 2 },
+            reader.clone(),
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let mut output = NativeAudioOutput::from_transport(
+            transport,
+            CarAudioAnchor { pts: now, sample_time: 42 },
+            reader,
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        q.push(now, vec![32767, -32768], now).unwrap();
+        assert!(
+            q.deliver_due(Instant::now(), |epoch, p| output.write(epoch, p))
+                .unwrap()
+        );
+        let mut packet = [0; 1500];
+        let n = timeout(LIMIT, data.recv(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cipher = RtpChaChaDecoder::new([7; 32], id, true);
+        let decoded = cipher.decode_rtp_payload(&mut packet[..n]).unwrap();
+        assert_eq!(decoded.header().timestamp, 42);
+        assert_eq!(decoded.payload(), &[0x7f, 0xff, 0x80, 0]);
+        auth.revoke();
+        assert!(output.tick(Instant::now()).is_err());
+        let (result, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            let req = request(&mut f.requests, RtspMethod::Teardown).await;
+            let teardown = req.teardown.as_ref().unwrap();
+            assert_eq!(teardown.streams.len(), 1);
+            assert_eq!(teardown.streams[0].stream_type, StreamType::MainAudio);
+            req.answer.send(Ok(None)).unwrap();
+        });
+        result.unwrap();
+        assert!(f.tx.is_idle().await);
+    }
+    #[tokio::test]
+    async fn exclusive_audio_rejected_id_retains_cleanup_reservation() {
+        use catplay_carplay::msg::AudioFormat;
+        let mut f = fixture().await;
+        let (transport, _) = tokio::join!(
+            f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)),
+            async { accept_audio(request(&mut f.requests, RtspMethod::Setup).await, 12345, 12346, true) }
+        );
+        assert!(transport.is_err());
+        assert!(!f.tx.is_idle().await);
+        let (result, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            let req = request(&mut f.requests, RtspMethod::Teardown).await;
+            req.answer.send(Ok(None)).unwrap();
+        });
+        result.unwrap();
+        assert!(f.tx.is_idle().await);
+    }
+    #[tokio::test]
+    async fn exclusive_audio_cancelled_setup_late_response_drains_once() {
+        use catplay_carplay::msg::AudioFormat;
+        let mut f = fixture().await;
+        let mut setup = Box::pin(f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)));
+        let req = tokio::select! {
+            r=request(&mut f.requests,RtspMethod::Setup)=>r,
+            _=&mut setup=>panic!("setup completed before response"),
+        };
+        drop(setup);
+        accept_audio(req, 12345, 12346, false);
+        let mut drain = Box::pin(f.tx.drain_teardown_queue());
+        let req = tokio::select! {
+            r=request(&mut f.requests,RtspMethod::Teardown)=>r,
+            _=&mut drain=>panic!("drain completed before response"),
+        };
+        drop(drain);
+        req.answer.send(Ok(None)).unwrap();
+        timeout(LIMIT, f.tx.drain_teardown_queue())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(f.tx.is_idle().await);
+        assert!(f.requests.try_recv().is_err());
+    }
 }

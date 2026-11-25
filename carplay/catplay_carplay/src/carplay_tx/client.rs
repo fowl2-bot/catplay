@@ -38,6 +38,10 @@ impl AirPlayRtspClient {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.rtsp.is_closed()
+    }
+
     pub fn with_timeout(&self, timeout: Duration) -> Self {
         Self { timeout, ..self.clone() }
     }
