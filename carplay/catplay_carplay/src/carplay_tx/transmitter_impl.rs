@@ -8,8 +8,8 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox, codec::AudioEncoder},
     carplay_tx::{
         AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterBootstrapSession, AirPlayTransmitterSessionError,
-        ExclusiveScreenTransport, StreamState, TeardownGuard, exclusive_screen::ExclusiveScreenState,
-        transmitter::AirPlayTransmitterBootstrapStreams,
+        ExclusiveAudioTransport, ExclusiveScreenTransport, StreamState, TeardownGuard, exclusive_audio::ExclusiveAudioState,
+        exclusive_screen::ExclusiveScreenState, transmitter::AirPlayTransmitterBootstrapStreams,
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
@@ -42,6 +42,7 @@ pub struct AirPlayTransmitterImpl {
     teardown_queue_tx: mpsc::UnboundedSender<StreamType>,
     teardown_error: Option<RtspError>,
     exclusive_screen: Option<ExclusiveScreenState>,
+    exclusive_audio: Option<ExclusiveAudioState>,
 
     next_feedback: Instant,
 }
@@ -96,6 +97,7 @@ impl AirPlayTransmitterImpl {
             teardown_queue_tx,
             teardown_error: Default::default(),
             exclusive_screen: None,
+            exclusive_audio: None,
             next_feedback: Instant::now(),
         }
     }
@@ -127,6 +129,18 @@ impl AirPlayTransmitterImpl {
                 .clone();
             state.drain(client).await?;
             self.exclusive_screen.take();
+        }
+        if let Some(state) = self.exclusive_audio.as_mut()
+            && state.released()
+        {
+            let client = self
+                .streams
+                .client
+                .as_ref()
+                .ok_or(RtspError::Closed)?
+                .clone();
+            state.drain(client).await?;
+            self.exclusive_audio.take();
         }
         // This method is cancel-safe
         let media = &mut self.media;
@@ -171,7 +185,7 @@ impl AirPlayTransmitterImpl {
     }
 
     pub async fn is_idle(&mut self) -> bool {
-        if self.exclusive_screen.is_some() {
+        if self.exclusive_screen.is_some() || self.exclusive_audio.is_some() {
             return false;
         }
         let media = &mut self.media;
@@ -228,6 +242,9 @@ impl AirPlayTransmitterImpl {
         // Recorder (required)
         recorder: AudioRecorderBox<i16>,
     ) -> RtspResult<TeardownGuard<StreamType>> {
+        if matches!(stream_type, StreamType::MainAudio | StreamType::MainHighAudio) && self.exclusive_audio.is_some() {
+            return Err(RtspError::StreamConflict(StreamType::MainAudio));
+        }
         // Sanity: clamp to 32..2000ms to prevent insane memory allocations
         latency = latency.clamp(Duration::from_millis(32), Duration::from_millis(2000));
 
@@ -308,6 +325,133 @@ impl AirPlayTransmitterImpl {
         Ok(guard)
     }
 
+    /// Negotiate a fresh restricted main PCM stream. Keep a sticky
+    /// reservation across uncertain responses. Does not establish a
+    /// trusted timestamp anchor or start playback.
+    pub async fn do_setup_exclusive_audio(&mut self, format: AudioFormat, latency: Duration) -> RtspResult<ExclusiveAudioTransport> {
+        self.do_setup_exclusive_audio_guarded(format, latency, &(|| true))
+            .await
+    }
+    async fn do_setup_exclusive_audio_guarded(
+        &mut self,
+        format: AudioFormat,
+        latency: Duration,
+        allow: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RtspResult<ExclusiveAudioTransport> {
+        use crate::rtp::RtpChaChaDecoder;
+        use std::net::UdpSocket;
+        self.drain_teardown_queue().await?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        if self.exclusive_audio.is_some() || self.media.main_audio.is_connected() {
+            return Err(RtspError::StreamConflict(StreamType::MainAudio));
+        }
+        if !matches!(format, AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO)
+            || !(Duration::from_millis(32)..=Duration::from_millis(100)).contains(&latency)
+        {
+            return Err(RtspError::NotSupported);
+        }
+        let AirPlayStreamEncryption::ChaCha { shared_secret } = self.streams.cipher else {
+            return Err(RtspError::NotSupported);
+        };
+        let mut bind = self.streams.bind_ip;
+        let peer = self.streams.peer_ip;
+        if crate::screen::rx::MediaPeerBinding::new(bind, peer).is_none() {
+            return Err(RtspError::ProtocolViolation("invalid exclusive audio endpoints"));
+        }
+        bind.set_port(0);
+        let control = UdpSocket::bind(bind)?;
+        let data = UdpSocket::bind(bind)?;
+        control.set_nonblocking(true)?;
+        data.set_nonblocking(true)?;
+        let id = rand::random::<u64>().saturating_add(1);
+        let desc = StreamDescriptionAudio::new(
+            id,
+            latency,
+            StreamType::MainAudio,
+            format,
+            AudioType::Media,
+            None,
+            Some(control.local_addr()?.port()),
+            false,
+            false,
+            false,
+        );
+        let client = self
+            .streams
+            .client
+            .as_ref()
+            .ok_or(RtspError::Closed)?
+            .clone();
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        self.exclusive_audio = Some(ExclusiveAudioState::pending());
+        let response = client.setup(Setup::new(&[desc.into()])).await?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        let [response] = response.streams.as_slice() else {
+            return Err(RtspError::ProtocolViolation("invalid exclusive audio SETUP count"));
+        };
+        if response.stream_type != StreamType::MainAudio
+            || response.stream_connection_id != id
+            || response.data_port == 0
+            || response
+                .control_port
+                .is_none_or(|p| p == 0 || p == response.data_port)
+            || response.supports_rtp_packet_redundancy
+            || response.supports_high_accuracy_timestamps
+        {
+            return Err(RtspError::ProtocolViolation("unsupported exclusive audio SETUP response"));
+        }
+        let mut remote = peer;
+        remote.set_port(response.data_port);
+        data.connect(remote)?;
+        remote.set_port(response.control_port.unwrap());
+        control.connect(remote)?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        let lease = self
+            .exclusive_audio
+            .as_mut()
+            .ok_or(RtspError::Closed)?
+            .attach(data, control, RtpChaChaDecoder::new(shared_secret, id, false), client)?;
+        Ok(ExclusiveAudioTransport::new(lease, format, response.clone()))
+    }
+
+    /// A/V setup is all-or-nothing at transfer. A failed or cancelled
+    /// setup retains the transmitter's sticky reservations for cleanup.
+    pub async fn do_setup_exclusive_av(
+        &mut self,
+        latency: Duration,
+        audio: Option<AudioFormat>,
+        allow: Box<dyn Fn() -> bool + Send + Sync + 'static>,
+    ) -> RtspResult<(ExclusiveScreenTransport, Option<ExclusiveAudioTransport>)> {
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        let screen = self
+            .do_setup_exclusive_screen_guarded(latency, allow.as_ref())
+            .await?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        let audio = match audio {
+            Some(format) => Some(
+                self.do_setup_exclusive_audio_guarded(format, latency, allow.as_ref())
+                    .await?,
+            ),
+            None => None,
+        };
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
+        Ok((screen, audio))
+    }
+
     fn create_guard<T>(stream: T, stream_type: StreamType, teardown_queue: mpsc::UnboundedSender<StreamType>) -> TeardownGuard<T> {
         TeardownGuard::new(stream, move || {
             debug!("TeardownGuard dropped at {stream_type:?}");
@@ -322,7 +466,18 @@ impl AirPlayTransmitterImpl {
     /// Never start a second writer or replace an active screen here.
     /// Uncertain SETUP results retain the reservation for cleanup.
     pub async fn do_setup_exclusive_screen(&mut self, latency: Duration) -> RtspResult<ExclusiveScreenTransport> {
+        self.do_setup_exclusive_screen_guarded(latency, &(|| true))
+            .await
+    }
+    async fn do_setup_exclusive_screen_guarded(
+        &mut self,
+        latency: Duration,
+        allow: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RtspResult<ExclusiveScreenTransport> {
         self.drain_teardown_queue().await?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
         if self.exclusive_screen.is_some() || self.media.screen.is_connected() {
             return Err(RtspError::StreamConflict(StreamType::Screen));
         }
@@ -358,9 +513,15 @@ impl AirPlayTransmitterImpl {
             .ok_or(RtspError::Closed)?
             .clone();
         let id = rand::random::<u64>().saturating_add(1);
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
         self.exclusive_screen = Some(ExclusiveScreenState::pending(uuid.clone()));
         let setup = Setup::new(&[StreamDescriptionScreen::new(id, StreamType::Screen, latency, &uuid).into()]);
         let response = client.setup(setup).await?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
         if response.streams.len() != 1 {
             return Err(RtspError::ProtocolViolation("invalid exclusive SETUP response"));
         }
@@ -376,11 +537,14 @@ impl AirPlayTransmitterImpl {
             .map_err(|_| RtspError::Closed)?
             .into_std()
             .map_err(|_| RtspError::Closed)?;
+        if !allow() {
+            return Err(RtspError::Closed);
+        }
         let lease = self
             .exclusive_screen
             .as_mut()
             .ok_or(RtspError::Closed)?
-            .attach(&socket)
+            .attach(&socket, Some(client))
             .map_err(|_| RtspError::Closed)?;
         let codec = ScreenFrameCodec::new(self.streams.cipher, id, false);
         Ok(ExclusiveScreenTransport {

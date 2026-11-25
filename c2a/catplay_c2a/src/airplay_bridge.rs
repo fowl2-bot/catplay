@@ -37,7 +37,9 @@ pub struct AuthenticatedMirrorBridge {
     latency: Duration,
     epoch: u64,
     configured: bool,
+    started: bool,
     lease: Option<catplay_carplay::carplay_tx::ExclusiveScreenLease>,
+    audio: Option<crate::airplay_audio_bridge::NativeAudioBridge>,
 }
 
 impl AuthenticatedMirrorBridge {
@@ -68,7 +70,9 @@ impl AuthenticatedMirrorBridge {
             latency,
             epoch,
             configured: false,
+            started: false,
             lease: None,
+            audio: None,
         })
     }
 
@@ -85,6 +89,36 @@ impl AuthenticatedMirrorBridge {
         Ok(bridge)
     }
 
+    /// Attach only a verified companion from the same exact control
+    /// session and authority generation, with both exclusive car leases.
+    /// Failure is terminal; never switch silently to video-only after
+    /// attempting to attach an audio stream. No default runtime caller.
+    pub fn attach_audio(&mut self, mut audio: crate::airplay_audio_bridge::NativeAudioBridge) -> Result<(), Error> {
+        let valid = !self.started
+            && self.audio.is_none()
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| audio.matches_screen(lease))
+            && self.terminal().is_none()
+            && self
+                .source
+                .control_trust()
+                .zip(self.source.authority_feed())
+                .is_some_and(|(control, authority)| audio.belongs_to(control, authority, self.epoch));
+        if !valid {
+            audio.revoke();
+            self.revoke();
+            return Err(Error::Permission);
+        }
+        if let Err(e) = audio.tick() {
+            self.revoke();
+            return Err(e);
+        }
+        self.audio = Some(audio);
+        Ok(())
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -94,6 +128,9 @@ impl AuthenticatedMirrorBridge {
     }
 
     pub fn revoke(&mut self) -> Invalidation {
+        if let Some(mut audio) = self.audio.take() {
+            audio.revoke();
+        }
         self.writer.close();
         self.codec.take();
         self.lease.take();
@@ -112,6 +149,7 @@ impl AuthenticatedMirrorBridge {
     /// write. Check authority again after serialization, immediately
     /// before each syscall. Do not acknowledge a frame at enqueue.
     pub fn poll(&mut self) -> Result<BridgePoll, Error> {
+        self.started = true;
         let result = self.poll_inner();
         if result.is_err() {
             self.revoke();
@@ -120,6 +158,15 @@ impl AuthenticatedMirrorBridge {
     }
 
     fn poll_inner(&mut self) -> Result<BridgePoll, Error> {
+        // Validate both owners even when idle. Do not emit video after
+        // an already-observed audio failure (or audio after video EOF).
+        self.source.tick(Instant::now())?;
+        if self.lease.as_ref().is_some_and(|l| !l.is_live()) {
+            return Err(Error::Permission);
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            audio.tick()?;
+        }
         let input = self.source.poll(Instant::now())?;
         if input == SocketPoll::Eof {
             self.revoke();
@@ -162,12 +209,23 @@ impl AuthenticatedMirrorBridge {
                 self.configured = true;
             }
         }
-        let output = self
-            .writer
-            .flush(|identity, now| self.source.check_write(identity.epoch, identity.pts, now))?;
+        let output = self.writer.flush(|identity, now| {
+            if self.lease.as_ref().is_some_and(|l| !l.is_live())
+                || self
+                    .audio
+                    .as_ref()
+                    .is_some_and(|audio| !self.lease.as_ref().is_some_and(|l| audio.matches_screen(l)))
+            {
+                return Err(Error::Permission);
+            }
+            self.source.check_write(identity.epoch, identity.pts, now)
+        })?;
         if let WriteProgress::Complete(identity) = output {
             self.source
                 .acknowledge_release(identity.epoch, identity.pts)?;
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            audio.poll_guarded(|| self.lease.as_ref().is_some_and(|l| l.is_live()))?;
         }
         Ok(BridgePoll { input, output })
     }

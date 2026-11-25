@@ -165,3 +165,27 @@ The prior 209-test runtime result was not rerun; ISSUE-257 review stays
 pinned to da84d54. Real iPhone microphone/output routing remains
 unverified. AirPlay ISSUE-246 audio source remains outside this merge
 until independently reviewed.
+
+## ISSUE-276: reviewed AirPlay A/V and restricted control convergence
+
+Merged approved ISSUE-246/247 AirPlay tip
+2d5185393a31ab18f34037b238530dfdc916535b into the approved dashboard
+convergence fc2072b95eba11bcbfe7f43b54582c15a3522b19.
+The exact disjoint source ranges were reviewed separately:
+ISSUE-246 fb7e9fb..de190766 and 9437642..2d51853;
+ISSUE-247 de190766..9437642. No later AirPlay descendants included.
+
+Resolved two CarManager conflicts: connected normal phone remains an
+admission blocker and revokes pending/active mirror on arrival or mode
+reconciliation. Retained the combined native renderer epoch, input
+fences, exclusive restoration gate and existing web status publisher.
+Removed redundant peer-connect revocation introduced by the merge.
+No change to default activation policy.
+
+Combined offline C2A host suite: 222 passed, zero failed, one ignored
+(preview export). Earlier 128 linked AirPlay tests and 124 linked
+restricted-control tests were reviewed from owner receipts, not rerun
+independently. This does not establish full CarManager loop coverage,
+real source/car sample anchors, physical restoration, trusted parking
+or iOS interoperability. Later web HTTP changes not incorporated by
+this merge. No firmware repin, advertisement, or deployment.

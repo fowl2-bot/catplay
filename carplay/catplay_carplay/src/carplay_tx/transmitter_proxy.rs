@@ -13,7 +13,7 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox},
     carplay_tx::{
         AirPlayRtspClient, AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterImpl,
-        AirPlayTransmitterSessionError, ExclusiveScreenTransport, TeardownGuard,
+        AirPlayTransmitterSessionError, ExclusiveAudioTransport, ExclusiveScreenTransport, TeardownGuard,
     },
     clock::{MediaClockBox, MediaClockProxy},
     events::CommandPending,
@@ -123,13 +123,16 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
     async fn closed(&self) -> AirPlayTransmitterSessionError {
         let mut closed = self.closed.subscribe();
 
-        while closed.changed().await.is_ok() {
-            if let Some(err) = closed.borrow().clone() {
-                return err.clone();
+        // Subscribe can happen after the last state change. Check the
+        // cached value before waiting, including after re-created polls.
+        loop {
+            if let Some(err) = closed.borrow_and_update().clone() {
+                return err;
+            }
+            if closed.changed().await.is_err() {
+                return AirPlayTransmitterSessionError::Disconnected(RtspError::Closed);
             }
         }
-
-        AirPlayTransmitterSessionError::Disconnected(RtspError::Closed)
     }
 
     async fn shutdown(&self) {
@@ -141,7 +144,13 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
         let handle = self.task.lock().unwrap().take();
         if let Some(handle) = handle {
             handle.abort();
-            handle.await.unwrap();
+            // Aborting a live Tokio task normally returns Cancelled.
+            // Preserve the published closed state, not a shutdown panic.
+            if let Err(error) = handle.await
+                && !error.is_cancelled()
+            {
+                error!("Transmitter worker failed during shutdown: {error}");
+            }
         }
     }
 
@@ -187,6 +196,23 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
                 let _ = tx.send(t.do_setup_exclusive_screen(latency).await);
             })
         });
+        rx.await.map_err(|_| RtspError::Closed)?
+    }
+
+    async fn setup_exclusive_av(
+        &self,
+        latency: Duration,
+        audio: Option<AudioFormat>,
+        allow: Box<dyn Fn() -> bool + Send + Sync + 'static>,
+    ) -> RtspResult<(ExclusiveScreenTransport, Option<ExclusiveAudioTransport>)> {
+        let (tx, rx) = oneshot::channel();
+        self.schedule(move |t| {
+            Box::pin(async move {
+                let result = t.do_setup_exclusive_av(latency, audio, allow).await;
+                let _ = tx.send(result);
+            })
+        })
+        .map_err(|_| RtspError::Closed)?;
         rx.await.map_err(|_| RtspError::Closed)?
     }
 

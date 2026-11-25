@@ -20,6 +20,7 @@ use std::{
 struct Shared {
     shutdown: TcpStream,
     released: AtomicBool,
+    client: Option<AirPlayRtspClient>,
 }
 impl Shared {
     fn close(&self) {
@@ -67,13 +68,14 @@ impl ExclusiveScreenState {
         task.as_ref().clone().ok_or(RtspError::Closed)?
     }
 
-    pub(super) fn attach(&mut self, socket: &TcpStream) -> std::io::Result<ExclusiveScreenLease> {
+    pub(super) fn attach(&mut self, socket: &TcpStream, client: Option<AirPlayRtspClient>) -> std::io::Result<ExclusiveScreenLease> {
         if self.shared.is_some() || self.teardown.is_some() {
             return Err(std::io::Error::other("screen already leased"));
         }
         let shared = Arc::new(Shared {
             shutdown: socket.try_clone()?,
             released: AtomicBool::new(false),
+            client,
         });
         self.shared = Some(shared.clone());
         Ok(ExclusiveScreenLease { shared })
@@ -83,6 +85,7 @@ impl Drop for ExclusiveScreenState {
     fn drop(&mut self) {
         if let Some(s) = &self.shared {
             s.close();
+            s.released.store(true, Ordering::Release);
         }
     }
 }
@@ -91,6 +94,24 @@ impl Drop for ExclusiveScreenState {
 /// Not cloneable. The other socket handle is shutdown-only.
 pub struct ExclusiveScreenLease {
     shared: Arc<Shared>,
+}
+impl ExclusiveScreenLease {
+    pub fn is_live(&self) -> bool {
+        !self.shared.released.load(Ordering::Acquire)
+            && self
+                .shared
+                .client
+                .as_ref()
+                .is_some_and(|client| !client.is_closed())
+    }
+    pub(super) fn matches_client(&self, client: &AirPlayRtspClient) -> bool {
+        self.is_live()
+            && self
+                .shared
+                .client
+                .as_ref()
+                .is_some_and(|c| c.same_session(client))
+    }
 }
 impl Drop for ExclusiveScreenLease {
     fn drop(&mut self) {
@@ -127,9 +148,9 @@ mod tests {
         let (mut tx, mut rx) = pair();
         let mut state = ExclusiveScreenState::pending("test".into());
         assert!(state.released());
-        let lease = state.attach(&tx).unwrap();
+        let lease = state.attach(&tx, None).unwrap();
         assert!(!state.released());
-        assert!(state.attach(&tx).is_err());
+        assert!(state.attach(&tx, None).is_err());
         drop(lease);
         assert!(state.released());
         assert_eq!(rx.read(&mut [0; 1]).unwrap(), 0);
@@ -139,7 +160,7 @@ mod tests {
     fn transmitter_drop_revokes_even_if_lease_survives() {
         let (mut tx, mut rx) = pair();
         let mut state = ExclusiveScreenState::pending("test".into());
-        let _lease = state.attach(&tx).unwrap();
+        let _lease = state.attach(&tx, None).unwrap();
         drop(state);
         assert_eq!(rx.read(&mut [0; 1]).unwrap(), 0);
         assert!(tx.write_all(&[1]).is_err());

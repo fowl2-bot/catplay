@@ -5,7 +5,7 @@ use crate::{
     airplay::{AuthorityReader, Error, SessionConfig},
     airplay_adapter::H264Capabilities,
 };
-use catplay_carplay::carplay_rx::sink::VerifiedMirrorTransport;
+use catplay_carplay::carplay_rx::sink::{VerifiedAudioTransport, VerifiedMirrorTransport};
 use catplay_util::{mpsc, oneshot};
 use std::time::Duration;
 
@@ -15,6 +15,15 @@ pub struct MirrorAdmission {
     pub config: SessionConfig,
     pub capabilities: H264Capabilities,
     pub latency: Duration,
+    /// Optional companion; both anchors must have been independently
+    /// established by the trusted control/timing owner, not guessed.
+    pub audio: Option<MirrorAudioAdmission>,
+}
+pub struct MirrorAudioAdmission {
+    pub transport: VerifiedAudioTransport,
+    pub source_anchor: crate::airplay_audio::AudioAnchor,
+    pub car_anchor: crate::airplay_audio_output::CarAudioAnchor,
+    pub ssrc: u32,
 }
 pub(crate) enum MirrorOwnerRequest {
     Admit(Box<MirrorAdmission>, oneshot::Sender<Result<(), Error>>),
@@ -22,18 +31,55 @@ pub(crate) enum MirrorOwnerRequest {
     Revoke(oneshot::Sender<Result<(), Error>>),
 }
 
+/// Cancellation latch for queued and in-flight setup. Owner drop or
+/// explicit revoke denies later dispatch even if the feed is still fresh.
+pub(crate) struct SetupFence(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl SetupFence {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    }
+    pub(crate) fn predicate(
+        &self,
+        authority: AuthorityReader,
+        control: catplay_carplay::carplay_rx::sink::MirrorControlTrust,
+        epoch: u64,
+    ) -> Box<dyn Fn() -> bool + Send + Sync + 'static> {
+        let active = self.0.clone();
+        Box::new(move || {
+            active.load(std::sync::atomic::Ordering::Acquire)
+                && control.valid()
+                && authority
+                    .current(std::time::Instant::now())
+                    .is_ok_and(|a| a.epoch == epoch)
+        })
+    }
+}
+impl Drop for SetupFence {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Intentionally not Clone: only one trusted request producer, and a
 /// small fixed queue. Authority updates use a sticky-revocation latest-value feed instead
 /// of accumulating a backlog of permissions.
 pub struct MirrorOwnerPort {
     sender: mpsc::Sender<MirrorOwnerRequest>,
+    lifetime: std::sync::Arc<()>,
 }
 impl MirrorOwnerPort {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<MirrorOwnerRequest>) {
         let (sender, receiver) = mpsc::channel(1);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                lifetime: std::sync::Arc::new(()),
+            },
+            receiver,
+        )
     }
     pub fn try_admit(&mut self, admission: MirrorAdmission) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
+        admission.authority.bind_owner(&self.lifetime)?;
         let (tx, rx) = oneshot::channel();
         self.sender
             .try_send(MirrorOwnerRequest::Admit(Box::new(admission), tx))

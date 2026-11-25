@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox},
-    carplay_tx::{ExclusiveScreenTransport, TeardownGuard},
+    carplay_tx::{ExclusiveAudioTransport, ExclusiveScreenTransport, TeardownGuard},
     clock::MediaClockBox,
     events::CommandPending,
     modes::AirPlayModeState,
@@ -120,6 +120,18 @@ pub trait AirPlayTransmitter: Send + 'static {
     /// socket and lease, not a proxy. Opt-in only.
     async fn setup_exclusive_screen(&self, _latency: Duration) -> RtspResult<ExclusiveScreenTransport> {
         Err(RtspError::ProtocolViolation("exclusive screen unsupported"))
+    }
+
+    /// Serialize both optional media leases in the transmitter's own
+    /// queue. Recheck the generation at dispatch and between requests;
+    /// never return a partial successful setup.
+    async fn setup_exclusive_av(
+        &self,
+        _latency: Duration,
+        _audio: Option<AudioFormat>,
+        _allow: Box<dyn Fn() -> bool + Send + Sync + 'static>,
+    ) -> RtspResult<(ExclusiveScreenTransport, Option<ExclusiveAudioTransport>)> {
+        Err(RtspError::ProtocolViolation("exclusive A/V unsupported"))
     }
 
     /// Setup alt screen stream (for example, an instrument cluster) for the display with the given `uuid`.

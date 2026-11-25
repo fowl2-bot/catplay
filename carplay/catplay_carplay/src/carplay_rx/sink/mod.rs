@@ -13,3 +13,6 @@ pub use session_handle::*;
 
 mod verified_mirror;
 pub use verified_mirror::{MirrorControlTrust, VerifiedMirrorOffer, VerifiedMirrorTransport};
+
+mod verified_audio;
+pub use verified_audio::{VerifiedAudioOffer, VerifiedAudioTransport};

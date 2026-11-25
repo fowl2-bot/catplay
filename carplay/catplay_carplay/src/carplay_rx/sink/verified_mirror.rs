@@ -21,6 +21,7 @@ struct Trust {
     controller: Uuid,
     key: [u8; 32],
     active: AtomicBool,
+    _reservation: super::session_guard::RestrictedSessionGuard,
 }
 
 /// Read-only liveness capability, not a source of permission to display.
@@ -28,6 +29,11 @@ struct Trust {
 #[derive(Clone)]
 pub struct MirrorControlTrust(Arc<Trust>);
 impl MirrorControlTrust {
+    /// Exact control-session identity, not just controller identity.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn valid(&self) -> bool {
         let valid = self.0.active.load(Ordering::Acquire) && self.0.store.find_paired_by_id(&self.0.controller) == Some(self.0.key);
         if !valid {
@@ -38,7 +44,12 @@ impl MirrorControlTrust {
 }
 pub(super) struct MirrorControlOwner(MirrorControlTrust);
 impl MirrorControlOwner {
-    pub(super) fn new(store: HomekitStorageRef, controller: Uuid, key: [u8; 32]) -> RtspResult<Self> {
+    pub(super) fn new(
+        store: HomekitStorageRef,
+        controller: Uuid,
+        key: [u8; 32],
+        reservation: super::session_guard::RestrictedSessionGuard,
+    ) -> RtspResult<Self> {
         // Pin the key actually used by PairVerify, not a later lookup.
         if store.find_paired_by_id(&controller) != Some(key) {
             return Err(RtspError::NotEncrypted);
@@ -48,6 +59,7 @@ impl MirrorControlOwner {
             controller,
             key,
             active: AtomicBool::new(true),
+            _reservation: reservation,
         }))))
     }
     pub(super) fn trust(&self) -> MirrorControlTrust {
@@ -166,7 +178,15 @@ mod tests {
         let store = HomekitStorageFile::memory();
         let id = Uuid::from_bytes([1; 16]);
         store.add_paired(id, [2; 32]).unwrap();
-        let owner = MirrorControlOwner::new(store.clone(), id, [2; 32]).unwrap();
+        let owner = MirrorControlOwner::new(
+            store.clone(),
+            id,
+            [2; 32],
+            super::super::session_guard::AirPlayServerShared::new()
+                .lock_restricted()
+                .unwrap(),
+        )
+        .unwrap();
         (store, id, owner)
     }
     #[test]
@@ -177,7 +197,17 @@ mod tests {
         store.unpair(&id).unwrap();
         store.add_paired(id, [3; 32]).unwrap();
         assert!(!trust.valid());
-        assert!(MirrorControlOwner::new(store.clone(), id, [2; 32]).is_err());
+        assert!(
+            MirrorControlOwner::new(
+                store.clone(),
+                id,
+                [2; 32],
+                super::super::session_guard::AirPlayServerShared::new()
+                    .lock_restricted()
+                    .unwrap()
+            )
+            .is_err()
+        );
         store.unpair(&id).unwrap();
         store.add_paired(id, [2; 32]).unwrap();
         assert!(!trust.valid());

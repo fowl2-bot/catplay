@@ -2,13 +2,14 @@
 //! discontinuity. No clock or heartbeat can turn unknown into eligible.
 use super::{Authority, Eligibility, Error};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 struct State {
     latest: Authority,
     revoked: bool,
+    owner: Option<Weak<()>>,
 }
 
 /// Single writer, tied to the evidence provider's lifetime.
@@ -24,6 +25,7 @@ impl AuthorityPublisher {
         let state = Arc::new(Mutex::new(State {
             latest: initial,
             revoked: false,
+            owner: None,
         }));
         Ok((Self(state.clone()), AuthorityReader(state)))
     }
@@ -34,6 +36,7 @@ impl AuthorityPublisher {
     pub fn publish(&mut self, authority: Authority, now: Instant) -> Result<(), Error> {
         let mut state = self.0.lock().map_err(|_| Error::Permission)?;
         if state.revoked
+            || !owner_live(&state)
             || authority.epoch != state.latest.epoch
             || authority.observed_at < state.latest.observed_at
             || !fresh(state.latest, now)
@@ -57,16 +60,48 @@ impl Drop for AuthorityPublisher {
     }
 }
 impl AuthorityReader {
+    /// Equality of generation capabilities, not merely numerical epochs.
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Bind one generation to one local owner-port lifetime. A failed
+    /// enqueue may be retried on the same port, never rebound to another
+    /// port or resurrected after the original owner has disappeared.
+    #[allow(dead_code)] // Standalone media-core harness excludes the owner port.
+    pub(crate) fn bind_owner(&self, owner: &Arc<()>) -> Result<(), Error> {
+        let mut state = self.0.lock().map_err(|_| Error::Permission)?;
+        if state.revoked || !owner_live(&state) {
+            state.revoked = true;
+            return Err(Error::Permission);
+        }
+        let candidate = Arc::downgrade(owner);
+        if let Some(existing) = state.owner.as_ref() {
+            if !existing.ptr_eq(&candidate) {
+                return Err(Error::Permission);
+            }
+        } else {
+            state.owner = Some(candidate);
+        }
+        Ok(())
+    }
+
     /// Check freshness at the actual use site, including each write.
     /// A stale read latches terminal, even if the writer resumes.
     pub fn current(&self, now: Instant) -> Result<Authority, Error> {
         let mut state = self.0.lock().map_err(|_| Error::Permission)?;
-        if state.revoked || !fresh(state.latest, now) {
+        if state.revoked || !owner_live(&state) || !fresh(state.latest, now) {
             state.revoked = true;
             return Err(Error::Permission);
         }
         Ok(state.latest)
     }
+}
+fn owner_live(state: &State) -> bool {
+    state
+        .owner
+        .as_ref()
+        .is_none_or(|owner| owner.strong_count() != 0)
 }
 fn fresh(a: Authority, now: Instant) -> bool {
     a.epoch != 0
@@ -84,6 +119,32 @@ mod tests {
             observed_at: now,
             eligibility: Eligibility::Eligible,
         }
+    }
+    #[test]
+    fn owner_drop_invalidates_all_readers_and_publisher() {
+        let now = Instant::now();
+        let (mut publisher, reader) = AuthorityPublisher::new(eligible(now), now).unwrap();
+        let owner = Arc::new(());
+        let other = Arc::new(());
+        let clone = reader.clone();
+        reader.bind_owner(&owner).unwrap();
+        clone.bind_owner(&owner).unwrap();
+        assert_eq!(reader.bind_owner(&other), Err(Error::Permission));
+        assert!(reader.current(now).is_ok());
+        drop(owner);
+        assert!(matches!(clone.current(now), Err(Error::Permission)));
+        assert_eq!(publisher.publish(eligible(now), now), Err(Error::Permission));
+        assert_eq!(reader.bind_owner(&other), Err(Error::Permission));
+    }
+    #[test]
+    fn owner_drop_denies_publisher_even_without_intervening_read() {
+        let now = Instant::now();
+        let (mut publisher, reader) = AuthorityPublisher::new(eligible(now), now).unwrap();
+        let owner = Arc::new(());
+        reader.bind_owner(&owner).unwrap();
+        drop(owner);
+        assert_eq!(publisher.publish(eligible(now), now), Err(Error::Permission));
+        assert!(matches!(reader.current(now), Err(Error::Permission)));
     }
     #[test]
     fn deny_cannot_be_overwritten_between_reads() {
@@ -130,5 +191,23 @@ mod tests {
         foreign.epoch = 6;
         assert!(tx.publish(foreign, now).is_err());
         assert!(rx.current(now).is_err());
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn same_epoch_does_not_mean_same_capability() {
+        let now = Instant::now();
+        let a = Authority {
+            epoch: 8,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        };
+        let (_p, x) = AuthorityPublisher::new(a, now).unwrap();
+        let (_q, y) = AuthorityPublisher::new(a, now).unwrap();
+        assert!(x.same_generation(&x.clone()));
+        assert!(!x.same_generation(&y));
     }
 }

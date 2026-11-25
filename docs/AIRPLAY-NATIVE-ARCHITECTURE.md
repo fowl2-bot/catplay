@@ -599,3 +599,383 @@ or the complete CarManager event loop. No hardware interaction,
 discovery or live activation. Independent review of the earlier
 published ISSUE198 revision remains pending; follow-on commits
 are held locally until the reviewed boundary can advance.
+
+## ISSUE246 native audio ingress and timestamp-preserving handoff
+
+The native audio adapter uses the existing CatPlay ChaCha RTP
+decoder. It accepts explicitly negotiated matching 44.1/48 kHz
+stereo signed PCM, explicit byte order, a distinct stream key
+and a trusted RTP-to-source-clock anchor. Replay/nonmonotonic
+nonce, sequence/sample discontinuity, unexpected SSRC/type,
+unsupported format, AEAD failure, clock loss or authority
+revocation terminates the generation. Timestamp/SSRC and
+payload are authenticated by the existing codec; sequence/type
+are consistency checks, not authenticated fields. RTP sample
+clock wrap is handled with a cumulative integer sample count,
+without per-packet rounding drift. PTS mapping uses the same
+source clock as video and checks mapped time against the
+anchored timeline. No resampling or compressed audio decoding.
+
+The handoff has at most eight blocks, up to 100 ms of sample
+storage (at 48 kHz stereo signed 16-bit, at most 19,200 bytes
+of retained PCM), configurable tighter bounds and a due-time
+callback. Expiry, overflow or failed delivery discards all
+queued PCM; authority is checked again immediately before
+the synchronous callback. Any downstream wire transport must
+independently enforce revocation and teardown. No automatic
+resumption or arrival-time anchor fallback.
+
+The existing car-facing RtpRecorder generates its own sample
+counter and pacer, while PcmProxy transfers a PCM ring without
+the original PTS. Simply attaching that proxy does not prove
+A/V synchronization. Next integrate an explicit timestamp/
+pacing boundary and exclusive audio lease with real output
+tests, then restricted audio SETUP/anchor negotiation. The
+current native ingress is not wired into a runtime receiver
+or an output recorder, and endpoint/anchor provenance must
+be established by the control owner. No new runtime
+dependencies; real linked suite 101/101, standalone 72/72,
+C2A locked offline no-default-features check passed.
+
+## ISSUE246 timestamp-aware native UDP output
+
+The new restricted PCM output adopts a fresh exclusive connected
+UDP socket with concrete control IP/scope and exact negotiated
+peer port. The owner supplies a car sample-time/monotonic PTS
+anchor, distinct negotiated cipher and matching stereo format.
+Each due block is converted to big-endian PCM (matching the
+existing CatPlay PCM encoder) and encrypted by the actual
+CatPlay ChaCha RTP codec. One MTU-bounded datagram, no internal
+send queue. Cumulative sample counter and exact PTS continuity
+prevent silent retimestamping; a gap, oversize, expired block or
+failed send terminates the generation. Authority is rechecked
+immediately before the nonblocking send.
+
+NativeAudioBridge owns the connected input and output together.
+Each poll delivers at most one due block and accepts at most one
+datagram. One extra receive byte detects over-limit truncation.
+Both halves must share the same actual authority capability,
+generation and PCM format. Either failure closes both sockets
+and discards retained data. No detached task or deferred writer.
+Already transmitted UDP data cannot be recalled.
+
+Actual loopback ciphertext test passes phone RTP through
+authenticated PCM ingress, shared monotonic timeline and the
+new car-facing ciphertext output. Tests also verify wrap,
+PCM endian, discontinuity rejection and revocation. Full linked
+suite 105/105, standalone 73/73, locked offline C2A check passes.
+This is not yet an RTSP-negotiated audio lease. Existing car
+RTCP handler does not implement an audio clock anchor; sample
+time fields are presently unused. Next establish the actual
+negotiated source/car anchors, exclusive stream reservation,
+control disconnect propagation and audio TEARDOWN before any
+runtime wiring. Neither timing alignment nor audible A/V sync
+has been measured on hardware. No advertising, live activation,
+hardware interaction or new runtime dependency.
+
+## ISSUE246 exclusive negotiated car PCM output
+
+The transmitter has an explicit restricted MainAudio PCM
+SETUP/TEARDOWN reservation. Only negotiated ChaCha stereo
+44.1/48 kHz, one-way media, bounded 32–100 ms latency, concrete
+control endpoints, exact response stream ID/type and nonzero
+data/control ports are accepted. No redundant/high-accuracy
+timestamp extensions are selected. MainAudio/MainHighAudio
+normal setup is excluded while the reservation exists.
+An uncertain SETUP reserves the slot until TEARDOWN succeeds;
+a cancelled drain reuses its pending request. Failed teardown
+remains sticky. Neither setup nor an acknowledged teardown
+proves playback or a cleared remote audio buffer.
+
+ExclusiveAudioLease shares one owner of both UDP sockets and
+the cipher with the transmitter, with no duplicate writable
+FD. Lease or transmitter drop closes both sockets and cipher;
+RTSP queue closure is checked at each send. The leased native
+output requires an explicit sample-domain anchor and checks
+fresh authority immediately before the nonblocking syscall.
+The car's raw SETUP sample-time/timestamp fields are preserved
+as metadata, not treated as verified anchors.
+
+Real loopback RTSP and encrypted UDP tests cover accepted
+negotiation, ciphertext PCM/sample timestamp, exclusive
+conflict, revoke then exact MainAudio TEARDOWN, wrong stream ID
+cleanup, late SETUP response and cancelled drain resumption.
+108/108 linked tests, 73/73 standalone, locked offline C2A
+check passed. No new runtime dependency. The mock supplies an
+explicit synthetic anchor; real car/phone timing semantics,
+restricted receiver audio negotiation and integrated A/V owner
+lifecycle remain outstanding. No device, advertising or live
+activation. Follow-on work remains locally committed while the
+published ISSUE198 review boundary is pending.
+
+## ISSUE246 verified receiver-side audio offer
+
+A separate opt-in one-shot MainAudio offer is available only
+alongside verified mirror control, after screen SETUP. It
+requires a distinct nonzero stream ID, explicit concrete
+remote data/control ports, matching 44.1/48 kHz stereo PCM,
+one-way media, 32–100 ms latency, and no legacy or extended
+audio features. Both UDP sockets bind the control interface
+and connect the exact negotiated ports. The offer expires
+after two seconds and carries the same pinned controller
+trust and receiver clock as video. No automatic discovery
+or default receiver callsite is added.
+
+The bridge can consume this opaque transport together with a
+negotiated car output, explicit trusted audio anchor and SSRC.
+It retains both sockets, checks the shared control trust on
+poll and immediately before sending PCM, and revokes the
+whole audio path on failure. Teardown invalidates the control
+trust for video and audio. The source anchor is still an
+explicit caller obligation; neither undocumented RTCP data
+nor arrival time is accepted as proof. Actual iOS senders may
+not provide the required data port or supported PCM profile.
+
+The signed PairVerify/RTSP fixture tests video-first admission,
+stream-ID collision rejection, missing-port rejection, exact
+peer binding, single-use offers and shared control revocation.
+109/109 linked tests, 73/73 standalone, and locked offline C2A
+check pass. No real iOS, vehicle timing, integrated A/V owner
+or hardware activation is proven.
+
+## ISSUE246 A/V owner identity and anchor evidence (2026-11-25)
+
+Prior art confirms that realtime RAOP audio uses a separate
+RTP-to-NTP mapping, not the video timestamp itself:
+
+- https://openairplay.github.io/airplay-spec/audio/rtp_streams.html
+  (unofficial protocol documentation; realtime sync datagrams).
+- UxPlay exact cached source 48f5ce47c9ef694afccfac907c9e8828329657fe,
+  lib/raop_rtp.c around lines 504–535: parses RTP/NTP sync
+  fields from a control datagram. Later code has an arrival-based
+  approximation for initial AAC sync. Neither supplies authenticated
+  timestamp-anchor provenance in our restricted profile.
+- https://emanuelecozzi.net/docs/airplay2/rtp/ describes encrypted
+  data RTP with timestamp/SSRC AAD, not authentication of the
+  separate realtime sync datagram.
+- https://github.com/music-assistant/airplay-cli/blob/main/DESIGN.md
+  distinguishes realtime type 96 from buffered type 103 and
+  SETRATEANCHORTIME. Buffered/PTP negotiation is not implemented.
+- Local CatPlay has sample_time/timestamp/timestamp_raw_ns
+  plist fields but no consuming anchor implementation; existing
+  RTCP handler ignores payloads. Actual car timing semantics and
+  the exact iOS stream/profile/port negotiation remain unverified.
+
+Do not infer an authenticated anchor from the UDP packet's source
+address, arrival time, or raw control payload. No anchor producer
+has been added. For actual compatibility, distinguish correlation
+and timing-quality evidence from cryptographic authentication;
+decide an explicit trust policy only after protocol evidence.
+Our restricted PCM offer and sample timestamp assumptions are
+not yet demonstrated to interoperate with an iPhone or car.
+
+A verified audio companion can now be attached to the existing
+screen bridge only with both exclusive negotiated car leases,
+the exact same control-session capability (not merely the
+controller UUID), the same actual authority feed (not merely
+the epoch), and live owners. Audio is optional until attachment;
+an attempted invalid attachment fails closed, not silent fallback.
+Each bridge poll checks both owners before screen output, then
+runs bounded audio polling after video. Either error or video
+EOF revokes both, including audio lease; the existing screen
+owner's cleanup drains released stream reservations. A media
+write already accepted by the kernel cannot be retracted.
+No production attachment callsite is added. Positive integrated
+A/V lifecycle with verified anchors remains to be tested.
+The linked tests check shared control identity and denial of
+unverified audio even at the matching epoch, with both video
+sockets closed on denial. 110/110 linked tests; no new dependency.
+
+## ISSUE246 combined A/V lifecycle fixture
+
+A positive integration test combines real signed PairVerify,
+restricted receiver SETUP, correlated UDP timing probes and
+actual car-side RTSP SETUP of both exclusive leases. It attaches
+the companion audio bridge under the same authority and exact
+control identity, sends authenticated H.264 (including matching
+parameter sets) and encrypted stereo PCM on their separate
+media transports at a shared synthetic sender timestamp, and
+decodes both resulting car ciphertext streams. Controller
+TEARDOWN then closes both screen TCP endpoints and releases
+both exclusive reservations; the mock car acknowledges each
+RTSP TEARDOWN. The fixture uses the CatPlay timing epoch
+convention, explicit synthetic source/car sample anchors and
+real local monotonic clock conversion. The timestamp mapping
+helper bounds both remote and local skew to 100 ms and
+requires live verified control and synchronized timing; it
+does not establish source timestamp authenticity.
+
+111/111 linked tests and locked offline C2A check passed.
+This is a positive combined source/bridge/lease lifecycle,
+not the complete CarManager audio admission transaction,
+actual iOS interoperability, measured lip sync, or a verified
+real-world clock-anchor producer. Live activation remains off.
+
+## ISSUE246 serialized CarManager A/V admission
+
+The bounded local owner admission can carry an optional
+verified audio transport and explicitly established source/car
+sample anchors. Admission requires an exact shared control
+session, fresh authority, valid source clock mapping and no
+connected normal CarPlay phone. The existing display reservation
+and normal teardown precede a single transmitter-queue A/V
+SETUP transaction; neither lease is transferred until both
+requested transports have succeeded. The cancellation latch
+is dropped on pending-source removal, and checks control
+liveness and authority at dispatch, after drains, before/after
+each SETUP and before attaching sockets. Late or partial
+results drop leases; uncertain reservations persist until the
+existing cleanup transaction drains them. A connected normal
+phone revokes the pending/active mirror. No default activation
+or evidence provider is installed.
+
+The combined real loopback fixture exercises the new
+all-or-nothing transmitter transaction. Three new real RTSP
+regressions cover denied dispatch, revocation during screen
+SETUP (no audio SETUP sent), and revocation during audio SETUP
+(both reservations released via acknowledged teardown). 114/114
+linked tests and locked offline C2A compile pass. The full
+CarManager event loop has not been exercised by these fixtures.
+Anchor authenticity, actual iOS negotiation, vehicle-state
+authority and physical display/audio restoration remain
+unproven; no deployment or firmware repin.
+
+## ISSUE246 owner-port loss and manager cancellation
+
+Bind each admission's shared authority generation to the
+non-clonable local port's lifetime. Every authority read and
+publication rejects a dead port, even if the evidence
+publisher is still alive and fresh. A failed queue attempt
+may retry on the same port, never transfer an existing grant
+to another port. This makes port loss independent of the
+bounded command queue and denies the actual setup and write
+guards. Manager drop and direct normal-phone connection
+explicitly revoke the mirror; an overlay-initiated restoration
+phase drops the pending source before evaluating any late
+SETUP completion. The transmitter's closed watcher checks
+the cached error before waiting for another change.
+
+Two standalone authority tests and a signed PairVerify /
+owner-port queue test cover owner loss with a still-live
+publisher, competing port identities and the dispatch fence.
+117/117 linked tests, 75/75 standalone and locked offline C2A
+compile passed. Full C2A library test build preflight timed
+out compiling dependencies; the complete CarManager event
+loop and the cached-close fix have not been independently
+exercised. No Bluetooth, hardware, discovery or live media
+was activated. Real timing-anchor and vehicle authority
+evidence remain separate blockers.
+
+### Transmitter shutdown regression
+
+Actual loopback transmitter proxy shutdown previously panicked
+on the expected Tokio JoinError::Cancelled, before a late
+subscriber could inspect its closed notification. Treat the
+expected cancellation as normal shutdown; log unexpected task
+failure. The real proxy test now shuts down its worker and
+checks that two subsequent closed() calls immediately return
+the cached disconnect error. 118/118 linked tests pass.
+The full CarManager event-loop test remains outstanding.
+
+## ISSUE247 restricted capability profile and session slot
+
+The verify-only receiver now has a small explicit feature
+allowlist, independent of the legacy AppleTV/CarPlay profile.
+Without a configured screen offer it claims only HK encrypted
+control; screen offers add screen mirroring, and explicit
+experimental audio offers add only audio and PCM. The offline
+Bonjour descriptor and authenticated /info (including
+txtAirPlay) share these flags, canonical MAC identity and
+model. No FairPlay, legacy unencrypted audio, HEVC, password
+enrollment, CarPlay, HID or keepalive claims. Restricted info
+does not invoke legacy sink initialization/info hooks; optional
+audio metadata is only one-way 44.1/48 kHz stereo MainAudio
+Default/Media. No fabricated display geometry or latencies.
+FairPlay setup is rejected, RECORD requires an admitted screen,
+and closed control cannot negotiate again.
+
+One restricted session slot is shared by all receivers using
+the same AirPlayServerShared instance. Acquisition occurs at
+verified initial SETUP. The control trust retains the reservation
+until all outstanding capabilities are dropped, including after
+TEARDOWN revokes them; a second session cannot claim it early.
+This slot is separate from the normal phone lock; CarManager
+still controls phone precedence. No cross-process coordination
+or new listener is introduced.
+
+Signed PairVerify fixtures check exact feature/status and
+TXT/structured info consistency for video and optional PCM,
+legacy hook exclusion, FairPlay rejection, RECORD ordering,
+contention and slot release after media drop. 120/120 linked
+tests and locked offline C2A compile pass. Descriptor values
+(including the inherited AppleTV model) are an interoperability
+hypothesis, not verified iOS discovery behavior. No service
+registration, live advertisement or hardware activation.
+Actual encrypted control-wire fixture, iOS selection/negotiation
+and vehicle authority remain outstanding.
+
+### Restricted encrypted RTSP boundary
+
+Real loopback TCP receiver tests now drive signed PairVerify M1–M4,
+then authenticated control framing using the negotiated secret,
+fragmented encrypted info, initial SETUP, screen SETUP and RECORD.
+Unpaired SETUP cannot yield an offer even if the client later pairs.
+EOF and a deliberately corrupted control ciphertext revoke existing
+media trust. The restricted receiver decodes at most one plaintext
+RTSP frame before encryption and rejects a transition with trailing
+buffered plaintext, preventing batched or partially parsed requests
+from crossing the authentication boundary. Legacy receiver batching
+remains unchanged. Restricted receiver-level request/response logging
+and tracing are suppressed; this is not an exhaustive audit of lower
+layer logging.
+
+124/124 linked tests and locked offline C2A compile pass. This is an
+actual CatPlay control-wire fixture with synthetic enrolled identities,
+not evidence of compatibility with an iPhone or of safe live media.
+No advertised service, real devices, or deployment.
+
+### ISSUE246 negotiated PCM and anchor admission hardening
+
+The exclusive audio transport now exposes immutable negotiated
+format/response metadata and a consuming lease extraction. Its
+write boundary requires a fixed RTP v2 MainAudio header without
+padding, extensions or CSRCs, bounded stereo PCM payload and
+adequate buffer size. Aliased remote data/control ports are denied.
+Poisoned mutex cleanup still drops the socket and cipher owner;
+no claim of cryptographic memory zeroization.
+
+Both audio output constructors reject anchors outside the bounded
+age window. The bridge checks initial source/car anchor agreement
+before attachment, using the same 1 ns tolerance as its existing
+per-block timeline check. CarManager checks the correspondence
+before reserving display ownership. This deliberately rejects
+a changed clock mapping rather than silently retiming audio;
+real-world anchor production and any justified clock adjustment
+policy remain outstanding.
+
+127/127 linked tests and locked offline C2A compile passed.
+New regressions cover mismatched anchors before media, malformed
+RTP header rejection with acknowledged lease cleanup, and aliased
+negotiated ports. No hardware or live activation. Full manager
+event-loop validation remains outstanding.
+
+### ISSUE246 exact car-side control identity
+
+Both exclusive car media leases must originate from the same
+live RTSP client capability (shared control handle identity,
+not merely matching addresses or format). The screen lease
+tracks control liveness and transmitter-side release. Optional
+audio attachment is allowed only before the first bridge poll.
+Each screen write checks its lease and the companion lease's
+session identity; each audio write checks screen lease liveness
+as well as its existing own-control and authority guards.
+This is a point-of-use check, not an atomic remote revocation
+guarantee across a network syscall. No late audio attachment
+or silent downgrade to video-only is permitted.
+
+128/128 linked tests and locked offline C2A compile passed.
+Positive combined A/V transfer and separate live car RTSP
+sessions demonstrate same-session acceptance and mismatch
+denial; transmitter drop invalidates its screen lease. Actual
+sample anchors, real iOS interoperability, physical restoration
+and full CarManager event-loop evidence remain outstanding.
