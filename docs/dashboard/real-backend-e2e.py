@@ -2,10 +2,11 @@
 """Real browser -> loopback TCP -> exact firmware Rust parser/router -> 0600 PCM snapshot.
 
 No route.fulfill or fake JSON API. A test-only Rust adapter is compiled into
-an isolated COPY of firmware sources so the production listener stays
-intentionally UNWIRED. The only backend changes in this copy are:
+an isolated COPY of firmware sources. Historical mode exercises the
+router directly; production-listener mode uses the actual WebServer on loopback. The only backend changes in this copy are:
   * dynamic HEAD dashboard static asset pin (original assets.rs route semantics),
-  * a test-only 127.0.0.1 listener calling actual firmware parsing/routing.
+  * a test-only setup binding 127.0.0.1, with either the historical router
+    bridge or the actual production WebServer bind/run methods.
 Never publishes backend listener changes or writes to firmware source tree.
 
 `--prepare` populates the ignored staging crate for an offline Cargo build.
@@ -24,6 +25,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import tarfile
@@ -36,6 +38,7 @@ ROOT = DASHBOARD.parents[1]
 FIRMWARE_DEFAULT = Path('/data/workspace/v851se-integration-20261121-reviewed')
 STAGE = ROOT / 'target/host-backend-e2e'
 SHIM = DASHBOARD / 'fixtures/firmware-loopback-server.rs'
+PRODUCTION_SHIM = DASHBOARD / 'fixtures/firmware-production-listener.rs'
 API = '/api/v1/diagnostics/audio/pipeline'
 
 
@@ -82,8 +85,9 @@ def verify_staged(crate: Path, evidence: dict) -> None:
         'staged crate changed: prepare and compile again')
 
 
-def prepare(repo: Path, revision: str = 'HEAD') -> None:
-    assert SHIM.is_file()
+def prepare(repo: Path, revision: str = 'HEAD', production_listener: bool = False) -> None:
+    shim = PRODUCTION_SHIM if production_listener else SHIM
+    assert shim.is_file()
     assets = DASHBOARD / 'dist'
     manifest = json.loads((assets / 'asset-manifest.json').read_text())
     assert manifest['version'] == 1 and len(manifest['assets']) == 2
@@ -130,7 +134,7 @@ def prepare(repo: Path, revision: str = 'HEAD') -> None:
     source = target / 'src/web/mod.rs'
     assert 'mod host_e2e;' not in source.read_text()
     source.write_text(source.read_text() + '\n#[cfg(test)]\nmod host_e2e;\n')
-    shutil.copy2(SHIM, target / 'src/web/host_e2e.rs')
+    shutil.copy2(shim, target / 'src/web/host_e2e.rs')
     evidence = {
         'dashboard_git_sha': source_head(ROOT),
         'firmware_git_sha': commit,
@@ -141,6 +145,7 @@ def prepare(repo: Path, revision: str = 'HEAD') -> None:
         'firmware_pin_is_current': source_hashes['firmware_original_static_manifest_sha256'] == sha256((assets / 'asset-manifest.json').read_bytes()),
         'staged_crate_sha256': tree_digest(target),
         'test_only': True,
+        'production_listener': production_listener,
     }
     (STAGE / 'source-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
     print('PREPARED isolated backend source overlay:', target, flush=True)
@@ -412,6 +417,24 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
     print(f'PASS browser made {len(page_requests)} actual same-origin HTTP requests; ZERO intercepted responses', flush=True)
 
 
+def check_production_boundary(base: str) -> None:
+    port = int(base.rsplit(':', 1)[1])
+    # Actual alternate loopback peer (not the admitted 127.0.0.1 address).
+    with socket.create_connection(('127.0.0.1', port), timeout=3,
+                                  source_address=('127.0.0.2', 0)) as connection:
+        connection.sendall(f'GET {API} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'.encode())
+        response = connection.makefile('rb')
+        with response:
+            assert response.readline().startswith(b'HTTP/1.1 403')
+    for path in ['/api/v1/phones/identifiers', '/api/v1/phones/select',
+                 '/api/v1/actions/reboot-dongle']:
+        assert http(base, path, method='POST')[0] == 403, path
+    assert http(base, '/api/v1/actions')[0] == 503
+    assert http(base, '/props')[0] == 403
+    assert http(base, extra={'Origin': base.replace('http:', 'https:')})[0] == 403
+    print('PASS real WebServer peer, origin and read-only action boundaries', flush=True)
+
+
 def run() -> None:
     evidence = json.loads((STAGE / 'source-evidence.json').read_text())
     assert evidence['source_static_manifest_sha256'] == sha256((DASHBOARD / 'dist/asset-manifest.json').read_bytes()), 'compiled frontend changed: prepare and compile again'
@@ -427,6 +450,8 @@ def run() -> None:
         directory = Path(private)
         os.chmod(directory, 0o700)
         with server(crate, directory, True) as base:
+            if evidence.get("production_listener"):
+                check_production_boundary(base)
             real_browser_checks(base, directory, evidence['firmware_source_js'], evidence['current_dashboard_js'])
         write_snapshot(directory, sample())
         with server(crate, directory, False) as base:
@@ -434,7 +459,7 @@ def run() -> None:
             assert code == 503 and b'unavailable' in body
             code, _, body = http(base, '/admin.html')
             assert code == 200
-            print('PASS original production listener route_request refuses optional PCM telemetry (503), even when file exists',flush=True)
+            print('PASS context-disabled listener refuses optional PCM telemetry (503), even when file exists',flush=True)
     print('PASS test servers killed and private test snapshots destroyed', flush=True)
 
 
@@ -444,9 +469,10 @@ if __name__ == '__main__':
     cli.add_argument('--run', action='store_true')
     cli.add_argument('--firmware-repo', type=Path, default=FIRMWARE_DEFAULT)
     cli.add_argument('--firmware-revision', default='HEAD', help='Git commit/ref resolved once during prepare')
+    cli.add_argument('--production-listener', action='store_true', help='use actual WebServer bind/run (ISSUE264 or later)')
     options = cli.parse_args()
     if options.prepare:
-        prepare(options.firmware_repo, options.firmware_revision)
+        prepare(options.firmware_repo, options.firmware_revision, options.production_listener)
     if options.run:
         run()
     if not options.prepare and not options.run:

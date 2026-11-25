@@ -29,7 +29,11 @@ NODE="$ROOT/target/toolchain/node-v22.21.1-linux-x64/bin/node"
 if [[ -x "$NODE" ]]; then
   "$NODE" scripts/verify-dist.mjs
 fi
-PYTHONDONTWRITEBYTECODE=1 python3 "$DASHBOARD/real-backend-e2e.py" --prepare --firmware-repo "$FIRMWARE_REPO" --firmware-revision "${CATPLAY_FIRMWARE_REVISION:-HEAD}"
+listener_args=()
+if [[ "${CATPLAY_PRODUCTION_LISTENER:-0}" == 1 ]]; then
+  listener_args+=(--production-listener)
+fi
+PYTHONDONTWRITEBYTECODE=1 python3 "$DASHBOARD/real-backend-e2e.py" "${listener_args[@]}" --prepare --firmware-repo "$FIRMWARE_REPO" --firmware-revision "${CATPLAY_FIRMWARE_REVISION:-HEAD}"
 # Environment is a private sysroot, not an on-host package install.
 # shellcheck disable=SC1090
 source "$NATIVE_ENV"

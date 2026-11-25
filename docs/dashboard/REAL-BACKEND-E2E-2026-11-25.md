@@ -132,3 +132,37 @@ python3 docs/dashboard/real_backend_e2e_test.py
 
 The current acceptance closes the **host frontend/backend contract gap** but
 **not** the deployment, live listener activation or CarPlay hardware gaps.
+
+## ISSUE-268: actual WebServer listener acceptance
+
+ISSUE-264 has since been independently approved. To exercise its actual
+production listener rather than the historical routing bridge:
+
+```sh
+CATPLAY_PRODUCTION_LISTENER=1 \
+CATPLAY_FIRMWARE_REVISION=87d4acc1ca62781132e3455717b419202c02305d \
+./docs/dashboard/run-real-backend-e2e.sh
+```
+
+The test-only setup calls the actual WebServer bind/run methods on interface
+lo, address 127.0.0.1 and a kernel-assigned port. It supplies an isolated
+fixture directory and its owner's UID instead of the target's /run/catplay
+and root UID. No custom request parsing, context construction per request,
+socket handling or HTTP responses replace production logic. The disabled
+control removes diagnostics context before accepting requests on the same
+loopback-only binding. The production AP constructor, daemon startup,
+physical interface and root-owned runtime producer are not exercised.
+
+Exact firmware 87d4acc and approved dashboard 3d57643 passed Chromium
+320/390/1280, real private snapshot gates, visible PCM expiry, and context-off
+503. The real listener also rejected a connection from 127.0.0.2, a mismatched
+HTTPS Origin, and POSTs to identifiers, phone selection and reboot actions.
+The historical bridge on eeec11a and three harness unit tests still pass.
+
+The approved dashboard build manifest was
+9bfb0958cdec9681c44a71bdb42b4b5c1618f3e25ba8e9bccee4cf7ba4a27531
+(admin-FSlsVAA-.js). Firmware 87d4acc still embeds the earlier 276d8ae
+dashboard; this test overlays the current reviewed assets in the isolated
+copy only. It therefore proves the new listener and UI contract together,
+not that a final repinned ARM image exists. No production source, hardware,
+AP or service changes.
