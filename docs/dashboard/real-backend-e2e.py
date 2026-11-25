@@ -24,9 +24,9 @@ import re
 import select
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -51,9 +51,38 @@ def sha256(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def prepare(repo: Path) -> None:
-    crate = firmware_crate(repo)
-    assert (crate / 'Cargo.lock').is_file() and (crate / 'src/web/mod.rs').is_file()
+def archive_crate(repo: Path, revision: str, target: Path) -> str:
+    # Resolve once; never copy an independently owned mutable worktree.
+    commit = subprocess.check_output(
+        ['git', '-C', str(repo), 'rev-parse', '--verify', '--end-of-options', revision + '^{commit}'],
+        text=True).strip()
+    subtree = 'meta-carlinkit/recipes-bsp/carlinkit-otalib'
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['git', '-C', str(repo), 'archive', '--format=tar',
+                        f'{commit}:{subtree}'], stdout=archive, check=True)
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as tar:
+            tar.extractall(target, filter='data')
+    return commit
+
+
+def tree_digest(root: Path) -> str:
+    # Include every staged file (not just the three router modules).
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob('*')):
+        assert not path.is_symlink(), f'unexpected staged symlink: {path}'
+        if path.is_file():
+            relative = path.relative_to(root).as_posix().encode()
+            digest.update(relative + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def verify_staged(crate: Path, evidence: dict) -> None:
+    assert tree_digest(crate) == evidence['staged_crate_sha256'], (
+        'staged crate changed: prepare and compile again')
+
+
+def prepare(repo: Path, revision: str = 'HEAD') -> None:
     assert SHIM.is_file()
     assets = DASHBOARD / 'dist'
     manifest = json.loads((assets / 'asset-manifest.json').read_text())
@@ -71,7 +100,14 @@ def prepare(repo: Path) -> None:
     target = STAGE / 'crate'
     if target.exists():
         shutil.rmtree(target)
-    shutil.copytree(crate, target, symlinks=False, ignore=shutil.ignore_patterns('target', '*.swp'))
+    commit = archive_crate(repo, revision, target)
+    assert (target / 'Cargo.lock').is_file() and (target / 'src/web/mod.rs').is_file()
+    source_hashes = {
+        'firmware_router_sha256': sha256((target / 'src/web/mod.rs').read_bytes()),
+        'firmware_deep_router_sha256': sha256((target / 'src/web/tools/deep.rs').read_bytes()),
+        'firmware_tools_sha256': sha256((target / 'src/web/tools.rs').read_bytes()),
+        'firmware_original_static_manifest_sha256': sha256((target / 'src/web/assets/asset-manifest.json').read_bytes()),
+    }
     # The staging checkout is nested under CatPlay's unrelated Cargo workspace;
     # make this COPY an independent workspace without touching either owner.
     (target / 'Cargo.toml').write_text((target / 'Cargo.toml').read_text() + '\n[workspace]\n')
@@ -97,15 +133,13 @@ def prepare(repo: Path) -> None:
     shutil.copy2(SHIM, target / 'src/web/host_e2e.rs')
     evidence = {
         'dashboard_git_sha': source_head(ROOT),
-        'firmware_git_sha': source_head(repo),
-        'firmware_router_sha256': sha256((crate / 'src/web/mod.rs').read_bytes()),
-        'firmware_deep_router_sha256': sha256((crate / 'src/web/tools/deep.rs').read_bytes()),
-        'firmware_tools_sha256': sha256((crate / 'src/web/tools.rs').read_bytes()),
+        'firmware_git_sha': commit,
+        **source_hashes,
         'source_static_manifest_sha256': sha256((assets / 'asset-manifest.json').read_bytes()),
-        'firmware_original_static_manifest_sha256': sha256((crate / 'src/web/assets/asset-manifest.json').read_bytes()),
         'firmware_source_js': old_js,
         'current_dashboard_js': new_js,
-        'firmware_pin_is_current': old_js == new_js,
+        'firmware_pin_is_current': source_hashes['firmware_original_static_manifest_sha256'] == sha256((assets / 'asset-manifest.json').read_bytes()),
+        'staged_crate_sha256': tree_digest(target),
         'test_only': True,
     }
     (STAGE / 'source-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
@@ -113,43 +147,43 @@ def prepare(repo: Path) -> None:
     print(json.dumps(evidence, indent=2), flush=True)
 
 
-def port_number() -> int:
-    sock = socket.socket()
-    try:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-    finally:
-        sock.close()
+def ready_port(output: bytes) -> int | None:
+    match = re.search(rb'CATPLAY_E2E_READY 127\.0\.0\.1:([0-9]{1,5})\r?\n', output)
+    if match:
+        port = int(match.group(1))
+        if 1024 <= port <= 65535:
+            return port
+    return None
 
 
 @contextmanager
 def server(crate: Path, directory: Path, enabled: bool):
-    port = port_number()
-    env = dict(os.environ, CATPLAY_E2E_PORT=str(port),
+    env = dict(os.environ,
                CATPLAY_E2E_PRIVATE_DIR=str(directory),
                CATPLAY_E2E_CONTEXT='enabled' if enabled else 'disabled')
     # Run only the test-only loopback adapter. No binary is installed or daemonized.
     cmd = ['cargo', 'test', '--offline', '--locked', '--lib',
            'web::host_e2e::serve_loopback_until_terminated', '--', '--ignored', '--nocapture', '--test-threads=1']
     proc = subprocess.Popen(cmd, cwd=crate, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-    lines = []
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    output = b''
     try:
         deadline = time.monotonic() + 45
-        ready = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError(f'backend terminated: {"".join(lines)[-5000:]}')
+                raise RuntimeError(f'backend terminated: {output[-5000:]!r}')
             readable, _, _ = select.select([proc.stdout], [], [], 0.3)
             if not readable:
                 continue
-            line = proc.stdout.readline()
-            lines.append(line)
-            if 'CATPLAY_E2E_READY ' in line:
-                ready = True
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError(f'backend closed stdout: {output[-5000:]!r}')
+            output = (output + chunk)[-65536:]
+            port = ready_port(output)
+            if port is not None:
                 break
-        if not ready:
-            raise RuntimeError(f'backend never bound localhost TCP: {"".join(lines)[-3500:]}')
+        else:
+            raise RuntimeError(f'backend never bound localhost TCP: {output[-3500:]!r}')
         yield f'http://127.0.0.1:{port}'
     finally:
         if proc.poll() is None:
@@ -365,19 +399,15 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
     print(f'PASS browser made {len(page_requests)} actual same-origin HTTP requests; ZERO intercepted responses', flush=True)
 
 
-def run(repo: Path) -> None:
+def run() -> None:
     evidence = json.loads((STAGE / 'source-evidence.json').read_text())
     assert evidence['source_static_manifest_sha256'] == sha256((DASHBOARD / 'dist/asset-manifest.json').read_bytes()), 'compiled frontend changed: prepare and compile again'
     crate = STAGE / 'crate'
     assert (crate / 'src/web/host_e2e.rs').exists()
-    # Check source provenance each run, so tests cannot silently use stale backend.
-    # Integration workers may advance unrelated build/Yocto commits during a
-    # test. Reject changes to any firmware route byte, not unrelated commits.
-    original = firmware_crate(repo) / 'src/web'
-    for path, field in [('mod.rs','firmware_router_sha256'),
-                        ('tools/deep.rs','firmware_deep_router_sha256'),
-                        ('tools.rs','firmware_tools_sha256')]:
-        assert evidence[field] == sha256((original / path).read_bytes()), path
+    # The source checkout can advance independently after preparation.
+    # Validate the exact immutable staged crate, including the test shim.
+    verify_staged(crate, evidence)
+    print('Testing pinned firmware commit', evidence['firmware_git_sha'], flush=True)
     # Cargo build step is performed separately to avoid silent long-running
     # compile or unintended live host startup if the tool is interrupted.
     with tempfile.TemporaryDirectory(prefix='private-snap-',dir=STAGE) as private:
@@ -400,10 +430,11 @@ if __name__ == '__main__':
     cli.add_argument('--prepare', action='store_true')
     cli.add_argument('--run', action='store_true')
     cli.add_argument('--firmware-repo', type=Path, default=FIRMWARE_DEFAULT)
+    cli.add_argument('--firmware-revision', default='HEAD', help='Git commit/ref resolved once during prepare')
     options = cli.parse_args()
     if options.prepare:
-        prepare(options.firmware_repo)
+        prepare(options.firmware_repo, options.firmware_revision)
     if options.run:
-        run(options.firmware_repo)
+        run()
     if not options.prepare and not options.run:
         cli.error('pass --prepare or --run')

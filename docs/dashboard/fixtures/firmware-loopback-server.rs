@@ -12,11 +12,10 @@ use std::{ffi::CString, net::TcpListener, time::{SystemTime, UNIX_EPOCH}};
 #[test]
 #[ignore = "only run by real-backend-e2e.py on 127.0.0.1"]
 fn serve_loopback_until_terminated() {
-    let port: u16 = std::env::var("CATPLAY_E2E_PORT").unwrap().parse().unwrap();
-    assert!(port >= 1024);
     let dir = std::env::var("CATPLAY_E2E_PRIVATE_DIR").unwrap();
     let dir = CString::new(dir).unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
     println!("CATPLAY_E2E_READY 127.0.0.1:{port}");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue; };

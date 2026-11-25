@@ -31,8 +31,9 @@ Playwright Chromium resources:
 ./docs/dashboard/run-real-backend-e2e.sh
 ```
 
-The wrapper checks current precompressed dashboard manifest integrity, copies
-an immutable **snapshot** of the firmware crate into the **ignored**
+The wrapper checks current precompressed dashboard manifest integrity, extracts
+the tracked firmware crate from one resolved Git commit (not the mutable
+integration worktree) into the **ignored**
 `target/host-backend-e2e/crate` directory, appends
 `#[cfg(test)] mod host_e2e` to its copied Rust web module, and compiles the
 minimal [host-only Rust bridge](fixtures/firmware-loopback-server.rs) as an
@@ -43,11 +44,16 @@ frontend, the test-only staging copy replaces **only the static compiled asset
 pin** with the verified current `dist` HTML/JS (and `.br` / `.gz`). The
 original firmware checkout is never edited. Set `CATPLAY_FIRMWARE_REPO`,
 `CATPLAY_NATIVE_ENV`, and `CATPLAY_BROWSER_ROOT` to override the development
-host defaults.
+host defaults. Set `CATPLAY_FIRMWARE_REVISION` to the exact reviewed firmware
+commit to reproduce a prior run; otherwise `HEAD` is resolved once during
+preparation. The wrapper requires Python 3.12 and `flock`, and holds an
+exclusive nonblocking staging lock across prepare/build/run. Use the wrapper
+rather than invoking internal phases concurrently.
 
 The Python runner [real-backend-e2e.py](real-backend-e2e.py) creates a private
-throwaway directory and chooses an ephemeral loopback port. It starts the
-ignored Rust test server, waits for its readiness marker, runs all browser
+throwaway directory and starts the ignored Rust test server, which binds port zero on 127.0.0.1
+and publishes the kernel-assigned port in its readiness marker. This avoids
+a check-then-bind race. The runner waits for that marker, runs all browser
 and HTTP checks, terminates the entire server process group, and destroys the
 snapshots even on assertion failure. No public listener, car dongle, media
 sample, external route, Home Assistant or Tailscale service is touched.
@@ -89,12 +95,22 @@ hardware-latency measurement.
 - Firmware-pinned manifest SHA-256: `6408c75c2675130544a2e424b5ba0993e5ce02503cc4899b168e199a49bd4f58`.
 - Current compiled JS: `admin-Cuz5-0oC.js`; firmware still embeds older `admin-BDHNunfO.js`.
 
-An integration worker may advance the firmware Git HEAD during tests without
-changing the route. To avoid attributing unrelated commits, the runnable
-harness checks **byte hashes** of all three firmware route modules and the
-frontend asset manifest against the staged sources on every run. A changed
-route or asset bundle must be staged and compiled afresh; an unrelated Yocto
-build commit does not incorrectly fail a host acceptance test.
+An integration worker may advance the firmware Git HEAD or modify its worktree
+during tests. ISSUE-265 resolves the requested Git revision once, archives its
+tracked crate, records hashes of the original route modules and asset
+manifest, and checks a full staged-file content digest before browser
+acceptance. It therefore does not silently mix dirty or changing peer source
+with the reported commit. The digest includes the test adapter and staged
+assets; current frontend manifest identity is also checked. The wrapper
+serializes shared staging access. This is a reproducibility/integrity check,
+not a defense against a malicious local user who can rewrite both evidence
+and files.
+
+Run the lightweight harness regression tests independently with:
+
+```sh
+python3 docs/dashboard/real_backend_e2e_test.py
+```
 
 ## Still to do before a real V851SE release
 
