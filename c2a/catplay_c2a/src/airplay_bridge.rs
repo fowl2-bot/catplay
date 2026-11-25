@@ -70,6 +70,10 @@ impl AuthenticatedMirrorBridge {
         })
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn terminal(&self) -> Option<Invalidation> {
         self.source.terminal()
     }

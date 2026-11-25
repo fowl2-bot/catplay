@@ -316,3 +316,15 @@ tests total), C2A no-default-features cargo check passes. Added a
 two-socket actual-cipher fixture to test-real-codec.sh; full linked
 harness tests remain unexecuted due to bounded native build time.
 The live RTSP and screen ownership integration remains disabled.
+
+## Linked real-codec and display ownership checkpoint
+
+The isolated real-library harness builds and runs successfully with
+the native toolchain: 74/74 tests, including actual encrypted TCP
+forwarding, idle expiry, both-socket teardown, tag/AAD/body tampering
+and replay rejection. First uninterrupted build took 1m49s; previous
+short timeouts restarted native compilation. Reproduction:
+`experiments/airplay/test-real-codec.sh` with the private native-host
+environment. Existing C2A no-default-features check passes. Four
+display ownership state tests are included. Real RTSP negotiation
+and authority/remote-restoration integration remain disabled.

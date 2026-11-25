@@ -560,4 +560,34 @@ mod socket_tests {
         }
         assert!(wire.is_empty());
     }
+
+    #[test]
+    fn actual_cipher_rejects_header_body_and_tag_tampering_and_replay() {
+        use catplay_carplay::screen::{AuthenticatedScreenDecoder, RestrictedScreenEvent};
+        let mut sender = ScreenFrameCodec::chacha(SECRET, STREAM, false);
+        let mut h = ScreenFrameHeader {
+            opcode: ScreenOpCode::VideoFrame,
+            ..Default::default()
+        };
+        h.params[0] = Value64::from_u64(42);
+        let mut wire = BytesMut::new();
+        sender
+            .encode(ScreenFrame::new(h, BytesMut::from(&b"cipher fixture"[..])), &mut wire)
+            .unwrap();
+        for index in [8, 128, wire.len() - 1] {
+            let mut decoder = AuthenticatedScreenDecoder::new(SECRET, STREAM, 512 * 1024).unwrap();
+            let mut bad = wire.clone();
+            bad[index] ^= 1;
+            assert!(decoder.decode(&mut bad).is_err());
+            assert!(decoder.is_terminal());
+            assert!(decoder.decode(&mut wire.clone()).is_err());
+        }
+        let mut decoder = AuthenticatedScreenDecoder::new(SECRET, STREAM, 512 * 1024).unwrap();
+        assert!(matches!(
+            decoder.decode(&mut wire.clone()).unwrap(),
+            Some(RestrictedScreenEvent::Picture(_))
+        ));
+        assert!(decoder.decode(&mut wire.clone()).is_err());
+        assert!(decoder.is_terminal());
+    }
 }

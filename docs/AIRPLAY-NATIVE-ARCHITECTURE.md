@@ -371,3 +371,47 @@ bridge test was added to the isolated harness. Native dependency
 compilation and the test-target check hit their bounded time limits;
 the four complete socket/bridge tests remain unexecuted. Do not claim
 end-to-end runtime validation.
+
+## Display reservation and actual linked codec validation
+
+The display ownership state machine now runs through OverlayManager and
+CarManager: Normal -> DrainingNormal -> AwaitingMirror -> Mirroring ->
+RestoreRequired. Reservation requires fresh eligible authority and an
+unused generation. The CarManager reservation hook rejects pending
+normal setup or queued/in-flight transactions and schedules dropping
+the old screen guard and draining the existing RTSP TEARDOWN queue.
+The existing transmitter teardown task closes the old TCP transport,
+sends TEARDOWN and awaits its response. Only successful completion
+advances the matching reservation. Any stale or conflicting setup
+completion, expiry, loss of screen mode, HID interaction, explicit
+revocation or force-keyframe request fails closed. While reserved,
+normal setup is fenced and legacy frames are discarded/acknowledged;
+the overlay loop polls the exclusive bridge on a proposed 10 ms
+cadence without waiting for a legacy video sink. Returning to normal
+requires a matching explicit remote restoration/reset acknowledgment.
+The fixed authority freshness is 250 ms; an in-flight negotiation
+requires independently refreshed trusted evidence.
+
+This is still opt-in: no production caller constructs a fresh exclusive
+car transport or invokes the reservation. Restricted RTSP media SETUP
+remains disabled. The timer is cooperative within CarManager's event
+loop, not a measured or hard real-time scheduling guarantee. Local TCP
+shutdown and teardown response are not evidence of safe head-unit
+blanking. Trusted parked/focus data and actual remote restoration
+still need implementation/validation.
+
+The prior native build blocker was resolved by running one uninterrupted
+bounded build in the private target. The actual linked CatPlay harness
+now passes 74 tests, including four real encrypted TCP socket/bridge
+tests, real ciphertext header/body/tag corruption and replay rejection,
+four new display-state tests, and existing adapter/regression tests.
+The actual C2A no-default-features Cargo check passes with the new
+CarManager reservation and overlay hooks. The separate crate-level HAP
+pairing tests remain unexecuted because of the missing dev dependencies.
+No new dependencies or target/hardware changes.
+
+Next: negotiate a fresh exclusive car stream through the existing RTSP
+transmitter transaction machinery, connect the restricted verified
+AppleTV receiver's SETUP to a bounded reverse socket accept and trusted
+authority provider, and prove safe restoration before enabling a live
+endpoint.
