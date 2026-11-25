@@ -122,6 +122,9 @@ impl NativeAudioOutput {
     pub(crate) fn authority(&self) -> &AuthorityReader {
         &self.authority
     }
+    pub(crate) fn has_exclusive_lease(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.is_live())
+    }
     pub fn epoch(&self) -> u64 {
         self.epoch
     }

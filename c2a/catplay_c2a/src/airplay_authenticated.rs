@@ -277,6 +277,12 @@ impl AuthenticatedMirrorSocket {
         owner.control = Some(trust);
         Ok(owner)
     }
+    pub(crate) fn control_trust(&self) -> Option<&catplay_carplay::carplay_rx::sink::MirrorControlTrust> {
+        self.control.as_ref()
+    }
+    pub(crate) fn authority_feed(&self) -> Option<&crate::airplay::AuthorityReader> {
+        self.authority_feed.as_ref()
+    }
     pub fn has_verified_control(&self) -> bool {
         self.control.as_ref().is_some_and(|t| t.valid())
     }
@@ -638,6 +644,94 @@ mod socket_tests {
                 assert!(i.terminal().is_some());
             }
         }
+    }
+
+    #[test]
+    fn av_owner_rejects_unverified_audio_even_with_matching_epoch_and_closes_video() {
+        use crate::airplay::{AuthorityPublisher, PcmFormat};
+        use crate::airplay_adapter::H264Capabilities;
+        use crate::airplay_audio::{AudioAnchor, NativeAudioIngress, PcmByteOrder};
+        use crate::airplay_audio_bridge::NativeAudioBridge;
+        use crate::airplay_audio_output::{CarAudioAnchor, NativeAudioOutput};
+        use crate::airplay_bridge::AuthenticatedMirrorBridge;
+        use std::net::UdpSocket;
+        let now = Instant::now();
+        let (_publisher, reader) = AuthorityPublisher::new(authority(now), now).unwrap();
+        let (rx, mut phone, binding) = pair();
+        let mut source = AuthenticatedMirrorSocket::adopt(rx, binding, ingress(now), now).unwrap();
+        source.bind_authority_feed(reader.clone()).unwrap();
+        let (tx, mut car, _) = pair();
+        let (_, clock) = catplay_carplay::clock::TimingServer::new();
+        let mut video = AuthenticatedMirrorBridge::new(
+            source,
+            tx,
+            ScreenFrameCodec::chacha([17; 32], 11, false),
+            clock.boxed(),
+            H264Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                max_level: 42,
+                baseline: true,
+                main: true,
+                high: true,
+            },
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let format = PcmFormat { rate: 48000, channels: 2 };
+        let input = NativeAudioIngress::new(
+            [13; 32],
+            4,
+            1,
+            96,
+            format,
+            format,
+            PcmByteOrder::BigEndian,
+            AudioAnchor {
+                rtp_timestamp: 1,
+                source_timestamp: NtpU64::ZERO,
+            },
+            Box::new(FixtureClock(now)),
+            reader.clone(),
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let car_audio = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let out = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = car_audio.local_addr().unwrap();
+        out.connect(peer).unwrap();
+        let output = NativeAudioOutput::adopt(
+            out,
+            MediaPeerBinding::new("127.0.0.1:0".parse().unwrap(), peer).unwrap(),
+            peer,
+            [14; 32],
+            5,
+            format,
+            CarAudioAnchor { pts: now, sample_time: 1 },
+            0,
+            96,
+            reader,
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let phone_audio = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = phone_audio.local_addr().unwrap();
+        inp.connect(peer).unwrap();
+        let audio = NativeAudioBridge::adopt(
+            inp,
+            MediaPeerBinding::new("127.0.0.1:0".parse().unwrap(), peer).unwrap(),
+            peer,
+            input,
+            output,
+        )
+        .unwrap();
+        assert_eq!(video.attach_audio(audio), Err(Error::Permission));
+        assert!(video.terminal().is_some());
+        closed(&mut phone);
+        closed(&mut car);
     }
 
     #[test]

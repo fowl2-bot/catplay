@@ -28,6 +28,11 @@ struct Trust {
 #[derive(Clone)]
 pub struct MirrorControlTrust(Arc<Trust>);
 impl MirrorControlTrust {
+    /// Exact control-session identity, not just controller identity.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn valid(&self) -> bool {
         let valid = self.0.active.load(Ordering::Acquire) && self.0.store.find_paired_by_id(&self.0.controller) == Some(self.0.key);
         if !valid {

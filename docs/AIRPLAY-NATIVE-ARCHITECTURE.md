@@ -737,3 +737,51 @@ peer binding, single-use offers and shared control revocation.
 109/109 linked tests, 73/73 standalone, and locked offline C2A
 check pass. No real iOS, vehicle timing, integrated A/V owner
 or hardware activation is proven.
+
+## ISSUE246 A/V owner identity and anchor evidence (2026-11-25)
+
+Prior art confirms that realtime RAOP audio uses a separate
+RTP-to-NTP mapping, not the video timestamp itself:
+
+- https://openairplay.github.io/airplay-spec/audio/rtp_streams.html
+  (unofficial protocol documentation; realtime sync datagrams).
+- UxPlay exact cached source 48f5ce47c9ef694afccfac907c9e8828329657fe,
+  lib/raop_rtp.c around lines 504–535: parses RTP/NTP sync
+  fields from a control datagram. Later code has an arrival-based
+  approximation for initial AAC sync. Neither supplies authenticated
+  timestamp-anchor provenance in our restricted profile.
+- https://emanuelecozzi.net/docs/airplay2/rtp/ describes encrypted
+  data RTP with timestamp/SSRC AAD, not authentication of the
+  separate realtime sync datagram.
+- https://github.com/music-assistant/airplay-cli/blob/main/DESIGN.md
+  distinguishes realtime type 96 from buffered type 103 and
+  SETRATEANCHORTIME. Buffered/PTP negotiation is not implemented.
+- Local CatPlay has sample_time/timestamp/timestamp_raw_ns
+  plist fields but no consuming anchor implementation; existing
+  RTCP handler ignores payloads. Actual car timing semantics and
+  the exact iOS stream/profile/port negotiation remain unverified.
+
+Do not infer an authenticated anchor from the UDP packet's source
+address, arrival time, or raw control payload. No anchor producer
+has been added. For actual compatibility, distinguish correlation
+and timing-quality evidence from cryptographic authentication;
+decide an explicit trust policy only after protocol evidence.
+Our restricted PCM offer and sample timestamp assumptions are
+not yet demonstrated to interoperate with an iPhone or car.
+
+A verified audio companion can now be attached to the existing
+screen bridge only with both exclusive negotiated car leases,
+the exact same control-session capability (not merely the
+controller UUID), the same actual authority feed (not merely
+the epoch), and live owners. Audio is optional until attachment;
+an attempted invalid attachment fails closed, not silent fallback.
+Each bridge poll checks both owners before screen output, then
+runs bounded audio polling after video. Either error or video
+EOF revokes both, including audio lease; the existing screen
+owner's cleanup drains released stream reservations. A media
+write already accepted by the kernel cannot be retracted.
+No production attachment callsite is added. Positive integrated
+A/V lifecycle with verified anchors remains to be tested.
+The linked tests check shared control identity and denial of
+unverified audio even at the matching epoch, with both video
+sockets closed on denial. 110/110 linked tests; no new dependency.

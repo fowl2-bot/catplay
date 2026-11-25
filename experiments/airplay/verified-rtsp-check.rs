@@ -215,6 +215,7 @@ mod tests {
         assert!(binding.matches(rx.local_addr().unwrap(), rx.peer_addr().unwrap()));
         assert_eq!(rx.local_addr().unwrap().port(), setup.streams[0].data_port);
         assert!(trust.valid() && video_trust.valid());
+        assert!(trust.same_session(&video_trust));
         assert!(receiver.process_request(&req, &mut resp).await.is_err(), "single offer");
         let teardown = RtspRequest::new(RtspMethod::Teardown, "rtsp://fixture");
         receiver

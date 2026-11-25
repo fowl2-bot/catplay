@@ -96,6 +96,36 @@ impl NativeAudioBridge {
         bridge.control_trust = Some(trust);
         Ok(bridge)
     }
+    /// Admission is tied to the exact video control and authority
+    /// capabilities, plus a negotiated exclusive car audio lease.
+    pub(crate) fn belongs_to(
+        &self,
+        control: &catplay_carplay::carplay_rx::sink::MirrorControlTrust,
+        authority: &crate::airplay::AuthorityReader,
+        epoch: u64,
+    ) -> bool {
+        !self.terminal()
+            && self.output.has_exclusive_lease()
+            && self.input.epoch() == epoch
+            && self.input.authority().same_generation(authority)
+            && self
+                .control_trust
+                .as_ref()
+                .is_some_and(|t| t.valid() && t.same_session(control))
+    }
+    pub(crate) fn tick(&mut self) -> Result<(), Error> {
+        let result = (|| {
+            if self.terminal() || self.control_trust.as_ref().is_some_and(|t| !t.valid()) {
+                return Err(Error::Permission);
+            }
+            self.input.tick(Instant::now())?;
+            self.output.tick(Instant::now())
+        })();
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
     pub fn terminal(&self) -> bool {
         self.socket.is_none()
     }
@@ -114,11 +144,7 @@ impl NativeAudioBridge {
         result
     }
     fn poll_inner(&mut self) -> Result<AudioBridgePoll, Error> {
-        if self.control_trust.as_ref().is_some_and(|t| !t.valid()) {
-            return Err(Error::Permission);
-        }
-        self.input.tick(Instant::now())?;
-        self.output.tick(Instant::now())?;
+        self.tick()?;
         // Drain one due packet before accepting a new one. Preserve
         // bounded work per poll even when the socket is flooded.
         let sent = self.input.deliver_due(Instant::now(), |epoch, block| {
