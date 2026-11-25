@@ -76,6 +76,15 @@ impl NativeAudioIngress {
             max_age,
         })
     }
+    pub(crate) fn authority(&self) -> &AuthorityReader {
+        self.handoff.authority()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.handoff.epoch()
+    }
+    pub fn format(&self) -> PcmFormat {
+        self.format
+    }
     pub fn terminal(&self) -> bool {
         self.cipher.is_none()
     }
@@ -200,7 +209,7 @@ mod tests {
             Some(self.encode_local(p))
         }
     }
-    fn fixture(now: Instant) -> (AuthorityPublisher, NativeAudioIngress, RtpChaChaDecoder) {
+    fn fixture(now: Instant) -> (AuthorityPublisher, NativeAudioIngress, RtpChaChaDecoder, AuthorityReader) {
         let (tx, rx) = AuthorityPublisher::new(
             Authority {
                 epoch: 7,
@@ -224,12 +233,12 @@ mod tests {
                 source_timestamp: NtpU64::ZERO,
             },
             Box::new(Clock(now)),
-            rx,
+            rx.clone(),
             now,
             Duration::from_millis(75),
         )
         .unwrap();
-        (tx, input, RtpChaChaDecoder::new(KEY, 5, false))
+        (tx, input, RtpChaChaDecoder::new(KEY, 5, false), rx)
     }
     fn wire(c: &mut RtpChaChaDecoder, seq: u16, ts: u32) -> Vec<u8> {
         let mut buf = [0; 64];
@@ -255,7 +264,7 @@ mod tests {
     #[test]
     fn actual_cipher_pcm_wrap_and_revocation() {
         let now = Instant::now();
-        let (mut auth, mut input, mut c) = fixture(now);
+        let (mut auth, mut input, mut c, _) = fixture(now);
         input
             .ingest(&mut wire(&mut c, 65535, u32::MAX), now)
             .unwrap();
@@ -274,14 +283,76 @@ mod tests {
         assert!(input.terminal());
     }
     #[test]
+    fn actual_udp_bridge_transfers_and_revokes_both_directions() {
+        use crate::airplay_audio_bridge::NativeAudioBridge;
+        use crate::airplay_audio_output::{CarAudioAnchor, NativeAudioOutput};
+        use catplay_carplay::screen::rx::MediaPeerBinding;
+        use std::net::UdpSocket;
+        let now = Instant::now();
+        let (auth, input, mut sender, reader) = fixture(now);
+        let format = input.format();
+        let car = UdpSocket::bind("127.0.0.1:0").unwrap();
+        car.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let output_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let car_addr = car.local_addr().unwrap();
+        output_socket.connect(car_addr).unwrap();
+        let output_binding = MediaPeerBinding::new(output_socket.local_addr().unwrap(), car_addr).unwrap();
+        let output = NativeAudioOutput::adopt(
+            output_socket,
+            output_binding,
+            car_addr,
+            [9; 32],
+            11,
+            format,
+            CarAudioAnchor {
+                pts: now,
+                sample_time: 300,
+            },
+            0,
+            96,
+            reader,
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let input_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let phone_addr = phone.local_addr().unwrap();
+        input_socket.connect(phone_addr).unwrap();
+        let local = input_socket.local_addr().unwrap();
+        phone.connect(local).unwrap();
+        let binding = MediaPeerBinding::new(local, phone_addr).unwrap();
+        let mut bridge = NativeAudioBridge::adopt(input_socket, binding, phone_addr, input, output).unwrap();
+        phone.send(&wire(&mut sender, 65535, u32::MAX)).unwrap();
+        let deadline = now + Duration::from_millis(60);
+        loop {
+            if bridge.poll().unwrap().sent {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut bytes = [0; 1500];
+        let len = car.recv(&mut bytes).unwrap();
+        let mut decoder = RtpChaChaDecoder::new([9; 32], 11, true);
+        let packet = decoder.decode_rtp_payload(&mut bytes[..len]).unwrap();
+        assert_eq!(packet.header().timestamp, 300);
+        assert_eq!(packet.payload(), &[0x7f, 0xff, 0x80, 0]);
+        drop(auth);
+        assert_eq!(bridge.poll(), Err(Error::Permission));
+        assert!(bridge.terminal());
+    }
+
+    #[test]
     fn replay_and_authenticated_timestamp_tamper_are_terminal() {
         let now = Instant::now();
-        let (_auth, mut input, mut c) = fixture(now);
+        let (_auth, mut input, mut c, _) = fixture(now);
         let packet = wire(&mut c, 0, u32::MAX);
         input.ingest(&mut packet.clone(), now).unwrap();
         assert_eq!(input.ingest(&mut packet.clone(), now), Err(Error::Sequence));
         assert!(input.terminal());
-        let (_auth, mut input, mut c) = fixture(now);
+        let (_auth, mut input, mut c, _) = fixture(now);
         let mut packet = wire(&mut c, 0, u32::MAX);
         packet[4] ^= 1;
         assert_eq!(input.ingest(&mut packet, now), Err(Error::Header));

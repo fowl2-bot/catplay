@@ -636,3 +636,39 @@ or an output recorder, and endpoint/anchor provenance must
 be established by the control owner. No new runtime
 dependencies; real linked suite 101/101, standalone 72/72,
 C2A locked offline no-default-features check passed.
+
+## ISSUE246 timestamp-aware native UDP output
+
+The new restricted PCM output adopts a fresh exclusive connected
+UDP socket with concrete control IP/scope and exact negotiated
+peer port. The owner supplies a car sample-time/monotonic PTS
+anchor, distinct negotiated cipher and matching stereo format.
+Each due block is converted to big-endian PCM (matching the
+existing CatPlay PCM encoder) and encrypted by the actual
+CatPlay ChaCha RTP codec. One MTU-bounded datagram, no internal
+send queue. Cumulative sample counter and exact PTS continuity
+prevent silent retimestamping; a gap, oversize, expired block or
+failed send terminates the generation. Authority is rechecked
+immediately before the nonblocking send.
+
+NativeAudioBridge owns the connected input and output together.
+Each poll delivers at most one due block and accepts at most one
+datagram. One extra receive byte detects over-limit truncation.
+Both halves must share the same actual authority capability,
+generation and PCM format. Either failure closes both sockets
+and discards retained data. No detached task or deferred writer.
+Already transmitted UDP data cannot be recalled.
+
+Actual loopback ciphertext test passes phone RTP through
+authenticated PCM ingress, shared monotonic timeline and the
+new car-facing ciphertext output. Tests also verify wrap,
+PCM endian, discontinuity rejection and revocation. Full linked
+suite 105/105, standalone 73/73, locked offline C2A check passes.
+This is not yet an RTSP-negotiated audio lease. Existing car
+RTCP handler does not implement an audio clock anchor; sample
+time fields are presently unused. Next establish the actual
+negotiated source/car anchors, exclusive stream reservation,
+control disconnect propagation and audio TEARDOWN before any
+runtime wiring. Neither timing alignment nor audible A/V sync
+has been measured on hardware. No advertising, live activation,
+hardware interaction or new runtime dependency.

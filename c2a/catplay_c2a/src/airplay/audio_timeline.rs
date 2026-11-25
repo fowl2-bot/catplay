@@ -102,6 +102,9 @@ impl AudioHandoff {
             terminal: false,
         })
     }
+    pub fn authority(&self) -> &AuthorityReader {
+        &self.authority
+    }
     pub fn epoch(&self) -> u64 {
         self.epoch
     }

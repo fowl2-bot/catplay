@@ -57,6 +57,11 @@ impl Drop for AuthorityPublisher {
     }
 }
 impl AuthorityReader {
+    /// Equality of generation capabilities, not merely numerical epochs.
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Check freshness at the actual use site, including each write.
     /// A stale read latches terminal, even if the writer resumes.
     pub fn current(&self, now: Instant) -> Result<Authority, Error> {
@@ -130,5 +135,23 @@ mod tests {
         foreign.epoch = 6;
         assert!(tx.publish(foreign, now).is_err());
         assert!(rx.current(now).is_err());
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn same_epoch_does_not_mean_same_capability() {
+        let now = Instant::now();
+        let a = Authority {
+            epoch: 8,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        };
+        let (_p, x) = AuthorityPublisher::new(a, now).unwrap();
+        let (_q, y) = AuthorityPublisher::new(a, now).unwrap();
+        assert!(x.same_generation(&x.clone()));
+        assert!(!x.same_generation(&y));
     }
 }

@@ -29,6 +29,10 @@ pub mod airplay;
 pub mod airplay_adapter;
 #[path="$ROOT/c2a/catplay_c2a/src/airplay_audio.rs"]
 pub mod airplay_audio;
+#[path="$ROOT/c2a/catplay_c2a/src/airplay_audio_bridge.rs"]
+pub mod airplay_audio_bridge;
+#[path="$ROOT/c2a/catplay_c2a/src/airplay_audio_output.rs"]
+pub mod airplay_audio_output;
 #[path="$ROOT/c2a/catplay_c2a/src/airplay_authenticated.rs"]
 pub mod airplay_authenticated;
 #[path="$ROOT/c2a/catplay_c2a/src/airplay_bridge.rs"]
