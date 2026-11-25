@@ -1,3 +1,5 @@
+mod authenticated_rx;
+pub use authenticated_rx::{AuthenticatedPicture, AuthenticatedScreenDecoder, RestrictedScreenEvent};
 mod screen_frame;
 mod screen_frame_codec;
 mod screen_frame_ext;

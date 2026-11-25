@@ -1,5 +1,7 @@
 use super::proxy_screen::ScreenProxyOp;
 use crate::{
+    airplay::{Authority, DisplayOwnership, DisplayPhase, Error as MirrorError},
+    airplay_bridge::AuthenticatedMirrorBridge,
     proxy_rpc::OverlayPolicyDefault,
     ui::{
         UiRenderer, UiResult, UiState,
@@ -33,6 +35,8 @@ pub struct OverlayManager {
     dpi: f32,
     persist_dir: Option<PathBuf>,
     lazy_screen: Option<TeardownGuard<ScreenTransmitProxy>>,
+    display_ownership: DisplayOwnership,
+    mirror_bridge: Option<AuthenticatedMirrorBridge>,
 
     // Never drop a running blocking encoder just to cancel presentation.
     overlay_render_queue: FuturesOrdered<BoxFuture<'static, (Ticket, UiResult<EncodedVideoFrame>)>>,
@@ -84,10 +88,17 @@ impl OverlayManager {
             pairing: None,
             pairing_generation: 0,
             lazy_screen: None,
+            display_ownership: DisplayOwnership::default(),
+            mirror_bridge: None,
         }
     }
 
     pub fn set_car_peer(&mut self, lazy_screen: TeardownGuard<ScreenTransmitProxy>) {
+        if !self.normal_screen_allowed() {
+            self.revoke_mirror();
+            drop(lazy_screen);
+            return;
+        }
         self.invalidate_overlay();
         self.lazy_screen.replace(lazy_screen);
     }
@@ -101,7 +112,103 @@ impl OverlayManager {
         self.lazy_screen.is_some()
     }
 
+    pub fn normal_screen_allowed(&self) -> bool {
+        self.display_ownership.normal_allowed()
+    }
+
+    pub(super) fn mirror_phase(&self) -> DisplayPhase {
+        self.display_ownership.phase()
+    }
+    pub(super) fn mirror_epoch(&self) -> u64 {
+        self.display_ownership.epoch()
+    }
+
+    // Integration hooks for the actual CarManager transaction owner.
+    // Not called by production negotiation yet. The caller must check
+    // pending normal SETUP/TEARDOWN and obtain actual remote acknowledgments.
+    pub fn reserve_mirror(&mut self, authority: Authority) -> Result<Option<TeardownGuard<ScreenTransmitProxy>>, MirrorError> {
+        self.display_ownership.reserve(authority, Instant::now())?;
+        // Keep observing the actual blocking encoder until it completes.
+        self.invalidate_overlay();
+        Ok(self.lazy_screen.take())
+    }
+
+    pub fn acknowledge_normal_drained(&mut self, epoch: u64) -> Result<(), MirrorError> {
+        if self.lazy_screen.is_some() {
+            self.revoke_mirror();
+            return Err(MirrorError::Permission);
+        }
+        self.display_ownership.normal_drained(epoch, Instant::now())
+    }
+
+    pub fn install_mirror(&mut self, bridge: AuthenticatedMirrorBridge) -> Result<(), MirrorError> {
+        if self.lazy_screen.is_some() || self.mirror_bridge.is_some() || bridge.terminal().is_some() {
+            self.revoke_mirror();
+            return Err(MirrorError::Permission);
+        }
+        self.display_ownership
+            .activate(bridge.epoch(), Instant::now())?;
+        self.mirror_bridge = Some(bridge);
+        Ok(())
+    }
+
+    pub fn update_mirror_authority(&mut self, authority: Authority) -> Result<(), MirrorError> {
+        let result = self.display_ownership.refresh(authority, Instant::now());
+        if result.is_err() {
+            if self.display_ownership.phase() == DisplayPhase::RestoreRequired {
+                self.revoke_mirror();
+            }
+            return result;
+        }
+        if let Some(bridge) = self.mirror_bridge.as_mut() {
+            if let Err(error) = bridge.update_authority(authority) {
+                self.revoke_mirror();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revoke_mirror(&mut self) {
+        if !self.normal_screen_allowed() && self.mirror_phase() != DisplayPhase::RestoreRequired {
+            self.invalidate_overlay();
+        }
+        if let Some(mut bridge) = self.mirror_bridge.take() {
+            bridge.revoke();
+        }
+        self.display_ownership.revoke();
+    }
+
+    /// Caller must establish safe display restoration; a TCP FIN is not
+    /// sufficient. Keep normal output blocked until this acknowledgment.
+    pub fn acknowledge_mirror_restored(&mut self, epoch: u64) -> Result<(), MirrorError> {
+        if self.mirror_bridge.is_some() {
+            return Err(MirrorError::Permission);
+        }
+        self.display_ownership.restored(epoch)?;
+        self.invalidate_overlay();
+        if let Some(peer) = self.iphone_peer.as_mut() {
+            peer.request_keyframe();
+        }
+        Ok(())
+    }
+
+    fn poll_mirror(&mut self) {
+        if self.display_ownership.tick(Instant::now()).is_err() {
+            self.revoke_mirror();
+            return;
+        }
+        if let Some(bridge) = self.mirror_bridge.as_mut() {
+            if bridge.poll().is_err() || bridge.terminal().is_some() {
+                self.revoke_mirror();
+            }
+        }
+    }
+
     pub fn set_iphone_peer(&mut self, iphone: Option<AirPlayReceiverHandleRef>) {
+        if iphone.is_some() && !self.normal_screen_allowed() {
+            self.revoke_mirror();
+        }
         self.invalidate_overlay();
         self.iphone_peer = iphone;
         if let Some(peer) = self.iphone_peer.as_mut() {
@@ -126,6 +233,10 @@ impl OverlayManager {
     }
 
     pub fn on_dashboard_hid(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, owns_screen: bool) -> bool {
+        if !self.normal_screen_allowed() {
+            self.revoke_mirror();
+            return true;
+        }
         let Some(dashboard) = self.dashboard.as_mut() else {
             return false;
         };
@@ -165,6 +276,10 @@ impl OverlayManager {
     }
 
     pub fn on_hid_interact(&mut self) -> bool {
+        if !self.normal_screen_allowed() {
+            self.revoke_mirror();
+            return true;
+        }
         self.policy.on_hid_interact()
     }
 
@@ -198,8 +313,8 @@ impl OverlayManager {
 
         match op {
             ScreenProxyOp::IphoneFrame { frame, handle, consumed } => {
-                if self.overlay_current.is_some() {
-                    debug!("Dropping iPhone frame because overlay is active");
+                if !self.normal_screen_allowed() || self.overlay_current.is_some() {
+                    debug!("Dropping iPhone frame because another source owns the screen");
                     let _ = consumed.send(());
                     return;
                 }
@@ -237,7 +352,8 @@ impl OverlayManager {
             let completion = self.render_policy.complete(ticket, result.is_ok());
             match (completion, result) {
                 (Completion::Present, Ok(mut frame)) => {
-                    if let Some(sink) = self.lazy_screen.as_mut()
+                    if self.normal_screen_allowed()
+                        && let Some(sink) = self.lazy_screen.as_mut()
                         && self.render_policy.can_present(ticket)
                     {
                         frame.pts = (Instant::now() + Duration::from_millis(75)).into();
@@ -291,7 +407,8 @@ impl OverlayManager {
         if Instant::now() < self.retry_after {
             return;
         }
-        if let Some(sink) = self.lazy_screen.as_mut()
+        if self.normal_screen_allowed()
+            && let Some(sink) = self.lazy_screen.as_mut()
             && self.render_policy.cached().is_some()
             && let Some(mut frame) = self.overlay_last_keyframe.clone()
             && sink.needs_keyframe()
@@ -403,7 +520,7 @@ impl OverlayManager {
     }
 
     fn schedule_overlay(&mut self) {
-        if self.lazy_screen.is_none() || Instant::now() < self.retry_after {
+        if !self.normal_screen_allowed() || self.lazy_screen.is_none() || Instant::now() < self.retry_after {
             return;
         }
         let Some(job) = self.render_policy.next() else {
@@ -443,12 +560,24 @@ impl OverlayManager {
     }
 
     pub async fn reconcile(&mut self, owns_screen: bool, phone_state: Option<PhoneState>) {
+        if !self.normal_screen_allowed() {
+            self.poll_mirror();
+            // Reservation invalidates the normal epoch and removes its sink.
+            // Drain any stale completion without dropping the running worker.
+            self.reconcile_overlay_frame().await;
+            self.reconcile_screen_iphone().await;
+            return;
+        }
         self.reconcile_overlay_next(owns_screen, phone_state).await;
         self.reconcile_overlay_frame().await;
         self.reconcile_screen_iphone().await;
     }
 
     pub fn force_keyframe(&mut self) {
+        if !self.normal_screen_allowed() {
+            self.revoke_mirror();
+            return;
+        }
         if let Some(UiState::NativePairing { token, .. }) = self.overlay_current.as_ref()
             && !self.pairing.as_ref().is_some_and(|(bound, expected)| {
                 bound == token
@@ -482,11 +611,12 @@ impl OverlayManager {
 
 impl EventSleeper for OverlayManager {
     async fn sleep(&mut self) -> Option<EventToken> {
+        let interval = if self.normal_screen_allowed() { 200 } else { 10 };
         event_select!(
             self.policy,
             self.overlay_render_queue,
             self.iphone_screen_rx,
-            deadline(Instant::now() + Duration::from_millis(200))
+            deadline(Instant::now() + Duration::from_millis(interval))
         )
     }
 }
@@ -528,6 +658,56 @@ mod tests {
         assert!(overlay.render_policy.next().is_none());
         assert_eq!(overlay.render_policy.complete(old.ticket, true), Completion::Discard);
         assert!(overlay.render_policy.next().is_some());
+    }
+
+    fn eligible(epoch: u64) -> Authority {
+        Authority {
+            epoch,
+            observed_at: Instant::now(),
+            eligibility: crate::airplay::Eligibility::Eligible,
+        }
+    }
+
+    #[test]
+    fn native_dashboard_mirror_reservation_retains_inflight_ticket() {
+        let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+        let state = UiState::WaitingForConnection;
+        overlay
+            .render_policy
+            .request(overlay.render_epoch, state.clone());
+        overlay.overlay_current = Some(state.clone());
+        let old = overlay.render_policy.next().unwrap();
+        assert!(overlay.reserve_mirror(eligible(1)).unwrap().is_none());
+        assert!(!overlay.normal_screen_allowed());
+        assert!(overlay.overlay_current.is_none());
+        assert!(overlay.overlay_last_keyframe.is_none());
+        assert_eq!(overlay.mirror_phase(), DisplayPhase::DrainingNormal);
+        overlay.revoke_mirror();
+        assert!(overlay.acknowledge_mirror_restored(2).is_err());
+        assert!(!overlay.normal_screen_allowed());
+        overlay.acknowledge_mirror_restored(1).unwrap();
+        assert!(overlay.normal_screen_allowed());
+        overlay.render_policy.request(overlay.render_epoch, state);
+        // Even after restoration the old encoder has to finish before the
+        // new generation gets a ticket.
+        assert!(overlay.render_policy.next().is_none());
+        assert_eq!(overlay.render_policy.complete(old.ticket, true), Completion::Discard);
+        assert!(overlay.render_policy.next().is_some());
+    }
+
+    #[test]
+    fn native_dashboard_hid_revokes_mirror_without_local_consent() {
+        let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+        assert!(overlay.reserve_mirror(eligible(1)).unwrap().is_none());
+        assert!(overlay.on_dashboard_hid("fixture", &[1, 0], Some(Instant::now()), true));
+        assert_eq!(overlay.mirror_phase(), DisplayPhase::RestoreRequired);
+        assert!(!overlay.normal_screen_allowed());
+        assert!(overlay.on_dashboard_hid("fixture", &[0, 0], Some(Instant::now()), true));
+        assert!(overlay.on_hid_interact());
+        assert!(overlay.reserve_mirror(eligible(2)).is_err());
+        overlay.acknowledge_mirror_restored(1).unwrap();
+        assert!(overlay.normal_screen_allowed());
+        assert!(!overlay.on_dashboard_hid("fixture", &[1, 0], Some(Instant::now()), true));
     }
 
     #[test]

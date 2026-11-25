@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use super::MediaPeerBinding;
+use std::{
+    net::TcpStream,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
@@ -16,6 +20,7 @@ use crate::{
 pub struct ScreenReceiverSession {
     cipher: AirPlayStreamEncryption,
     stream_connection_id: u64,
+    peer_binding: Option<MediaPeerBinding>,
 
     clock: MediaClockBox,
     sink: ScreenReceiverSinkBox,
@@ -39,6 +44,7 @@ impl ScreenReceiverSession {
         Self {
             cipher,
             stream_connection_id,
+            peer_binding: None,
             config: None,
             video_latency,
             sink,
@@ -50,6 +56,18 @@ impl ScreenReceiverSession {
             display_delta_ms: 0,
         }
     }
+
+    /// Opt-in for an authenticated receiver. Require AEAD and disable
+    /// the existing best-effort Poly1305 skip, even when the Cargo
+    /// feature enables it for legacy CarPlay. Endpoint match alone is
+    /// not sufficient to authenticate media.
+    pub fn with_authenticated_peer(mut self, binding: MediaPeerBinding) -> RtspResult<Self> {
+        if !matches!(self.cipher, AirPlayStreamEncryption::ChaCha { .. }) {
+            return Err(RtspError::NotEncrypted);
+        }
+        self.peer_binding = Some(binding);
+        Ok(self)
+    }
 }
 
 #[async_trait]
@@ -57,12 +75,25 @@ impl TcpSession for ScreenReceiverSession {
     type Codec = ScreenFrameCodec;
     type Error = RtspError;
 
+    fn init_stream(&mut self, stream: &mut TcpStream) -> RtspResult<()> {
+        if let Some(binding) = self.peer_binding {
+            if !binding.matches(stream.local_addr()?, stream.peer_addr()?) {
+                return Err(RtspError::ProtocolViolation("screen socket peer differs from control connection"));
+            }
+        }
+        Ok(())
+    }
+
     fn init_codec(&mut self) -> RtspResult<ScreenFrameCodec> {
+        let mut flags = ScreenFrameCodecFlags::crate_defaults();
+        if self.peer_binding.is_some() {
+            flags.remove(ScreenFrameCodecFlags::PreferPolySkip);
+        }
         Ok(ScreenFrameCodec::new_with_flags(
             self.cipher,
             self.stream_connection_id,
             true,
-            ScreenFrameCodecFlags::crate_defaults(),
+            flags,
         ))
     }
 

@@ -174,6 +174,14 @@ impl RtcpTimeSyncPacket {
         })
     }
 
+    /// Exact response framing for the opt-in restricted mirror clock.
+    pub fn parse_response_strict(buf: &[u8]) -> Option<Self> {
+        if buf.len() != Self::BYTES || buf[0] != 0x80 || buf[1] != PT_TIMESYNC_RESPONSE {
+            return None;
+        }
+        Self::parse(buf)
+    }
+
     pub fn serialize(&self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
         let length_words_minus1 = ((Self::BYTES / 4) - 1) as u16;

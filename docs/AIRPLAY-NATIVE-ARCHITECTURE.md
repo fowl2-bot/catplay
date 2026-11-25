@@ -1,0 +1,601 @@
+# Native AirPlay mirroring: architecture decision
+
+Status: accepted direction, implementation incomplete; offline only.
+Decision date: 2026-11-25.
+Supersedes UxPlay/GStreamer as the preferred production architecture;
+keep the existing RTP/IPC implementation as an optional interoperability
+reference, not a runtime dependency.
+
+## Goal and constraints
+
+Receive unprotected iPhone screen mirroring, forward the encoded H.264
+picture stream to the existing CatPlay car-facing transport without local
+decode/re-encode, and deliver audio via the existing audio pipeline when
+supported. No GStreamer, FFmpeg, GLib, extra daemon or RTP repacketization
+in the preferred runtime path. Do not claim DRM-protected playback.
+V851SE memory, CPU, binary size and thermal overhead matter; no measured
+resource numbers yet. AirPlay is an explicit parked-only third display
+source, never an iPhone CarPlay stream impersonator.
+
+## Alternatives and component reuse
+
+| Candidate | Assessment | Decision |
+| --- | --- | --- |
+| UxPlay (pinned 48f5ce47c9ef694afccfac907c9e8828329657fe) + GStreamer | Working upstream approach; unnecessary renderer dependencies and packetization for our use | Interoperability baseline |
+| libuxplay | Headless callback fork, no GStreamer build option, GLib remains; primarily Windows-tested | Backup option, validate Linux ARM and licence before adopting |
+| rust-airplay 0.3.2 | Pluggable receiver, GPL-3.0; duplicates existing CatPlay infrastructure | Study interoperability and boundaries, not wholesale dependency |
+| shairplay-rust 0.13.0 | Receiver, experimental screen mirroring; FairPlay provenance needs review | Compare protocol support |
+| cidermill-airplay 0.2.4 | Modular protocol state machines; GPL-3.0, lacks FairPlay | Evaluate isolated state-machine reuse if licensing allows |
+| rairplay 1.0.0 | Custom playback backend; Axum/Tower and bundled C component | Compare behavior; avoid duplicate runtime |
+| h264-reader 0.8.0 | Dedicated H.264 parser; may reduce handwritten header parsing | Evaluate feature footprint, allocation behavior, malformed-stream robustness and license |
+| rubato | Sample-rate conversion | Only adopt if negotiated audio rates require it; benchmark first |
+
+These are screening results, not an audited dependency approval or an
+assertion that any external receiver works with current iOS on this device.
+No new dependencies selected yet. Do not copy GPL code into a project with
+unconfirmed licence compatibility. Confirm CatPlay's actual licensing
+and dependency obligations before introducing third-party source.
+
+References (candidate versions above reflect prior-art screening):
+- https://github.com/FDH2/UxPlay
+- https://github.com/jerjjj/libuxplay
+- https://docs.rs/rust-airplay/0.3.2/rust_airplay/
+- https://github.com/metaneutrons/shairplay-rust
+- https://docs.rs/cidermill-airplay/0.2.4/cidermill_airplay/
+- https://docs.rs/crate/rairplay/1.0.0
+- https://github.com/dholroyd/h264-reader
+- https://docs.rs/rubato/
+
+## Existing CatPlay integration map
+
+Source audit against the runtime base 490b7a9ebc4ba6cf2bd4a2a8fb9935130ef7a960.
+
+| Component | Existing code | What remains |
+| --- | --- | --- |
+| Discovery | core/catplay_bonjour; carplay/catplay_carplay/src/common/bonjour_entry.rs and features.rs | Distinct AirPlay service/profile, interface restriction and truthful capability advertisement |
+| Control | carplay/catplay_carplay/src/carplay_rx/sink/receiver.rs; rtsp_frame/; rtsp_session/ | Separate receiver mode with AirPlay request/response and connection lifecycle; no relaxation of CarPlay auth |
+| Pairing | core/catplay_hap; pairing/pairing_helper_rx.rs | Verify phone pairing modes, PIN policy, separate persistent trust namespace, reject downgrade |
+| FairPlay session | carplay/catplay_fairplay; PairingHelperRx already routes fp-setup | Verify unprotected mirroring session compatibility; no new FairPlay implementation or protected-content bypass |
+| Crypto | cipher/aes.rs derives stream key/IV; core/catplay_hap/src/aes/ctr.rs; screen/screen_frame_codec.rs | Verify wire mode, ownership of stream cipher state, header/body bounds and session reset; reuse primitives only |
+| Screen framing | screen/screen_frame.rs uses 128-byte little-endian header; screen/rx/screen_rx_session.rs | Native profile must distinguish full packet type/options, config/picture/keepalive/report semantics and suspension; existing CarPlay opcode decoder cannot simply be assumed identical |
+| Time | clock/media_clock.rs, timing_client.rs, media_pll.rs, rtcp_timesync.rs | Validate sender timebase and synchronized conversion; use existing clock for audio/video, not an RTP arrival-time substitute |
+| Audio | carplay/catplay_audio/src/codec; c2a/catplay_c2a/src/audiov2 | Reuse negotiated codec and playback path; verify AAC/ALAC configuration, audio focus, rates and synchronization |
+| Display | c2a/catplay_c2a/src/airplay_adapter.rs; proxy_rpc/overlay_manager.rs | Distinct AirPlay source, queue ownership and safe handoff; ensure actual TCP write gate and transport reset |
+
+The upstream reference confirms avcC configuration packets and encrypted
+length-prefixed AVC picture payloads inside a 128-byte mirror header
+(UxPlay lib/raop_rtp_mirror.c). AirPlay and CarPlay are not interchangeable.
+Do not weaken the existing receiver's encryption/pairing rules just because
+the frame formats share structure.
+
+## Architecture
+
+    iPhone -> authenticated native AirPlay receiver/profile
+           -> existing session crypto + synchronized media clock
+           -> NativeVideoIngress (avcC + owned AVC picture)
+           -> VideoSession (epoch/authority + bounded handoff)
+           -> prepare_video -> explicit AirPlay screen owner
+           -> existing car-facing transport
+           -> car head unit
+
+NativeVideoIngress uses transport-independent AccessUnit and ConfigGate.
+It stages single SPS/PPS avcC, validates prefix length/configuration,
+normalizes four-byte length prefixes in place, handles one/two-byte
+prefixes with bounded allocation, validates picture identity, and emits
+existing TimedFrame with caller-supplied synchronized Instant. No new
+clock model. Other config records, codecs, in-band parameter changes and
+unsupported features fail closed. Native and RTP are separate ingress
+modes, but share VideoSession, HandoffQueue, authority expiry, generation
+checks and transport reset outcomes.
+
+Default queue/frame budgets are conservative proposals, not target
+measurements. The existing ScreenFrameCodec accepts payloads up to 4 MiB;
+the native receive path must enforce its own smaller budget before
+allocation/decryption, not only after payload delivery. The new adapter
+currently consumes an already-owned Vec and checks its length/capacity;
+it does not yet solve upstream allocation or eliminate conversion from
+BytesMut. Consider using the same owned byte storage throughout after
+profiling, instead of adding a copying bridge.
+
+## Implementation sequence and gates
+
+1. Direct decrypted media adapter and shared bounded ownership (this commit).
+2. AirPlay-specific profile/discovery and control-state model; compare the
+   protocol against maintained references and add offline request fixtures.
+3. Integrate with existing pairing/authentication and media transport;
+   establish per-connection epoch, bounded header/body parsing before
+   allocation, synchronized media timing and fail-closed disconnect.
+4. Explicit source arbitration in OverlayManager, transport byte budget
+   and serialized/write-side revocation. Do not reuse stale ciphertext
+   or claim queue clearing guarantees the head unit is blank.
+5. Audio, diagnostics, component-library evaluation, full workspace build
+   and ARM size/memory/CPU profiling. Only then plan separately authorized
+   parked-only real device testing.
+
+Do not advertise or start native mirroring until authenticated connection,
+vehicle eligibility, source ownership and transport revocation are actually
+wired and tested. All current work is host-only.
+
+## Native record decoder checkpoint
+
+`MirrorDecoder` is an incremental, transport-independent decoder for the
+128-byte native mirroring header. Observed H.264 packet types/options are
+based on pinned UxPlay's `lib/raop_rtp_mirror.c` and `lib/byteutils.c`;
+this is not a claim of complete current-iOS interoperability.
+
+- Length and raw sender clock are little-endian. The four type/option
+  bytes are checked as a tuple; HEVC and unknown variants fail closed.
+- Picture length is bounded before reservation; the encrypted record is
+  returned as owned bytes, never treated as authenticated plaintext.
+- Configuration length has a separate cap. Header geometry is not trusted;
+  decoded SPS remains authoritative for the admitted dimensions.
+- Streaming reports are discarded without a payload allocation, including
+  the observed large opaque trailer. No report parsing or logging.
+- A suspension header terminates the stream immediately, before reading
+  its body. EOF, malformed records and absolute partial-record timeout
+  cannot be used to resume the same decoder.
+- Each feed returns at most one record and its consumed byte count. The
+  transport owner must bound input chunks, drive the idle timer, revoke
+  on terminal state, and check session/transport ownership at output.
+  Cipher and synchronized clock state remain the responsibility of the
+  existing CatPlay authenticated connection, not the framer.
+- The encrypted-picture keyframe bit is only a hint; validation remains
+  on the actual H.264 slice headers after authenticated transport and
+  permitted decryption.
+
+Synthetic tests cover every split position of a picture record, coalesced
+records, malicious lengths, report discard, suspension, timeout, EOF and
+feeding a real encoder avcC fixture into NativeVideoIngress. No live
+AirPlay receiver, pairing, decryption, discovery or screen output is
+enabled by this checkpoint.
+
+## Connection composition and existing receiver profile
+
+`AirPlayReceiverProfile::AppleTV` already exists in
+`carplay_rx/receiver_api.rs`. The receiver has an AppleTV feature and Bonjour
+profile, initial setup handling, pairing helper, reverse screen connection
+and screen encryption selection. Prefer extending this profile instead of
+creating a parallel RTSP server. Its current feature set, legacy pairing
+acceptance, unauthenticated-media options and reverse TCP peer binding
+must be audited before reuse; the profile is not currently an assurance
+of authenticated parked mirroring. In particular the existing screen
+receiver may use arrival-time fallback when unsynchronized and ignore
+clear-screen flags. Do not enable those behaviors for the parked source.
+
+`NativeMirrorSession` now owns the record decoder, native video session and
+per-connection `MirrorMedia` adapter. Only complete picture bodies are
+passed to the negotiated cipher callback; configuration and reports never
+advance cipher state. Missing clock synchronization, cipher or parse
+failure, permission expiration, suspension and EOF terminate the entire
+generation and drop the adapter. In-flight frames still require a real
+transport reset. Authority is supplied by the trusted owner and checked
+on each feed/take/write check; no automatic resurrection.
+
+`ClockBoundMirrorMedia` uses the actual CatPlay `MediaClockBox` and
+`NtpU64` fixed-point representation. It rejects unsynchronized clocks,
+implausible sender timestamps before conversion, and excessive local skew
+after conversion. No arrival-time fallback. The negotiated cipher is an
+owned callback, not a new crypto implementation. The control plane must
+verify the real sender's timebase and cipher mode, authenticate the peer
+and bind the socket before creating this session. This checkpoint does
+not wire those call sites. AES-CTR is not message authentication.
+The existing cached catplay_hap library could not be independently linked
+(missing thiserror_impl), so the test exercises a synthetic cipher callback,
+not a real negotiated AirPlay cipher.
+
+The expanded exact-source harness includes CatPlay's existing clock
+implementation. Its unfiltered run returned 68 passing tests and one
+failure in the unchanged media_pll::tests::test_drift_effect: the existing
+DISABLE_PLL constant is true, while the test expects drift correction.
+The clock source is unchanged from the pinned runtime base. Do not
+silently enable PLL correction for the whole runtime; resolve that
+separately with clock ownership and measurements. All other tests passed
+in a separately recorded filtered run.
+
+## Restricted control profile and reverse media binding
+
+The opt-in `AirPlayReceiver::with_verified_mirror_controller` hook now
+uses the existing AppleTV receiver rather than a second RTSP server. It
+requires a controller pre-enrolled in a dedicated HomeKit trust store.
+The real HAP PairVerify completion exposes the verified controller UUID
+and public key; the helper retains those only as verified identity,
+requires the pinned key in verify-only mode, rejects enrollment and
+legacy MFi authentication, and exposes the identity only after the
+encrypted-control transition. A detected trust revocation invalidates
+the restricted policy; subsequent re-enrollment does not authorize the
+same connection. Removed logging of the PairVerify shared secret and
+debug representation of intermediate PairVerify state.
+
+The restricted dispatch explicitly denies media SETUP, RECORD and
+commands until the native session and actual display owner are wired.
+OPTIONS is available before authentication; after verified control,
+the existing /info and /fp-setup handlers are available. This is a
+development hook, not an advertised/usable AirPlay endpoint. Existing
+CarPlay and legacy AppleTV constructors and dispatch remain unchanged.
+The H.264-only advertised feature set is provisional; discovery and
+pairing order still need a real iPhone compatibility check. Dedicated
+trust-store provisioning, enrollment UX, rate limiting, and revocation
+notification to the eventual media owner are not yet implemented.
+
+`MediaPeerBinding` and `ScreenReceiverSession::with_authenticated_peer`
+provide the actual reverse TCP socket restriction at the existing
+TcpSession::init_stream hook, checking both local and remote IP and IPv6
+scope before creating the frame codec. Ports may differ. The opt-in
+screen session accepts only negotiated ChaCha and explicitly removes
+PreferPolySkip even when the C2A build enables that feature. IP binding
+is not cryptographic identity and legacy AES-CTR is not AEAD. The
+existing screen receiver still has legacy presentation/clear-screen
+behavior; this hook does not by itself make it a safe parked mirror.
+No runtime caller selects either new hook.
+
+Two media wire paths need to remain distinct: the bounded native record
+decoder currently models the observed legacy H.264 encrypted payload
+format; the existing HAP ChaCha screen codec uses its own authenticated
+header/body/tag handling. Do not pass ChaCha records to an AES-shaped
+callback or turn off tag verification to make a connection succeed.
+Next: adapt the authenticated decoded ScreenFrame path into native
+validated ingress/ownership, before enabling any media negotiation.
+
+Verification: real offline locked Cargo check of catplay_carplay passed
+using a private target directory and the existing native toolchain.
+Six exact-source control policy/address tests and all 54 standalone
+media tests passed. Added three real HAP PairVerify/enrollment tests
+to the existing crate; Cargo's offline test dependency resolution
+failed on uncached downcast 0.11.0, so these tests were not run.
+Full C2A build and live testing remain outstanding.
+
+## Authenticated ChaCha picture admission
+
+The separate `AuthenticatedScreenDecoder` wraps the existing
+`ScreenFrameCodec::chacha`, without enabling speculative prefetch or
+best-effort tag skipping. The wrapper checks the 128-byte header and
+record-specific body limits before splitting a complete record, never
+passes a partial picture to the cipher, and destroys its codec on
+framing/authentication failure or suspension. A picture has a private
+constructor and can only be returned after successful codec decryption
+and the expected 16-byte tag/body structure. The actual cipher is
+unchanged. Clear configuration and reports are explicitly not
+authenticated pictures; suspension is fail-closed even without a body.
+The initial profile accepts raw avcC only, not sample-entry format
+descriptions or HEVC.
+
+`AuthenticatedMirrorIngress` composes this decoder with the existing
+clock bridge and native VideoSession. It admits one initial clear
+configuration, validates actual H.264 syntax and IDR, refuses
+reconfiguration within the generation, and checks synchronized sender
+time rather than using arrival time. It makes a bounded owned picture
+copy because a split BytesMut may retain the socket allocation. This
+is a conservative memory-ownership decision; no zero-copy claim.
+It exposes explicit pending/configured/queued/dropped/ignored events,
+a maximum read-buffer size, independent timer, authority update,
+EOF, and in-flight write/release checks. The 512 KiB wire picture
+budget and 500 ms partial deadline are provisional. The transport
+owner must cap reads before allocation, drain complete records,
+bind control and reverse socket, supply real authority, and close/reset
+on terminal state. No caller yet does this in the live receiver.
+Clear configuration has no AEAD guarantee; its codec syntax is
+bounded/validated, but that is not cryptographic authentication.
+
+Actual locked offline Cargo check of catplay_carplay and
+catplay_c2a --no-default-features passed using the private build target.
+Default-feature C2A resolution requires an uncached jemalloc crate.
+The new four real-cipher tests cover record splitting, round-trip,
+AAD/body/tag tampering, replay and length/suspension handling; they
+have not run due to the earlier offline dev-dependency limitation.
+Existing standalone media (54), control (6), Python (52) suites pass.
+The default CarPlay codec and existing receiver dispatch are unchanged.
+
+Next: implement the actual reverse TCP socket owner with bounded reads,
+idle timer and teardown, select it from the restricted AppleTV receiver
+after verified control, and bridge to explicit screen arbitration and
+transport-level revocation. No media SETUP enablement before ownership
+and write-side revocation are proven.
+
+## Reverse TCP owner checkpoint
+
+`MediaSocket` owns one accepted nonblocking TCP socket and a fixed
+16 KiB scratch allocation, caps each read to the remaining logical
+buffer budget, and shuts down on EOF, budget failure, I/O error or
+drop. `AuthenticatedMirrorSocket` verifies the accepted local/peer
+addresses against the control-derived binding and owns this socket,
+the authenticated decoder/admission session and incremental buffer.
+It checks the session's expiry before reading, processes at most one
+record and one bounded read per poll, and destroys the connection
+and admission state on terminal failures. Clean EOF also revokes.
+The logical read buffer length is bounded; BytesMut capacity may
+grow geometrically. This is not a measured absolute heap limit.
+
+The caller must drive poll (including during idle intervals, proposed
+10 ms cadence) on the serialized owner loop with fresh monotonic
+timestamps. There is no autonomous listener, timer task or current
+RTSP SETUP call site. Address binding is not peer cryptographic
+authentication. A terminal TransportResetRequired must still be
+consumed by the car-facing owner; merely dropping the input socket
+does not clear the remote display or retract serialized output.
+
+Actual C2A offline no-default-features Cargo check passed. Three
+additional loopback TCP reader tests pass in the standalone suite
+(57 media tests total). Three complete socket-owner tests are added,
+including a real ChaCha-encrypted H.264 fixture and idle expiry after
+handoff. The isolated real-library Cargo harness bypasses missing
+development dependencies but bounded attempts timed out compiling
+native dependencies, including fdk-aac-sys; these three owner tests
+are not yet executed. The partial build is preserved in the private
+target directory. Reproduce with experiments/airplay/test-real-codec.sh
+socket_tests using the existing native-host toolchain environment.
+
+Next: finish the real-codec harness, wire a single bounded socket
+owner into restricted RTSP setup with a real scheduling timer,
+then enforce source arbitration and actual write-side revocation.
+
+## Exclusive car-facing TCP write boundary
+
+`ScreenWireWriter` owns a dedicated, nonblocking car-facing TCP
+connection. It permits one serialized batch at a time, caps its
+allocation at 2 MiB and makes at most one 16 KiB write syscall per
+poll. A supplied owner callback validates the exact epoch/PTS and
+fresh monotonic time immediately before each write. Any failed check,
+bad identity, invalid batch or I/O error closes the socket and
+discards the remaining ciphertext. A completed batch reports its
+identity, not a remote presentation acknowledgment.
+
+`AuthenticatedMirrorBridge` exclusively owns the input socket, output
+writer and fresh car-facing negotiated ScreenFrameCodec. It first polls
+input/authority, validates the current in-flight picture, uses the
+actual prepare_video and ScreenFrame configuration/video serializers,
+and checks ownership again after serialization and at each write.
+Only the first picture batch includes configuration; the authenticated
+input path does not permit mid-generation reconfiguration. It releases
+the source frame only on the final accepted TCP write. EOF,
+unsynchronized clock, capability rejection or terminal source status
+closes both sockets and discards codec state. Bounded output
+serialization copies ciphertext into a single batch; it is not a
+zero-copy or measured latency claim.
+
+No active CarPlay socket/cipher may be cloned or borrowed for this
+bridge. The actual display arbiter must first negotiate and transfer a
+fresh exclusive transport, schedule this bridge while idle, supply
+trusted parked/focus evidence, and reestablish the normal display
+transport before another source takes over. TCP shutdown cannot recall
+bytes already accepted by the kernel or prove head-unit blanking.
+Keepalive handling and actual RTSP SETUP and transport arbitration are
+still outstanding. The standalone writer and bridge do not enable any
+live mirroring path.
+
+Four loopback writer tests pass, including rejection before first write,
+revocation after a partial write (only the bytes already written are
+observed by the peer), exact completion identity and stale/double batch
+rejection. Standalone media suite now passes 61 tests. Actual C2A
+no-default-features Cargo check passes. A real two-socket encrypted
+bridge test was added to the isolated harness. Native dependency
+compilation and the test-target check hit their bounded time limits;
+the four complete socket/bridge tests remain unexecuted. Do not claim
+end-to-end runtime validation.
+
+## Display reservation and actual linked codec validation
+
+The display ownership state machine now runs through OverlayManager and
+CarManager: Normal -> DrainingNormal -> AwaitingMirror -> Mirroring ->
+RestoreRequired. Reservation requires fresh eligible authority and an
+unused generation. The CarManager reservation hook rejects pending
+normal setup or queued/in-flight transactions and schedules dropping
+the old screen guard and draining the existing RTSP TEARDOWN queue.
+The existing transmitter teardown task closes the old TCP transport,
+sends TEARDOWN and awaits its response. Only successful completion
+advances the matching reservation. Any stale or conflicting setup
+completion, expiry, loss of screen mode, HID interaction, explicit
+revocation or force-keyframe request fails closed. While reserved,
+normal setup is fenced and legacy frames are discarded/acknowledged;
+the overlay loop polls the exclusive bridge on a proposed 10 ms
+cadence without waiting for a legacy video sink. Returning to normal
+requires a matching explicit remote restoration/reset acknowledgment.
+The fixed authority freshness is 250 ms; an in-flight negotiation
+requires independently refreshed trusted evidence.
+
+This is still opt-in: no production caller constructs a fresh exclusive
+car transport or invokes the reservation. Restricted RTSP media SETUP
+remains disabled. The timer is cooperative within CarManager's event
+loop, not a measured or hard real-time scheduling guarantee. Local TCP
+shutdown and teardown response are not evidence of safe head-unit
+blanking. Trusted parked/focus data and actual remote restoration
+still need implementation/validation.
+
+The prior native build blocker was resolved by running one uninterrupted
+bounded build in the private target. The actual linked CatPlay harness
+now passes 74 tests, including four real encrypted TCP socket/bridge
+tests, real ciphertext header/body/tag corruption and replay rejection,
+four new display-state tests, and existing adapter/regression tests.
+The actual C2A no-default-features Cargo check passes with the new
+CarManager reservation and overlay hooks. The separate crate-level HAP
+pairing tests remain unexecuted because of the missing dev dependencies.
+No new dependencies or target/hardware changes.
+
+Next: negotiate a fresh exclusive car stream through the existing RTSP
+transmitter transaction machinery, connect the restricted verified
+AppleTV receiver's SETUP to a bounded reverse socket accept and trusted
+authority provider, and prove safe restoration before enabling a live
+endpoint.
+
+## Transmitter-negotiated exclusive main-screen lease
+
+The existing transmitter now exposes an opt-in exclusive screen SETUP
+operation. It first drains normal teardown, refuses an existing main
+screen or exclusive reservation, requires a configured cipher and
+synchronized clock, negotiates the actual display UUID/stream ID using
+the existing RTSP client, validates the response, and connects with a
+bounded TCP timeout. The returned transport contains the sole writer
+socket, new stream codec, negotiated clock and non-cloneable lease.
+No independent ScreenTransmitSession is started. The transmitter
+retains a shutdown-only duplicate descriptor to revoke the connection
+if its control session is destroyed. Lease drop shuts down the socket
+before marking it released. Ordinary main-screen SETUP conflicts with
+a retained exclusive reservation. An uncertain exclusive SETUP keeps
+its reservation until the existing teardown drain acknowledges RTSP
+TEARDOWN. The teardown future is stored across cancelled polls; errors
+are sticky rather than silently releasing the reservation.
+
+AuthenticatedMirrorBridge::from_transport takes the negotiated lease
+and closes its writer before dropping it on revocation. A shutdown-only
+duplicate descriptor is not a second writer. No live reservation or
+SETUP caller is enabled yet; CarManager still needs to schedule this
+transaction, accept only its matching generation, and coordinate
+remote restoration. No claim that socket close proves blanking.
+
+Actual C2A no-default-features locked offline check passed. Linked
+real-codec harness: 76/76 passed, including two new loopback lease
+tests (release and transmitter destruction). These tests exercise
+actual shutdown and reservation ownership, not a simulated RTSP
+peer; SETUP/TEARDOWN cancellation and response paths are compile-
+checked but not exercised with a live peer. No new runtime dependency.
+
+## CarManager exclusive negotiation transaction
+
+CarManager now owns the admitted authenticated source throughout
+reservation, normal RTSP drain, exclusive SETUP, and activation.
+The reservation requires an idle transaction queue, matching epoch,
+live source and screen mode. The pending source is checked for
+expiry but does not ingest media until the exclusive output exists.
+Authority refresh updates both the reservation and pending source.
+The successful matching SETUP result transfers the unique negotiated
+lease into AuthenticatedMirrorBridge; revoked or expired generations
+discard late results and close the lease. After revocation, a separate
+queued RTSP drain must complete before the owner can acknowledge
+safe remote restoration for that epoch. Neither a successful SETUP
+nor a teardown acknowledgment alone establishes trusted parking
+or remote display clearing.
+
+This integrates the opt-in transaction hooks, not a production
+caller. A queued or already dispatched RTSP SETUP can still finish
+after revocation; its result cannot activate and is torn down.
+Cooperative timer scheduling and all RTSP paths still need mock-peer
+and target validation. Restricted verified receiver SETUP, source
+creation and trusted authority/restoration evidence remain absent.
+The real-codec linked suite passes 77/77 including expiry-only
+negotiation polling; C2A locked offline no-default-features check
+passes. CarManager transaction itself is compile-checked, not
+exercised against a peer. No new dependencies or hardware actions.
+Native dashboard and web source convergence are separate owner
+branches; do not merge unreviewed AirPlay work into them.
+
+## Restricted receiver and bounded local owner admission
+
+A separately constructed AppleTV receiver can now opt into one
+`VerifiedMirrorOffer` handoff. The ordinary receiver constructor
+and earlier verify-only control constructor still cannot negotiate
+media. The explicit offer path requires the actual encrypted
+PairVerify identity and pins the exact verified key, not a later
+lookup. Restricted initial SETUP accepts NTP timing and mirror
+session metadata only, rejects legacy media keys/updates and
+does not initialize the CarPlay sink. A second SETUP allows one
+nonzero-ID main screen; it creates one ephemeral TCP listener
+on the concrete control interface. The one-shot offer owns the
+listener, has a two-second absolute accept deadline, checks the
+exact bound local and peer IP/scope and admits at most one socket.
+The verified transport is opaque and single-use. Control TEARDOWN,
+EOF, drop or observed pairing removal/replacement invalidates a
+shared liveness capability. Media polling, taking and the actual
+writer boundary recheck that capability. The restricted branch
+does not send audio, legacy media or commands to the existing sink.
+
+CarManager can explicitly attach a small, single-producer local
+`MirrorOwnerPort` before starting its worker. Admission consumes
+the verified transport and a trusted local authority reader,
+checks the live generation and negotiates the existing exclusive
+screen transaction. The channel is bounded; restoration requests
+require the matching completed RTSP cleanup and independent
+safe-display evidence. `AuthorityPublisher` publishes actual
+observation timestamps, not heartbeats, with a fixed 250 ms
+freshness limit. Denial, unknown, expiry, future/regressed data,
+wrong generation or provider drop is terminal. The shared feed
+is checked independently of the owner's poll at the actual
+write boundary. A denial cannot be overwritten by a subsequent
+eligible update before the owner observes it. The publisher's
+revoke method is independent of request-queue backpressure.
+
+Validation: the isolated linked CatPlay harness passes 88/88,
+including signed real PairVerify, real restricted SETUP handler
+dispatch, one reverse TCP accept, duplicate SETUP rejection and
+TEARDOWN revocation, exact endpoint binding and pairing replacement,
+authority feed and bounded request tests. Standalone media tests
+69/69; locked offline C2A no-default-features check passes.
+PairVerify test exercises the real signed handshake and encryption
+transition signal, not the encrypted control wire framing. The
+actual car SETUP/TEARDOWN peer and full CarManager event loop still
+need independent mock-peer and device validation. No new runtime
+dependencies or hardware changes.
+
+Offline ISSUE198 scope is ready for independent review and source
+convergence. Runtime activation is intentionally absent: the
+existing production gadget creates no owner port or restricted
+listener. A verified source of parked state, explicit focus,
+remote safe-display restoration and accurate negotiated receiver
+features must be established before enabling it. NTP timing
+freshness/authenticity, clear configuration provenance, actual
+iOS protocol compatibility, audio forwarding/A-V synchronization,
+discovery, and measured timer/latency/target behavior remain
+follow-on work. Do not infer parking from an IP, user setting,
+connection, CarPlay screen mode or limited-UI hint. No advertising,
+device deployment, firmware repin or external publication.
+
+## ISSUE245 restricted clock and AVC configuration provenance
+
+The restricted receiver now selects an opt-in timing client. Exact
+response framing, current outstanding probe timestamp, bounded
+250 ms round trip, nonnegative remote processing duration and
+single-use response acceptance apply during both burst and steady
+state. Invalid packets do not refresh liveness. An initialized
+clock expires after three seconds without accepted responses;
+an observed timing discontinuity above 100 ms or an expired
+probe series is terminal. Legacy CarPlay timing is unchanged.
+This establishes request correlation and freshness, not
+cryptographic authenticity of UDP timing.
+
+Verified transport admission treats clear avcC as an untrusted
+hint until the first authenticated AVC picture begins with byte-
+identical SPS and PPS under fixed four-byte length framing.
+The matching sets are stripped only after validation; normal
+native admission must accept an IDR before emitting output.
+No configuration or picture can be emitted from a clear record
+alone. Missing/mismatched sets or a second configuration record
+terminate the generation. The restricted clock must remain
+synchronized once used, including idle and write checks.
+This is deliberately narrower than generic iOS mirroring:
+a sender that never repeats SPS/PPS in authenticated media
+will not be admitted. Real iOS compatibility and timing
+authentication remain unresolved.
+
+Offline verification: 93 linked tests, 69 standalone tests,
+locked offline C2A check. New tests cover unsolicited/replayed/
+superseded timing responses, malformed response framing, reversed
+service time, late probes, stale/discontinuous clocks, and
+actual ChaCha pictures with matching/missing/altered SPS/PPS.
+Car RTSP transaction peer tests remain outstanding.
+
+## ISSUE245 car-side RTSP transaction verification
+
+The real CatPlay RTSP receiver and transmitter codecs now exercise
+the exclusive negotiation over private loopback TCP, using a mock
+head-unit callback with explicitly controlled responses. Tests cover
+real stream SETUP payloads, normal/exclusive writer conflict,
+socket EOF before TEARDOWN, exact display UUID and stream type,
+cancellation after TEARDOWN is transmitted (resumes one request),
+cancellation during SETUP with a late response (explicit cleanup),
+and invalid SETUP response followed by failed TEARDOWN (sticky
+reservation; no blind retry).
+
+This revealed a functional blocker in the old exclusive sender:
+the transmitter's real TimingServer clock deliberately has no
+remote synchronization. Its local sender timestamp domain is
+valid. Exclusive negotiation and output serialization no longer
+require this clock to report remote synchronization, whereas
+incoming mirror PTS still require a synchronized fresh source
+clock. The actual ciphertext bridge fixture now uses a real
+TimingServer clock, not an always-synchronized output mock.
+
+Linked suite 96/96 and C2A locked offline no-default-features
+check passed. The tests exercise actual RTSP framing, socket
+lifecycle and response correlation on loopback, not a real car
+or the complete CarManager event loop. No hardware interaction,
+discovery or live activation. Independent review of the earlier
+published ISSUE198 revision remains pending; follow-on commits
+are held locally until the reviewed boundary can advance.

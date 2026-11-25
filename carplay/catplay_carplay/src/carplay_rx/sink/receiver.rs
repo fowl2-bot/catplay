@@ -1,3 +1,4 @@
+use super::verified_mirror::{MirrorControlOwner, VerifiedMirrorOffer};
 use async_trait::async_trait;
 use catplay_hap::{HomekitStorage, HomekitStorageRef};
 
@@ -89,6 +90,8 @@ pub struct AirPlayReceiver {
     pub pairing: PairingHelperRx,
 
     state: AirPlayReceiverState,
+    mirror_offer: Option<tokio::sync::oneshot::Sender<VerifiedMirrorOffer>>,
+    mirror_control: Option<MirrorControlOwner>,
     stream_encryption: AirPlayStreamEncryption,
     #[sleep]
     #[reconcile(|e: AirPlayReceiverSessionError| RtspError::foreign(e))]
@@ -154,7 +157,9 @@ struct Streams {
 impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiver {
     async fn on_event<'a>(&mut self, event: RtspReceiverEvent<'a>) -> RtspReceiverEventResult {
         #[cfg(debug_assertions)]
-        trace!("Received event: {event:?}");
+        if !self.pairing.is_verify_only() {
+            trace!("Received event: {event:?}");
+        }
 
         match event {
             RtspReceiverEvent::SetBindIp(bind_ip) => self.bind_ip = bind_ip,
@@ -178,6 +183,8 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiv
             }
             RtspReceiverEvent::Eof(err) => {
                 warn!("Observed EOF on RTSP stream! {err:?}");
+                self.mirror_control.take();
+                self.mirror_offer.take();
                 self.shutdown().await;
             }
         }
@@ -238,6 +245,8 @@ impl AirPlayReceiver {
             sink_had_init: false,
 
             state: AirPlayReceiverState::InitialSetup, /*Pairing*/
+            mirror_offer: None,
+            mirror_control: None,
             stream_encryption: AirPlayStreamEncryption::Unconfigured,
             close_pending_rx,
             close_pending_tx,
@@ -248,6 +257,116 @@ impl AirPlayReceiver {
             serializer: CachingSerializer::default(),
             start: Instant::now(),
         }
+    }
+
+    /// Offline integration hook for the pre-enrolled AppleTV control
+    /// profile. Keep the legacy CarPlay profile untouched. The restricted
+    /// control connection deliberately does not yet permit media SETUP:
+    /// an actual native media owner and transport revocation are required.
+    pub fn with_verified_mirror_controller(mut self, controller: uuid::Uuid) -> RtspResult<Self> {
+        if self.profile != AirPlayReceiverProfile::AppleTV {
+            return Err(RtspError::ProtocolViolation("restricted mirror requires AppleTV profile"));
+        }
+        self.pairing = PairingHelperRx::new_verify_only(self.homekit.clone(), controller)?;
+        self.state = AirPlayReceiverState::Pairing;
+        self.features
+            .remove(AirPlayFeature::SUPPORTS_SCREEN_MULTI_CODEC);
+        self.features.insert(AirPlayFeature::HK_PAIRING_AND_ENCRYPT);
+        Ok(self)
+    }
+
+    /// Opt-in, single-use receiver handoff for a trusted local owner.
+    /// The legacy constructor remains unable to negotiate mirror media.
+    pub fn with_verified_mirror_offer(
+        mut self,
+        controller: uuid::Uuid,
+        offer: tokio::sync::oneshot::Sender<VerifiedMirrorOffer>,
+    ) -> RtspResult<Self> {
+        self = self.with_verified_mirror_controller(controller)?;
+        self.mirror_offer = Some(offer);
+        Ok(self)
+    }
+
+    async fn restricted_setup(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
+        if self.mirror_offer.is_none() {
+            return Err(HttpStatus::NotImplemented.into());
+        }
+        let (controller, key) = self
+            .pairing
+            .verified_identity()
+            .ok_or(RtspError::NotEncrypted)?;
+        let secret = self
+            .pairing
+            .shared_secret()
+            .ok_or(RtspError::NotEncrypted)?;
+        if self.state == AirPlayReceiverState::InitialSetup {
+            // No legacy sink initialization, audio, MFi, or FairPlay
+            // media decryption. Only paired ChaCha mirror sessions.
+            let data: InitialSetup = req.get_plist()?;
+            if data.timing_port == 0
+                || data.et.is_some()
+                || data.ekey.is_some()
+                || data.eiv.is_some()
+                || data.update_session_request
+                || data.streams.as_ref().is_some_and(|s| !s.is_empty())
+                || !data.is_screen_mirroring_session
+                || data.timing_protocol.as_ref().is_some_and(|p| p != "NTP")
+            {
+                return Err(RtspError::ProtocolViolation("unsupported restricted initial SETUP"));
+            }
+            if crate::screen::rx::MediaPeerBinding::new(self.bind_ip, self.peer_ip).is_none() {
+                return Err(RtspError::ProtocolViolation("invalid control endpoints"));
+            }
+            let control = MirrorControlOwner::new(self.homekit.clone(), controller, key)?;
+            let mut remote = self.peer_ip;
+            remote.set_port(data.timing_port);
+            let (timing, clock) = TimingClient::new_restricted();
+            let (timing, bind, _) = UdpHelper::connect(remote, timing)?;
+            resp.set_plist(InitialSetupResponse {
+                event_port: 0,
+                keep_alive_port: None,
+                streams: None,
+                timing_port: bind.port(),
+                enabled_features: Vec::new(),
+            })?;
+            self.streams.timing_socket = Some(timing);
+            self.streams.media_clock = Some(clock);
+            self.mirror_control = Some(control);
+            self.state.change(AirPlayReceiverState::PreRecord);
+            return Ok(());
+        }
+        if !matches!(self.state, AirPlayReceiverState::PreRecord | AirPlayReceiverState::PostRecord) {
+            return Err(RtspError::ProtocolViolation("restricted SETUP state"));
+        }
+        let setup: Setup = req.get_plist()?;
+        let [StreamDescription::Screen(screen)] = setup.streams.as_slice() else {
+            return Err(RtspError::ProtocolViolation("one mirror screen required"));
+        };
+        if screen.stream_type != StreamType::Screen || screen.stream_connection_id == 0 {
+            return Err(RtspError::ProtocolViolation("invalid mirror stream"));
+        }
+        let trust = self
+            .mirror_control
+            .as_ref()
+            .ok_or(RtspError::NotEncrypted)?
+            .trust();
+        let clock = self
+            .streams
+            .media_clock
+            .as_ref()
+            .ok_or(RtspError::Closed)?
+            .boxed();
+        let offer = VerifiedMirrorOffer::bind(self.bind_ip, self.peer_ip, trust, secret, screen.stream_connection_id, clock).await?;
+        let port = offer.port()?;
+        resp.set_plist(SetupResponse {
+            streams: vec![StreamDescriptionResponse::new_screen(StreamType::Screen, port)],
+        })?;
+        self.mirror_offer
+            .take()
+            .ok_or(RtspError::Closed)?
+            .send(offer)
+            .map_err(|_| RtspError::Closed)?;
+        Ok(())
     }
 
     async fn reconcile_event_loop(&mut self) -> RtspResult<()> {
@@ -274,6 +393,46 @@ impl AirPlayReceiver {
 
     pub async fn process_request(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
         let (method, url) = (req.method, req.url.clone());
+
+        if self.pairing.is_verify_only() {
+            // No pairing downgrade, legacy media or commands. The actual
+            // authenticated media path is not connected yet; make that
+            // limitation explicit rather than invoking legacy screen sinks.
+            if method == Options {
+                resp.set_header(
+                    HttpHeader::Public,
+                    if self.mirror_offer.is_some() || self.mirror_control.is_some() {
+                        "OPTIONS, GET, POST, SETUP, RECORD, TEARDOWN"
+                    } else {
+                        "OPTIONS, GET, POST"
+                    },
+                );
+                return Ok(());
+            }
+            if !self.pairing.allow_unpaired(req) {
+                self.mirror_control.take();
+                self.mirror_offer.take();
+                return Err(RtspError::NotEncrypted);
+            }
+            return match (method, url.as_str()) {
+                (Post, "/pair-verify") => self.pairing.respond_pair_verify(req, resp).await,
+                (Get | Post, "/info") => self.respond_info(req, resp).await,
+                (Post, "/fp-setup") => self.pairing.respond_fp_setup(req, resp),
+                (Setup, _) => self.restricted_setup(req, resp).await,
+                (Record, _) if self.mirror_control.is_some() && self.state == AirPlayReceiverState::PreRecord => {
+                    self.state.change(AirPlayReceiverState::PostRecord);
+                    Ok(())
+                }
+                (Teardown, _) if self.mirror_control.is_some() => {
+                    self.mirror_control.take();
+                    self.mirror_offer.take();
+                    self.state
+                        .change(AirPlayReceiverState::Closed(RtspError::Closed));
+                    Ok(())
+                }
+                _ => Err(HttpStatus::NotImplemented.into()),
+            };
+        }
 
         if !Self::ALLOW_PAIR_SETUP_DOWNGRADE && self.features.contains(AirPlayFeature::CAR) && !self.pairing.allow_unpaired(req) {
             return Err(RtspError::NotEncrypted);
@@ -506,7 +665,10 @@ impl AirPlayReceiver {
     }
 
     async fn respond_info(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
-        let bon = Self::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
+        let mut bon = Self::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
+        if self.pairing.is_verify_only() {
+            bon.features = self.features;
+        }
 
         if let Ok(info) = req.get_plist::<InfoMessage>()
             && info
@@ -662,7 +824,9 @@ impl AirPlayReceiver {
             media_clock.boxed(),
         );
 
-        let (helper, local) = spawn_fork("screen_rx", move || TcpHelper::accept_timeout(bind_ip, Self::TCP_REVERSE_CONN_TIMEOUT, recv))?;
+        let (helper, local) = spawn_fork("screen_rx", move || {
+            TcpHelper::accept_timeout(bind_ip, Self::TCP_REVERSE_CONN_TIMEOUT, recv)
+        })?;
         match stream_type {
             StreamType::AltScreen => self.streams.alt_screen.replace(helper),
             _ => self.streams.screen.replace(helper),

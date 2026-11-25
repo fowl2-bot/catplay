@@ -1,7 +1,7 @@
 use catplay_bt::BluezManager;
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
-    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, TeardownGuard},
+    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, ExclusiveScreenTransport, TeardownGuard},
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
@@ -24,6 +24,11 @@ use std::{
 };
 
 use crate::{
+    airplay::{Authority, AuthorityReader, DisplayPhase, Error as MirrorError},
+    airplay_adapter::H264Capabilities,
+    airplay_authenticated::AuthenticatedMirrorSocket,
+    airplay_bridge::AuthenticatedMirrorBridge,
+    airplay_owner_port::{MirrorOwnerPort, MirrorOwnerRequest},
     audiov2::AudioProxyUtil,
     proxy_rpc::{
         AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
@@ -57,9 +62,22 @@ pub struct CarManager {
     tx_current: Option<LazyAsync<RtspResult<()>>>,
     tx_queue: VecDeque<BoxFuture<'static, RtspResult<()>>>,
     pending_screen_setup: Option<oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>>,
+    pending_mirror_drain: Option<oneshot::Receiver<u64>>,
+    pending_mirror_source: Option<PendingMirrorSource>,
+    pending_mirror_setup: Option<oneshot::Receiver<(u64, RtspResult<ExclusiveScreenTransport>)>>,
+    pending_mirror_cleanup: Option<oneshot::Receiver<u64>>,
+    mirror_cleanup_ack: Option<u64>,
+    mirror_requests: Option<mpsc::Receiver<MirrorOwnerRequest>>,
+    mirror_authority: Option<AuthorityReader>,
 
     error: Option<CarManagerError>,
     proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
+}
+
+struct PendingMirrorSource {
+    socket: AuthenticatedMirrorSocket,
+    capabilities: H264Capabilities,
+    latency: Duration,
 }
 
 struct IphonePeer {
@@ -147,10 +165,85 @@ impl CarManager {
             initial_screen_steal_attempted: false,
             error: None,
             pending_screen_setup: Default::default(),
+            pending_mirror_drain: None,
+            pending_mirror_source: None,
+            pending_mirror_setup: None,
+            pending_mirror_cleanup: None,
+            mirror_cleanup_ack: None,
+            mirror_requests: None,
+            mirror_authority: None,
             car_state: car,
             proxy_rx,
             tx_current: None,
         })
+    }
+
+    /// Install an explicitly trusted local control port before starting
+    /// the worker. Default CarPlay operation has no admission port.
+    pub fn attach_airplay_owner(&mut self) -> Result<MirrorOwnerPort, MirrorError> {
+        if self.mirror_requests.is_some() {
+            return Err(MirrorError::Permission);
+        }
+        let (port, requests) = MirrorOwnerPort::channel();
+        self.mirror_requests = Some(requests);
+        Ok(port)
+    }
+
+    fn reconcile_airplay_owner(&mut self) {
+        let update = self
+            .mirror_authority
+            .as_ref()
+            .map(|feed| feed.current(Instant::now()));
+        match update {
+            Some(Ok(authority)) => {
+                if self.update_airplay_authority(authority).is_err() && self.overlay.mirror_phase() == DisplayPhase::RestoreRequired {
+                    self.mirror_authority.take();
+                }
+            }
+            Some(Err(_)) => {
+                self.revoke_airplay();
+                self.mirror_authority.take();
+            }
+            None => {}
+        }
+        let request = self.mirror_requests.as_mut().and_then(|rx| rx.take());
+        match request {
+            Some(MirrorOwnerRequest::Admit(admission, reply)) => {
+                let admission = *admission;
+                let result = admission
+                    .authority
+                    .current(Instant::now())
+                    .and_then(|authority| {
+                        let mut source = AuthenticatedMirrorSocket::from_verified_transport(
+                            admission.transport,
+                            admission.config,
+                            authority,
+                            Instant::now(),
+                        )?;
+                        source.bind_authority_feed(admission.authority.clone())?;
+                        self.reserve_airplay(authority, source, admission.capabilities, admission.latency)
+                    });
+                if result.is_ok() {
+                    self.mirror_authority = Some(admission.authority);
+                }
+                if reply.send(result).is_err() && result.is_ok() {
+                    self.revoke_airplay();
+                }
+            }
+            Some(MirrorOwnerRequest::Restored(epoch, reply)) => {
+                let result = self.acknowledge_airplay_restored(epoch);
+                if result.is_ok() {
+                    self.mirror_authority.take();
+                }
+                let _ = reply.send(result);
+            }
+            Some(MirrorOwnerRequest::Revoke(reply)) => {
+                self.revoke_airplay();
+                self.mirror_authority.take();
+                let _ = reply.send(Ok(()));
+            }
+            None => {}
+        }
     }
 
     pub fn tx_idle(&self) -> bool {
@@ -158,6 +251,193 @@ impl CarManager {
             None => true,
             Some(v) if v.is_ready() => true,
             _ => false,
+        }
+    }
+
+    /// Reserve the display through the same serialized transaction
+    /// queue as ordinary screen setup/teardown. The authority provider
+    /// is external; this is not a parking detector or an enabled endpoint.
+    fn reserve_airplay(
+        &mut self,
+        authority: Authority,
+        mut socket: AuthenticatedMirrorSocket,
+        capabilities: H264Capabilities,
+        latency: Duration,
+    ) -> Result<(), MirrorError> {
+        if !self.car_had_record
+            || self.iphone_peer.is_some()
+            || !self.modes.has_screen()
+            || self.pending_screen_setup.is_some()
+            || self.pending_mirror_drain.is_some()
+            || self.pending_mirror_setup.is_some()
+            || self.pending_mirror_cleanup.is_some()
+            || self.pending_mirror_source.is_some()
+            || !socket.has_verified_control()
+            || socket.epoch() != authority.epoch
+            || socket.terminal().is_some()
+            || !self.tx_idle()
+            || !self.tx_queue.is_empty()
+        {
+            return Err(MirrorError::Permission);
+        }
+        socket.update_authority(authority, Instant::now())?;
+        let normal = self.overlay.reserve_mirror(authority)?;
+        self.mirror_cleanup_ack = None;
+        self.pending_mirror_source = Some(PendingMirrorSource {
+            socket,
+            capabilities,
+            latency,
+        });
+        let tx = self.car_state.clone();
+        let (done, completion) = oneshot::channel();
+        let epoch = authority.epoch;
+        self.pending_mirror_drain = Some(completion);
+        self.tx_queue.push_back(
+            async move {
+                drop(normal);
+                tx.drain_teardown_queue().await?;
+                done.send(epoch).map_err(|_| RtspError::Closed)
+            }
+            .boxed(),
+        );
+        Ok(())
+    }
+
+    pub fn update_airplay_authority(&mut self, authority: Authority) -> Result<(), MirrorError> {
+        if !self.modes.has_screen() {
+            self.revoke_airplay();
+            return Err(MirrorError::Permission);
+        }
+        if let Err(error) = self.overlay.update_mirror_authority(authority) {
+            if self.overlay.mirror_phase() == DisplayPhase::RestoreRequired {
+                self.revoke_airplay();
+            }
+            return Err(error);
+        }
+        if let Some(source) = self.pending_mirror_source.as_mut() {
+            if let Err(e) = source.socket.update_authority(authority, Instant::now()) {
+                self.revoke_airplay();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revoke_airplay(&mut self) {
+        self.pending_mirror_source.take();
+        self.overlay.revoke_mirror();
+    }
+
+    /// Only after exclusive TEARDOWN acknowledgment AND independent
+    /// confirmation of safe display restoration or complete session reset.
+    pub fn acknowledge_airplay_restored(&mut self, epoch: u64) -> Result<(), MirrorError> {
+        if self.mirror_cleanup_ack != Some(epoch)
+            || self.pending_mirror_drain.is_some()
+            || self.pending_mirror_setup.is_some()
+            || self.pending_mirror_cleanup.is_some()
+            || self.pending_screen_setup.is_some()
+        {
+            return Err(MirrorError::Permission);
+        }
+        self.overlay.acknowledge_mirror_restored(epoch)?;
+        self.mirror_cleanup_ack = None;
+        Ok(())
+    }
+
+    fn reconcile_airplay_transaction(&mut self) {
+        // Do not adopt even a successful transport if the pending
+        // input has expired during the negotiation.
+        if self
+            .pending_mirror_source
+            .as_mut()
+            .is_some_and(|s| s.socket.tick(Instant::now()).is_err() || s.socket.terminal().is_some())
+        {
+            self.revoke_airplay();
+        }
+        let phase = self.overlay.mirror_phase();
+        let epoch = self.overlay.mirror_epoch();
+        // A delayed SETUP completion can never activate a revoked epoch.
+        // Keep the completion receiver until the transaction ends, so
+        // dropping the transport precedes cleanup.
+        if let Some(completion) = self.pending_mirror_setup.as_mut()
+            && let Some(result) = completion.take()
+        {
+            self.pending_mirror_setup.take();
+            match result {
+                Ok((completed, Ok(transport)))
+                    if completed == epoch && phase == DisplayPhase::AwaitingMirror && self.modes.has_screen() =>
+                {
+                    let installed = self
+                        .pending_mirror_source
+                        .take()
+                        .ok_or(MirrorError::Epoch)
+                        .and_then(|source| {
+                            AuthenticatedMirrorBridge::from_transport(source.socket, transport, source.capabilities, source.latency)
+                        })
+                        .and_then(|bridge| self.overlay.install_mirror(bridge));
+                    if installed.is_err() {
+                        self.revoke_airplay();
+                    }
+                }
+                _ => self.revoke_airplay(),
+            }
+        }
+
+        if let Some(completion) = self.pending_mirror_cleanup.as_mut()
+            && let Some(result) = completion.take()
+        {
+            self.pending_mirror_cleanup.take();
+            if matches!(result,Ok(done) if done==epoch && self.overlay.mirror_phase()==DisplayPhase::RestoreRequired) {
+                self.mirror_cleanup_ack = Some(epoch);
+            } else {
+                self.revoke_airplay();
+            }
+        }
+
+        match self.overlay.mirror_phase() {
+            DisplayPhase::AwaitingMirror if self.pending_mirror_setup.is_none() && self.pending_mirror_drain.is_none() => {
+                let Some(source) = self.pending_mirror_source.as_ref() else {
+                    self.revoke_airplay();
+                    return;
+                };
+                if !self.modes.has_screen() {
+                    self.revoke_airplay();
+                    return;
+                }
+                let latency = source.latency;
+                let tx = self.car_state.clone();
+                let (done, completion) = oneshot::channel();
+                self.pending_mirror_setup = Some(completion);
+                self.tx_queue.push_back(
+                    async move {
+                        // Transfer result (including failure) to the owner.
+                        // The transmitter keeps uncertain SETUP reserved.
+                        let result = tx.setup_exclusive_screen(latency).await;
+                        done.send((epoch, result)).map_err(|_| RtspError::Closed)
+                    }
+                    .boxed(),
+                );
+            }
+            DisplayPhase::RestoreRequired => {
+                self.pending_mirror_source.take();
+                if self.pending_mirror_drain.is_none()
+                    && self.pending_mirror_setup.is_none()
+                    && self.pending_mirror_cleanup.is_none()
+                    && self.mirror_cleanup_ack != Some(epoch)
+                {
+                    let tx = self.car_state.clone();
+                    let (done, completion) = oneshot::channel();
+                    self.pending_mirror_cleanup = Some(completion);
+                    self.tx_queue.push_back(
+                        async move {
+                            tx.drain_teardown_queue().await?;
+                            done.send(epoch).map_err(|_| RtspError::Closed)
+                        }
+                        .boxed(),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -214,6 +494,10 @@ impl CarManager {
             self.alt_screen,
             self.proxy_rx,
             self.pending_screen_setup,
+            self.pending_mirror_drain,
+            self.pending_mirror_setup,
+            self.pending_mirror_cleanup,
+            self.mirror_requests,
             filling_slot(&mut self.cmd_next, tx.pop_command()),
             filling_slot_value(&mut self.tx_closed, tx.closed()),
             self.iphone_peer
@@ -254,6 +538,20 @@ impl CarManager {
 
         if let Some(err) = self.tx_closed.take() {
             return Err(CarManagerError::TxDisconnect(err));
+        }
+
+        if let Some(completion) = self.pending_mirror_drain.as_mut()
+            && let Some(result) = completion.take()
+        {
+            self.pending_mirror_drain.take();
+            match result {
+                Ok(epoch) => {
+                    if self.overlay.acknowledge_normal_drained(epoch).is_err() {
+                        self.overlay.revoke_mirror();
+                    }
+                }
+                Err(_) => self.overlay.revoke_mirror(),
+            }
         }
 
         if let Some(os) = self.pending_screen_setup.as_mut()
@@ -303,6 +601,7 @@ impl CarManager {
         }
         self.flush_modes();
 
+        self.reconcile_airplay_owner();
         let phone = self.iphone_peer.is_some();
         let phone_state = self
             .status
@@ -311,6 +610,7 @@ impl CarManager {
         self.overlay
             .reconcile(self.modes.has_screen(), phone_state)
             .await;
+        self.reconcile_airplay_transaction();
 
         if let Some(screen) = self.alt_screen.reconcile().await {
             self.schedule_alt_screen_teardown(screen);
@@ -350,7 +650,14 @@ impl CarManager {
                 .push_back(async move { tx.assert_modes(modes).await }.boxed());
         }
 
-        if self.modes.has_screen() && !self.overlay.has_car_peer() && self.pending_screen_setup.is_none() {
+        if !self.modes.has_screen() && !self.overlay.normal_screen_allowed() {
+            self.revoke_airplay();
+        }
+        if self.modes.has_screen()
+            && self.overlay.normal_screen_allowed()
+            && !self.overlay.has_car_peer()
+            && self.pending_screen_setup.is_none()
+        {
             info!("Scheduling screen SETUP");
             // Ensure screen is SETUP
             let tx = self.car_state.clone();
@@ -504,6 +811,9 @@ impl CarManager {
 
     pub fn on_peer_connected(&mut self, handle: AirPlayReceiverHandleRef) {
         debug!("iPhone: peer");
+        if !self.overlay.normal_screen_allowed() {
+            self.revoke_airplay();
+        }
 
         self.iphone_peer.replace(IphonePeer {
             car_to_iphone_proxy: Default::default(),
@@ -664,7 +974,14 @@ impl CarManager {
         }
     }
 
-    async fn dispatch_car_command(&mut self, cmd: CommandPending) {
+    async fn dispatch_car_command(&mut self, mut cmd: CommandPending) {
+        // A command directed at the mirror must not activate an unseen
+        // normal menu, pairing dialog, or phone view during restoration.
+        if !self.overlay.normal_screen_allowed() && matches!(cmd.command(), Command::HidSendReport(_) | Command::ForceKeyFrame(_)) {
+            self.revoke_airplay();
+            cmd.respond_ok();
+            return;
+        }
         // Received over USB; this function can run in background outside of RTSP TX thread
         // [starts synchronously, but the async task will run in background]
         // This is also latency-sensitive (like hid events) so it makes sense to have a few inflight commands at a time

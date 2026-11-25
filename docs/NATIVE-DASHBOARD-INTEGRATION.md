@@ -123,3 +123,34 @@ still outstanding. Recheck all exact source pins after AirPlay approval.
 Documentation-only convergence; no Rust or Node code delta, no new host
 test execution. Previous combined result remains 125 Rust tests and four
 targeted Node tests. No target action.
+
+## ISSUE-257: reviewed AirPlay convergence
+
+Merged exact independently approved ISSUE-198/245 source
+fb7e9fb15a5f0200e0920082e708b05afb1f86de into reviewed native/web/audio
+7e595b56d620dc6e7ac55705d848ddb92d7859bf. Later AirPlay descendants
+(including unreviewed audio work) are excluded.
+
+Resolved CarManager and OverlayManager conflicts around a single display
+authority. Mirror reservation invalidates the native epoch, capture and
+cached frame but retains observation of the outstanding encoder. While
+normal output is forbidden, reconcile drains stale completions and
+discards phone frames without submitting a legacy frame or starting another
+encoder. Normal SETUP completion conflicts revoke the mirror. HID and
+force-keyframe commands during mirror ownership/restoration revoke and
+acknowledge without acting on an unseen menu or pairing screen.
+Connected phone peers prevent mirror admission; an arriving phone revokes
+an existing mirror. Normal setup and rendering remain gated by the
+matching exclusive teardown and independent restoration acknowledgment.
+The shared web status publisher and native typed phone state are preserved.
+
+Combined C2A host suite: 209 passed, zero failed, one ignored (preview
+export). Two added OverlayManager regressions verify retained encoder
+tickets through reservation/revoke/restore and HID revocation without
+local consent. These are simulated ownership/ticket tests, not full
+CarManager mock-peer or physical display tests. The standalone AirPlay
+linked peer suite evidence (96 tests) is from its original reviewed
+revision; not independently rerun here. No production mirror owner
+port or listener enabled. Parking evidence, remote restoration evidence,
+iOS timing interoperability and target performance remain unverified.
+No firmware repin or deployment.

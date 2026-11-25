@@ -9,6 +9,11 @@ mod prod_gadget;
 pub mod proxy;
 mod ui;
 
+pub mod airplay;
+pub mod airplay_adapter;
+pub mod airplay_authenticated;
+pub mod airplay_bridge;
+pub mod airplay_owner_port;
 pub mod audiov2;
 
 pub use config::*;

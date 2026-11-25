@@ -20,6 +20,7 @@ pub struct TimingClient {
     last_response: Option<Instant>,
     sent_pings: u64,
     pending_send: bool,
+    restricted: bool,
 
     notify: Notify,
     start: Option<Instant>,
@@ -34,7 +35,20 @@ impl TimingClient {
     const BURST_INTERVAL: Duration = Duration::from_millis(50);
 
     pub fn new() -> (Self, MediaClockProxy) {
-        let clock = Arc::new(Mutex::new(MediaClockSession::<ClockMonotonic>::new()));
+        Self::new_mode(false)
+    }
+
+    pub fn new_restricted() -> (Self, MediaClockProxy) {
+        Self::new_mode(true)
+    }
+
+    fn new_mode(restricted: bool) -> (Self, MediaClockProxy) {
+        let session = if restricted {
+            MediaClockSession::new_restricted_with_clock(ClockMonotonic::new())
+        } else {
+            MediaClockSession::new()
+        };
+        let clock = Arc::new(Mutex::new(session));
 
         let proxy = MediaClockProxy::new(clock.clone());
         let me = Self {
@@ -43,6 +57,7 @@ impl TimingClient {
             last_response: None,
             sent_pings: 0,
             pending_send: false,
+            restricted,
 
             notify: Notify::new(),
             start: None,
@@ -91,8 +106,17 @@ impl UdpSession for TimingClient {
 
     fn on_datagram(&mut self, data: &mut [u8], _peer: SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
         let mut clock = self.clock.lock().unwrap();
-        self.feed(&mut clock, data);
-        self.last_response.replace(Instant::now());
+        if self.restricted {
+            if RtcpTimeSyncPacket::parse_response_strict(data).is_some_and(|r| clock.feed_restricted(r)) {
+                self.last_response.replace(Instant::now());
+                if clock.is_ready() {
+                    self.notify.notify();
+                }
+            }
+        } else {
+            self.feed(&mut clock, data);
+            self.last_response.replace(Instant::now());
+        }
         Ok(())
     }
 

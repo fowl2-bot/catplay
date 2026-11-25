@@ -8,14 +8,18 @@ use crate::{
     audio::{AudioPlayerBox, AudioRecorderBox, codec::AudioEncoder},
     carplay_tx::{
         AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterBootstrapSession, AirPlayTransmitterSessionError,
-        StreamState, TeardownGuard, transmitter::AirPlayTransmitterBootstrapStreams,
+        ExclusiveScreenTransport, StreamState, TeardownGuard, exclusive_screen::ExclusiveScreenState,
+        transmitter::AirPlayTransmitterBootstrapStreams,
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
     msg::{AudioFormat, AudioType, Command, FeedbackPayload, Setup, StreamDescriptionAudio, StreamDescriptionScreen, StreamType},
     rtp::RtpReceiver,
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
-    screen::tx::{ScreenTransmitProxy, ScreenTransmitSession},
+    screen::{
+        ScreenFrameCodec,
+        tx::{ScreenTransmitProxy, ScreenTransmitSession},
+    },
 };
 
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
@@ -37,6 +41,7 @@ pub struct AirPlayTransmitterImpl {
     teardown_queue: mpsc::UnboundedReceiver<StreamType>,
     teardown_queue_tx: mpsc::UnboundedSender<StreamType>,
     teardown_error: Option<RtspError>,
+    exclusive_screen: Option<ExclusiveScreenState>,
 
     next_feedback: Instant,
 }
@@ -90,6 +95,7 @@ impl AirPlayTransmitterImpl {
             teardown_queue,
             teardown_queue_tx,
             teardown_error: Default::default(),
+            exclusive_screen: None,
             next_feedback: Instant::now(),
         }
     }
@@ -108,6 +114,20 @@ impl AirPlayTransmitterImpl {
     }
 
     pub async fn drain_teardown_queue(&mut self) -> RtspResult<()> {
+        // Keep the reservation until the peer acknowledges teardown.
+        // A cancelled drain must retain the state for retry.
+        if let Some(state) = self.exclusive_screen.as_mut()
+            && state.released()
+        {
+            let client = self
+                .streams
+                .client
+                .as_ref()
+                .ok_or(RtspError::Closed)?
+                .clone();
+            state.drain(client).await?;
+            self.exclusive_screen.take();
+        }
         // This method is cancel-safe
         let media = &mut self.media;
 
@@ -151,6 +171,9 @@ impl AirPlayTransmitterImpl {
     }
 
     pub async fn is_idle(&mut self) -> bool {
+        if self.exclusive_screen.is_some() {
+            return false;
+        }
         let media = &mut self.media;
 
         for stream in [&mut media.main_audio, &mut media.alt_audio] {
@@ -295,6 +318,79 @@ impl AirPlayTransmitterImpl {
         })
     }
 
+    /// Fresh exclusive main-display transport, after normal TEARDOWN.
+    /// Never start a second writer or replace an active screen here.
+    /// Uncertain SETUP results retain the reservation for cleanup.
+    pub async fn do_setup_exclusive_screen(&mut self, latency: Duration) -> RtspResult<ExclusiveScreenTransport> {
+        self.drain_teardown_queue().await?;
+        if self.exclusive_screen.is_some() || self.media.screen.is_connected() {
+            return Err(RtspError::StreamConflict(StreamType::Screen));
+        }
+        if !matches!(
+            self.streams.cipher,
+            AirPlayStreamEncryption::Aes { .. } | AirPlayStreamEncryption::ChaCha { .. }
+        ) {
+            return Err(RtspError::ProtocolViolation("exclusive screen requires negotiated cipher"));
+        }
+        let info = self
+            .streams
+            .info
+            .as_ref()
+            .ok_or(RtspError::ProtocolViolation("missing info"))?;
+        let uuid = info
+            .displays
+            .first()
+            .ok_or(RtspError::ProtocolViolation("missing display"))?
+            .uuid
+            .clone();
+        let clock = self
+            .streams
+            .media_clock
+            .as_ref()
+            .ok_or(RtspError::ProtocolViolation("missing clock"))?
+            .boxed();
+        // TimingServer defines the local sender clock. The remote head
+        // unit synchronizes to it, not vice versa. No remote clock required.
+        let client = self
+            .streams
+            .client
+            .as_ref()
+            .ok_or(RtspError::Closed)?
+            .clone();
+        let id = rand::random::<u64>().saturating_add(1);
+        self.exclusive_screen = Some(ExclusiveScreenState::pending(uuid.clone()));
+        let setup = Setup::new(&[StreamDescriptionScreen::new(id, StreamType::Screen, latency, &uuid).into()]);
+        let response = client.setup(setup).await?;
+        if response.streams.len() != 1 {
+            return Err(RtspError::ProtocolViolation("invalid exclusive SETUP response"));
+        }
+        let stream = &response.streams[0];
+        if stream.stream_type != StreamType::Screen || stream.data_port == 0 {
+            return Err(RtspError::ProtocolViolation("invalid exclusive screen port/type"));
+        }
+        let mut addr = self.streams.peer_ip;
+        addr.set_port(stream.data_port);
+        let socket = tokio::time::timeout(Self::TCP_CONN_TIMEOUT_SCREEN, tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| RtspError::Timeout)?
+            .map_err(|_| RtspError::Closed)?
+            .into_std()
+            .map_err(|_| RtspError::Closed)?;
+        let lease = self
+            .exclusive_screen
+            .as_mut()
+            .ok_or(RtspError::Closed)?
+            .attach(&socket)
+            .map_err(|_| RtspError::Closed)?;
+        let codec = ScreenFrameCodec::new(self.streams.cipher, id, false);
+        Ok(ExclusiveScreenTransport {
+            socket,
+            codec,
+            clock,
+            lease,
+        })
+    }
+
     /// Setup a screen stream of type `Screen` or `AltScreen`.
     ///
     /// The `Screen` stream always targets the first display. The `AltScreen` stream targets the display with the given `uuid`, or the
@@ -306,6 +402,9 @@ impl AirPlayTransmitterImpl {
         uuid: Option<String>,
     ) -> RtspResult<TeardownGuard<ScreenTransmitProxy>> {
         self.drain_teardown_queue().await?;
+        if stream_type == StreamType::Screen && self.exclusive_screen.is_some() {
+            return Err(RtspError::StreamConflict(StreamType::Screen));
+        }
 
         loop {
             let stream =
@@ -381,7 +480,9 @@ impl AirPlayTransmitterImpl {
         video_ip.set_port(resp.data_port);
 
         // TODO: await connection and reconcile it with media stream state lifecycle.
-        let socket = spawn_fork("screen_tx", move || TcpHelper::connect_timeout(video_ip, Self::TCP_CONN_TIMEOUT_SCREEN, session))?;
+        let socket = spawn_fork("screen_tx", move || {
+            TcpHelper::connect_timeout(video_ip, Self::TCP_CONN_TIMEOUT_SCREEN, session)
+        })?;
         Self::find_screen_stream(&mut self.media, stream_type)
             .ok_or(RtspError::ProtocolViolation("not a screen stream type"))?
             .connect_with_uuid(socket, latency, display_uuid);
