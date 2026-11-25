@@ -1,0 +1,464 @@
+//! Real manager reconciliation with a synthetic head unit and verified
+//! source. Never poll the real BlueZ overlay policy or bind off loopback.
+use super::*;
+use crate::{
+    airplay::{AuthorityPublisher, Eligibility, SessionConfig},
+    airplay_owner_port::MirrorAdmission,
+};
+use async_trait::async_trait;
+use bytes::BytesMut;
+use catplay_carplay::{
+    carplay_rx::{
+        AirPlayReceiverProfile, AirPlayReceiverSink,
+        sink::{AirPlayReceiver, AirPlayServerShared},
+    },
+    carplay_tx::{AirPlayRtspClient, AirPlayTransmitterBootstrapStreams, AirPlayTransmitterImpl, AirPlayTransmitterProxy},
+    cipher::AirPlayStreamEncryption,
+    clock::TimingServer,
+    events::CommandQueue,
+    modes::{ResourceConstraint, ResourceManager, ResourceState},
+    msg::{
+        InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionResponse, StreamDescriptionScreen, StreamType,
+        TeardownPayload,
+    },
+    rtsp_frame::{RtspMethod, RtspRequest},
+    rtsp_session::{
+        RtspReceiver, RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult, RtspTransmitter, RtspTransmitterCallback,
+        RtspTransmitterEvent,
+    },
+};
+use catplay_hap::{HomekitStorage, HomekitStorageFile, pair_verify::PairVerify};
+use catplay_tokio::TcpHelper;
+use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc as tmpsc, oneshot as toneshot},
+    time::timeout,
+};
+
+const LIMIT: Duration = Duration::from_secs(2);
+struct NoSink;
+impl AsyncShutdown for NoSink {}
+impl EventSleeper for NoSink {}
+impl EventReconciler for NoSink {
+    type Error = RtspError;
+}
+impl AirPlayReceiverSink for NoSink {
+    fn init(&mut self, _: AirPlayReceiverHandleRef) -> RtspResult<()> {
+        panic!("legacy sink must not initialize")
+    }
+}
+struct ClientInit(Option<toneshot::Sender<AirPlayRtspClient>>);
+impl AsyncShutdown for ClientInit {}
+impl EventSleeper for ClientInit {}
+impl EventReconciler for ClientInit {
+    type Error = RtspError;
+}
+#[async_trait]
+impl EventSink<RtspTransmitterEvent, ()> for ClientInit {
+    async fn on_event<'a>(&mut self, e: RtspTransmitterEvent) {
+        if let RtspTransmitterEvent::Init { queue, handle } = e {
+            let _ = self
+                .0
+                .take()
+                .unwrap()
+                .send(AirPlayRtspClient::new(queue, handle, HomekitStorageFile::memory(), None).with_timeout(LIMIT));
+        }
+    }
+}
+impl RtspTransmitterCallback for ClientInit {}
+struct CarRequest {
+    method: RtspMethod,
+    setup: Option<Setup>,
+    teardown: Option<TeardownPayload>,
+    reply: toneshot::Sender<Option<SetupResponse>>,
+}
+struct MockCar(tmpsc::Sender<CarRequest>);
+impl AsyncShutdown for MockCar {}
+impl EventSleeper for MockCar {}
+impl EventReconciler for MockCar {
+    type Error = RtspError;
+}
+#[async_trait]
+impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for MockCar {
+    async fn on_event<'a>(&mut self, e: RtspReceiverEvent<'a>) -> RtspReceiverEventResult {
+        if let RtspReceiverEvent::Request { request, response } = e {
+            let (reply, answer) = toneshot::channel();
+            self.0
+                .send(CarRequest {
+                    method: request.method,
+                    setup: if request.method == RtspMethod::Setup {
+                        Some(request.get_plist().unwrap())
+                    } else {
+                        None
+                    },
+                    teardown: if request.method == RtspMethod::Teardown {
+                        Some(request.get_plist().unwrap())
+                    } else {
+                        None
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+            if let Ok(Some(body)) = answer.await {
+                response.set_plist(body).unwrap();
+            }
+        }
+        RtspReceiverEventResult::ready()
+    }
+}
+impl RtspReceiverCallback for MockCar {}
+
+struct Fixture {
+    manager: CarManager,
+    requests: tmpsc::Receiver<CarRequest>,
+    _car: TcpHelper<RtspReceiver<MockCar>>,
+    _client: TcpHelper<RtspTransmitter<ClientInit>>,
+    _command_queue: CommandQueue,
+    _proxy_ops: mpsc::UnboundedSender<TxAdapterOp>,
+}
+async fn fixture() -> Fixture {
+    let (requests, rx) = tmpsc::channel(4);
+    let (car, addr) = TcpHelper::accept_once("127.0.0.1:0", RtspReceiver::new(MockCar(requests))).unwrap();
+    let (init, ready) = toneshot::channel();
+    let control = TcpHelper::connect_timeout(addr, LIMIT, RtspTransmitter::new(ClientInit(Some(init)))).unwrap();
+    let client = timeout(LIMIT, ready).await.unwrap().unwrap();
+    let (_, clock) = TimingServer::new();
+    let (command_queue, drain) = CommandQueue::new();
+    let tx = AirPlayTransmitterImpl::new(AirPlayTransmitterBootstrapStreams {
+        peer_ip: addr,
+        bind_ip: "127.0.0.1:0".parse().unwrap(),
+        client: Some(client),
+        info: Some(InfoMessageResponse {
+            displays: vec![Display {
+                uuid: "fixture".into(),
+                width_pixels: 800,
+                height_pixels: 480,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        media_clock: Some(clock),
+        cipher: AirPlayStreamEncryption::ChaCha { shared_secret: [7; 32] },
+        cmd_drain: Some(drain),
+        ..Default::default()
+    });
+    let (ops, proxy_rx) = mpsc::unbounded();
+    let mut manager = CarManager::new(
+        TeardownGuard::noop(AirPlayTransmitterProxy::new(tx)),
+        proxy_rx,
+        None,
+        "offline-fixture".into(),
+    )
+    .await
+    .unwrap();
+    // Explicit synthetic post-RECORD car state. No normal stream yet;
+    // exercise the same drain/SETUP/restore transaction used at runtime.
+    manager.car_had_record = true;
+    manager.initial_screen_steal_attempted = true;
+    manager.modes.modes_mut().screen = ResourceManager::new(
+        ResourceState::ControllerHas,
+        ResourceConstraint::Anytime,
+        ResourceConstraint::Anytime,
+    );
+    manager.modes.clear_dirty();
+    Fixture {
+        manager,
+        requests: rx,
+        _car: car,
+        _client: control,
+        _command_queue: command_queue,
+        _proxy_ops: ops,
+    }
+}
+
+fn public_key(s: &dyn HomekitStorage) -> [u8; 32] {
+    let hex = s.public_key_as_hex();
+    std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+}
+struct Source {
+    _receiver: AirPlayReceiver,
+    phone: TcpStream,
+    _timing: std::net::UdpSocket,
+}
+async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
+    let server = HomekitStorageFile::memory();
+    let client = HomekitStorageFile::memory();
+    server
+        .add_paired(client.device_id(), public_key(&*client))
+        .unwrap();
+    client
+        .add_paired(server.device_id(), public_key(&*server))
+        .unwrap();
+    let (offer, rx) = toneshot::channel();
+    let mut receiver = AirPlayReceiver::new(
+        "lo",
+        "02:00:00:00:00:01".parse().unwrap(),
+        server,
+        None,
+        AirPlayServerShared::new(),
+        Box::new(NoSink),
+        AirPlayReceiverProfile::AppleTV,
+    )
+    .with_verified_mirror_offer(client.device_id(), offer)
+    .unwrap();
+    receiver.bind_ip = "127.0.0.1:123".parse().unwrap();
+    receiver.peer_ip = "127.0.0.1:456".parse().unwrap();
+    let (step, m1) = PairVerify::client().unwrap();
+    let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+    let req = RtspRequest::post("/pair-verify", BytesMut::from(m1.as_slice()));
+    assert!(
+        receiver
+            .on_event(RtspReceiverEvent::Request {
+                request: &req,
+                response: &mut resp
+            })
+            .await
+            .response
+            .is_none()
+    );
+    let (_, m3) = step.handle(&*client, &resp.payload).unwrap();
+    let req = RtspRequest::post("/pair-verify", BytesMut::from(m3.as_slice()));
+    assert!(
+        receiver
+            .on_event(RtspReceiverEvent::Request {
+                request: &req,
+                response: &mut resp
+            })
+            .await
+            .encrypt_after_response
+            .is_some()
+    );
+    let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let req = RtspRequest::with_plist(
+        RtspMethod::Setup,
+        "rtsp://fixture",
+        InitialSetup {
+            device_id: "fixture".into(),
+            model: "fixture".into(),
+            name: "fixture".into(),
+            os_build_version: "fixture".into(),
+            session_uuid: "00000000-0000-0000-0000-000000000001".into(),
+            source_version: "fixture".into(),
+            timing_port: timing.local_addr().unwrap().port(),
+            is_screen_mirroring_session: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    receiver.process_request(&req, &mut resp).await.unwrap();
+    let req = RtspRequest::with_plist(
+        RtspMethod::Setup,
+        "rtsp://fixture",
+        Setup::new(&[StreamDescriptionScreen::new(7, StreamType::Screen, Duration::from_millis(75), "fixture").into()]),
+    )
+    .unwrap();
+    receiver.process_request(&req, &mut resp).await.unwrap();
+    let setup: SetupResponse = resp.get_plist().unwrap();
+    let phone = TcpStream::connect(("127.0.0.1", setup.streams[0].data_port))
+        .await
+        .unwrap();
+    let transport = timeout(LIMIT, rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .accept()
+        .await
+        .unwrap();
+    let now = Instant::now();
+    let (publisher, authority) = AuthorityPublisher::new(
+        Authority {
+            epoch: 1,
+            observed_at: now,
+            eligibility: Eligibility::Eligible,
+        },
+        now,
+    )
+    .unwrap();
+    (
+        Source {
+            _receiver: receiver,
+            phone,
+            _timing: timing,
+        },
+        MirrorAdmission {
+            transport,
+            authority,
+            config: SessionConfig::default(),
+            capabilities: H264Capabilities {
+                max_width: 800,
+                max_height: 480,
+                max_level: 42,
+                baseline: true,
+                main: true,
+                high: true,
+            },
+            latency: Duration::from_millis(75),
+            audio: None,
+        },
+        publisher,
+    )
+}
+
+// Drive the actual manager's reconciliation and serialized queue, but
+// do not call sleep() on the overlay policy: it may register real BlueZ
+// agents. Poll the identical transaction wake sources only.
+async fn tick(m: &mut CarManager) {
+    m.reconcile().await.unwrap();
+    if m.tx_idle()
+        && let Some(task) = m.tx_queue.pop_front()
+    {
+        m.tx_current.replace(LazyAsync::new(move || task));
+    }
+    let _ = m.tx_current.sleep().now_or_never();
+    let _ = m.pending_mirror_drain.sleep().now_or_never();
+    let _ = m.pending_mirror_setup.sleep().now_or_never();
+    let _ = m.pending_mirror_cleanup.sleep().now_or_never();
+    let _ = m.mirror_requests.sleep().now_or_never();
+    tokio::task::yield_now().await;
+}
+async fn drive(m: &mut CarManager, done: impl Fn(&CarManager) -> bool) {
+    timeout(LIMIT, async {
+        while !done(m) {
+            tick(m).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("manager transaction deadline");
+}
+async fn car_request(f: &mut Fixture, method: RtspMethod) -> CarRequest {
+    timeout(LIMIT, async {
+        loop {
+            tick(&mut f.manager).await;
+            if let Ok(req) = f.requests.try_recv() {
+                assert_eq!(req.method, method);
+                return req;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("car request deadline")
+}
+async fn admit(f: &mut Fixture, admission: MirrorAdmission) -> MirrorOwnerPort {
+    let mut port = f.manager.attach_airplay_owner().unwrap();
+    let mut reply = port.try_admit(admission).unwrap();
+    // Start before reconcile schedules a normal overlay SETUP.
+    timeout(LIMIT, f.manager.mirror_requests.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile_airplay_owner();
+    assert_eq!(timeout(LIMIT, &mut reply).await.unwrap().unwrap(), Ok(()));
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::DrainingNormal);
+    port
+}
+async fn respond_setup(req: CarRequest) -> TcpListener {
+    let setup = req.setup.unwrap();
+    let [StreamDescription::Screen(screen)] = setup.streams.as_slice() else {
+        panic!("expected screen")
+    };
+    assert_ne!(screen.stream_connection_id, 0);
+    assert_eq!(screen.uuid.as_deref(), Some("fixture"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    req.reply
+        .send(Some(SetupResponse {
+            streams: vec![StreamDescriptionResponse::new_screen(
+                StreamType::Screen,
+                listener.local_addr().unwrap().port(),
+            )],
+        }))
+        .unwrap();
+    listener
+}
+async fn finish_cleanup(f: &mut Fixture, port: &mut MirrorOwnerPort) {
+    let req = car_request(f, RtspMethod::Teardown).await;
+    assert_eq!(req.teardown.as_ref().unwrap().streams[0].stream_type, StreamType::Screen);
+    assert!(f.manager.acknowledge_airplay_restored(1).is_err());
+    req.reply.send(None).unwrap();
+    drive(&mut f.manager, |m| m.mirror_cleanup_ack == Some(1)).await;
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::RestoreRequired);
+    assert!(!f.manager.overlay.normal_screen_allowed());
+    let reply = port.try_restored(1).unwrap();
+    timeout(LIMIT, f.manager.mirror_requests.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile_airplay_owner();
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+    assert!(f.manager.overlay.normal_screen_allowed());
+}
+#[tokio::test]
+async fn negotiated_manager_transaction_revokes_and_requires_restore_ack() {
+    let mut f = fixture().await;
+    let (mut source, admission, mut publisher) = source().await;
+    let mut port = admit(&mut f, admission).await;
+    let req = car_request(&mut f, RtspMethod::Setup).await;
+    let listener = respond_setup(req).await;
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::Mirroring).await;
+    let (mut car_screen, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    publisher.revoke();
+    finish_cleanup(&mut f, &mut port).await;
+    use tokio::io::AsyncReadExt;
+    assert_eq!(
+        timeout(LIMIT, car_screen.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        timeout(LIMIT, source.phone.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+#[tokio::test]
+async fn manager_revocation_during_setup_never_installs_late_transport() {
+    let mut f = fixture().await;
+    let (_source, admission, mut publisher) = source().await;
+    let mut port = admit(&mut f, admission).await;
+    let req = car_request(&mut f, RtspMethod::Setup).await;
+    publisher.revoke();
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::RestoreRequired).await;
+    let _listener = respond_setup(req).await;
+    finish_cleanup(&mut f, &mut port).await;
+}
+
+#[tokio::test]
+async fn manager_phone_arrival_cancels_queued_setup_before_dispatch() {
+    let mut f = fixture().await;
+    let (_source, admission, _publisher) = source().await;
+    let mut port = admit(&mut f, admission).await;
+    // Complete the normal drain task without dispatching the next task.
+    let drain = f.manager.tx_queue.pop_front().unwrap();
+    timeout(LIMIT, drain).await.unwrap().unwrap();
+    timeout(LIMIT, f.manager.pending_mirror_drain.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile().await.unwrap();
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::AwaitingMirror);
+    assert!(f.manager.pending_mirror_setup.is_some());
+    assert_eq!(f.manager.tx_queue.len(), 1);
+    let (_, clock) = TimingServer::new();
+    let (tasks, _tasks_rx) = mpsc::unbounded();
+    let (close, _close_rx) = mpsc::channel(1);
+    let handle = std::sync::Arc::new(catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+        None, clock, tasks, "lo", false, close,
+    ));
+    f.manager.on_peer_connected(handle);
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::RestoreRequired);
+    drive(&mut f.manager, |m| m.mirror_cleanup_ack == Some(1)).await;
+    assert!(f.manager.iphone_peer.is_some());
+    assert!(f.requests.try_recv().is_err(), "no setup or teardown may reach the car");
+    assert!(!f.manager.overlay.normal_screen_allowed());
+    let reply = port.try_restored(1).unwrap();
+    timeout(LIMIT, f.manager.mirror_requests.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile_airplay_owner();
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+    assert!(f.manager.overlay.normal_screen_allowed());
+}

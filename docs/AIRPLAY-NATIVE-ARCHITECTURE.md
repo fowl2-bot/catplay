@@ -979,3 +979,28 @@ sessions demonstrate same-session acceptance and mismatch
 denial; transmitter drop invalidates its screen lease. Actual
 sample anchors, real iOS interoperability, physical restoration
 and full CarManager event-loop evidence remain outstanding.
+
+### ISSUE271 manager-level offline transaction regressions
+
+The C2A lib test suite now includes a real CarManager, actual
+AirPlayTransmitterProxy worker and loopback mock head-unit RTSP
+connection. The source uses signed in-memory PairVerify and
+negotiated single-use media transport. Three tests exercise
+admission, normal-drain completion, exclusive SETUP, installation,
+revocation, late SETUP response rejection, exact screen teardown,
+socket EOF and explicit restoration acknowledgement. Normal phone
+arrival via the actual on_peer_connected method cancels a queued
+exclusive SETUP before dispatch.
+
+These fixtures explicitly initialize synthetic post-RECORD car
+modes and start from an empty normal screen reservation. They
+drive actual manager reconciliation and its serialized transaction
+queue, polling only the relevant transaction wake sources rather
+than the full sleep selector, because the production overlay
+policy can register a real Bluetooth pairing agent. Initial
+admission is primed through the owner queue before normal screen
+SETUP is scheduled. Tests do not establish safe physical display
+restoration, real iOS negotiation, actual audio anchor provenance,
+or behavior with an already-active normal screen. The sole new
+dev dependency is the existing workspace catplay_tokio crate.
+No runtime logic or production dependencies changed.
