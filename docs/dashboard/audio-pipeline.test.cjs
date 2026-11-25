@@ -1,0 +1,91 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+require('./deep-tools.js');
+const pipeline=require('./audio-pipeline.js');
+const stamp='2026-11-25T01:00:00Z';
+const clock=Date.parse(stamp)+3000;
+const sample=()=>({schema_version:1,sampled_at:stamp,sample_rate_hz:48000,channels:2,
+  source_queued_ms:61,output_queued_ms:42,source_capacity_ms:171,output_capacity_ms:42,
+  source_overflow_samples:0,output_overflow_samples:0,transferred_timeline_samples:4096,transfer_ready:true});
+function dom() {
+  const nodes=new Map();
+  const node=()=>({textContent:'',children:[],className:'',attributes:{},events:new Map(),
+    append(...x){this.children.push(...x);},replaceChildren(){this.children=[];},
+    setAttribute(k,v){this.attributes[k]=v;},addEventListener(k,cb){this.events.set(k,cb);},
+    click(){this.events.get('click')?.();}});
+  return {hidden:false,createElement(){return node();},events:new Map(),
+    addEventListener(k,cb){this.events.set(k,cb);},
+    getElementById(k){if(!nodes.has(k))nodes.set(k,node());return nodes.get(k);}};
+}
+const flush=async()=>{await new Promise(r=>setImmediate(r));await new Promise(r=>setImmediate(r));};
+test('valid measured queue shape and lower bounds render verbatim',()=>{
+  assert.deepEqual(pipeline.validate(JSON.stringify(sample()),clock),sample());
+  const zero=sample();zero.source_queued_ms=0;zero.output_queued_ms=0;
+  assert.equal(pipeline.validate(JSON.stringify(zero),clock).source_queued_ms,0);
+});
+test('fail closed on impossible, stale, unknown fields or fabricated metrics',()=>{
+  const mutations=[
+    x=>x.schema_version=2,x=>x.secret='foo',x=>delete x.transfer_ready,
+    x=>x.sample_rate_hz=0,x=>x.channels=0,x=>x.channels=100,x=>x.source_queued_ms=-1,
+    x=>x.source_capacity_ms=1,x=>x.output_capacity_ms=1,
+    x=>x.source_queued_ms=1e12,x=>x.source_overflow_samples=1e12,
+    x=>x.transferred_timeline_samples=Number.MAX_SAFE_INTEGER,
+    x=>x.transfer_ready='true',x=>x.sampled_at='yesterday',
+    x=>x.sampled_at='2026-02-30T00:00:00Z',
+    x=>x.sampled_at='2026-11-25T00:00:00Z',
+    x=>x.sampled_at='2026-11-25T01:30:00Z',
+  ];
+  for(const mutate of mutations){const value=sample();mutate(value);
+    assert.throws(()=>pipeline.validate(JSON.stringify(value),clock),/Invalid/);}
+  assert.throws(()=>pipeline.validate('{',clock),/Invalid/);
+  assert.throws(()=>pipeline.validate(JSON.stringify({...sample(),payload:'x'.repeat(4100)}),clock),/Invalid/);
+});
+test('two measured PCM queues show accessible occupancy bars and no audio samples',async()=>{
+  const document=dom(), calls=[];
+  const controller=pipeline.init(document,async(url,opts)=>{calls.push([url,opts]);return {
+    ok:true,status:200,text:async()=>JSON.stringify(sample()),
+  };},()=>clock);
+  await flush();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][0],'/api/v1/diagnostics/audio/pipeline');
+  assert.deepEqual([calls[0][1].method,calls[0][1].cache,calls[0][1].credentials],['GET','no-store','same-origin']);
+  const cards=document.getElementById('audioPipelineQueues').children;
+  assert.equal(cards.length,2);
+  const ingress=cards[0].children[1];
+  assert.equal(ingress.attributes.role,'progressbar');
+  assert.equal(ingress.attributes['aria-valuenow'],'61');
+  assert.equal(ingress.attributes['aria-valuemax'],'171');
+  assert.equal(ingress.children[0].attributes.style,'width:36%');
+  const egress=cards[1].children[1];
+  assert.equal(egress.attributes['aria-valuenow'],'42');
+  assert.equal(egress.children[0].attributes.style,'width:100%');
+  const metrics=document.getElementById('audioPipelineStats').children;
+  assert.equal(metrics.length,5);
+  assert.match(metrics[2].children[1].textContent,/0 samples/);
+  assert.match(metrics[4].children[1].textContent,/4,096/);
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/event-driven; not speaker latency/);
+  await controller.refresh();
+  assert.equal(calls.length,2);
+  assert.equal(cards.length,2);
+});
+test('unsupported/stale route clears prior queue details, hidden tab never requests',async()=>{
+  const document=dom();let available=true,now=clock;
+  const calls=[];
+  const controller=pipeline.init(document,async(url)=>{calls.push(url);return available?{
+    ok:true,status:200,text:async()=>JSON.stringify(sample())}:{ok:false,status:404};},()=>now);
+  await flush();
+  assert.equal(document.getElementById('audioPipelineQueues').children.length,2);
+  available=false;await controller.refresh();
+  assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
+  assert.equal(document.getElementById('audioPipelineStats').children.length,0);
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/unavailable/);
+  document.hidden=true;
+  await controller.refresh();assert.equal(calls.length,2);
+  document.events.get('visibilitychange')();
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/hidden/);
+  document.hidden=false;available=true;now+=20000;
+  await controller.refresh();
+  assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
+  assert.equal(calls.length,3);
+});

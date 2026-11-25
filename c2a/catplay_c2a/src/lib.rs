@@ -26,3 +26,5 @@ pub mod status_export;
 pub mod system_diagnostics;
 
 pub mod audio_diagnostics;
+
+pub mod audio_pipeline;

@@ -502,3 +502,17 @@ responses from overriding newer requests. Remembered Show every time may
 request again after a later visit, phone reconnection or tab return. UI/source tests pass; no
 verified identifier source or live dongle activation exists yet. See
 [PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md](PHONE-IDENTIFIER-DISCLOSURE-2026-11-24.md).
+
+## Observed PCM forwarding queues (ISSUE-229)
+
+Added a separate opt-in, source-observed `audio-pipeline-v1.json` snapshot
+from real source/car-bound SPSC ring statistics on CatPlay's existing PCM
+worker. The Audio cockpit now shows actual queue occupancy/capacity bars,
+current overflow backlogs, the negotiated PCM format, forwarding readiness
+and cumulative timeline positions transferred. Source session/stream fencing,
+10s real-observation freshness, private 0700/0600 atomic file and strict
+4096-byte limit preserve fail-closed behaviour. This is **not** measured
+speaker latency, hardware XRUNs or audible dropout detection. The firmware
+GET route is separately owned and not yet live; host and compiled Chromium
+tests pass. See
+[AUDIO-PIPELINE-OBSERVABILITY-2026-11-25.md](AUDIO-PIPELINE-OBSERVABILITY-2026-11-25.md).

@@ -295,7 +295,7 @@
       // The optional diagnostics modules own their own GET-only refreshes.
       for (const id of [
         'reloadSystemDiagnostics','reloadHeadunitDiagnostics',
-        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
+        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions','reloadAudioPipeline',
         'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
       ]) {
         const button = doc.getElementById(id);

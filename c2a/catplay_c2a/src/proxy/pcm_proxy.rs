@@ -1,5 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
+use crate::audio_pipeline::QueueObservation;
 use catplay_carplay::{
     audio::{
         AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingConsumer,
@@ -19,12 +23,16 @@ struct ProxyState {
     playing: bool,
     recorder_ready: bool,
     stopped: bool,
+    timeline_transferred: u64,
+    last_telemetry_at: Option<Instant>,
+    last_telemetry_ready: Option<bool>,
 }
 
 #[derive(Default)]
 struct ProxyShared {
     state: Mutex<ProxyState>,
     wake: Notify,
+    audio_observer: Option<crate::status::AudioStatusHandle>,
 }
 
 impl ProxyShared {
@@ -37,6 +45,11 @@ impl ProxyShared {
         state.source = None;
         state.destination = None;
         drop(state);
+        // Invalidate session telemetry promptly even if the reciprocal ring
+        // owner remains alive. The worker can no longer transfer after Stop.
+        if let Some(observer) = self.audio_observer.as_ref() {
+            observer.stopped();
+        }
         self.wake.notify_one();
     }
 
@@ -47,24 +60,69 @@ impl ProxyShared {
         if state.stopped {
             return false;
         }
-        let ProxyState {
-            source,
-            destination,
-            control,
-            playing,
-            recorder_ready,
-            ..
-        } = &mut *state;
-        if let (Some(source), Some(destination), Some(control)) = (source, destination, control) {
-            if *playing && *recorder_ready {
-                let transferred = destination.transfer_from(source);
-                if transferred > 0 {
-                    control.added_data_to_ring();
+        let (observation, transferred, ready) = {
+            let ProxyState {
+                source,
+                destination,
+                control,
+                playing,
+                recorder_ready,
+                ..
+            } = &mut *state;
+            let mut observation = None;
+            let ready = *playing && *recorder_ready;
+            let mut transferred = 0;
+            if let (Some(source), Some(destination), Some(control)) = (source, destination, control) {
+                // Read only atomic queue head/capacity values. No media bytes.
+                let before = source.stat();
+                if ready {
+                    transferred = destination.transfer_from(source);
+                    if transferred > 0 {
+                        control.added_data_to_ring();
+                    }
+                    if !control.is_running() {
+                        control.start();
+                    }
                 }
-                if !control.is_running() {
-                    control.start();
-                }
+                let from = source.stat();
+                let to = destination.stat();
+                observation = Some(QueueObservation {
+                    source_queued: from.readable,
+                    output_queued: to.readable,
+                    source_capacity: from.capacity,
+                    output_capacity: to.capacity,
+                    source_overflow: before.overflow,
+                    output_overflow: to.overflow,
+                    transferred: 0,
+                    ready,
+                });
             }
+            (observation, transferred, ready)
+        };
+        // No extra timer and no allocations on most PCM wakeups: at most
+        // four queue samples per second, plus immediate readiness changes.
+        // Keep the exact cumulative *timeline* count across skipped samples.
+        state.timeline_transferred = state
+            .timeline_transferred
+            .saturating_add(transferred as u64);
+        let now = Instant::now();
+        let due = state.last_telemetry_ready != Some(ready)
+            || state
+                .last_telemetry_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(250));
+        let observation = if due {
+            observation.map(|mut v| {
+                v.transferred = state.timeline_transferred;
+                state.last_telemetry_at = Some(now);
+                state.last_telemetry_ready = Some(ready);
+                v
+            })
+        } else {
+            None
+        };
+        drop(state); // No status/user callbacks under the PCM ring lock.
+        if let (Some(status), Some(value)) = (self.audio_observer.as_ref(), observation) {
+            status.observe_pipeline(value);
         }
         true
     }
@@ -86,7 +144,10 @@ impl PcmProxyPlayer {
 
     /// Observer of actual audio events, not a polling task or audio sampler.
     pub(crate) fn pair_with_audio(audio_observer: Option<crate::status::AudioStatusHandle>) -> (PcmProxyPlayer, PcmProxyRecorder) {
-        let shared = Arc::new(ProxyShared::default());
+        let shared = Arc::new(ProxyShared {
+            audio_observer: audio_observer.clone(),
+            ..Default::default()
+        });
         let worker = shared.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -452,5 +513,177 @@ mod status_observation_tests {
         );
         drop(player);
         assert!(reader.read_audio(Duration::from_secs(60)).is_none());
+    }
+    #[tokio::test]
+    async fn real_pcm_forwarder_reports_only_atomic_ring_stats_and_lifecycle() {
+        use catplay_carplay::audio::RingBuffer;
+        let status = RuntimeStatus::new();
+        let reader = status.reader();
+        let car = status
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let observed = car.begin_audio().unwrap();
+        observed.configured(48000, 2);
+        let (mut player, mut recorder) = PcmProxyPlayer::pair_with_audio(Some(observed));
+        let (mut input, source) = RingBuffer::spsc(16384);
+        let (destination, _output) = RingBuffer::spsc(4096);
+        let samples = vec![7i16; 10000];
+        input.write(&samples);
+        let fmt = AudioStreamBasicDescription::fill_pcm(48000, 16, 16, 2, false);
+        player.init(source, fmt).unwrap();
+        recorder
+            .init(destination, fmt, AudioRecorderControl::default())
+            .unwrap();
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none(),
+            "no sample of the worker until it actually synchronizes"
+        );
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none_or(|x| x.snapshot.transferred_timeline_samples == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let pipeline = reader
+            .read_audio_pipeline(Duration::from_secs(60))
+            .unwrap()
+            .snapshot;
+        assert_eq!(pipeline.sample_rate_hz, 48000);
+        assert_eq!(pipeline.channels, 2);
+        assert!(pipeline.transfer_ready);
+        assert_eq!(pipeline.transferred_timeline_samples, 4096);
+        assert_eq!(pipeline.output_capacity_ms, 42);
+        assert_eq!(pipeline.output_queued_ms, 42);
+        assert_eq!(pipeline.source_queued_ms, 61);
+        assert_eq!(pipeline.source_overflow_samples, 0);
+        assert_eq!(pipeline.output_overflow_samples, 0);
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none(),
+            "audio stop must invalidate queue telemetry immediately"
+        );
+    }
+    #[tokio::test]
+    async fn source_ring_overflow_reports_current_backlog_not_a_fake_underrun() {
+        use catplay_carplay::audio::RingBuffer;
+        let status = RuntimeStatus::new();
+        let reader = status.reader();
+        let car = status
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let observed = car.begin_audio().unwrap();
+        observed.configured(48000, 2);
+        let (mut player, mut recorder) = PcmProxyPlayer::pair_with_audio(Some(observed));
+        let (mut input, source) = RingBuffer::spsc(256);
+        let (destination, _output) = RingBuffer::spsc(2048);
+        let capacity = input.capacity(); // page-aligned mmap capacity can exceed 256
+        input.write(&vec![7i16; capacity * 3]); // exceed the actual physical ring
+        let format = AudioStreamBasicDescription::fill_pcm(48000, 16, 16, 2, false);
+        player.init(source, format).unwrap();
+        recorder
+            .init(destination, format, AudioRecorderControl::default())
+            .unwrap();
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let doc = reader
+            .read_audio_pipeline(Duration::from_secs(60))
+            .unwrap()
+            .snapshot;
+        assert_eq!(doc.source_overflow_samples, (capacity * 2) as u32);
+        assert!(doc.transferred_timeline_samples > 0);
+        assert_eq!(doc.output_overflow_samples, 0);
+        assert!(doc.source_queued_ms <= doc.source_capacity_ms);
+        assert!(
+            serde_json::to_value(&doc)
+                .unwrap()
+                .get("underruns")
+                .is_none()
+        );
+        recorder.on_event(AudioRecorderEvent::Stop);
+        assert!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .is_none()
+        );
+    }
+    #[tokio::test]
+    async fn telemetry_throttle_keeps_exact_cumulative_pcm_timeline() {
+        use catplay_carplay::audio::RingBuffer;
+        let status = RuntimeStatus::new();
+        let reader = status.reader();
+        let car = status
+            .publisher()
+            .car_connected(Dimensions::default(), false);
+        let observed = car.begin_audio().unwrap();
+        observed.configured(48000, 2);
+        let shared = ProxyShared {
+            audio_observer: Some(observed),
+            ..Default::default()
+        };
+        let (mut input, source) = RingBuffer::spsc(16384);
+        let (destination, mut output) = RingBuffer::spsc(4096);
+        input.write(&[1i16; 5000]);
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.source = Some(source);
+            state.destination = Some(destination);
+            state.control = Some(AudioRecorderControl::default());
+            state.playing = true;
+            state.recorder_ready = true;
+        }
+        assert!(shared.synchronize());
+        let first = reader
+            .read_audio_pipeline(Duration::from_secs(60))
+            .unwrap()
+            .snapshot;
+        assert_eq!(first.transferred_timeline_samples, 4096);
+        output.read_commit(2048);
+        assert!(shared.synchronize());
+        // This transfer occurred, but publishing again within 250ms was suppressed.
+        assert_eq!(
+            reader
+                .read_audio_pipeline(Duration::from_secs(60))
+                .unwrap()
+                .snapshot
+                .transferred_timeline_samples,
+            4096
+        );
+        assert_eq!(shared.state.lock().unwrap().timeline_transferred, 5000);
+        input.write(&[2i16; 3000]);
+        output.read_commit(2048);
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.last_telemetry_at = Some(Instant::now() - Duration::from_millis(251));
+        }
+        assert!(shared.synchronize());
+        let final_value = reader
+            .read_audio_pipeline(Duration::from_secs(60))
+            .unwrap()
+            .snapshot;
+        assert_eq!(
+            final_value.transferred_timeline_samples, 8000,
+            "published counter includes all suppressed transfers, never double-counted"
+        );
+        assert!(final_value.transferred_timeline_samples > first.transferred_timeline_samples);
     }
 }

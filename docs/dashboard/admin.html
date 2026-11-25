@@ -190,6 +190,16 @@
     .evidence-node.tone-bad { border-color:#9e6569; }
     .evidence-node.tone-warning { border-color:#987747; }
     .evidence-rail:empty { display:none; }
+    .pcm-queues { display:grid; grid-template-columns:1fr; gap:12px; margin:14px 0; }
+    .pcm-queue { min-width:0; border:1px solid #43656b; border-radius:11px; padding:12px; background:#1b363d; }
+    .pcm-queue-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; font-size:13px; }
+    .pcm-queue-head strong { color:#e7f7f1; font-variant-numeric:tabular-nums; }
+    .pcm-track { margin-top:9px; width:100%; height:10px; background:#304d51; overflow:hidden; border-radius:999px; }
+    .pcm-track-fill { height:100%; border-radius:inherit; background:var(--mint); }
+    .pcm-pipeline-stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    .pcm-pipeline-stats .metric { min-width:0; }
+    @media(min-width:700px) { .pcm-queues { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .pcm-pipeline-stats { grid-template-columns:repeat(3,minmax(0,1fr)); } }
     .sample-ledger { width:100%; overflow-x:auto; scrollbar-width:thin; margin:0; }
     .sample-ledger table { width:100%; min-width:310px; border-collapse:collapse; text-align:left; font-size:12px; }
     .sample-ledger th,.sample-ledger td { padding:8px 7px; border-bottom:1px solid #34535b; font-variant-numeric:tabular-nums; }
@@ -315,6 +325,11 @@
       <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>
       <p id="audioDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="audioDeepData" class="deep-rows"></div>
+      <div class="section-head device-recorder-head"><h3>PCM forwarding queues</h3><button id="reloadAudioPipeline" class="ghost" type="button">Refresh queues</button></div>
+      <p id="audioPipelineMessage" class="micro" role="status" aria-live="polite">Checking optional queue measurements…</p>
+      <div id="audioPipelineQueues" class="pcm-queues"></div>
+      <div id="audioPipelineStats" class="pcm-pipeline-stats"></div>
+      <p class="deep-footnote">Queue occupancy comes from actual PCM ring counters at the latest forwarding event. It is not speaker latency, measured audio dropouts, microphone capture or a guarantee of continuous playback. Current overflow backlog is not a cumulative underrun/overrun counter.</p>
       <p class="deep-footnote">No microphone capture, recording, playback or audio-control commands. Format fields are observed, not assumed from device capabilities.</p>
     </section>
     <section id="wifi" class="panel" aria-labelledby="wifiTitle">
