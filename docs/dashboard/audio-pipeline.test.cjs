@@ -18,6 +18,24 @@ function dom() {
     addEventListener(k,cb){this.events.set(k,cb);},
     getElementById(k){if(!nodes.has(k))nodes.set(k,node());return nodes.get(k);}};
 }
+function fakeTimers() {
+  let next=0, now=0;
+  const tasks=new Map();
+  return {
+    setTimeout(cb,delay){const id=++next;tasks.set(id,{cb,at:now+delay});return id;},
+    clearTimeout(id){tasks.delete(id);},
+    advance(ms){
+      const end=now+ms;
+      for(;;){
+        const nextTask=[...tasks].filter(([,task])=>task.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];
+        if(!nextTask)break;
+        const [id,task]=nextTask;now=task.at;tasks.delete(id);task.cb();
+      }
+      now=end;
+    },
+  };
+}
+const response=(value=sample())=>({ok:true,status:200,text:async()=>JSON.stringify(value)});
 const flush=async()=>{await new Promise(r=>setImmediate(r));await new Promise(r=>setImmediate(r));};
 test('valid measured queue shape and lower bounds render verbatim',()=>{
   assert.deepEqual(pipeline.validate(JSON.stringify(sample()),clock),sample());
@@ -45,7 +63,7 @@ test('two measured PCM queues show accessible occupancy bars and no audio sample
   const document=dom(), calls=[];
   const controller=pipeline.init(document,async(url,opts)=>{calls.push([url,opts]);return {
     ok:true,status:200,text:async()=>JSON.stringify(sample()),
-  };},()=>clock);
+  };},()=>clock,fakeTimers());
   await flush();
   assert.equal(calls.length,1);
   assert.equal(calls[0][0],'/api/v1/diagnostics/audio/pipeline');
@@ -73,7 +91,7 @@ test('unsupported/stale route clears prior queue details, hidden tab never reque
   const document=dom();let available=true,now=clock;
   const calls=[];
   const controller=pipeline.init(document,async(url)=>{calls.push(url);return available?{
-    ok:true,status:200,text:async()=>JSON.stringify(sample())}:{ok:false,status:404};},()=>now);
+    ok:true,status:200,text:async()=>JSON.stringify(sample())}:{ok:false,status:404};},()=>now,fakeTimers());
   await flush();
   assert.equal(document.getElementById('audioPipelineQueues').children.length,2);
   available=false;await controller.refresh();
@@ -88,4 +106,43 @@ test('unsupported/stale route clears prior queue details, hidden tab never reque
   await controller.refresh();
   assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
   assert.equal(calls.length,3);
+});
+
+test('source observation expires in visible tab without network polling; replacement cancels timer',async()=>{
+  const doc=dom(),timers=fakeTimers();let now=clock,calls=0;
+  const session=pipeline.init(doc,async()=>{calls++;return response({...sample(),sampled_at:new Date(now-3000).toISOString()});},()=>now,timers);
+  await flush();
+  const queues=doc.getElementById('audioPipelineQueues');
+  assert.equal(queues.children.length,2);
+  now+=5000;timers.advance(5000);
+  await session.refresh();
+  now+=2000;timers.advance(2000);
+  assert.equal(queues.children.length,2,'old expiry canceled');
+  now+=5000;timers.advance(5000);
+  assert.equal(queues.children.length,0);
+  assert.equal(doc.getElementById('audioPipelineStats').children.length,0);
+  assert.match(doc.getElementById('audioPipelineMessage').textContent,/expired/);
+  assert.equal(calls,2,'no extra GET to expire');
+  await session.refresh();assert.equal(queues.children.length,2);
+});
+test('hidden-tab request invalidated even when transport ignores abort; newer response wins',async()=>{
+  const doc=dom(),timers=fakeTimers(),requests=[];
+  const session=pipeline.init(doc,(_url,opts)=>new Promise(resolve=>requests.push({opts,resolve})),()=>clock,timers);
+  doc.hidden=true;doc.events.get('visibilitychange')();
+  assert.equal(requests[0].opts.signal.aborted,true);
+  doc.hidden=false;doc.events.get('visibilitychange')();
+  assert.match(doc.getElementById('audioPipelineMessage').textContent,/paused/);
+  assert.equal(requests.length,1);
+  const latest=session.refresh();requests[1].resolve(response({...sample(),source_queued_ms:10}));await latest;
+  requests[0].resolve(response());await flush();
+  assert.equal(doc.getElementById('audioPipelineQueues').children[0].children[1].attributes['aria-valuenow'],'10');
+});
+test('timeout clears stale values and permits retry despite ignored abort',async()=>{
+  const doc=dom(),timers=fakeTimers(),requests=[];
+  const session=pipeline.init(doc,(_url,opts)=>new Promise(resolve=>requests.push({opts,resolve})),()=>clock,timers);
+  timers.advance(4000);
+  assert.equal(requests[0].opts.signal.aborted,true);
+  const latest=session.refresh();requests[1].resolve(response());await latest;
+  requests[0].resolve(response({...sample(),source_queued_ms:1}));await flush();
+  assert.equal(doc.getElementById('audioPipelineQueues').children[0].children[1].attributes['aria-valuenow'],'61');
 });

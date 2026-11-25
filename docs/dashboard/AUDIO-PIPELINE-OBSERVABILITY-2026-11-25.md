@@ -124,3 +124,14 @@ speaker dropout, or an overflow backlog is an audible failure. Those require
 additional downstream/de-jitter/network/pacer measurements and eventually a
 validated external latency reference. Avoid redesigning RTSP playback just
 to present diagnostics.
+
+## ISSUE-266: visible observation lifetime
+
+Queue values now expire from the source event timestamp (10 seconds maximum
+visible lifetime, including tolerated future clock skew), without additional
+network polling. Hiding the tab clears values and aborts any pending GET.
+Returning requires an explicit refresh; obsolete or timed-out responses
+cannot overwrite a newer observation even if the transport ignores abort.
+No producer, firmware route, or on-device cost changes. Deterministic Node
+tests cover replacement/expiry and request fencing; real Chromium/Rust HTTP
+acceptance also checks expiry without additional PCM GETs.

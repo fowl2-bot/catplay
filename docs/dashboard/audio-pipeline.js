@@ -33,12 +33,18 @@
        typeof d.transfer_ready!=='boolean')fail();
     return d;
   }
-  function init(doc,fetcher=root.fetch,clock=Date.now) {
+  function init(doc,fetcher=root.fetch,clock=Date.now,timers=root) {
     const queues=doc.getElementById('audioPipelineQueues');
     const stats=doc.getElementById('audioPipelineStats');
     const status=doc.getElementById('audioPipelineMessage');
-    let pending=false;
+    let pending=null;
+    let expiry=null;
+    function cancelExpiry() {
+      if(expiry!==null)timers.clearTimeout(expiry);
+      expiry=null;
+    }
     function clear(message) {
+      cancelExpiry();
       queues.replaceChildren();stats.replaceChildren();status.textContent=message;
     }
     const create=(tag,text,className)=>{
@@ -77,28 +83,57 @@
         stats.append(card);
       }
       status.textContent=`PCM queue observation at ${d.sampled_at} (event-driven; not speaker latency)`;
+      cancelExpiry();
+      // Expire from the source observation, not the time of the GET. A
+      // future-tolerated timestamp cannot extend the visible lifetime.
+      const remaining=Math.max(0,Math.min(MAX_AGE,MAX_AGE-(clock()-Date.parse(d.sampled_at))));
+      expiry=timers.setTimeout(()=>{
+        expiry=null;
+        clear('PCM queue observation expired. Refresh for current measurements.');
+      },remaining);
     }
     async function refresh() {
       if(pending||doc.hidden===true)return;
-      pending=true;
       const controller=new AbortController();
-      const timeout=setTimeout(()=>controller.abort(),4000);
+      const request={controller,timeout:null};
+      pending=request;
+      request.timeout=timers.setTimeout(()=>{
+        controller.abort();
+        if(pending===request) {
+          pending=null;
+          clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
+        }
+      },4000);
       try {
         const reply=await fetcher(URL,{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
+        if(pending!==request||controller.signal.aborted)return;
         if(!reply.ok||reply.status!==200)fail();
         const bounded=root.CatPlayDeepTools?.readBounded;
         if(!bounded)fail();
-        const data=validate(await bounded(reply),clock());
-        if(doc.hidden===true)fail();
-        render(data);
+        const raw=await bounded(reply);
+        if(pending!==request||controller.signal.aborted||doc.hidden===true)return;
+        render(validate(raw,clock()));
       } catch {
-        clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
-      } finally {clearTimeout(timeout);pending=false;}
+        if(pending===request)clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
+      } finally {
+        timers.clearTimeout(request.timeout);
+        if(pending===request)pending=null;
+      }
     }
     doc.getElementById('reloadAudioPipeline').addEventListener('click',()=>{void refresh();});
     doc.getElementById('reloadAudioDeep').addEventListener('click',()=>{void refresh();});
     if(typeof doc.addEventListener==='function')doc.addEventListener('visibilitychange',()=>{
-      if(doc.hidden===true)clear('PCM queue measurements hidden while the tab is not visible.');
+      if(doc.hidden===true) {
+        if(pending) {
+          const request=pending;
+          pending=null;
+          timers.clearTimeout(request.timeout);
+          request.controller.abort();
+        }
+        clear('PCM queue measurements hidden while the tab is not visible.');
+      } else {
+        clear('PCM queue measurements paused. Refresh for current measurements.');
+      }
     });
     void refresh();
     return {refresh,clear};

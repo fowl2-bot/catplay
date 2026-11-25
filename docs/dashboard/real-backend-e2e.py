@@ -387,6 +387,19 @@ def real_browser_checks(base: str, directory: Path, firmware_old_js: str, latest
                 with page.expect_response(lambda r: r.url.endswith(API) and r.status == 200):
                     page.locator('#reloadAudioPipeline').click()
                 page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 2")
+                if width == 390:
+                    # Near-expiry observation must disappear on its own even
+                    # with the backend still present; no additional PCM GET.
+                    write_snapshot(directory, sample(seconds_ago=7))
+                    with page.expect_response(lambda r: r.url.endswith(API) and r.status == 200):
+                        page.locator('#reloadAudioPipeline').click()
+                    page.wait_for_function("() => document.querySelector('#audioPipelineMessage')?.textContent.includes('observation at')")
+                    count = sum(url.endswith(API) for _, url in page_requests)
+                    page.wait_for_function("() => document.querySelector('#audioPipelineMessage')?.textContent.includes('expired')", timeout=6000)
+                    assert page.locator('#audioPipelineQueues .pcm-queue').count() == 0
+                    assert page.locator('#audioPipelineStats .metric').count() == 0
+                    assert sum(url.endswith(API) for _, url in page_requests) == count
+                    print('PASS visible PCM observation expires without further GETs', flush=True)
                 assert not page_errors, page_errors
                 print(f'PASS real Chromium+firmware TCP {width}x{height}: 200/503/403/405, UI clears/recovers, 0600, stale event, symlink', flush=True)
                 ctx.close()
