@@ -536,3 +536,16 @@ forbids media uploads/storage and automatically releases mic and AudioContext
 resources. No actual iPhone/CarPlay route is claimed or tested yet. It is
 intentionally excluded from the compiled dongle SPA; run it on **trusted
 HTTPS**, not the firmware's raw HTTP address.
+
+## Real browser ↔ firmware backend integration (ISSUE-262)
+
+A reproducible, isolated **actual HTTP** end-to-end harness now runs the
+compiled dashboard in real Chromium against the native Rust firmware parser,
+private snapshot reader, optional device-tools route and HTTP response writer.
+It covers PCM, negotiated audio, USB, recovery, phones, health and default
+fail-closed behavior, including live file owner/size/age/path gates. The
+frontend requests are **not mocked**; the adapter is a **host-only loopback
+bridge** and still requires target-side reviewed wiring. The current firmware
+bundle also needs repinning to the reviewed dashboard SHA. Run
+`./docs/dashboard/run-real-backend-e2e.sh` from repository root. Detailed
+limits and SHA/test results: [REAL-BACKEND-E2E-2026-11-25.md](REAL-BACKEND-E2E-2026-11-25.md).
