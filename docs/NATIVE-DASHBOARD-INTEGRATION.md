@@ -189,3 +189,20 @@ independently. This does not establish full CarManager loop coverage,
 real source/car sample anchors, physical restoration, trusted parking
 or iOS interoperability. Later web HTTP changes not incorporated by
 this merge. No firmware repin, advertisement, or deployment.
+
+## ISSUE-278: reviewed WebUI expiry and real HTTP acceptance convergence
+
+Merged exact approved WebUI tip 86e1a3908b8f3e33d2691ff4fdf342add974f129
+into approved combined A/V runtime 124fbbfd3d4beb27196ee62491b646130953c873.
+No conflicts. Includes PCM expiry, hidden-tab fencing, deep-diagnostics
+and phone-capability expiry, and real firmware HTTP/strict embedded
+browser acceptance harnesses. All 124 dashboard Node tests and five
+Python harness tests passed. Runtime Rust code unchanged; previous 222
+passing C2A tests not rerun.
+
+ISSUE-275 recorded strict embedded host browser acceptance against
+approved firmware 45f33e57693406ea82a1074b7d6e33343bc57073, dashboard
+3d57643 and harness 86e1a39. That evidence was not rerun or extended to
+this source merge. Firmware repin and artifact validation remain with
+integration owner. AirPlay full manager loop ISSUE-271 remains separate;
+no hardware, endpoint staging, advertising or activation.

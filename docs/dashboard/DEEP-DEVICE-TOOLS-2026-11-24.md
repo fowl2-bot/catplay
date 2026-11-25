@@ -191,3 +191,13 @@ LAN client. No pairing secrets are stored by the web page.
 This is a development-only commit. Firmware keeps the older pinned UI until
 independent review, authorised source publication, target-specific backend
 work and a deliberate asset re-pin/ARM regression test.
+
+## ISSUE-267: observation and capability expiry
+
+The five optional deep diagnostic panels clear measurements at their 60-second
+source-age deadline, independently of any GET. Phone selection is disabled at
+30 seconds (or immediately on refresh, tab hide, or a failed request). An
+abandoned GET cannot repopulate cleared state even if its transport ignores
+abort, and a detached phone button cannot select a slot from a later inventory.
+Returning to the tab requires explicit refresh. No added polling, firmware
+routes, or device-side work. The existing two-click POST confirmation remains.

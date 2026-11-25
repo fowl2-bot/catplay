@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const deep = require('./deep-tools.js');
+// Keep existing tests independent of real expiry timers.
+const init=(doc,transport,clock,timers={setTimeout(cb,ms){const id=setTimeout(()=>cb(),ms);id.unref();return id;},clearTimeout})=>deep.init(doc,transport,clock,timers);
 const stamp = '2026-11-24T06:30:00Z';
 const clock = Date.parse(stamp) + 3000;
 const base = () => ({schema_version:1,sampled_at:stamp});
@@ -83,12 +85,12 @@ function fakeDoc() {
     append(...items){this.children.push(...items);},replaceChildren(){this.children=[];},
     setAttribute(k,v){this.attributes[k]=v;},addEventListener(k,fn){this.events.set(k,fn);},
     click(){this.events.get('click')?.();},querySelectorAll(q){return q==='button'?this.children.flatMap(c=>c.children.filter(x=>x.type==='button')):[];}};}
-  return {createElement:node,getElementById(id){if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);}};
+  return {hidden:false,events:new Map(),addEventListener(k,fn){this.events.set(k,fn);},createElement:node,getElementById(id){if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);}};
 }
 const flush = async () => {await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
 test('missing optional firmware routes show unavailable and no unsupported phone action can POST',async()=>{
   const doc=fakeDoc(), calls=[];
-  const service=deep.init(doc,async(url,options)=>{calls.push([url,options]);return {ok:false,status:404};},()=>clock);
+  const service=init(doc,async(url,options)=>{calls.push([url,options]);return {ok:false,status:404};},()=>clock);
   await flush();
   assert.deepEqual(calls.map(c=>c[0]),Object.values(deep.URLS));
   assert.ok(calls.every(([,opts])=>opts.method==='GET'&&opts.credentials==='same-origin'&&opts.redirect==='error'));
@@ -108,7 +110,7 @@ test('all five fresh responses render, stale/error clears; recovery remains stri
   const map={'/api/v1/diagnostics/usb':usb(),'/api/v1/diagnostics/audio':audio(),
     '/api/v1/diagnostics/health':health(),'/api/v1/diagnostics/recovery':recovery(),'/api/v1/phones':phones()};
   let online=true;
-  const doc=fakeDoc();const service=deep.init(doc,async(url)=>online?{ok:true,text:async()=>JSON.stringify(map[url])}:{ok:false},()=>clock);
+  const doc=fakeDoc();const service=init(doc,async(url)=>online?{ok:true,text:async()=>JSON.stringify(map[url])}:{ok:false},()=>clock);
   await flush();
   assert.match(doc.getElementById('usbDeepData').children[1].children[1].textContent,/Configured/);
   assert.match(doc.getElementById('audioDeepData').children[3].children[1].textContent,/48,000 Hz/);
@@ -131,7 +133,7 @@ test('phone selection needs advertised slot and two clicks, then one exact same-
   const doc=fakeDoc(), calls=[];let now=clock;
   const map={'/api/v1/diagnostics/usb':usb(),'/api/v1/diagnostics/audio':audio(),
     '/api/v1/diagnostics/health':health(),'/api/v1/diagnostics/recovery':recovery(),'/api/v1/phones':phones()};
-  const service=deep.init(doc,async(url,options)=>{
+  const service=init(doc,async(url,options)=>{
     calls.push([url,options]);
     return options.method==='POST'?{ok:true,status:202}:{ok:true,text:async()=>JSON.stringify(map[url])};
   },()=>now);
@@ -187,7 +189,7 @@ test('phone freshness fence requires source younger than 30s and visible tab bef
     const kind=Object.keys(deep.URLS).find(k=>deep.URLS[k]===url);
     return {ok:true,text:async()=>JSON.stringify(fixtures[kind])};
   };
-  const svc=deep.init(doc,transport,()=>now);await flush();
+  const svc=init(doc,transport,()=>now);await flush();
   const button=doc.getElementById('phonesDeepData').children[2].children[2];
   now+=30001;
   assert.equal(await svc.select(2,button),false);
@@ -217,7 +219,7 @@ test('counter insight resets after unavailable source, never bridges an interrup
     }
     return {ok:false};
   };
-  const svc=deep.init(doc,fetcher,t);await flush();
+  const svc=init(doc,fetcher,t);await flush();
   assert.match(doc.getElementById('usbDeepSummary').textContent,/No comparable counter interval/);
   await svc.refresh('usb');
   assert.match(doc.getElementById('usbDeepSummary').textContent,/\+7 usb resets since previous sample/);
@@ -236,7 +238,7 @@ test('review regression: phone inventory expiring between the first and second t
     if(url===deep.URLS.phones)return {ok:true,text:async()=>JSON.stringify(current)};
     return {ok:false};
   };
-  const svc=deep.init(doc,server,()=>now);await flush();
+  const svc=init(doc,server,()=>now);await flush();
   const button=doc.getElementById('phonesDeepData').children[2].children[2];
   now+=26000;
   assert.equal(await svc.select(2,button),false,'first tap still within 30 seconds');
@@ -321,7 +323,7 @@ test('visual instrumentation panels show only simultaneous reported states and n
 
 test('stale advanced read clears the previous visual panels as well as the metric grid',async()=>{
   const doc=fakeDoc();let live=true;
-  const service=deep.init(doc,async(url)=>url===deep.URLS.usb && live?
+  const service=init(doc,async(url)=>url===deep.URLS.usb && live?
     {ok:true,text:async()=>JSON.stringify(usb())}:{ok:false},()=>clock);
   await flush();
   assert.equal(doc.getElementById('usbDeepVisual').children.length,4);
@@ -337,7 +339,7 @@ test('phone cards order reported anonymous priority but select still uses actual
   value.slots=[{slot:4,state:'paired',priority:3,can_select:true},
     {slot:2,state:'connected',priority:1,can_select:false},
     {slot:3,state:'disconnected',priority:2,can_select:true}];
-  const svc=deep.init(doc,async(url)=>url===deep.URLS.phones?
+  const svc=init(doc,async(url)=>url===deep.URLS.phones?
     {ok:true,text:async()=>JSON.stringify(value)}:{ok:false},()=>clock);
   await flush();
   const cards=doc.getElementById('phonesDeepData').children.slice(1);
@@ -346,4 +348,66 @@ test('phone cards order reported anonymous priority but select still uses actual
   assert.equal(cards[1].children[2].disabled,false);
   assert.equal(await svc.select(3,cards[1].children[2]),false);
   assert.match(doc.getElementById('phonesDeepMessage').textContent,/slot 3/);
+});
+
+function manualTimers() {
+  let seq=0,now=0;const jobs=new Map();
+  return {setTimeout(cb,delay){const id=++seq;jobs.set(id,{cb,at:now+delay});return id;},
+    clearTimeout(id){jobs.delete(id);},advance(ms){const end=now+ms;
+      for(;;){const job=[...jobs].filter(([,v])=>v.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];
+        if(!job)break;const [id,{cb,at}]=job;now=at;jobs.delete(id);cb();}
+      now=end;}};
+}
+const ok=value=>({ok:true,text:async()=>JSON.stringify(value)});
+test('read-only observations expire at 60s and phone controls at 30s without polling',async()=>{
+  const doc=fakeDoc(),timers=manualTimers(),calls=[];let now=clock;
+  const fixtures={usb:usb(),audio:audio(),health:health(),recovery:recovery(),phones:phones()};
+  const svc=init(doc,async(url,opt)=>{calls.push([url,opt.method]);return ok(fixtures[Object.keys(deep.URLS).find(k=>deep.URLS[k]===url)]);},()=>now,timers);
+  await flush();
+  const button=doc.getElementById('phonesDeepData').children[2].children[2];
+  assert.equal(await svc.select(2,button),false);
+  now+=27000;timers.advance(27000);
+  assert.equal(button.disabled,true);
+  assert.equal(await svc.select(2,button),false);
+  assert.equal(doc.getElementById('phonesDeepData').children.length,3);
+  // Replacing one observation cancels its old timer.
+  fixtures.usb.sampled_at=new Date(now).toISOString();
+  await svc.refresh('usb');
+  now+=30000;timers.advance(30000);
+  for(const k of ['audio','health','recovery','phones'])assert.equal(doc.getElementById(k+'DeepData').children.length,0,k);
+  assert.notEqual(doc.getElementById('usbDeepData').children.length,0);
+  assert.equal(calls.length,6);
+  now+=30000;timers.advance(30000);
+  assert.equal(doc.getElementById('usbDeepData').children.length,0);
+  assert.equal(calls.length,6);
+});
+test('hide/show invalidates pending GET and detached phone buttons; manual refresh restores',async()=>{
+  const doc=fakeDoc(),timers=manualTimers(),requests=[];
+  const svc=init(doc,(url,opt)=>url===deep.URLS.phones?new Promise(resolve=>requests.push({resolve,opt})):Promise.resolve({ok:false}),()=>clock,timers);
+  doc.hidden=true;doc.events.get('visibilitychange')();
+  assert.equal(requests[0].opt.signal.aborted,true);
+  doc.hidden=false;doc.events.get('visibilitychange')();
+  assert.equal(requests.length,1);
+  const refresh=svc.refresh('phones');requests[1].resolve(ok(phones()));await refresh;
+  const old=doc.getElementById('phonesDeepData').children[2].children[2];
+  requests[0].resolve(ok({...phones(),slots:[]}));await flush();
+  assert.equal(doc.getElementById('phonesDeepData').children.length,3);
+  const again=svc.refresh('phones');
+  assert.equal(old.disabled,true);
+  assert.equal(await svc.select(2,old),false);
+  requests[2].resolve(ok(phones()));await again;
+  assert.equal(await svc.select(2,old),false);
+  const fresh=doc.getElementById('phonesDeepData').children[2].children[2];
+  assert.equal(await svc.select(2,fresh),false);
+  assert.equal(fresh.textContent,'Confirm switch');
+});
+test('timeout abandons stalled GET and allows a newer sample',async()=>{
+  const doc=fakeDoc(),timers=manualTimers(),requests=[];
+  const svc=init(doc,(url,opt)=>url===deep.URLS.usb?new Promise(resolve=>requests.push({resolve,opt})):Promise.resolve({ok:false}),()=>clock,timers);
+  timers.advance(4000);
+  assert.equal(requests[0].opt.signal.aborted,true);
+  const refresh=svc.refresh('usb');requests[1].resolve(ok({...usb(),resets:9}));await refresh;
+  const current=doc.getElementById('usbDeepData').children;
+  requests[0].resolve(ok(usb()));await flush();
+  assert.equal(doc.getElementById('usbDeepData').children,current);
 });
