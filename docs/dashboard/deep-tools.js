@@ -279,9 +279,11 @@
     for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.length;}
     try {return new TextDecoder('utf-8',{fatal:true}).decode(data);}catch {fail();}
   }
-  function init(doc, transport = root.fetch, clock = Date.now) {
-    const active = new Set();
-    let slotAvailability = new Set();
+  function init(doc, transport = root.fetch, clock = Date.now, timers = root) {
+    const active = new Map();
+    const expiry = new Map();
+    let capabilityExpiry = null;
+    const slotAvailability = new Map();
     let phoneSampleAt = null;
     let lastPhoneLoadedAt = null;
     let confirm = null;
@@ -289,29 +291,46 @@
     let sending = false;
     const messages = {};
     function message(kind, value) { messages[kind] ||= doc.getElementById(`${kind}DeepMessage`); messages[kind].textContent=value; }
+    function disableSelection() {
+      if(capabilityExpiry!==null)timers.clearTimeout(capabilityExpiry);
+      capabilityExpiry=null;
+      confirm=null;slotAvailability.clear();
+      for(const control of doc.getElementById('phonesDeepData').querySelectorAll?.('button') || [])control.disabled=true;
+    }
     function clear(kind) {
+      if(expiry.has(kind))timers.clearTimeout(expiry.get(kind));
+      expiry.delete(kind);
+      if(kind==='phones')disableSelection();
       doc.getElementById(`${kind}DeepData`).replaceChildren();
       doc.getElementById(`${kind}DeepVisual`)?.replaceChildren();
-      if (kind === 'phones') { slotAvailability = new Set();confirm = null;phoneSampleAt=null;lastPhoneLoadedAt=null; }
+      if (kind === 'phones') { phoneSampleAt=null;lastPhoneLoadedAt=null; }
       else last[kind] = null;
       const summary=doc.getElementById(`${kind}DeepSummary`);
       if (summary)summary.textContent='No fresh measurements available.';
     }
-    async function get(kind) {
-      const controller = new AbortController();const timeout=setTimeout(()=>controller.abort(),4000);
-      try {
-        const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
-        if (!response.ok) fail();
-        const raw=await readBounded(response);
-        const value=VALIDATORS[kind](raw);
-        const age=clock() - when(value.sampled_at);
-        if (age < -5000 || age > MAX_AGE) fail();
-        return value;
-      } finally {clearTimeout(timeout);}
+    async function get(kind, request) {
+      const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:request.controller.signal});
+      if (!response.ok || active.get(kind)!==request) fail();
+      const raw=await readBounded(response);
+      if(active.get(kind)!==request||request.controller.signal.aborted||doc.hidden===true)fail();
+      const value=VALIDATORS[kind](raw);
+      const age=clock() - when(value.sampled_at);
+      if (age < -5000 || age > MAX_AGE) fail();
+      return value;
+    }
+    function remaining(sampledAt,maxAge) {
+      return Math.max(0,Math.min(maxAge,maxAge-(clock()-sampledAt)));
+    }
+    function scheduleExpiry(kind,data) {
+      if(expiry.has(kind))timers.clearTimeout(expiry.get(kind));
+      expiry.set(kind,timers.setTimeout(()=>{
+        clear(kind);
+        message(kind,`${friendly(kind)} observation expired. Refresh for current measurements.`);
+      },remaining(when(data.sampled_at),MAX_AGE)));
     }
     function renderPhones(data) {
       const area=doc.getElementById('phonesDeepData');area.replaceChildren();
-      slotAvailability=new Set();confirm=null;
+      disableSelection();
       phoneSampleAt=when(data.sampled_at);
       lastPhoneLoadedAt=clock();
       const row=makeText(doc,'p',`Phone session: ${show(data.session)} · ${data.slots.length} anonymous slot${data.slots.length===1?'':'s'} reported`);
@@ -330,24 +349,28 @@
         card.append(label,state);
         const button=doc.createElement('button');
         button.type='button';button.className='ghost';button.textContent='Select phone';
-        button.disabled=!phone.can_select;button.setAttribute('aria-label',`Select anonymous phone slot ${phone.slot}`);
-        if (phone.can_select) slotAvailability.add(phone.slot);
+        button.disabled=!phone.can_select||remaining(phoneSampleAt,PHONE_SELECTION_AGE)===0;button.setAttribute('aria-label',`Select anonymous phone slot ${phone.slot}`);
+        if (!button.disabled) slotAvailability.set(phone.slot,button);
         button.addEventListener('click',()=>{void select(phone.slot,button);});
         card.append(button);area.append(card);
       }
+      if(slotAvailability.size) {
+        capabilityExpiry=timers.setTimeout(()=>{
+          disableSelection();
+          if(!sending)message('phones','Phone selection expired. Refresh phones before selecting a session.');
+        },remaining(phoneSampleAt,PHONE_SELECTION_AGE));
+      }
     }
     async function select(slot, button) {
-      if (sending || !slotAvailability.has(slot)) return false;
+      if (sending || active.has('phones') || !slotAvailability.has(slot) || slotAvailability.get(slot)!==button) return false;
       // The GET capability is a short-lived hint, not permission. A hidden
       // browser tab or old snapshot must never send a switch operation.
       const now=clock();
       const stale=phoneSampleAt===null || lastPhoneLoadedAt===null ||
-        now-phoneSampleAt > PHONE_SELECTION_AGE || now-lastPhoneLoadedAt > PHONE_SELECTION_AGE ||
+        now-phoneSampleAt >= PHONE_SELECTION_AGE || now-lastPhoneLoadedAt >= PHONE_SELECTION_AGE ||
         now-phoneSampleAt < -5000 || doc.hidden===true;
       if(stale) {
-        confirm=null;slotAvailability.clear();
-        const area=doc.getElementById('phonesDeepData');
-        for(const control of area.querySelectorAll?.('button') || []) control.disabled=true;
+        disableSelection();
         message('phones','Phone slots are no longer fresh or this tab is hidden. Refresh phones before selecting a session.');
         return false;
       }
@@ -357,9 +380,7 @@
         message('phones',`Switching phone sessions may interrupt projection. Select Confirm switch for slot ${slot} within 10 seconds.`);
         return false;
       }
-      confirm=null;sending=true;
-      slotAvailability.clear();
-      for (const control of doc.getElementById('phonesDeepData').querySelectorAll?.('button') || []) control.disabled=true;
+      sending=true;disableSelection();
       try {
         const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),4000);
         let reply;
@@ -377,10 +398,19 @@
       } finally {sending=false;}
     }
     async function refresh(kind) {
-      if (active.has(kind) || (kind==='phones' && sending)) return;
-      active.add(kind);
+      if (doc.hidden===true || active.has(kind) || (kind==='phones' && sending)) return;
+      if(kind==='phones')disableSelection();
+      const request={controller:new AbortController(),timeout:null};
+      active.set(kind,request);
+      request.timeout=timers.setTimeout(()=>{
+        if(active.get(kind)!==request)return;
+        active.delete(kind);request.controller.abort();
+        clear(kind);
+        message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
+      },4000);
       try {
-        const data=await get(kind);
+        const data=await get(kind,request);
+        if(active.get(kind)!==request||doc.hidden===true)return;
         if (kind==='phones') renderPhones(data);
         else {
           const changes=compareCounters(kind,last[kind],data);
@@ -397,12 +427,18 @@
           message('recovery',safe ? 'Reported evidence: image integrity verified and a recovery path observed. Not a guarantee of unbrickable recovery.' :
             'Recovery is not fully verified. No flashing, switching or rollback controls are enabled.');
         } else if (kind==='phones') {
-          message('phones',data.slots.some(p=>p.can_select) ? 'Selection enabled only for slots explicitly advertised by firmware. Confirm twice to switch.' : 'Read-only phone slots. Switching is not advertised by this firmware.');
+          message('phones',slotAvailability.size ? 'Selection enabled only for slots explicitly advertised by firmware. Confirm twice to switch.' : data.slots.some(p=>p.can_select) ? 'Phone selection expired. Refresh phones before selecting a session.' : 'Read-only phone slots. Switching is not advertised by this firmware.');
         } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);
+        scheduleExpiry(kind,data);
       } catch {
-        clear(kind);
-        message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
-      } finally {active.delete(kind);}
+        if(active.get(kind)===request) {
+          clear(kind);
+          message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
+        }
+      } finally {
+        timers.clearTimeout(request.timeout);
+        if(active.get(kind)===request)active.delete(kind);
+      }
     }
     for (const kind of Object.keys(URLS)) {
       doc.getElementById(`reload${friendly(kind)}Deep`).addEventListener('click',()=>{void refresh(kind);});
@@ -429,10 +465,13 @@
     }
     if (typeof doc.addEventListener==='function')doc.addEventListener('visibilitychange',()=>{
       if(doc.hidden===true){
-        confirm=null;
-        slotAvailability.clear();
-        for(const control of doc.getElementById('phonesDeepData').querySelectorAll?.('button') || [])control.disabled=true;
-        message('phones','Phone selection paused while the tab is hidden. Refresh phones to re-check availability.');
+        for(const [kind,request] of active) {
+          active.delete(kind);timers.clearTimeout(request.timeout);request.controller.abort();
+        }
+        for(const kind of Object.keys(URLS)){
+          clear(kind);
+          message(kind,`${friendly(kind)} observations hidden. Refresh for current measurements.`);
+        }
       }
     });
     return {refresh,select,status,system};
