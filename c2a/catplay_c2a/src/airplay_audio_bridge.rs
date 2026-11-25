@@ -39,6 +39,15 @@ impl NativeAudioBridge {
             && input.authority().same_generation(output.authority())
             && input.epoch() == output.epoch()
             && input.format() == output.format()
+            && input
+                .anchor_pts()
+                .saturating_duration_since(output.anchor_pts())
+                .max(
+                    output
+                        .anchor_pts()
+                        .saturating_duration_since(input.anchor_pts()),
+                )
+                <= std::time::Duration::from_nanos(1)
             && !input.terminal()
             && !output.terminal();
         if !valid || socket.set_nonblocking(true).is_err() {

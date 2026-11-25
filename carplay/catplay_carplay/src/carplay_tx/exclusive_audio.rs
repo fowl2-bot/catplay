@@ -31,7 +31,10 @@ impl ExclusiveAudioState {
         }
     }
     pub(super) fn released(&self) -> bool {
-        self.shared.lock().unwrap().is_none()
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
     }
     pub(super) fn attach(
         &mut self,
@@ -73,12 +76,10 @@ impl ExclusiveAudioState {
 }
 impl Drop for ExclusiveAudioState {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.take();
-        }
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
-/// Sole write capability. Drop closes both UDP sockets and erases the
+/// Sole write capability. Drop closes both UDP sockets and drops the
 /// cipher before the transmitter may drain the reservation.
 pub struct ExclusiveAudioLease {
     shared: Shared,
@@ -96,7 +97,17 @@ impl ExclusiveAudioLease {
         let mut shared = self.shared.lock().map_err(|_| RtspError::Closed)?;
         let result = (|| {
             let c = shared.as_mut().ok_or(RtspError::Closed)?;
-            if c.client.is_closed() || len == 0 || len % 4 != 0 || len > RTP_PACKET_MAX - RTP_PACKET_OVERHEAD_CHACHA {
+            if c.client.is_closed()
+                || len == 0
+                || len % 4 != 0
+                || len > RTP_PACKET_MAX - RTP_PACKET_OVERHEAD_CHACHA
+                || buf.len() < RTP_PACKET_OVERHEAD_CHACHA + len
+                || header.version != 2
+                || header.padding
+                || header.extension
+                || header.csrc_count != 0
+                || header.payload_type != StreamType::MainAudio as u8
+            {
                 return Err(RtspError::ProtocolViolation("invalid exclusive PCM packet"));
             }
             let packet = c.cipher.encode_rtp_payload_in_place(buf, len, header)?;
@@ -116,14 +127,30 @@ impl ExclusiveAudioLease {
 }
 impl Drop for ExclusiveAudioLease {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.take();
-        }
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 pub struct ExclusiveAudioTransport {
-    pub lease: ExclusiveAudioLease,
-    pub format: AudioFormat,
+    lease: ExclusiveAudioLease,
+    format: AudioFormat,
     /// Raw negotiated metadata, NOT a verified sample-clock anchor.
-    pub response: StreamDescriptionResponse,
+    response: StreamDescriptionResponse,
+}
+
+impl ExclusiveAudioTransport {
+    pub(super) fn new(lease: ExclusiveAudioLease, format: AudioFormat, response: StreamDescriptionResponse) -> Self {
+        Self { lease, format, response }
+    }
+    pub fn format(&self) -> AudioFormat {
+        self.format
+    }
+    pub fn response(&self) -> &StreamDescriptionResponse {
+        &self.response
+    }
+    pub fn is_live(&self) -> bool {
+        self.lease.is_live()
+    }
+    pub fn into_parts(self) -> (ExclusiveAudioLease, AudioFormat, StreamDescriptionResponse) {
+        (self.lease, self.format, self.response)
+    }
 }

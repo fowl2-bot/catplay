@@ -27,6 +27,7 @@ pub struct NativeAudioIngress {
     clock: MediaClockBox,
     handoff: AudioHandoff,
     timeline: AudioTimeline,
+    anchor_pts: Instant,
     anchor: AudioAnchor,
     frames: u64,
     format: PcmFormat,
@@ -65,6 +66,7 @@ impl NativeAudioIngress {
             clock,
             handoff,
             timeline,
+            anchor_pts: pts,
             anchor,
             frames: 0,
             format,
@@ -75,6 +77,9 @@ impl NativeAudioIngress {
             last_nonce: None,
             max_age,
         })
+    }
+    pub(crate) fn anchor_pts(&self) -> Instant {
+        self.anchor_pts
     }
     pub(crate) fn authority(&self) -> &AuthorityReader {
         self.handoff.authority()
@@ -344,6 +349,50 @@ mod tests {
         assert!(bridge.terminal());
     }
 
+    #[test]
+    fn mismatched_sample_anchors_rejected_before_any_media() {
+        use crate::airplay_audio_bridge::NativeAudioBridge;
+        use crate::airplay_audio_output::{CarAudioAnchor, NativeAudioOutput};
+        use catplay_carplay::screen::rx::MediaPeerBinding;
+        use std::net::UdpSocket;
+        let now = Instant::now();
+        let (_auth, input, _, reader) = fixture(now);
+        let format = input.format();
+        let car = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let out = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = car.local_addr().unwrap();
+        out.connect(peer).unwrap();
+        let binding = MediaPeerBinding::new(out.local_addr().unwrap(), peer).unwrap();
+        let output = NativeAudioOutput::adopt(
+            out,
+            binding,
+            peer,
+            [9; 32],
+            11,
+            format,
+            CarAudioAnchor {
+                pts: now + Duration::from_millis(1),
+                sample_time: 300,
+            },
+            0,
+            96,
+            reader,
+            now,
+            Duration::from_millis(75),
+        )
+        .unwrap();
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = phone.local_addr().unwrap();
+        inp.connect(peer).unwrap();
+        let binding = MediaPeerBinding::new(inp.local_addr().unwrap(), peer).unwrap();
+        assert!(matches!(
+            NativeAudioBridge::adopt(inp, binding, peer, input, output),
+            Err(Error::Permission)
+        ));
+        car.set_nonblocking(true).unwrap();
+        assert_eq!(car.recv(&mut [0; 64]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
     #[test]
     fn replay_and_authenticated_timestamp_tamper_are_terminal() {
         let now = Instant::now();

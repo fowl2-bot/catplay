@@ -291,7 +291,7 @@ pub(crate) mod tests {
             }
         );
         let transport = transport.unwrap();
-        assert_eq!(transport.response.stream_connection_id, id);
+        assert_eq!(transport.response().stream_connection_id, id);
         assert!(!f.tx.is_idle().await);
         assert!(matches!(
             f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75))
@@ -508,5 +508,71 @@ pub(crate) mod tests {
                 "closed watcher must return its cached error"
             );
         }
+    }
+    #[tokio::test]
+    async fn exclusive_audio_rejects_invalid_rtp_header_and_releases_reservation() {
+        use catplay_carplay::{msg::AudioFormat, rtp::RtpHeader};
+        let mut f = fixture().await;
+        let data = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (transport, _) = tokio::join!(
+            f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)),
+            async {
+                accept_audio(
+                    request(&mut f.requests, RtspMethod::Setup).await,
+                    data.local_addr().unwrap().port(),
+                    control.local_addr().unwrap().port(),
+                    false,
+                )
+            }
+        );
+        let (mut lease, format, _) = transport.unwrap().into_parts();
+        assert_eq!(format, AudioFormat::PCM_48000_STEREO);
+        let mut buf = [0; 64];
+        let header = RtpHeader {
+            version: 2,
+            padding: false,
+            extension: true,
+            csrc_count: 0,
+            marker: false,
+            payload_type: StreamType::MainAudio as u8,
+            sequence_number: 0,
+            timestamp: 1,
+            ssrc: 0,
+        };
+        assert!(
+            lease
+                .send_pcm(&mut buf, 4, &header, || panic!("invalid packet before write guard"))
+                .is_err()
+        );
+        assert!(!lease.is_live());
+        assert_eq!(data.try_recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let (result, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            let req = request(&mut f.requests, RtspMethod::Teardown).await;
+            assert_eq!(req.teardown.as_ref().unwrap().streams[0].stream_type, StreamType::MainAudio);
+            req.answer.send(Ok(None)).unwrap();
+        });
+        result.unwrap();
+        assert!(f.tx.is_idle().await);
+    }
+    #[tokio::test]
+    async fn exclusive_audio_rejects_aliased_peer_ports() {
+        use catplay_carplay::msg::AudioFormat;
+        let mut f = fixture().await;
+        let (transport, _) = tokio::join!(
+            f.tx.do_setup_exclusive_audio(AudioFormat::PCM_48000_STEREO, Duration::from_millis(75)),
+            async { accept_audio(request(&mut f.requests, RtspMethod::Setup).await, 12345, 12345, false) }
+        );
+        assert!(transport.is_err());
+        assert!(!f.tx.is_idle().await);
+        let (result, ()) = tokio::join!(f.tx.drain_teardown_queue(), async {
+            request(&mut f.requests, RtspMethod::Teardown)
+                .await
+                .answer
+                .send(Ok(None))
+                .unwrap();
+        });
+        result.unwrap();
+        assert!(f.tx.is_idle().await);
     }
 }

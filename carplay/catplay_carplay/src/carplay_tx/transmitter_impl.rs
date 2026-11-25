@@ -398,7 +398,9 @@ impl AirPlayTransmitterImpl {
         if response.stream_type != StreamType::MainAudio
             || response.stream_connection_id != id
             || response.data_port == 0
-            || response.control_port.is_none_or(|p| p == 0)
+            || response
+                .control_port
+                .is_none_or(|p| p == 0 || p == response.data_port)
             || response.supports_rtp_packet_redundancy
             || response.supports_high_accuracy_timestamps
         {
@@ -417,11 +419,7 @@ impl AirPlayTransmitterImpl {
             .as_mut()
             .ok_or(RtspError::Closed)?
             .attach(data, control, RtpChaChaDecoder::new(shared_secret, id, false), client)?;
-        Ok(ExclusiveAudioTransport {
-            lease,
-            format,
-            response: response.clone(),
-        })
+        Ok(ExclusiveAudioTransport::new(lease, format, response.clone()))
     }
 
     /// A/V setup is all-or-nothing at transfer. A failed or cancelled

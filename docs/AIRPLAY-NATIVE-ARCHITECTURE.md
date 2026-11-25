@@ -933,3 +933,28 @@ layer logging.
 actual CatPlay control-wire fixture with synthetic enrolled identities,
 not evidence of compatibility with an iPhone or of safe live media.
 No advertised service, real devices, or deployment.
+
+### ISSUE246 negotiated PCM and anchor admission hardening
+
+The exclusive audio transport now exposes immutable negotiated
+format/response metadata and a consuming lease extraction. Its
+write boundary requires a fixed RTP v2 MainAudio header without
+padding, extensions or CSRCs, bounded stereo PCM payload and
+adequate buffer size. Aliased remote data/control ports are denied.
+Poisoned mutex cleanup still drops the socket and cipher owner;
+no claim of cryptographic memory zeroization.
+
+Both audio output constructors reject anchors outside the bounded
+age window. The bridge checks initial source/car anchor agreement
+before attachment, using the same 1 ns tolerance as its existing
+per-block timeline check. CarManager checks the correspondence
+before reserving display ownership. This deliberately rejects
+a changed clock mapping rather than silently retiming audio;
+real-world anchor production and any justified clock adjustment
+policy remain outstanding.
+
+127/127 linked tests and locked offline C2A compile passed.
+New regressions cover mismatched anchors before media, malformed
+RTP header rejection with acknowledged lease cleanup, and aliased
+negotiated ports. No hardware or live activation. Full manager
+event-loop validation remains outstanding.

@@ -63,6 +63,13 @@ impl NativeAudioOutput {
             .set_nonblocking(true)
             .map_err(|_| Error::Permission)?;
         let epoch = authority.current(now)?.epoch;
+        if now
+            .saturating_duration_since(anchor.pts)
+            .max(anchor.pts.saturating_duration_since(now))
+            >= max_age
+        {
+            return Err(Error::Clock);
+        }
         let timeline = AudioTimeline::new(format, anchor.sample_time, anchor.pts)?;
         let next = anchor.sample_time;
         Ok(Self {
@@ -91,21 +98,29 @@ impl NativeAudioOutput {
         max_age: Duration,
     ) -> Result<Self, Error> {
         use catplay_carplay::msg::AudioFormat;
-        let rate = match transport.format {
+        let rate = match transport.format() {
             AudioFormat::PCM_44100_STEREO => 44100,
             AudioFormat::PCM_48000_STEREO => 48000,
             _ => return Err(Error::Unsupported),
         };
-        if max_age.is_zero() || max_age > Duration::from_millis(100) || !transport.lease.is_live() {
+        if max_age.is_zero() || max_age > Duration::from_millis(100) || !transport.is_live() {
             return Err(Error::Permission);
         }
+        let (lease, _, _) = transport.into_parts();
         let format = PcmFormat { rate, channels: 2 };
         let epoch = authority.current(now)?.epoch;
+        if now
+            .saturating_duration_since(anchor.pts)
+            .max(anchor.pts.saturating_duration_since(now))
+            >= max_age
+        {
+            return Err(Error::Clock);
+        }
         let timeline = AudioTimeline::new(format, anchor.sample_time, anchor.pts)?;
         let next = anchor.sample_time;
         Ok(Self {
             socket: None,
-            lease: Some(transport.lease),
+            lease: Some(lease),
             cipher: None,
             authority,
             epoch,
@@ -118,6 +133,9 @@ impl NativeAudioOutput {
             payload_type: catplay_carplay::msg::StreamType::MainAudio as u8,
             max_age,
         })
+    }
+    pub(crate) fn anchor_pts(&self) -> Instant {
+        self.anchor.pts
     }
     pub(crate) fn authority(&self) -> &AuthorityReader {
         &self.authority

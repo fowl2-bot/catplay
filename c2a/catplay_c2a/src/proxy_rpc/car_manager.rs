@@ -266,7 +266,11 @@ impl CarManager {
                 || audio
                     .transport
                     .map_source_timestamp(audio.source_anchor.source_timestamp)
-                    .is_none()
+                    .is_none_or(|pts| {
+                        pts.saturating_duration_since(audio.car_anchor.pts)
+                            .max(audio.car_anchor.pts.saturating_duration_since(pts))
+                            > Duration::from_nanos(1)
+                    })
             {
                 return Err(MirrorError::Permission);
             }
