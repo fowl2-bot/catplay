@@ -99,3 +99,39 @@ python3 docs/dashboard/tools/latency-route-probe-smoke.py
 files are intentionally absent from `dist/` and `/run/catplay`; there is no
 new firmware endpoint. Do not repin target assets based on this source-only
 experiment.
+
+## Optional firmware integration (ISSUE-335)
+
+Build an independent immutable bundle, separate from the two-asset admin SPA:
+
+```sh
+node scripts/package-latency-probe.mjs /path/to/new/output-directory
+```
+
+Run from docs/dashboard using the pinned Node toolchain. Output contains
+three exact static files, their Brotli/gzip variants, and
+latency-probe-manifest.json. The packager refuses existing directories and
+rejects changes to the reviewed JS/CSS byte hashes. Only the HTML footer
+was updated to remove the obsolete standalone-only hosting claim and a
+documentation link that is not part of the embedded allowlist.
+
+Firmware contract: explicitly allow GET/HEAD (if supported by the existing
+server) at /tools/latency-route-probe.html, .js and .css; use exact fixed
+paths, correct MIME types, no-store for stable names, existing Host/Origin
+gates and the page's stricter no-connect CSP. No directory listing, wildcard
+filesystem access, proxy, microphone service, API endpoints or runtime
+compression. Keep the existing dashboard asset selector and manifest
+independent. Do not publish this page externally or disable existing
+browser security headers for the main dashboard. An optional link from the
+admin audio panel can be added with the actual firmware route wiring, not
+before it exists.
+
+The existing dongle HTTP origin intentionally disables all media controls.
+A working embedded microphone test requires a separately verified trusted
+HTTPS origin accessible on the phone while connected to CarPlay. Serving
+the three files via the existing private Tailscale test page is sufficient
+to test the audio-route hypothesis now; it does not prove the firmware
+HTTP delivery path, actual microphone source, timing, or ARM compatibility.
+No embedded certificate/private key, self-signed exception, DNS hijacking,
+or public Funnel. Target route integration and any device deployment belong
+to the firmware integration and exclusive NAND bring-up owners.
