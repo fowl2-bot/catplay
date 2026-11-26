@@ -1050,3 +1050,16 @@ hardware access or activation. The loopback tests use synthetic
 attestations, actual signed source negotiation, mock NTP replies,
 actual car RTSP SETUP and encrypted PCM, and confirm that audio
 does not reach the car until the post-SETUP evidence is accepted.
+
+Independent Iceman Contributor Free review of 3f04c384 reported
+two apparent omissions. Inspection of the unchanged callees
+confirmed that AuthorityReader::current checks eligibility,
+freshness, owner lifetime and sticky revocation, and that
+ExclusiveAudioLease::same_car_session checks both live leases
+through ExclusiveScreenLease::matches_client. The checks are
+not merely epoch or session-ID comparisons. The valid test
+coverage suggestion was addressed: the pending-anchor event
+sleeper now owns both reply and deadline wakeups and the test
+waits on that exact sleeper with no reply. Another regression
+queues valid evidence then publishes a same-epoch denial before
+manager reconciliation; no installation occurs.

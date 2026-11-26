@@ -138,6 +138,7 @@ impl PendingAudioAnchors {
     }
 
     fn live(&self, now: Instant) -> bool {
+        // matches_screen checks BOTH live leases and the exact control handle.
         now < self.deadline && self.car.matches_screen(&self.screen.lease) && self.source.control_trust().valid()
     }
 
@@ -161,6 +162,12 @@ impl PendingAudioAnchors {
             return Err(MirrorError::Permission);
         }
         Ok(())
+    }
+}
+
+impl catplay_util::EventSleeper for PendingAudioAnchors {
+    async fn sleep(&mut self) -> Option<EventToken> {
+        event_select!(self.reply, catplay_util::deadline(self.deadline))
     }
 }
 
@@ -481,6 +488,7 @@ impl CarManager {
                 .authority_feed()
                 .ok_or(MirrorError::Permission)?
                 .clone();
+            // current() already denies revoked, stale, unknown or ineligible authority.
             if authority.current(now)?.epoch != pending.epoch {
                 return Err(MirrorError::Epoch);
             }
@@ -676,7 +684,6 @@ impl CarManager {
             self.tx_current.replace(LazyAsync::new(move || task));
         }
 
-        let anchor_deadline = self.pending_audio_anchors.as_ref().map(|p| p.deadline);
         event_select!(
             self.overlay,
             self.alt_screen,
@@ -684,8 +691,7 @@ impl CarManager {
             self.pending_screen_setup,
             self.pending_mirror_drain,
             self.pending_mirror_setup,
-            self.pending_audio_anchors.as_mut().map(|p| &mut p.reply),
-            anchor_deadline.map(catplay_util::deadline),
+            self.pending_audio_anchors,
             self.pending_mirror_cleanup,
             self.mirror_requests,
             filling_slot(&mut self.cmd_next, tx.pop_command()),

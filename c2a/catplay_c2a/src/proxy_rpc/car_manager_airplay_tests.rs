@@ -396,9 +396,7 @@ async fn tick(m: &mut CarManager) {
     let _ = m.pending_screen_setup.sleep().now_or_never();
     let _ = m.pending_mirror_drain.sleep().now_or_never();
     let _ = m.pending_mirror_setup.sleep().now_or_never();
-    if let Some(p) = m.pending_audio_anchors.as_mut() {
-        let _ = p.reply.sleep().now_or_never();
-    }
+    let _ = m.pending_audio_anchors.sleep().now_or_never();
     let _ = m.pending_mirror_cleanup.sleep().now_or_never();
     let _ = m.mirror_requests.sleep().now_or_never();
     tokio::task::yield_now().await;
@@ -816,12 +814,42 @@ async fn manager_audio_anchor_wrong_stream_or_stale_observation_revokes() {
 }
 #[tokio::test]
 async fn manager_audio_anchor_timeout_drop_and_authority_revoke() {
-    for case in 0..3 {
+    for case in 0..4 {
         let mut f = fixture().await;
         let (mut source, admission, mut publisher, request) = source_impl(true).await;
         let (mut port, request, mut screen, _data, _ctrl) = await_audio_anchor(&mut f, admission, request.unwrap()).await;
         // A timed-out or revoked request cannot be answered later.
         let mut pending = Some(request);
+        if case == 0 {
+            // Drive the same EventSleeper used by the production selector,
+            // with the provider holding the reply open. No active tick.
+            let waiter = f.manager.pending_audio_anchors.as_mut().unwrap();
+            let deadline = waiter.deadline;
+            timeout(LIMIT, waiter.sleep())
+                .await
+                .unwrap()
+                .expect("deadline wake");
+            assert!(Instant::now() >= deadline);
+        }
+        if case == 3 {
+            // A same-epoch denial must win even over already queued valid evidence.
+            let request = pending.take().unwrap();
+            let evidence = synthetic_evidence(&f, &source, &request);
+            assert!(request.reply.send(Ok(evidence)).is_ok());
+            let now = Instant::now();
+            assert!(
+                publisher
+                    .publish(
+                        Authority {
+                            epoch: 1,
+                            observed_at: now,
+                            eligibility: Eligibility::Unknown
+                        },
+                        now
+                    )
+                    .is_err()
+            );
+        }
         if case == 1 {
             pending.take();
         }
