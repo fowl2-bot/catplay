@@ -27,6 +27,9 @@ pub struct VerifiedAudioTransport {
     clock: MediaClockBox,
 }
 impl VerifiedAudioTransport {
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
     pub fn format(&self) -> AudioFormat {
         self.format
     }

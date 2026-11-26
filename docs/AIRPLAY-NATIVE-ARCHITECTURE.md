@@ -1018,3 +1018,35 @@ manager transaction tests pass. These are loopback protocol and
 socket observations, not proof of physical display clearing or
 vehicle state. The test scheduler still deliberately excludes
 production Bluetooth policy polling; no runtime changes.
+
+### ISSUE309 (implementation portion of ISSUE281): post-SETUP audio anchor gate
+
+Audio admission no longer accepts a car sample anchor before the
+car stream exists. The trusted local provider receives exactly one
+request after both exclusive SETUPs have returned, with the epoch,
+source stream identity, negotiated car audio response, PCM format
+and an explicit deadline. The manager holds both leases without
+installing either writer while awaiting that response. The wait is
+bounded by the negotiated 32–100 ms latency budget, with its own
+wake deadline. No partial video-only fallback is allowed.
+
+The provider's response must name both exact stream IDs and the
+epoch, carry a nonzero sender SSRC, a post-request observation time
+and source/car anchors consistent with the synchronized source clock.
+It must arrive before the deadline. The manager checks the same live
+car control capability, exact source control trust, current authority
+and the existing bounded audio timeline again at installation and
+at subsequent writes. Provider cancellation, timeout, wrong identity,
+stale evidence, normal phone arrival or authority loss drops both
+leases and requires acknowledged teardown and explicit restoration.
+
+This interface accepts an attestation from an explicitly trusted
+local provider. It does NOT make opaque SETUP sampleTime/timestamp
+fields or UDP timing replies evidence of RTP-to-presentation
+correspondence. No production provider, source-clock protocol
+parser or car-specific timebase decoder is installed. Real clock
+evidence remains blocked under ISSUE281; no new advertisement,
+hardware access or activation. The loopback tests use synthetic
+attestations, actual signed source negotiation, mock NTP replies,
+actual car RTSP SETUP and encrypted PCM, and confirm that audio
+does not reach the car until the post-SETUP evidence is accepted.

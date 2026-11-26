@@ -31,7 +31,7 @@ use crate::{
     airplay_adapter::H264Capabilities,
     airplay_authenticated::AuthenticatedMirrorSocket,
     airplay_bridge::AuthenticatedMirrorBridge,
-    airplay_owner_port::{MirrorAudioAdmission, MirrorOwnerPort, MirrorOwnerRequest, SetupFence},
+    airplay_owner_port::{AudioAnchorEvidence, AudioAnchorRequest, MirrorAudioAdmission, MirrorOwnerPort, MirrorOwnerRequest, SetupFence},
     audiov2::AudioProxyUtil,
     proxy_rpc::{
         AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
@@ -68,6 +68,7 @@ pub struct CarManager {
     pending_mirror_source: Option<PendingMirrorSource>,
     pending_mirror_setup: Option<oneshot::Receiver<(u64, RtspResult<(ExclusiveScreenTransport, Option<ExclusiveAudioTransport>)>)>>,
     pending_mirror_cleanup: Option<oneshot::Receiver<u64>>,
+    pending_audio_anchors: Option<PendingAudioAnchors>,
     mirror_cleanup_ack: Option<u64>,
     mirror_requests: Option<mpsc::Receiver<MirrorOwnerRequest>>,
     mirror_authority: Option<AuthorityReader>,
@@ -82,6 +83,85 @@ struct PendingMirrorSource {
     latency: Duration,
     audio: Option<MirrorAudioAdmission>,
     fence: SetupFence,
+}
+
+/// Holds both negotiated leases without installing either writer.
+struct PendingAudioAnchors {
+    epoch: u64,
+    issued_at: Instant,
+    deadline: Instant,
+    screen: ExclusiveScreenTransport,
+    car: ExclusiveAudioTransport,
+    source: catplay_carplay::carplay_rx::sink::VerifiedAudioTransport,
+    reply: oneshot::Receiver<Result<AudioAnchorEvidence, MirrorError>>,
+}
+impl PendingAudioAnchors {
+    fn begin(
+        epoch: u64,
+        screen: ExclusiveScreenTransport,
+        car: ExclusiveAudioTransport,
+        audio: MirrorAudioAdmission,
+        latency: Duration,
+        now: Instant,
+    ) -> Result<Self, MirrorError> {
+        if !car.matches_screen(&screen.lease)
+            || !audio.transport.control_trust().valid()
+            || car.format() != audio.transport.format()
+            || epoch == 0
+            || !(Duration::from_millis(32)..=Duration::from_millis(100)).contains(&latency)
+        {
+            return Err(MirrorError::Permission);
+        }
+        let deadline = now + latency;
+        let (reply, receiver) = oneshot::channel();
+        audio
+            .anchor_request
+            .send(AudioAnchorRequest {
+                epoch,
+                source_stream_id: audio.transport.stream_id(),
+                car_setup: car.response().clone(),
+                format: car.format(),
+                issued_at: now,
+                deadline,
+                reply,
+            })
+            .map_err(|_| MirrorError::Permission)?;
+        Ok(Self {
+            epoch,
+            issued_at: now,
+            deadline,
+            screen,
+            car,
+            source: audio.transport,
+            reply: receiver,
+        })
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        now < self.deadline && self.car.matches_screen(&self.screen.lease) && self.source.control_trust().valid()
+    }
+
+    fn validate(&self, evidence: &AudioAnchorEvidence, now: Instant) -> Result<(), MirrorError> {
+        if !self.live(now)
+            || evidence.epoch != self.epoch
+            || evidence.source_stream_id != self.source.stream_id()
+            || evidence.car_stream_id != self.car.response().stream_connection_id
+            || evidence.ssrc == 0
+            || evidence.observed_at < self.issued_at
+            || evidence.observed_at > now
+            || self
+                .source
+                .map_source_timestamp(evidence.source_anchor.source_timestamp)
+                .is_none_or(|pts| {
+                    pts.saturating_duration_since(evidence.car_anchor.pts)
+                        .max(evidence.car_anchor.pts.saturating_duration_since(pts))
+                        > Duration::from_nanos(1)
+                })
+        {
+            return Err(MirrorError::Permission);
+        }
+        Ok(())
+    }
 }
 
 struct IphonePeer {
@@ -145,6 +225,7 @@ impl CarManager {
             pending_mirror_source: None,
             pending_mirror_setup: None,
             pending_mirror_cleanup: None,
+            pending_audio_anchors: None,
             mirror_cleanup_ack: None,
             mirror_requests: None,
             mirror_authority: None,
@@ -249,6 +330,7 @@ impl CarManager {
             || self.pending_mirror_setup.is_some()
             || self.pending_mirror_cleanup.is_some()
             || self.pending_mirror_source.is_some()
+            || self.pending_audio_anchors.is_some()
             || !socket.has_verified_control()
             || socket.epoch() != authority.epoch
             || socket.terminal().is_some()
@@ -259,18 +341,10 @@ impl CarManager {
         }
         if let Some(audio) = audio.as_ref() {
             if !(Duration::from_millis(32)..=Duration::from_millis(100)).contains(&latency)
-                || audio.ssrc == 0
+                || audio.anchor_request.is_canceled()
                 || !socket
                     .control_trust()
                     .is_some_and(|t| t.same_session(audio.transport.control_trust()))
-                || audio
-                    .transport
-                    .map_source_timestamp(audio.source_anchor.source_timestamp)
-                    .is_none_or(|pts| {
-                        pts.saturating_duration_since(audio.car_anchor.pts)
-                            .max(audio.car_anchor.pts.saturating_duration_since(pts))
-                            > Duration::from_nanos(1)
-                    })
             {
                 return Err(MirrorError::Permission);
             }
@@ -321,6 +395,7 @@ impl CarManager {
     }
 
     pub fn revoke_airplay(&mut self) {
+        self.pending_audio_anchors.take();
         self.pending_mirror_source.take();
         self.overlay.revoke_mirror();
     }
@@ -332,6 +407,7 @@ impl CarManager {
             || self.pending_mirror_drain.is_some()
             || self.pending_mirror_setup.is_some()
             || self.pending_mirror_cleanup.is_some()
+            || self.pending_audio_anchors.is_some()
             || self.pending_screen_setup.is_some()
         {
             return Err(MirrorError::Permission);
@@ -341,20 +417,117 @@ impl CarManager {
         Ok(())
     }
 
+    fn accept_mirror_setup(
+        &mut self,
+        epoch: u64,
+        screen: ExclusiveScreenTransport,
+        car_audio: Option<ExclusiveAudioTransport>,
+    ) -> Result<(), MirrorError> {
+        let source = self
+            .pending_mirror_source
+            .as_mut()
+            .ok_or(MirrorError::Epoch)?;
+        match (source.audio.take(), car_audio) {
+            (Some(audio), Some(car)) => {
+                self.pending_audio_anchors = Some(PendingAudioAnchors::begin(
+                    epoch,
+                    screen,
+                    car,
+                    audio,
+                    source.latency,
+                    Instant::now(),
+                )?);
+                Ok(())
+            }
+            (None, None) => {
+                let source = self
+                    .pending_mirror_source
+                    .take()
+                    .ok_or(MirrorError::Epoch)?;
+                let bridge = AuthenticatedMirrorBridge::from_transport(source.socket, screen, source.capabilities, source.latency)?;
+                self.overlay.install_mirror(bridge)
+            }
+            _ => Err(MirrorError::Permission),
+        }
+    }
+
+    fn reconcile_audio_anchors(&mut self) {
+        let now = Instant::now();
+        let Some(pending) = self.pending_audio_anchors.as_mut() else {
+            return;
+        };
+        if self.overlay.mirror_phase() != DisplayPhase::AwaitingMirror
+            || self.overlay.mirror_epoch() != pending.epoch
+            || !self.modes.has_screen()
+            || self.iphone_peer.is_some()
+            || !pending.live(now)
+        {
+            self.revoke_airplay();
+            return;
+        }
+        let Some(response) = pending.reply.take() else {
+            return;
+        };
+        let pending = self.pending_audio_anchors.take().unwrap();
+        let result = (|| {
+            let evidence = response.map_err(|_| MirrorError::Permission)??;
+            pending.validate(&evidence, now)?;
+            let source = self
+                .pending_mirror_source
+                .take()
+                .ok_or(MirrorError::Epoch)?;
+            let authority = source
+                .socket
+                .authority_feed()
+                .ok_or(MirrorError::Permission)?
+                .clone();
+            if authority.current(now)?.epoch != pending.epoch {
+                return Err(MirrorError::Epoch);
+            }
+            let mut bridge = AuthenticatedMirrorBridge::from_transport(source.socket, pending.screen, source.capabilities, source.latency)?;
+            let output = crate::airplay_audio_output::NativeAudioOutput::from_transport(
+                pending.car,
+                evidence.car_anchor,
+                authority,
+                now,
+                source.latency,
+            )?;
+            let companion = crate::airplay_audio_bridge::NativeAudioBridge::from_verified_transport(
+                pending.source,
+                output,
+                evidence.source_anchor,
+                evidence.ssrc,
+                now,
+                source.latency,
+            )?;
+            bridge.attach_audio(companion)?;
+            if Instant::now() >= pending.deadline {
+                return Err(MirrorError::Permission);
+            }
+            self.overlay.install_mirror(bridge)
+        })();
+        if result.is_err() {
+            self.revoke_airplay();
+        }
+    }
+
     fn reconcile_airplay_transaction(&mut self) {
         // Do not adopt even a successful transport if the pending
         // input has expired during the negotiation.
-        if self
-            .pending_mirror_source
-            .as_mut()
-            .is_some_and(|s| s.socket.tick(Instant::now()).is_err() || s.socket.terminal().is_some())
-        {
+        if self.pending_mirror_source.as_mut().is_some_and(|s| {
+            s.socket.tick(Instant::now()).is_err()
+                || s.socket.terminal().is_some()
+                || s.audio
+                    .as_ref()
+                    .is_some_and(|a| a.anchor_request.is_canceled())
+        }) {
             self.revoke_airplay();
         }
         let phase = self.overlay.mirror_phase();
         if phase == DisplayPhase::RestoreRequired {
             // Cancel queued transmitter work before observing late
             // completions, including revocation by the overlay itself.
+            self.pending_audio_anchors.take();
             self.pending_mirror_source.take();
         }
         let epoch = self.overlay.mirror_epoch();
@@ -372,51 +545,18 @@ impl CarManager {
                         && self.modes.has_screen()
                         && self.iphone_peer.is_none() =>
                 {
-                    let installed = self
-                        .pending_mirror_source
-                        .take()
-                        .ok_or(MirrorError::Epoch)
-                        .and_then(|source| {
-                            let authority = source
-                                .socket
-                                .authority_feed()
-                                .ok_or(MirrorError::Permission)?
-                                .clone();
-                            let mut bridge =
-                                AuthenticatedMirrorBridge::from_transport(source.socket, transport, source.capabilities, source.latency)?;
-                            match (source.audio, car_audio) {
-                                (Some(audio), Some(lease)) => {
-                                    let now = Instant::now();
-                                    let output = crate::airplay_audio_output::NativeAudioOutput::from_transport(
-                                        lease,
-                                        audio.car_anchor,
-                                        authority,
-                                        now,
-                                        source.latency,
-                                    )?;
-                                    let companion = crate::airplay_audio_bridge::NativeAudioBridge::from_verified_transport(
-                                        audio.transport,
-                                        output,
-                                        audio.source_anchor,
-                                        audio.ssrc,
-                                        now,
-                                        source.latency,
-                                    )?;
-                                    bridge.attach_audio(companion)?;
-                                }
-                                (None, None) => {}
-                                _ => return Err(MirrorError::Permission),
-                            }
-                            Ok(bridge)
-                        })
-                        .and_then(|bridge| self.overlay.install_mirror(bridge));
-                    if installed.is_err() {
+                    if self
+                        .accept_mirror_setup(epoch, transport, car_audio)
+                        .is_err()
+                    {
                         self.revoke_airplay();
                     }
                 }
                 _ => self.revoke_airplay(),
             }
         }
+
+        self.reconcile_audio_anchors();
 
         if let Some(completion) = self.pending_mirror_cleanup.as_mut()
             && let Some(result) = completion.take()
@@ -430,7 +570,9 @@ impl CarManager {
         }
 
         match self.overlay.mirror_phase() {
-            DisplayPhase::AwaitingMirror if self.pending_mirror_setup.is_none() && self.pending_mirror_drain.is_none() => {
+            DisplayPhase::AwaitingMirror
+                if self.pending_mirror_setup.is_none() && self.pending_mirror_drain.is_none() && self.pending_audio_anchors.is_none() =>
+            {
                 let Some(source) = self.pending_mirror_source.as_ref() else {
                     self.revoke_airplay();
                     return;
@@ -466,6 +608,7 @@ impl CarManager {
                 );
             }
             DisplayPhase::RestoreRequired => {
+                self.pending_audio_anchors.take();
                 self.pending_mirror_source.take();
                 if self.pending_mirror_drain.is_none()
                     && self.pending_mirror_setup.is_none()
@@ -533,6 +676,7 @@ impl CarManager {
             self.tx_current.replace(LazyAsync::new(move || task));
         }
 
+        let anchor_deadline = self.pending_audio_anchors.as_ref().map(|p| p.deadline);
         event_select!(
             self.overlay,
             self.alt_screen,
@@ -540,6 +684,8 @@ impl CarManager {
             self.pending_screen_setup,
             self.pending_mirror_drain,
             self.pending_mirror_setup,
+            self.pending_audio_anchors.as_mut().map(|p| &mut p.reply),
+            anchor_deadline.map(catplay_util::deadline),
             self.pending_mirror_cleanup,
             self.mirror_requests,
             filling_slot(&mut self.cmd_next, tx.pop_command()),
