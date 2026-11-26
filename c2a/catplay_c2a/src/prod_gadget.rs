@@ -16,7 +16,7 @@ use catplay_mfi::MfiDeficeRef;
 use catplay_util::{
     AsyncShutdown, EventReconciler, EventSleeper, EventToken, Reconcilable, Reconciler, deadline_after, event_select, mpsc,
 };
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
@@ -100,6 +100,30 @@ impl From<LocalState> for LocalStatus {
     }
 }
 
+fn stale_car_session(last_tx: Option<&ProdGadgetSession>) -> bool {
+    last_tx.is_some_and(|session| session.proxy_tx.is_closed())
+}
+
+fn car_session_alive(last_tx: Option<&ProdGadgetSession>) -> bool {
+    last_tx.is_some_and(|session| !session.proxy_tx.is_closed())
+}
+
+fn waiting_for_iphone_next_state(tx_ready: bool, rx_receiving: bool, tx_transmitting: bool) -> LocalState {
+    match (tx_ready, rx_receiving, tx_transmitting) {
+        (true, true, true) => ProdGadgetState::Running,
+        (true, _, _) => ProdGadgetState::WaitingForIPhone,
+        (false, _, _) => ProdGadgetState::WaitingForCar,
+    }
+}
+
+fn running_next_state(still_receiving: bool, still_transmitting: bool) -> LocalState {
+    if still_receiving && still_transmitting {
+        ProdGadgetState::Running
+    } else {
+        ProdGadgetState::WaitingForCar
+    }
+}
+
 impl ProdGadget {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
 
@@ -176,6 +200,7 @@ impl Reconcilable for ProdGadget {
         if new.is_err() {
             debug!("Cleaning up due to error state");
             self.pending_transmitter.lock().await.take();
+            self.last_tx.lock().unwrap().take();
             if let Some(rx) = self.rx.as_mut() {
                 rx.child_mut().set_invites_blocked(true)
             };
@@ -251,6 +276,9 @@ impl Reconcilable for ProdGadget {
                         let Some(car) = car.lock().unwrap().clone() else {
                             return CarPlayRxSession::reject();
                         };
+                        if car.proxy_tx.is_closed() {
+                            return CarPlayRxSession::reject();
+                        }
 
                         let sess = TxAdapter::new(car.proxy_tx.clone());
                         CarPlayRxSession::new(sess)
@@ -295,40 +323,118 @@ impl Reconcilable for ProdGadget {
                 self.cfg.hci.clone(),
                 self.status.clone(),
             );
-            transmitter2.await.expect("TODO").background();
-            self.last_tx.lock().unwrap().replace(car_state);
+            match transmitter2.await {
+                Ok(manager) => {
+                    manager.background();
+                    self.last_tx.lock().unwrap().replace(car_state);
+                }
+                Err(err) => {
+                    warn!("Failed to construct car transmitter session: {err:?}");
+                }
+            }
         }
 
-        // TODO: this doesn't properly go back to `blocked` after transmit session is closed
-        rx.child_mut()
-            .set_invites_blocked(self.last_tx.lock().unwrap().is_none());
+        if stale_car_session(self.last_tx.lock().unwrap().as_ref()) {
+            self.last_tx.lock().unwrap().take();
+        }
+
+        let car_live = car_session_alive(self.last_tx.lock().unwrap().as_ref());
+        rx.child_mut().set_invites_blocked(!car_live);
 
         match _status {
             ProdGadgetState::Initial => ProdGadgetState::WaitingForUdc.into(),
             ProdGadgetState::WaitingForUdc => ProdGadgetState::WaitingForUsbTransmitterGadget.into(),
             ProdGadgetState::WaitingForUsbTransmitterGadget => ProdGadgetState::WaitingForWirelessCarPlayGadget.into(),
             ProdGadgetState::WaitingForWirelessCarPlayGadget => ProdGadgetState::WaitingForCar.into(),
-            ProdGadgetState::WaitingForCar => match tx.state() {
-                Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup) => {
+            ProdGadgetState::WaitingForCar => {
+                let tx_ready = car_live
+                    && (matches!(
+                        tx.state(),
+                        Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup)
+                    ) || pending_transmitter.is_some());
+                if tx_ready {
                     ProdGadgetState::WaitingForIPhone.into()
-                }
-
-                _ if pending_transmitter.is_some() => ProdGadgetState::WaitingForIPhone.into(),
-                _ => ProdGadgetState::WaitingForCar.into(),
-            },
-            ProdGadgetState::WaitingForIPhone => match rx.state() {
-                Ok(CarPlayWirelessGadgetState::Receiving) => ProdGadgetState::Running.into(),
-                _ => ProdGadgetState::WaitingForIPhone.into(),
-            },
-            ProdGadgetState::Running => {
-                let still_transmitting = matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
-                let still_receiving = matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving));
-
-                match still_receiving && still_transmitting {
-                    true => ProdGadgetState::Running.into(),
-                    false => ProdGadgetState::WaitingForCar.into(),
+                } else {
+                    ProdGadgetState::WaitingForCar.into()
                 }
             }
+            ProdGadgetState::WaitingForIPhone => {
+                let tx_ready = car_live
+                    && (matches!(
+                        tx.state(),
+                        Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup)
+                    ) || pending_transmitter.is_some());
+                let rx_receiving = matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving));
+                let tx_transmitting = car_live && matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
+
+                waiting_for_iphone_next_state(tx_ready, rx_receiving, tx_transmitting).into()
+            }
+            ProdGadgetState::Running => {
+                let still_transmitting = car_live && matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
+                let still_receiving = matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving));
+
+                running_next_state(still_receiving, still_transmitting).into()
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_gating_tests {
+    use super::*;
+
+    fn make_session() -> (ProdGadgetSession, catplay_util::mpsc::UnboundedReceiver<TxAdapterOp>) {
+        let (tx, rx) = catplay_util::mpsc::unbounded();
+        (ProdGadgetSession { proxy_tx: tx }, rx)
+    }
+
+    #[test]
+    fn stale_transmitter_is_cleared_when_car_session_closes() {
+        let (session, rx) = make_session();
+        assert!(!stale_car_session(Some(&session)));
+        assert!(car_session_alive(Some(&session)));
+        drop(rx);
+        assert!(stale_car_session(Some(&session)));
+        assert!(!car_session_alive(Some(&session)));
+        assert!(!car_session_alive(None));
+    }
+
+    #[test]
+    fn two_sided_running_requires_rx_receiving_and_tx_transmitting() {
+        assert_eq!(waiting_for_iphone_next_state(true, true, true), ProdGadgetState::Running);
+        assert_eq!(waiting_for_iphone_next_state(true, true, false), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(true, false, true), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(false, true, true), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(true, true), ProdGadgetState::Running);
+        assert_eq!(running_next_state(false, true), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(true, false), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn car_loss_transitions_running_back_to_waiting_for_car() {
+        assert_eq!(running_next_state(true, false), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(false, false), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn normal_reconnect_waits_for_car_then_iphone_then_running() {
+        assert_eq!(waiting_for_iphone_next_state(true, false, false), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(true, true, true), ProdGadgetState::Running);
+        assert_eq!(running_next_state(false, true), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn closed_car_session_blocks_readiness_even_if_tx_state_is_transmitting() {
+        let (session, rx) = make_session();
+        assert!(car_session_alive(Some(&session)));
+        drop(rx);
+        let car_live = car_session_alive(Some(&session));
+        let tx_ready = car_live && true;
+        let tx_transmitting = car_live && true;
+        assert_eq!(
+            waiting_for_iphone_next_state(tx_ready, true, tx_transmitting),
+            ProdGadgetState::WaitingForCar
+        );
+        assert_eq!(running_next_state(true, tx_transmitting), ProdGadgetState::WaitingForCar);
     }
 }
