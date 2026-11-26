@@ -10,16 +10,16 @@ use bytes::BytesMut;
 use catplay_carplay::{
     carplay_rx::{
         AirPlayReceiverProfile, AirPlayReceiverSink,
-        sink::{AirPlayReceiver, AirPlayServerShared},
+        sink::{AirPlayReceiver, AirPlayServerShared, VerifiedAudioOffer},
     },
     carplay_tx::{AirPlayRtspClient, AirPlayTransmitterBootstrapStreams, AirPlayTransmitterImpl, AirPlayTransmitterProxy},
     cipher::AirPlayStreamEncryption,
-    clock::TimingServer,
+    clock::{RtcpTimeSyncPacket, TimingServer},
     events::CommandQueue,
     modes::{ResourceConstraint, ResourceManager, ResourceState},
     msg::{
-        InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionResponse, StreamDescriptionScreen, StreamType,
-        TeardownPayload,
+        AudioFormat, AudioType, InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio, StreamDescriptionResponse,
+        StreamDescriptionScreen, StreamType, TeardownPayload,
     },
     rtsp_frame::{RtspMethod, RtspRequest},
     rtsp_session::{
@@ -31,7 +31,7 @@ use catplay_hap::{HomekitStorage, HomekitStorageFile, pair_verify::PairVerify};
 use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc as tmpsc, oneshot as toneshot},
     time::timeout,
 };
@@ -180,9 +180,22 @@ fn public_key(s: &dyn HomekitStorage) -> [u8; 32] {
 struct Source {
     _receiver: AirPlayReceiver,
     phone: TcpStream,
-    _timing: std::net::UdpSocket,
+    _timing: catplay_util::AbortOnDropHandle<()>,
+    origin: Instant,
+    _audio: Option<(UdpSocket, UdpSocket)>,
 }
 async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
+    let (source, admission, publisher, _) = source_impl(false).await;
+    (source, admission, publisher)
+}
+async fn source_impl(
+    with_audio: bool,
+) -> (
+    Source,
+    MirrorAdmission,
+    AuthorityPublisher,
+    Option<oneshot::Receiver<AudioAnchorRequest>>,
+) {
     let server = HomekitStorageFile::memory();
     let client = HomekitStorageFile::memory();
     server
@@ -203,6 +216,10 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
     )
     .with_verified_mirror_offer(client.device_id(), offer)
     .unwrap();
+    let (audio_offer, audio_rx) = toneshot::channel::<VerifiedAudioOffer>();
+    if with_audio {
+        receiver = receiver.with_verified_audio_offer(audio_offer).unwrap();
+    }
     receiver.bind_ip = "127.0.0.1:123".parse().unwrap();
     receiver.peer_ip = "127.0.0.1:456".parse().unwrap();
     let (step, m1) = PairVerify::client().unwrap();
@@ -230,7 +247,19 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
             .encrypt_after_response
             .is_some()
     );
-    let timing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let timing = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let timing_port = timing.local_addr().unwrap().port();
+    let origin = Instant::now();
+    let timing_task = spawn(async move {
+        let mut packet = [0; 64];
+        loop {
+            let (n, peer) = timing.recv_from(&mut packet).await.unwrap();
+            let req = RtcpTimeSyncPacket::parse(&packet[..n]).unwrap();
+            let stamp = NtpU64::from_monotonic_nanos(origin.elapsed().as_nanos() as i128 + 2_208_988_800i128 * 1_000_000_000);
+            let response = RtcpTimeSyncPacket::build_response(req.t3, stamp, stamp);
+            timing.send_to(&response.serialize(), peer).await.unwrap();
+        }
+    });
     let req = RtspRequest::with_plist(
         RtspMethod::Setup,
         "rtsp://fixture",
@@ -241,7 +270,7 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
             os_build_version: "fixture".into(),
             session_uuid: "00000000-0000-0000-0000-000000000001".into(),
             source_version: "fixture".into(),
-            timing_port: timing.local_addr().unwrap().port(),
+            timing_port,
             is_screen_mirroring_session: true,
             ..Default::default()
         },
@@ -266,6 +295,55 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
         .accept()
         .await
         .unwrap();
+    let (audio, phone_audio, anchor_rx) = if with_audio {
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let desc = StreamDescriptionAudio::new(
+            8,
+            Duration::from_millis(75),
+            StreamType::MainAudio,
+            AudioFormat::PCM_48000_STEREO,
+            AudioType::Media,
+            Some(data.local_addr().unwrap().port()),
+            Some(ctrl.local_addr().unwrap().port()),
+            false,
+            false,
+            false,
+        );
+        let req = RtspRequest::with_plist(RtspMethod::Setup, "rtsp://fixture", Setup::new(&[desc.into()])).unwrap();
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        let setup: SetupResponse = resp.get_plist().unwrap();
+        data.connect(("127.0.0.1", setup.streams[0].data_port))
+            .await
+            .unwrap();
+        let audio = timeout(LIMIT, audio_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .accept()
+            .unwrap();
+        timeout(LIMIT, async {
+            while audio
+                .map_source_timestamp(NtpU64::from_monotonic_nanos(origin.elapsed().as_nanos() as i128))
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture timing synchronization");
+        let (anchor_request, anchor_rx) = oneshot::channel();
+        (
+            Some(MirrorAudioAdmission {
+                transport: audio,
+                anchor_request,
+            }),
+            Some((data, ctrl)),
+            Some(anchor_rx),
+        )
+    } else {
+        (None, None, None)
+    };
     let now = Instant::now();
     let (publisher, authority) = AuthorityPublisher::new(
         Authority {
@@ -280,7 +358,9 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
         Source {
             _receiver: receiver,
             phone,
-            _timing: timing,
+            _timing: timing_task,
+            origin,
+            _audio: phone_audio,
         },
         MirrorAdmission {
             transport,
@@ -295,9 +375,10 @@ async fn source() -> (Source, MirrorAdmission, AuthorityPublisher) {
                 high: true,
             },
             latency: Duration::from_millis(75),
-            audio: None,
+            audio,
         },
         publisher,
+        anchor_rx,
     )
 }
 
@@ -315,6 +396,7 @@ async fn tick(m: &mut CarManager) {
     let _ = m.pending_screen_setup.sleep().now_or_never();
     let _ = m.pending_mirror_drain.sleep().now_or_never();
     let _ = m.pending_mirror_setup.sleep().now_or_never();
+    let _ = m.pending_audio_anchors.sleep().now_or_never();
     let _ = m.pending_mirror_cleanup.sleep().now_or_never();
     let _ = m.mirror_requests.sleep().now_or_never();
     tokio::task::yield_now().await;
@@ -563,4 +645,222 @@ async fn manager_revocation_during_normal_teardown_blocks_mirror_setup() {
     assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
     assert!(f.manager.overlay.normal_screen_allowed());
     let _restored_normal = normal_screen(&mut f).await;
+}
+
+/// Complete real combined SETUP, but do not supply timing evidence.
+async fn await_audio_anchor(
+    f: &mut Fixture,
+    admission: MirrorAdmission,
+    mut request: oneshot::Receiver<AudioAnchorRequest>,
+) -> (MirrorOwnerPort, AudioAnchorRequest, TcpStream, UdpSocket, UdpSocket) {
+    let port = admit(f, admission).await;
+    assert!((&mut request).now_or_never().is_none(), "request cannot precede SETUP");
+    // The futures oneshot receiver must remain alive (poll by reference).
+    let screen_req = car_request(f, RtspMethod::Setup).await;
+    let listener = respond_setup(screen_req).await;
+    let audio_req = car_request(f, RtspMethod::Setup).await;
+    let setup = audio_req.setup.unwrap();
+    let [StreamDescription::Audio(audio)] = setup.streams.as_slice() else {
+        panic!("expected audio")
+    };
+    let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ctrl = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut metadata = StreamDescriptionResponse::new_audio(
+        StreamType::MainAudio,
+        audio.stream_connection_id,
+        data.local_addr().unwrap().port(),
+        ctrl.local_addr().unwrap().port(),
+        false,
+        false,
+    );
+    metadata.sample_time = Some(300);
+    audio_req
+        .reply
+        .send(Some(SetupResponse { streams: vec![metadata] }))
+        .unwrap();
+    let (screen, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    drive(&mut f.manager, |m| m.pending_audio_anchors.is_some()).await;
+    let request = timeout(LIMIT, &mut request).await.unwrap().unwrap();
+    assert_eq!(request.source_stream_id, 8);
+    assert_eq!(request.car_setup.stream_connection_id, audio.stream_connection_id);
+    assert_eq!(request.car_setup.sample_time, Some(300));
+    assert_eq!(request.epoch, 1);
+    assert_eq!(request.format, AudioFormat::PCM_48000_STEREO);
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::AwaitingMirror);
+    assert!(!f.manager.overlay.normal_screen_allowed());
+    assert!(screen.try_read(&mut [0; 1]).is_err());
+    assert!(data.try_recv(&mut [0; 1]).is_err());
+    (port, request, screen, data, ctrl)
+}
+fn synthetic_evidence(f: &Fixture, source: &Source, request: &AudioAnchorRequest) -> AudioAnchorEvidence {
+    let stamp = NtpU64::from_monotonic_nanos(source.origin.elapsed().as_nanos() as i128);
+    let pts = f
+        .manager
+        .pending_audio_anchors
+        .as_ref()
+        .unwrap()
+        .source
+        .map_source_timestamp(stamp)
+        .unwrap();
+    AudioAnchorEvidence {
+        epoch: request.epoch,
+        source_stream_id: request.source_stream_id,
+        car_stream_id: request.car_setup.stream_connection_id,
+        observed_at: Instant::now(),
+        source_anchor: crate::airplay_audio::AudioAnchor {
+            rtp_timestamp: 10,
+            source_timestamp: stamp,
+        },
+        car_anchor: crate::airplay_audio_output::CarAudioAnchor { pts, sample_time: 300 },
+        ssrc: 42,
+    }
+}
+async fn finish_av_cleanup(f: &mut Fixture, port: &mut MirrorOwnerPort, screen: &mut TcpStream) {
+    // Both reservations must be released before the car may be restored.
+    let mut types = Vec::new();
+    for _ in 0..2 {
+        let req = car_request(f, RtspMethod::Teardown).await;
+        types.push(req.teardown.as_ref().unwrap().streams[0].stream_type);
+        assert!(f.manager.acknowledge_airplay_restored(1).is_err());
+        req.reply.send(None).unwrap();
+    }
+    assert!(types.contains(&StreamType::Screen) && types.contains(&StreamType::MainAudio));
+    expect_screen_eof(screen).await;
+    drive(&mut f.manager, |m| m.mirror_cleanup_ack == Some(1)).await;
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::RestoreRequired);
+    assert!(!f.manager.overlay.normal_screen_allowed());
+    let reply = port.try_restored(1).unwrap();
+    timeout(LIMIT, f.manager.mirror_requests.sleep())
+        .await
+        .unwrap();
+    f.manager.reconcile_airplay_owner();
+    assert_eq!(timeout(LIMIT, reply).await.unwrap().unwrap(), Ok(()));
+}
+#[tokio::test]
+async fn manager_audio_anchors_acquired_only_after_negotiation() {
+    let mut f = fixture().await;
+    let (mut source, admission, mut publisher, request) = source_impl(true).await;
+    let (mut port, request, mut screen, data, _ctrl) = await_audio_anchor(&mut f, admission, request.unwrap()).await;
+    let evidence = synthetic_evidence(&f, &source, &request);
+    let car_id = evidence.car_stream_id;
+    use catplay_carplay::rtp::{AsRtpPacket, RtpChaChaDecoder, RtpHeader};
+    let secret = source._receiver.pairing.shared_secret().unwrap();
+    let mut sender = RtpChaChaDecoder::new(secret, 8, false);
+    let mut packet = [0; 1500];
+    packet[12..16].copy_from_slice(&[0x7f, 0xff, 0x80, 0]);
+    let bytes = sender
+        .encode_rtp_payload_in_place(
+            &mut packet,
+            4,
+            &RtpHeader {
+                version: 2,
+                padding: false,
+                extension: false,
+                csrc_count: 0,
+                marker: false,
+                payload_type: StreamType::MainAudio as u8,
+                sequence_number: 1,
+                timestamp: 10,
+                ssrc: 42,
+            },
+        )
+        .unwrap();
+    source._audio.as_ref().unwrap().0.send(bytes).await.unwrap();
+    // Queued source PCM must not be consumed or emitted before evidence.
+    tick(&mut f.manager).await;
+    assert!(data.try_recv(&mut [0; 1500]).is_err());
+    assert_eq!(f.manager.overlay.mirror_phase(), DisplayPhase::AwaitingMirror);
+    assert!(request.reply.send(Ok(evidence)).is_ok());
+    drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::Mirroring).await;
+    assert!(f.manager.pending_audio_anchors.is_none());
+    let mut packet = [0; 1500];
+    let n = timeout(LIMIT, async {
+        loop {
+            tick(&mut f.manager).await;
+            match data.try_recv(&mut packet) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut decoder = RtpChaChaDecoder::new([7; 32], car_id, true);
+    let decoded = decoder.decode_rtp_payload(&mut packet[..n]).unwrap();
+    assert_eq!(decoded.header().timestamp, 300);
+    assert_eq!(decoded.payload(), &[0x7f, 0xff, 0x80, 0]);
+    publisher.revoke();
+    finish_av_cleanup(&mut f, &mut port, &mut screen).await;
+    expect_screen_eof(&mut source.phone).await;
+}
+#[tokio::test]
+async fn manager_audio_anchor_wrong_stream_or_stale_observation_revokes() {
+    for stale in [false, true] {
+        let mut f = fixture().await;
+        let (mut source, admission, _publisher, request) = source_impl(true).await;
+        let (mut port, request, mut screen, _data, _ctrl) = await_audio_anchor(&mut f, admission, request.unwrap()).await;
+        let mut evidence = synthetic_evidence(&f, &source, &request);
+        if stale {
+            evidence.observed_at = request.issued_at - Duration::from_nanos(1);
+        } else {
+            evidence.car_stream_id ^= 1;
+        }
+        assert!(request.reply.send(Ok(evidence)).is_ok());
+        drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::RestoreRequired).await;
+        finish_av_cleanup(&mut f, &mut port, &mut screen).await;
+        expect_screen_eof(&mut source.phone).await;
+    }
+}
+#[tokio::test]
+async fn manager_audio_anchor_timeout_drop_and_authority_revoke() {
+    for case in 0..4 {
+        let mut f = fixture().await;
+        let (mut source, admission, mut publisher, request) = source_impl(true).await;
+        let (mut port, request, mut screen, _data, _ctrl) = await_audio_anchor(&mut f, admission, request.unwrap()).await;
+        // A timed-out or revoked request cannot be answered later.
+        let mut pending = Some(request);
+        if case == 0 {
+            // Drive the same EventSleeper used by the production selector,
+            // with the provider holding the reply open. No active tick.
+            let waiter = f.manager.pending_audio_anchors.as_mut().unwrap();
+            let deadline = waiter.deadline;
+            timeout(LIMIT, waiter.sleep())
+                .await
+                .unwrap()
+                .expect("deadline wake");
+            assert!(Instant::now() >= deadline);
+        }
+        if case == 3 {
+            // A same-epoch denial must win even over already queued valid evidence.
+            let request = pending.take().unwrap();
+            let evidence = synthetic_evidence(&f, &source, &request);
+            assert!(request.reply.send(Ok(evidence)).is_ok());
+            let now = Instant::now();
+            assert!(
+                publisher
+                    .publish(
+                        Authority {
+                            epoch: 1,
+                            observed_at: now,
+                            eligibility: Eligibility::Unknown
+                        },
+                        now
+                    )
+                    .is_err()
+            );
+        }
+        if case == 1 {
+            pending.take();
+        }
+        if case == 2 {
+            publisher.revoke();
+        }
+        drive(&mut f.manager, |m| m.overlay.mirror_phase() == DisplayPhase::RestoreRequired).await;
+        if let Some(request) = pending {
+            assert!(request.reply.send(Err(MirrorError::Permission)).is_err());
+        }
+        finish_av_cleanup(&mut f, &mut port, &mut screen).await;
+        expect_screen_eof(&mut source.phone).await;
+    }
 }

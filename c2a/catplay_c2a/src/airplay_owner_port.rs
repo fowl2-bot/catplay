@@ -7,7 +7,7 @@ use crate::{
 };
 use catplay_carplay::carplay_rx::sink::{VerifiedAudioTransport, VerifiedMirrorTransport};
 use catplay_util::{mpsc, oneshot};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct MirrorAdmission {
     pub transport: VerifiedMirrorTransport,
@@ -15,12 +15,36 @@ pub struct MirrorAdmission {
     pub config: SessionConfig,
     pub capabilities: H264Capabilities,
     pub latency: Duration,
-    /// Optional companion; both anchors must have been independently
-    /// established by the trusted control/timing owner, not guessed.
+    /// Optional companion; no audio activation before a post-SETUP
+    /// evidence exchange with the trusted local timing provider.
     pub audio: Option<MirrorAudioAdmission>,
 }
+/// The provider receives one request only after the new car lease exists.
+/// No public service or protocol-to-evidence adapter is installed.
 pub struct MirrorAudioAdmission {
     pub transport: VerifiedAudioTransport,
+    pub anchor_request: oneshot::Sender<AudioAnchorRequest>,
+}
+/// Raw negotiated metadata is not an authenticated sample-clock mapping.
+/// This one-use capability is delivered exclusively to the trusted local
+/// provider. Neither the request nor its response grants vehicle authority.
+pub struct AudioAnchorRequest {
+    pub epoch: u64,
+    pub source_stream_id: u64,
+    pub car_setup: catplay_carplay::msg::StreamDescriptionResponse,
+    pub format: catplay_carplay::msg::AudioFormat,
+    pub issued_at: Instant,
+    pub deadline: Instant,
+    pub reply: oneshot::Sender<Result<AudioAnchorEvidence, Error>>,
+}
+/// Explicit attestation by the trusted timing provider, NOT proof from
+/// numeric timestamps alone. A future provider must establish actual
+/// source RTP/SSRC and car sample-domain correspondence independently.
+pub struct AudioAnchorEvidence {
+    pub epoch: u64,
+    pub source_stream_id: u64,
+    pub car_stream_id: u64,
+    pub observed_at: Instant,
     pub source_anchor: crate::airplay_audio::AudioAnchor,
     pub car_anchor: crate::airplay_audio_output::CarAudioAnchor,
     pub ssrc: u32,

@@ -158,6 +158,9 @@ impl ExclusiveAudioTransport {
     pub fn is_live(&self) -> bool {
         self.lease.is_live()
     }
+    pub fn matches_screen(&self, screen: &super::ExclusiveScreenLease) -> bool {
+        self.lease.same_car_session(screen)
+    }
     pub fn into_parts(self) -> (ExclusiveAudioLease, AudioFormat, StreamDescriptionResponse) {
         (self.lease, self.format, self.response)
     }
