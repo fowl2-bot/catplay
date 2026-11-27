@@ -4,7 +4,15 @@ Goal: iPhone connects directly to a laptop running CatPlay's existing `CarPlayWi
 
 ## Offline prototype
 
-`cargo test --locked -p catplay_carplay_rx_gadget --example wireless_headunit` checks the loopback-only signer endpoint policy. `cargo build --locked -p catplay_carplay_rx_gadget --example wireless_headunit` builds the headless prototype. Neither command should run the live receiver. It announces a single display and counts encoded frames without saving them; no decoder, input, audio or persistent pairing yet. Do not mistake a frame counter for a complete head unit.
+Supported host build environment (Linux, offline): `source /data/workspace/v851se-runtime-tooling/native-host-env.sh` in bash from the guarded checkout. It provides private cached cargo/rustup, CC/sysroot, `CARGO_TARGET_DIR`, and `CARGO_BUILD_JOBS=2`.
+
+Validated commands (no live receiver, no hardware):
+
+- `cargo check --locked --offline -p catplay_carplay_rx_gadget --example wireless_headunit` — supported compile check (maintainer-requested).
+- `cargo test --locked --offline -p catplay_carplay_rx_gadget --example wireless_headunit` — runs the loopback-only signer endpoint policy test.
+- `cargo build --locked --offline -p catplay_carplay_rx_gadget --example wireless_headunit` — builds the headless prototype binary.
+
+The example announces a single display and counts encoded frames without saving them; no decoder, input, audio, or persistent pairing yet. Do not mistake a frame counter for a complete head unit.
 
 ## Live prerequisites (separate reviewed hardware gate)
 
