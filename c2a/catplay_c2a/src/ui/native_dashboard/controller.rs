@@ -35,6 +35,7 @@ struct Active {
     page_since: Option<Instant>,
     pairing: Option<u64>,
     confirm_pressed: bool,
+    pair_start_pressed: bool,
 }
 
 impl Controller {
@@ -122,6 +123,7 @@ impl Controller {
             page_since: None,
             pairing: None,
             confirm_pressed: false,
+            pair_start_pressed: false,
         });
     }
     pub fn activate_pairing(&mut self, token: u64) {
@@ -189,6 +191,9 @@ impl Controller {
         self.active = None;
     }
     pub fn set_status(&mut self, status: Status) {
+        if self.status.kernel_pairing_window != status.kernel_pairing_window {
+            if let Some(active) = self.active.as_mut() { active.pair_start_pressed = false; }
+        }
         self.status = status;
     }
     pub fn view(&self) -> Option<View> {
@@ -228,6 +233,7 @@ impl Controller {
             // or movement. Cancel capture; require neutral again.
             a.decoder.cancel();
             a.confirm_pressed = false;
+            a.pair_start_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
@@ -239,16 +245,16 @@ impl Controller {
             .decode(a.context, uuid, &self.device.display_uuid, report)
     }
 
-    pub fn input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) {
+    pub fn input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> bool {
         let desired = self.view();
         if desired.is_none() {
-            return;
+            return false;
         }
         let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
-            return;
+            return false;
         };
         let Some(a) = self.active.as_mut() else {
-            return;
+            return false;
         };
         // Do not select an unseen page/focus. Rotary motion can coalesce on the
         // home page; touch and select are gated by the last delivered view.
@@ -267,14 +273,40 @@ impl Controller {
                     Input::Next | Input::Previous | Input::Down(..) | Input::Move(..) | Input::Up(..)
                 ));
         if allowed {
+            let pair_action = desired.is_some_and(|v| v.page == super::menu::Page::Connections)
+                && self.status.kernel_pairing_window == Some(false);
+            let bounds = super::presentation::DETAIL[3];
+            let mut open = false;
+            if pair_action && current_view {
+                match event.input {
+                    Input::Select => { open = true; a.pair_start_pressed = false; }
+                    Input::Down(x, y) => a.pair_start_pressed = bounds.contains(x, y),
+                    Input::Move(x, y) => a.pair_start_pressed &= bounds.contains(x, y),
+                    Input::Up(x, y) => {
+                        open = a.pair_start_pressed && bounds.contains(x, y);
+                        a.pair_start_pressed = false;
+                    }
+                    _ => a.pair_start_pressed = false,
+                }
+            } else {
+                a.pair_start_pressed = false;
+            }
             a.menu.apply(event);
+            if open {
+                // Force fresh neutral input before a subsequent action.
+                a.decoder.cancel();
+                return true;
+            }
         } else {
+            a.pair_start_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
             });
         }
+        false
     }
+
 }
 #[cfg(test)]
 mod tests {
@@ -295,6 +327,34 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+    #[test]
+    fn kernel_pairing_action_requires_visible_enabled_connections_page() {
+        let (display, device) = fixture();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let step = |n| t + Duration::from_millis(n);
+        c.activate();
+        c.presented(c.view().unwrap(), step(1));
+        assert!(!c.input("knob", &[0, 0], Some(step(2)), step(2)));
+        assert!(!c.input("knob", &[1, 0], Some(step(3)), step(3)));
+        assert_eq!(c.view().unwrap().page, Page::Connections);
+        c.presented(c.view().unwrap(), step(4));
+        assert!(!c.input("knob", &[0, 0], Some(step(5)), step(5)));
+        assert!(!c.input("knob", &[1, 0], Some(step(6)), step(6)));
+        c.set_status(Status { kernel_pairing_window: Some(false), ..Status::default() });
+        assert!(!c.input("knob", &[0, 0], Some(step(7)), step(7)));
+        assert!(!c.input("knob", &[1, 0], Some(step(8)), step(8))); // unseen action
+        c.presented(c.view().unwrap(), step(9));
+        assert!(!c.input("knob", &[0, 0], Some(step(10)), step(10)));
+        assert!(!c.input("wrong", &[1, 0], Some(step(11)), step(11)));
+        assert!(c.input("knob", &[1, 0], Some(step(12)), step(12)));
+        c.set_status(Status { kernel_pairing_window: Some(true), ..Status::default() });
+        c.presented(c.view().unwrap(), step(13));
+        assert!(!c.input("knob", &[0, 0], Some(step(14)), step(14)));
+        assert!(!c.input("knob", &[1, 0], Some(step(15)), step(15)));
+        c.deactivate();
+        assert!(!c.input("knob", &[1, 0], Some(step(16)), step(16)));
     }
     #[test]
     fn negotiated_display_and_device_are_unambiguous() {

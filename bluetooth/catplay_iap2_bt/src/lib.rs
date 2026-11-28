@@ -2,7 +2,7 @@ use std::{io, str::FromStr};
 use std::{net::TcpStream, os::fd::OwnedFd, sync::Mutex};
 use std::{sync::Arc, time::Duration};
 
-use catplay_bt::{BluezError, BluezManager, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, HciSocket};
+use catplay_bt::{BluetoothBackend, KernelController, configured_backend, kernel_address, require_kernel_owner, IapConnection, BluezError, BluezManager, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, HciSocket};
 use catplay_iap2_client::{
     CsmRemote, CsmSession, CsmSessionCallback,
     tokio::{AsyncClient, AsyncClientStream},
@@ -67,6 +67,7 @@ pub struct BluetoothManager {
     mac_addr: Option<String>,
     adapter: String,
     bluez: Option<BluezManager>,
+    kernel: Option<KernelController>,
     csm: CsmSessionCallback,
 
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
@@ -91,6 +92,7 @@ impl BluetoothManager {
             mac_addr: None,
             adapter: adapter.into(),
             bluez: None,
+            kernel: None,
             csm,
             last_connect: Default::default(),
         }
@@ -99,11 +101,17 @@ impl BluetoothManager {
     /// Registration validity includes D-Bus connection loss, even if BlueZ
     /// never had a chance to send Profile1.Release.
     pub fn is_iap2_registered(&self) -> bool {
-        self.bluez.as_ref().is_some_and(BluezManager::is_iap2_active)
+        self.kernel.as_ref().is_some_and(|owner| owner.handle().active())
+            || self.bluez.as_ref().is_some_and(BluezManager::is_iap2_active)
     }
 
     /// Sets Powered = true on Bluetooth adapter.
     pub async fn start_power(adapter: &str, alias: &str) -> BluetoothResult<()> {
+        if configured_backend()? == BluetoothBackend::Kernel {
+            // The controller owner atomically configured name and power during start.
+            require_kernel_owner(adapter)?;
+            return Ok(());
+        }
         let bluez = BluezManager::new();
         bluez.set_alias(adapter, alias).await?;
         bluez.set_powered(adapter, true).await?;
@@ -112,6 +120,9 @@ impl BluetoothManager {
 
     /// Invites trusted iPhone to connect to iAP2 profile.
     pub async fn invite_iphone(adapter: &str, iphone_bt_mac: &MacAddr6) -> BluetoothResult<()> {
+        if configured_backend()? == BluetoothBackend::Kernel {
+            return Ok(require_kernel_owner(adapter)?.invite(*iphone_bt_mac).await?);
+        }
         let bluez = BluezManager::new();
         bluez
             .iap2_connect(adapter, &iphone_bt_mac.to_string())
@@ -123,6 +134,9 @@ impl BluetoothManager {
     ///
     /// Early in the boot process this function may fail, and can be externally retried again in intervals.
     pub async fn query_mac(adapter: &str) -> BluetoothResult<MacAddr6> {
+        if configured_backend()? == BluetoothBackend::Kernel {
+            return Ok(kernel_address(adapter).await?);
+        }
         let bluez = BluezManager::new();
         let addr = bluez.get_address(adapter).await?;
         let mac = MacAddr6::from_str(&addr).map_err(|_| io::Error::other("invalid MAC address"))?;
@@ -133,6 +147,23 @@ impl BluetoothManager {
     ///
     /// Early in the boot process this function may fail, and can be externally retried again in intervals.
     pub async fn start(&mut self) -> BluetoothResult<()> {
+        self.start_with_alias("CatPlay").await
+    }
+
+    pub async fn start_with_alias(&mut self, alias: &str) -> BluetoothResult<()> {
+        if configured_backend()? == BluetoothBackend::Kernel {
+            if self.server || !self.carplay || !self.hcihacks {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "kernel Bluetooth supports CarPlay accessory mode only").into());
+            }
+            let path = std::env::var_os("CATPLAY_BT_STATE_DIR")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "kernel Bluetooth requires CATPLAY_BT_STATE_DIR"))?;
+            let owner = KernelController::start(&self.adapter, alias, std::path::Path::new(&path), self.server,
+                iap_callback(self.csm.clone(), self.server, self.last_connect.clone(), true)).await?;
+            self.mac_addr = Some(owner.handle().address().to_string());
+            self.enabled = true;
+            self.kernel = Some(owner);
+            return Ok(());
+        }
         let bluez = BluezManager::new();
         let adapter = &self.adapter;
 
@@ -214,53 +245,83 @@ impl BluetoothManager {
         }).await
     }
 
+    pub async fn shutdown(&mut self) {
+        if let Some(owner) = self.kernel.take() {
+            if let Err(err) = owner.shutdown().await {
+                warn!("Kernel Bluetooth shutdown failed: {err}");
+            }
+        }
+        self.bluez.take();
+        self.enabled = false;
+    }
+
     pub fn get_last_connected(&mut self) -> Option<MacAddr6> {
         *self.last_connect.lock().unwrap()
     }
 
     async fn start_iap2(&mut self) -> BluetoothResult<()> {
-        let handle = tokio::runtime::Handle::current();
-        let csm = self.csm.clone();
-        let server = self.server;
-
-        let last_connect = self.last_connect.clone();
-        self.bluez
-            .as_mut()
-            .unwrap()
-            .register_iap2(server, move |conn| {
-                info!("New Bluetooth iAP2 conn from peer: {}", conn.peer);
-
-                let socket = prepare_rfcomm_socket(conn.socket);
-
-                match socket {
-                    Err(err) => {
-                        error!("Failed to wrap Bluetooth socket: {}", err);
-                    }
-                    Ok(socket) => {
-                        // Do not persist a failed NewConnection as the last
-                        // successful peer, or reconnect will page a broken fd.
-                        last_connect.lock().unwrap().replace(conn.peer);
-                        let session = (csm)();
-                        handle.spawn(async move {
-                            let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
-                            let mut t = AsyncClientStream::new(task.0, task.1, socket);
-
-                            loop {
-                                if let Err(err) = t.reconcile().await {
-                                    warn!("Reached final/error state for Bluetooth iAP2 session with {}: {}", conn.peer, err);
-                                    return;
-                                }
-
-                                event_select!(t);
-                            }
-                        });
-                    }
-                }
-            })
+        self.bluez.as_mut().unwrap()
+            .register_iap2(self.server, iap_callback(self.csm.clone(), self.server, self.last_connect.clone(), false))
             .await?;
-
         info!("Started iAP2 Bluetooth server");
         Ok(())
+    }
+}
+
+fn iap_callback(
+    csm: CsmSessionCallback,
+    server: bool,
+    last_connect: Arc<Mutex<Option<MacAddr6>>>,
+    kernel: bool,
+) -> impl Fn(IapConnection) + Send + Sync + 'static {
+    let handle = tokio::runtime::Handle::current();
+    // The kernel owner retains this callback for its entire lifetime.
+    // Its destruction closes the watch channel, terminating active sessions.
+    let lifetime = kernel.then(|| tokio::sync::watch::channel(()).0);
+    let permits = Arc::new(tokio::sync::Semaphore::new(8));
+    move |conn| {
+        let permit = if kernel {
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                warn!("Kernel Bluetooth session limit reached");
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let mut stopped = lifetime.as_ref().map(|owner| owner.subscribe());
+        info!("New Bluetooth iAP2 conn from peer: {}", conn.peer);
+        let socket = match prepare_rfcomm_socket(conn.socket) {
+            Ok(socket) => socket,
+            Err(err) => {
+                error!("Failed to wrap Bluetooth socket: {}", err);
+                return;
+            }
+        };
+        last_connect.lock().unwrap().replace(conn.peer);
+        let session = (csm)();
+        handle.spawn(async move {
+            let _permit = permit;
+            let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
+            let mut t = AsyncClientStream::new(task.0, task.1, socket);
+            tokio::select! {
+                _ = async {
+                    loop {
+                        if let Err(err) = t.reconcile().await {
+                            warn!("Reached final/error state for Bluetooth iAP2 session with {}: {}", conn.peer, err);
+                            return;
+                        }
+                        event_select!(t);
+                    }
+                } => {}
+                _ = async {
+                    match stopped.as_mut() {
+                        Some(receiver) => { let _ = receiver.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        });
     }
 }
 

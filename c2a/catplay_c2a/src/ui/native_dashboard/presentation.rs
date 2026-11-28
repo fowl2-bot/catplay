@@ -54,6 +54,7 @@ pub struct Status {
     pub wifi: Availability,
     pub projection: Availability,
     pub vehicle_data: Availability,
+    pub kernel_pairing_window: Option<bool>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -63,6 +64,7 @@ impl Default for Status {
             wifi: Availability::Unknown,
             projection: Availability::Unknown,
             vehicle_data: Availability::Unknown,
+            kernel_pairing_window: None,
         }
     }
 }
@@ -107,7 +109,7 @@ const FOOTER: Rect = Rect {
     w: 880,
     h: 80,
 };
-const DETAIL: [Rect; 4] = [
+pub const DETAIL: [Rect; 4] = [
     Rect {
         x: 60,
         y: 220,
@@ -174,6 +176,12 @@ impl View {
                 .enumerate()
                 {
                     lines[i + 1] = Some(text(DETAIL[i], label, value, Tone::Normal));
+                }
+                if let Some(open) = s.kernel_pairing_window {
+                    lines[4] = Some(text(DETAIL[3],
+                        if open { "Pairing open" } else { "Pair new phone" },
+                        if open { "Use Bluetooth settings" } else { "Select or tap" },
+                        if open { Tone::Normal } else { Tone::Focus }));
                 }
             }
             Page::Diagnostics => {

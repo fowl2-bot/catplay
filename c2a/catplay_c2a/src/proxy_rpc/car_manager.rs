@@ -1,4 +1,4 @@
-use catplay_bt::BluezManager;
+use catplay_bt::disconnect_peer;
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
     carplay_tx::{
@@ -1158,7 +1158,7 @@ impl CarManager {
 
                     if let Some((adapter, id)) = bluetooth_disconnect_target(&adapter, &cmd.device_id) {
                         warn!("Disconnecting BT peer {id} on {adapter}");
-                        let _ = BluezManager::new().disconnect_peer(&adapter, id).await;
+                        let _ = disconnect_peer(&adapter, id).await;
                     }
                 });
                 task.detach();

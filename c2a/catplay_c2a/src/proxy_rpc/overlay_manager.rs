@@ -268,7 +268,9 @@ impl OverlayManager {
                 }
             }
             Some(UiState::NativeDashboard(_)) if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) => {
-                dashboard.input(uuid, report, timestamp, Instant::now());
+                if dashboard.input(uuid, report, timestamp, Instant::now()) {
+                    self.policy.open_kernel_pairing();
+                }
             }
             _ => dashboard.deactivate(),
         }
@@ -442,6 +444,7 @@ impl OverlayManager {
                     Some(false) => Availability::Unavailable,
                     None => Availability::Unknown,
                 },
+                kernel_pairing_window: self.policy.kernel_pairing_window(),
                 projection: if self.iphone_screen_active {
                     Availability::Ready
                 } else {
@@ -469,7 +472,13 @@ impl OverlayManager {
                         dashboard.activate_pairing(*token);
                         next = Some(UiState::NativePairing {
                             token: *token,
-                            device: req.remote_name.clone().unwrap_or_default(),
+                            device: req.remote_name.clone().unwrap_or_else(|| {
+                                if self.policy.kernel_pairing_window().is_some() {
+                                    req.remote_mac.clone()
+                                } else {
+                                    String::new()
+                                }
+                            }),
                             pin: req.passkey,
                         });
                     } else {

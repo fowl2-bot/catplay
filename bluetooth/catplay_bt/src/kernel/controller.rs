@@ -1,0 +1,587 @@
+//! Single-owner controller service. Only this task issues MGMT commands.
+use macaddr::MacAddr6;
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::{Duration, interval},
+};
+
+use super::{
+    bonds::{self, Keys, Store},
+    mgmt::{self, Management},
+    pairing::{self, Confirmation, Policy},
+    socket, transport,
+};
+use crate::{
+    CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, IAP_CLIENT_UUID, IAP_SERVER_UUID, IapConnection,
+    MgmtEv, MgmtOp, PairingRequest, PairingStore, uuid_string_to_mgmt_le_bytes,
+};
+
+type Callback = Arc<dyn Fn(IapConnection) + Send + Sync>;
+type Trusted = Arc<RwLock<BTreeSet<[u8; 6]>>>;
+type Reply = oneshot::Sender<io::Result<()>>;
+
+enum Command {
+    OpenPairing(Instant, Option<Reply>),
+    Disconnect(MacAddr6, Reply),
+    Invite(MacAddr6, Reply),
+}
+
+#[derive(Clone)]
+pub struct ControllerHandle {
+    tx: mpsc::Sender<Command>,
+    pairing: PairingStore,
+    address: MacAddr6,
+    window: Arc<AtomicBool>,
+}
+
+impl ControllerHandle {
+    pub fn address(&self) -> MacAddr6 {
+        self.address
+    }
+    pub fn active(&self) -> bool {
+        !self.tx.is_closed()
+    }
+    pub fn pending_pairing(&self) -> Option<PairingRequest> {
+        self.pairing.get_pending()
+    }
+    pub fn resolve_pairing(&self, expected: &PairingRequest, accept: bool) -> bool {
+        self.active() && self.pairing.resolve_if_current(expected, accept)
+    }
+
+    async fn command(&self, make: impl FnOnce(Reply) -> Command) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let closed = || io::Error::new(io::ErrorKind::NotConnected, "kernel Bluetooth owner stopped");
+        self.tx.send(make(tx)).await.map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+
+    /// Called only in response to a deliberate local operator action.
+    pub fn pairing_open(&self) -> bool {
+        self.active() && self.window.load(Ordering::Acquire)
+    }
+
+    pub async fn open_pairing(&self) -> io::Result<()> {
+        self.command(|reply| Command::OpenPairing(Instant::now() + Duration::from_secs(2), Some(reply)))
+            .await
+    }
+
+    pub fn try_open_pairing(&self) -> io::Result<()> {
+        self.tx
+            .try_send(Command::OpenPairing(Instant::now() + Duration::from_secs(2), None))
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "kernel Bluetooth owner unavailable or busy"))
+    }
+    pub async fn disconnect(&self, peer: MacAddr6) -> io::Result<()> {
+        self.command(|reply| Command::Disconnect(peer, reply)).await
+    }
+    pub async fn invite(&self, peer: MacAddr6) -> io::Result<()> {
+        self.command(|reply| Command::Invite(peer, reply)).await
+    }
+}
+
+pub struct Controller {
+    handle: ControllerHandle,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<io::Result<()>>>,
+}
+
+fn addr_payload(address: [u8; 6]) -> [u8; 7] {
+    let mut payload = [0; 7];
+    payload[..6].copy_from_slice(&address);
+    payload
+}
+
+fn event_address(data: &[u8]) -> Option<[u8; 6]> {
+    if data.len() < 7 || data[6] != 0 || data[..6] == [0; 6] {
+        return None;
+    }
+    Some(data[..6].try_into().unwrap())
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Bluetooth management event")
+}
+
+async fn discoverable(mgmt: &mut Management, enabled: bool) -> io::Result<()> {
+    let seconds = if enabled { pairing::WINDOW.as_secs() as u16 } else { 0 };
+    let [lo, hi] = seconds.to_le_bytes();
+    mgmt.command(MgmtOp::SetDiscoverable, &[u8::from(enabled), lo, hi])
+        .await?;
+    Ok(())
+}
+
+async fn close_pairing(mgmt: &mut Management) -> io::Result<()> {
+    // Attempt both even if the first command fails.
+    let first = discoverable(mgmt, false).await;
+    let second = mgmt.set(MgmtOp::SetBondable, false).await;
+    first.and(second)
+}
+
+async fn configure(mgmt: &mut Management, keys: &Keys, alias: &str, phone: bool) -> io::Result<()> {
+    if alias.len() > 248 || alias.as_bytes().contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Bluetooth alias"));
+    }
+    close_pairing(mgmt).await?;
+    mgmt.set(MgmtOp::SetSsp, true).await?;
+    mgmt.set(MgmtOp::SetDebugKeys, false).await?;
+    mgmt.command(MgmtOp::SetIoCapability, &[1]).await?; // DisplayYesNo
+    mgmt.command(MgmtOp::LoadLinkKeys, &bonds::load_payload(keys))
+        .await?;
+    let mut name = [0; 260];
+    name[..alias.len()].copy_from_slice(alias.as_bytes());
+    mgmt.command(MgmtOp::SetLocalName, &name).await?;
+    let mut uuid = uuid_string_to_mgmt_le_bytes(if phone { CARPLAY_EIR_PHONE } else { CARPLAY_EIR_ACCESSORY })
+        .map_err(io::Error::other)?
+        .to_vec();
+    uuid.push(0);
+    mgmt.command(MgmtOp::AddUuid, &uuid).await?;
+    if !phone {
+        let mut class = CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES;
+        class.reverse();
+        mgmt.command(MgmtOp::SetDevClass, &class).await?;
+    }
+    mgmt.set(MgmtOp::SetPowered, true).await?;
+    mgmt.set(MgmtOp::SetConnectable, true).await?;
+    Ok(())
+}
+
+impl Controller {
+    /// The deployment must stop bluetoothd and prohibit competing MGMT clients.
+    /// Binding SDP before mutation prevents another SDP service on this adapter.
+    /// The private state directory also serves as a process ownership lock.
+    pub async fn start(
+        adapter: &str,
+        alias: &str,
+        state: &Path,
+        phone: bool,
+        on_connection: impl Fn(IapConnection) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let index = mgmt::parse_adapter(adapter)?;
+        let mut mgmt = Management::new(index)?;
+        let info = mgmt.info().await?;
+        let store = Store::open(state, info.address)?;
+        let keys = store.read()?;
+        let listener = transport::Listener::bind(info.address, phone)?;
+        if let Err(err) = configure(&mut mgmt, &keys, alias, phone).await {
+            // No listener is exposed on incomplete setup. A timed-out
+            // management socket is not safe for subsequent commands.
+            if close_pairing(&mut mgmt).await.is_err() {
+                if let Ok(mut fresh) = Management::new(index) {
+                    let _ = close_pairing(&mut fresh).await;
+                }
+            }
+            return Err(err);
+        }
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let pairing = PairingStore::default();
+        let (tx, rx) = mpsc::channel(8);
+        let (stop, stop_rx) = oneshot::channel();
+        let window = Arc::new(AtomicBool::new(false));
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: info.address,
+            window: window.clone(),
+        };
+        let callback: Callback = Arc::new(on_connection);
+        let adapter_for_registration = adapter.to_owned();
+        let adapter = adapter.to_owned();
+        let listener_trusted = trusted.clone();
+        let listener_callback = callback.clone();
+        let task = tokio::spawn(async move {
+            let result = tokio::select! {
+                result = listener.run(move |conn| listener_callback(conn), move |peer| {
+                    listener_trusted.read().unwrap().contains(&socket::to_wire(peer))
+                }) => result,
+                result = run(&mut mgmt, &store, keys, trusted, pairing, &adapter, info.address, phone, callback, rx, window.clone()) => result,
+                _ = stop_rx => Ok(()),
+            };
+            window.store(false, Ordering::Release);
+            // The listener and outbound connection tasks have been dropped.
+            // Always close radio pairing admission, even on owner failure.
+            let cleanup = match close_pairing(&mut mgmt).await {
+                Ok(()) => Ok(()),
+                Err(_) => match Management::new(index) {
+                    Ok(mut fresh) => close_pairing(&mut fresh).await,
+                    Err(err) => Err(err),
+                },
+            };
+            let result = result.and(cleanup);
+            if let Err(error) = &result {
+                log::warn!("Kernel Bluetooth controller stopped: {error}");
+            }
+            result
+        });
+        let controller = Self {
+            handle,
+            stop: Some(stop),
+            task: Some(task),
+        };
+        crate::backend::register_kernel_owner(&adapter_for_registration, controller.handle())?;
+        Ok(controller)
+    }
+
+    pub fn handle(&self) -> ControllerHandle {
+        self.handle.clone()
+    }
+
+    pub async fn shutdown(mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.task.take().unwrap().await.map_err(io::Error::other)?
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // Detach rather than abort: the owner must close the pairing window.
+        // The directory lock remains held until that cleanup completes.
+    }
+}
+
+type Pending = (PairingRequest, oneshot::Receiver<bool>, [u8; 6]);
+
+async fn response(pending: &mut Option<Pending>) -> bool {
+    match pending {
+        Some((_, rx, _)) => rx.await.unwrap_or(false),
+        None => std::future::pending().await,
+    }
+}
+
+async fn forget(mgmt: &mut Management, store: &Store, keys: &mut Keys, trusted: &Trusted, address: [u8; 6]) -> io::Result<()> {
+    trusted.write().unwrap().remove(&address);
+    if keys.remove(&address).is_some() {
+        store.write(keys)?;
+    }
+    let mut payload = addr_payload(address).to_vec();
+    payload.push(1); // disconnect
+    match mgmt.command(MgmtOp::UnpairDevice, &payload).await {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn run(
+    mgmt: &mut Management,
+    store: &Store,
+    mut keys: Keys,
+    trusted: Trusted,
+    pairing: PairingStore,
+    adapter: &str,
+    local: MacAddr6,
+    phone: bool,
+    callback: Callback,
+    mut commands: mpsc::Receiver<Command>,
+    window: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let mut policy = Policy::new();
+    let mut pending: Option<Pending> = None;
+    let mut timer = interval(Duration::from_millis(200));
+    let mut invites = JoinSet::new();
+    let mut window_active = false;
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {
+                let now = Instant::now();
+                if let Some(address) = policy.expire(now) {
+                    if pending.take().is_some() {
+                        mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                    } else {
+                        forget(mgmt, store, &mut keys, &trusted, address).await?;
+                    }
+                }
+                if window_active && !policy.is_open(now) {
+                    close_pairing(mgmt).await?;
+                    window_active = false;
+                    window.store(false, Ordering::Release);
+                }
+            }
+            accepted = response(&mut pending) => {
+                let (request, _, address) = pending.take().unwrap();
+                let now = Instant::now();
+                if accepted && policy.can_confirm(&request, now) {
+                    mgmt.command(MgmtOp::UserConfirmReply, &addr_payload(address)).await?;
+                    if !policy.confirm(&request, Instant::now()) {
+                        forget(mgmt, store, &mut keys, &trusted, address).await?;
+                        policy.cancel();
+                    }
+                } else {
+                    policy.cancel();
+                    mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                }
+            }
+            command = commands.recv() => match command {
+                None => return Ok(()),
+                Some(Command::OpenPairing(deadline, reply)) => {
+                    if Instant::now() >= deadline {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(io::Error::new(io::ErrorKind::TimedOut, "pairing action expired")));
+                        }
+                        continue;
+                    }
+                    if !policy.is_open(Instant::now()) {
+                        if let Some(address) = policy.expire(Instant::now()) {
+                            if pending.take().is_some() {
+                                mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                            } else {
+                                forget(mgmt, store, &mut keys, &trusted, address).await?;
+                            }
+                        }
+                        mgmt.set(MgmtOp::SetBondable, true).await?;
+                        discoverable(mgmt, true).await?;
+                        policy.open(Instant::now());
+                        window_active = true;
+                        window.store(true, Ordering::Release);
+                    }
+                    if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                }
+                Some(Command::Disconnect(peer, reply)) => {
+                    let result = mgmt.command(MgmtOp::Disconnect, &addr_payload(socket::to_wire(peer))).await.map(drop);
+                    let _ = reply.send(result);
+                }
+                Some(Command::Invite(peer, reply)) => {
+                    if !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
+                        let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer is not bonded")));
+                    } else if !invites.is_empty() {
+                        let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Bluetooth invitation in progress")));
+                    } else {
+                        let callback = callback.clone();
+                        let trusted = trusted.clone();
+                        invites.spawn(async move {
+                            let result = transport::connect(local, peer, if phone { IAP_SERVER_UUID } else { IAP_CLIENT_UUID }).await
+                                .and_then(|conn| {
+                                    if !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
+                                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer bond was revoked"));
+                                    }
+                                    callback(conn);
+                                    Ok(())
+                                });
+                            let _ = reply.send(result);
+                        });
+                    }
+                }
+            },
+            _ = invites.join_next(), if !invites.is_empty() => {}
+            event = mgmt.event() => {
+                let event = event?;
+                let data = &event.data;
+                match event.kind() {
+                    MgmtEv::UserConfirmRequest => {
+                        let address = event_address(data).ok_or_else(invalid)?;
+                        let request = Confirmation::parse(data).ok()
+                            .and_then(|confirmation| policy.begin(confirmation, adapter, Instant::now()));
+                        if let Some((request, response)) = request {
+                            pairing.store(request.clone());
+                            pending = Some((request, response, address));
+                        } else {
+                            mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                        }
+                    }
+                    MgmtEv::PinCodeRequest | MgmtEv::UserPasskeyRequest => {
+                        let address = event_address(data).ok_or_else(invalid)?;
+                        let op = if event.kind() == MgmtEv::PinCodeRequest { MgmtOp::PinCodeNegReply } else { MgmtOp::UserPasskeyNegReply };
+                        mgmt.command(op, &addr_payload(address)).await?;
+                    }
+                    MgmtEv::NewLinkKey => {
+                        let address = event_address(data.get(1..).ok_or_else(invalid)?).ok_or_else(invalid)?;
+                        match policy.candidate(data, &keys, Instant::now()) {
+                            Ok(key) => {
+                                // Persist before admitting RFCOMM connections.
+                                keys.insert(address, key);
+                                store.write(&keys)?;
+                                trusted.write().unwrap().insert(address);
+                                close_pairing(mgmt).await?;
+                                window_active = false;
+                    window.store(false, Ordering::Release);
+                            }
+                            Err(_) => {
+                                forget(mgmt, store, &mut keys, &trusted, address).await?;
+                                if policy.matches(address) {
+                                    policy.cancel();
+                                    pending = None;
+                                }
+                            }
+                        }
+                    }
+                    MgmtEv::DeviceUnpaired => {
+                        let address = event_address(data).ok_or_else(invalid)?;
+                        trusted.write().unwrap().remove(&address);
+                        if keys.remove(&address).is_some() { store.write(&keys)?; }
+                    }
+                    MgmtEv::AuthFailed | MgmtEv::DeviceDisconnected | MgmtEv::ConnectFailed => {
+                        if event_address(data).is_some_and(|address| policy.matches(address)) {
+                            policy.cancel();
+                            pending = None;
+                        }
+                    }
+                    MgmtEv::ControllerError | MgmtEv::IndexRemoved => return Err(io::Error::other("Bluetooth controller lost")),
+                    MgmtEv::NewSettings if data.len() != 4 => return Err(invalid()),
+                    MgmtEv::NewSettings if u32::from_le_bytes(data[..4].try_into().unwrap()) & mgmt::POWERED == 0 => {
+                        if mgmt.info().await?.settings & mgmt::POWERED == 0 {
+                            return Err(io::Error::other("Bluetooth controller powered off"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::fd::OwnedFd,
+        os::unix::{fs::DirBuilderExt, net::UnixDatagram as StdDatagram},
+    };
+    use tokio::{
+        net::UnixDatagram,
+        time::{sleep, timeout},
+    };
+
+    async fn packet(peer: &UnixDatagram, code: u16, payload: &[u8]) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&code.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        peer.send(&bytes).await.unwrap();
+    }
+
+    async fn expect_command(peer: &UnixDatagram, op: MgmtOp, payload: &[u8]) {
+        let mut bytes = [0; 1024];
+        let n = timeout(Duration::from_secs(2), peer.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u16::from_le_bytes(bytes[..2].try_into().unwrap()), op as u16);
+        assert_eq!(&bytes[2..4], &1u16.to_le_bytes());
+        assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize, n - 6);
+        assert_eq!(&bytes[6..n], payload);
+    }
+
+    async fn complete(peer: &UnixDatagram, op: MgmtOp) {
+        let [lo, hi] = (op as u16).to_le_bytes();
+        packet(peer, 1, &[lo, hi, 0]).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_requires_local_confirmation_and_persists_before_admission() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-test-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let store = Store::open(&dir, mac).unwrap();
+        let pairing = PairingStore::default();
+        let trusted: Trusted = Arc::default();
+        let window = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: mac,
+            window: window.clone(),
+        };
+        let trusted_copy = trusted.clone();
+        let actor = tokio::spawn(async move {
+            run(
+                &mut mgmt,
+                &store,
+                Keys::new(),
+                trusted_copy,
+                pairing,
+                "hci1",
+                mac,
+                false,
+                Arc::new(|_| panic!("no radio transport expected")),
+                rx,
+                window,
+            )
+            .await
+            .unwrap();
+        });
+
+        let address = [8, 7, 6, 5, 4, 3];
+        let mut confirmation = addr_payload(address).to_vec();
+        confirmation.push(0);
+        confirmation.extend_from_slice(&123456u32.to_le_bytes());
+        // Closed window: no local request, negative reply only.
+        packet(&peer, 0x000f, &confirmation).await;
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        complete(&peer, MgmtOp::UserConfirmNegReply).await;
+        assert!(handle.pending_pairing().is_none());
+
+        handle.try_open_pairing().unwrap();
+        expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
+        complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        let mut just_works = confirmation.clone();
+        just_works[7] = 1;
+        packet(&peer, 0x000f, &just_works).await;
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        complete(&peer, MgmtOp::UserConfirmNegReply).await;
+        assert!(handle.pending_pairing().is_none());
+
+        packet(&peer, 0x000f, &confirmation).await;
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = handle.pending_pairing() {
+                    break request;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(request.passkey, 123456);
+        assert!(trusted.read().unwrap().is_empty());
+        assert!(handle.resolve_pairing(&request, true));
+        expect_command(&peer, MgmtOp::UserConfirmReply, &addr_payload(address)).await;
+
+        // Kernel may emit the new key before the command-complete event.
+        let mut key = [0; 26];
+        key[0] = 1;
+        key[1..7].copy_from_slice(&address);
+        key[8] = 8;
+        key[9..25].fill(0x42);
+        packet(&peer, 0x0009, &key).await;
+        assert!(trusted.read().unwrap().is_empty());
+        complete(&peer, MgmtOp::UserConfirmReply).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
+        assert!(trusted.read().unwrap().contains(&address));
+        complete(&peer, MgmtOp::SetDiscoverable).await;
+        expect_command(&peer, MgmtOp::SetBondable, &[0]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        drop(handle);
+        timeout(Duration::from_secs(2), actor)
+            .await
+            .unwrap()
+            .unwrap();
+        let store = Store::open(&dir, mac).unwrap();
+        assert!(store.read().unwrap().contains_key(&address));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

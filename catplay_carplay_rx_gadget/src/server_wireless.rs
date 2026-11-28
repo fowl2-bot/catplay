@@ -274,7 +274,9 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
     async fn shutdown(&mut self) {
         self.server.take().shutdown().await;
 
-        self.bluetooth.take();
+        if let Some(mut bluetooth) = self.bluetooth.take() {
+            bluetooth.shutdown().await;
+        }
         self.last_bt_peer_task.take();
     }
 }
@@ -299,7 +301,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             if let Some(mut server) = self.server.take() {
                 server.shutdown().await;
             }
-            self.bluetooth.take();
+            if let Some(mut bluetooth) = self.bluetooth.take() {
+                bluetooth.shutdown().await;
+            }
             self.last_bt_peer_task.take();
             self.last_multicast_check = None;
             self.last_mac.take();
@@ -396,7 +400,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
-                mgr.start()
+                mgr.start_with_alias(&self.name)
                     .await
                     .map_err(|e| LocalError::Bluetooth(e.into()))?;
 

@@ -2,14 +2,15 @@ use crate::{
     proxy_rpc::{OverlayPeerState, OverlayPolicy},
     ui::UiState,
 };
-use catplay_bt::BluezManager;
+use catplay_bt::{BluetoothBackend, BluezManager, configured_backend, kernel_owner};
 use catplay_util::{EventReconciler, EventSleeper, EventToken, LazyAsync, deadline_after, event_select};
 use log::{debug, warn};
 use std::time::Duration;
 
 pub struct OverlayPolicyDefault {
     hci: String,
-    bluez: LazyAsync<BluezManager>,
+    bluez: Option<LazyAsync<BluezManager>>,
+    kernel: bool,
     peer: OverlayPeerState,
     overlay: Option<UiState>,
 }
@@ -17,25 +18,33 @@ pub struct OverlayPolicyDefault {
 impl OverlayPolicyDefault {
     pub fn new(hci: &str) -> Self {
         let hci = hci.to_owned();
+        let backend = configured_backend();
+        let kernel = matches!(backend, Ok(BluetoothBackend::Kernel));
+        let bluez = matches!(backend, Ok(BluetoothBackend::Bluez))
+            .then(|| LazyAsync::new({ let hci = hci.clone(); move || Self::start_pin_agent(hci) }));
         Self {
-            hci: hci.clone(),
-            bluez: LazyAsync::new(move || Self::start_pin_agent(hci)),
+            hci,
+            bluez,
+            kernel,
             peer: OverlayPeerState::Unconnected,
             overlay: None,
         }
     }
     pub fn pairing_agent_available(&self) -> Option<bool> {
-        self.bluez
-            .as_ref()
-            .as_ref()
-            .map(|mgr| mgr.is_pin_agent_active())
+        if self.kernel {
+            return Some(kernel_owner(&self.hci).is_some());
+        }
+        self.bluez.as_ref()?.as_ref().as_ref().map(|mgr| mgr.is_pin_agent_active())
     }
 
     pub fn pending_pairing(&self) -> Option<catplay_bt::PairingRequest> {
         if self.peer != OverlayPeerState::Unconnected {
             return None;
         }
-        let mgr = self.bluez.as_ref().as_ref()?;
+        if self.kernel {
+            return kernel_owner(&self.hci)?.pending_pairing().filter(|req| req.hci == self.hci);
+        }
+        let mgr = self.bluez.as_ref()?.as_ref().as_ref()?;
         if !mgr.is_pin_agent_active() {
             return None;
         }
@@ -43,13 +52,29 @@ impl OverlayPolicyDefault {
     }
 
     pub fn resolve_pairing(&self, expected: &catplay_bt::PairingRequest, accept: bool) -> bool {
-        self.peer == OverlayPeerState::Unconnected
-            && expected.hci == self.hci
-            && self
-                .bluez
-                .as_ref()
-                .as_ref()
-                .is_some_and(|mgr| mgr.resolve_pairing_request(expected, accept))
+        if self.peer != OverlayPeerState::Unconnected || expected.hci != self.hci {
+            return false;
+        }
+        if self.kernel {
+            return kernel_owner(&self.hci).is_some_and(|mgr| mgr.resolve_pairing(expected, accept));
+        }
+        self.bluez.as_ref().and_then(|b| b.as_ref().as_ref())
+            .is_some_and(|mgr| mgr.resolve_pairing_request(expected, accept))
+    }
+
+    /// None for legacy BlueZ; Some(open) when the kernel owner is available.
+    pub fn kernel_pairing_window(&self) -> Option<bool> {
+        if !self.kernel || self.peer != OverlayPeerState::Unconnected { return None; }
+        kernel_owner(&self.hci).map(|owner| owner.pairing_open())
+    }
+
+    pub fn open_kernel_pairing(&self) {
+        if self.peer != OverlayPeerState::Unconnected || !self.kernel { return; }
+        if let Some(owner) = kernel_owner(&self.hci) {
+            if let Err(error) = owner.try_open_pairing() {
+                warn!("Could not open kernel Bluetooth pairing window: {error}");
+            }
+        }
     }
 
     async fn start_pin_agent(hci: String) -> BluezManager {
@@ -84,14 +109,10 @@ impl OverlayPolicy for OverlayPolicyDefault {
             return None;
         }
 
-        if let Some(req) = self
-            .bluez
-            .as_ref()
-            .as_ref()
-            .and_then(|bluez| bluez.get_pairing_request())
+        if let Some(req) = self.pending_pairing()
         {
             return Some(UiState::Pairing {
-                device: req.remote_name.unwrap_or("unknown".into()),
+                device: req.remote_name.unwrap_or_else(|| if self.kernel { req.remote_mac.clone() } else { "unknown".into() }),
                 pin: format!("{}", req.passkey),
             });
         }
@@ -105,11 +126,10 @@ impl OverlayPolicy for OverlayPolicyDefault {
     }
 
     fn on_hid_interact(&mut self) -> bool {
-        if let Some(req) = self
-            .bluez
-            .as_ref()
-            .as_ref()
-            .and_then(|bluez| bluez.get_pairing_request())
+        // Kernel pairing is deliberately never confirmed by the legacy
+        // any-HID interaction path. Only native dashboard confirmation counts.
+        if self.kernel { return true; }
+        if let Some(req) = self.pending_pairing()
         {
             req.accept();
             return false;
@@ -128,15 +148,12 @@ impl EventReconciler for OverlayPolicyDefault {
 
     async fn reconcile(&mut self) -> Result<(), Self::Error> {
         // A resolved LazyAsync never recreates its manager unless reset.
-        if self
-            .bluez
-            .as_ref()
-            .as_ref()
-            .is_some_and(|mgr| !mgr.is_pin_agent_active())
-        {
-            warn!("BlueZ pairing agent was lost; re-registering");
-            let hci = self.hci.clone();
-            self.bluez.reset(move || Self::start_pin_agent(hci));
+        if let Some(bluez) = self.bluez.as_mut() {
+            if bluez.as_ref().as_ref().is_some_and(|mgr| !mgr.is_pin_agent_active()) {
+                warn!("BlueZ pairing agent was lost; re-registering");
+                let hci = self.hci.clone();
+                bluez.reset(move || Self::start_pin_agent(hci));
+            }
         }
         self.overlay = self.overlay();
         Ok(())
@@ -145,6 +162,10 @@ impl EventReconciler for OverlayPolicyDefault {
 
 impl EventSleeper for OverlayPolicyDefault {
     async fn sleep(&mut self) -> Option<EventToken> {
-        event_select!(self.bluez, deadline_after(Duration::from_secs(1)))
+        if let Some(mut bluez) = self.bluez.as_mut() {
+            event_select!(bluez, deadline_after(Duration::from_secs(1)))
+        } else {
+            event_select!(deadline_after(Duration::from_secs(1)))
+        }
     }
 }

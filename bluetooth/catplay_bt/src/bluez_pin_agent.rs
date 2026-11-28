@@ -30,6 +30,13 @@ pub struct PairingRequest {
 }
 
 impl PairingRequest {
+    pub(crate) fn new(hci: String, remote_mac: String, remote_name: Option<String>, passkey: u32)
+        -> (Self, oneshot::Receiver<bool>)
+    {
+        let (tx, rx) = oneshot::channel();
+        (Self { hci, remote_mac, remote_name, passkey, responder: Arc::new(Mutex::new(Some(tx))) }, rx)
+    }
+
     /// Clones of the same pending confirmation share a responder. A new request
     /// with identical name, address and PIN is still a different confirmation.
     pub fn same_request(&self, other: &Self) -> bool {
@@ -61,12 +68,14 @@ impl PairingRequest {
     }
 }
 
-#[derive(Clone)]
-pub struct BluezPinAgentStore {
+#[derive(Clone, Default)]
+pub struct PairingStore {
     pending: ArcMutexOption<PairingRequest>,
 }
 
-impl BluezPinAgentStore {
+pub type BluezPinAgentStore = PairingStore;
+
+impl PairingStore {
     /// Gets a copy of pending pairing request.
     ///
     /// Next calls will continue to return a copy of the same request, unless it's accepted or cancelled.
@@ -91,7 +100,7 @@ impl BluezPinAgentStore {
         responder.take().is_some_and(|tx| tx.send(accept).is_ok())
     }
 
-    fn store(&self, req: PairingRequest) {
+    pub(crate) fn store(&self, req: PairingRequest) {
         let mut pending = self.pending.lock().unwrap();
         *pending = Some(req);
     }
@@ -225,21 +234,13 @@ impl BluezPinAgent {
 
     fn begin_request_confirmation(&self, device: &str, passkey: u32) -> Result<oneshot::Receiver<bool>, MethodErr> {
         debug!("RequestConfirmation received");
-        let (tx, rx) = oneshot::channel();
-
         let remote = bluez_parse_path(device);
         let Some((hci, remote_mac)) = remote else {
             debug!("invalid path: {}", device);
             return Err(MethodErr::failed("unparsable remote"));
         };
 
-        let req = PairingRequest {
-            hci,
-            remote_mac,
-            remote_name: Self::get_remote_name(device),
-            passkey,
-            responder: Arc::new(Mutex::new(Some(tx))),
-        };
+        let (req, rx) = PairingRequest::new(hci, remote_mac, Self::get_remote_name(device), passkey);
         self.pending.store(req);
 
         Ok(rx)
