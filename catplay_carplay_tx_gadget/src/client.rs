@@ -220,6 +220,7 @@ impl Reconcilable for CarPlayUsbClientGadget {
             }
 
             self.pending_connect.take();
+            self.pending_transmitter.take();
             self.last_announce = None;
             self.last_session_id = None;
         }

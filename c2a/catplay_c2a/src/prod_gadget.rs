@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,9 +17,10 @@ use catplay_hap::HomekitStorageRef;
 use catplay_iap2_usb::GadgetError;
 use catplay_mfi::MfiDeficeRef;
 use catplay_util::{
-    AsyncShutdown, EventReconciler, EventSleeper, EventToken, Reconcilable, Reconciler, deadline_after, event_select, mpsc,
+    AbortOnDropHandle, AsyncShutdown, EventReconciler, EventSleeper, EventToken, Reconcilable, Reconciler, deadline_after, event_select,
+    mpsc, spawn,
 };
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
@@ -53,6 +57,7 @@ pub struct ProdGadget {
     pending_transmitter: Arc<TokioMutex<Option<TeardownGuard<AirPlayTransmitterImpl>>>>,
 
     last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
+    manager_task: Option<AbortOnDropHandle<()>>,
     burst_wakeups: bool,
 }
 
@@ -100,6 +105,30 @@ impl From<LocalState> for LocalStatus {
     }
 }
 
+fn stale_car_session(last_tx: Option<&ProdGadgetSession>) -> bool {
+    last_tx.is_some_and(|session| !session.is_live())
+}
+
+fn car_session_alive(last_tx: Option<&ProdGadgetSession>) -> bool {
+    last_tx.is_some_and(|session| session.is_live())
+}
+
+fn waiting_for_iphone_next_state(tx_ready: bool, rx_receiving: bool, tx_transmitting: bool) -> LocalState {
+    match (tx_ready, rx_receiving, tx_transmitting) {
+        (true, true, true) => ProdGadgetState::Running,
+        (true, _, _) => ProdGadgetState::WaitingForIPhone,
+        (false, _, _) => ProdGadgetState::WaitingForCar,
+    }
+}
+
+fn running_next_state(still_receiving: bool, still_transmitting: bool) -> LocalState {
+    if still_receiving && still_transmitting {
+        ProdGadgetState::Running
+    } else {
+        ProdGadgetState::WaitingForCar
+    }
+}
+
 impl ProdGadget {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
 
@@ -117,10 +146,40 @@ impl ProdGadget {
                 tx: None,
                 pending_transmitter: Default::default(),
                 last_tx: Default::default(),
+                manager_task: None,
                 burst_wakeups: false,
             },
             Ok(ProdGadgetState::Initial),
         )
+    }
+
+    // Retire the whole receiver registration epoch before admitting another car.
+    // A detached BlueZ ConnectProfile can outlive its Rust future; the old
+    // callback and RTSP factory must never be reused by a new car.
+    async fn revoke_car(&mut self) {
+        if let Some(car) = self.last_tx.lock().unwrap().take() {
+            car.revoke();
+        }
+        let manager = self.manager_task.take();
+        if let Some(task) = manager.as_ref() {
+            task.abort();
+        }
+        if let Some(mut rx) = self.rx.take() {
+            rx.child_mut().set_invites_blocked(true);
+            rx.shutdown().await;
+        }
+        // Wait for the old transmitter guard to drop before picking up a new one.
+        if let Some(task) = manager {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ProdGadget {
+    fn drop(&mut self) {
+        if let Some(car) = self.last_tx.lock().unwrap().as_ref() {
+            car.revoke();
+        }
     }
 }
 
@@ -128,9 +187,7 @@ impl AsyncShutdown for ProdGadget {
     async fn shutdown(&mut self) {
         self.pending_transmitter.lock().await.take();
 
-        if let Some(mut rx) = self.rx.take() {
-            rx.shutdown().await;
-        }
+        self.revoke_car().await;
         // if let Some(mut rx_usb) = self.rx_usb.take() {
         //     rx_usb.shutdown().await;
         // }
@@ -143,6 +200,31 @@ impl AsyncShutdown for ProdGadget {
 #[derive(Clone)]
 pub struct ProdGadgetSession {
     pub proxy_tx: mpsc::UnboundedSender<TxAdapterOp>,
+    ready: Arc<AtomicBool>,
+}
+
+impl ProdGadgetSession {
+    fn new(proxy_tx: mpsc::UnboundedSender<TxAdapterOp>) -> Self {
+        Self {
+            proxy_tx,
+            ready: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.proxy_tx.is_closed()
+    }
+
+    fn revoke(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+fn tx_is_ready(state: &Result<CarPlayUsbClientGadgetStatus, CarPlayUsbClientGadgetError>) -> bool {
+    matches!(
+        state,
+        Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup)
+    )
 }
 
 impl EventSleeper for ProdGadget {
@@ -176,9 +258,7 @@ impl Reconcilable for ProdGadget {
         if new.is_err() {
             debug!("Cleaning up due to error state");
             self.pending_transmitter.lock().await.take();
-            if let Some(rx) = self.rx.as_mut() {
-                rx.child_mut().set_invites_blocked(true)
-            };
+            self.revoke_car().await;
         }
 
         self.burst_wakeups = new.is_err()
@@ -194,9 +274,130 @@ impl Reconcilable for ProdGadget {
     }
 
     async fn render(&mut self, prev: LocalStatus, update: Instant) -> LocalStatus {
-        let _ = self.rx.reconcile().await;
-        // let _ = self.rx_usb.reconcile().await;
+        // Reconcile physical TX health before any wireless work.
         let _ = self.tx.reconcile().await;
+        let Ok(_status) = prev.as_ref() else {
+            let err = prev.err().unwrap();
+
+            if update.elapsed() > Self::RESTART_DELAY {
+                return LocalState::Initial.into();
+            }
+
+            return err.into();
+        };
+
+        if self.tx.is_none() {
+            let gadget = CarPlayUsbClientGadget::new(
+                "default",
+                "aa:bb:cc:dd:ee:ff",
+                self.cfg.udc_tx.as_deref(),
+                self.cfg.homekit_tx.clone(),
+                false,
+            )
+            .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
+            self.tx.replace(gadget);
+        }
+        {
+            let mut pending_transmitter = self.pending_transmitter.lock().await;
+            if let Err(err) = pending_transmitter.reconcile().await {
+                return Err(err)?;
+            }
+        }
+
+        let tx_ready = self.tx.as_ref().is_some_and(|tx| tx_is_ready(tx.state()));
+        let replacement = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup)));
+        let stale = stale_car_session(self.last_tx.lock().unwrap().as_ref());
+        if !tx_ready || replacement || stale {
+            self.revoke_car().await;
+        }
+
+        // Only a physically ready transmitter can create a receiver epoch.
+        if tx_ready
+            && self.manager_task.is_none()
+            && let Some(transmitter) = self.tx.as_mut().unwrap().child_mut().pop_transmitter()
+        {
+            let (proxy_tx, proxy_rx) = mpsc::unbounded();
+            let car = ProdGadgetSession::new(proxy_tx);
+            match CarManager::new_with_status(
+                transmitter,
+                proxy_rx,
+                self.cfg.persist_dir.clone(),
+                self.cfg.hci.clone(),
+                self.status.clone(),
+            )
+            .await
+            {
+                Ok(manager) => {
+                    self.manager_task = Some(spawn(manager.worker()));
+                    self.last_tx.lock().unwrap().replace(car);
+                    let _ = self.tx.reconcile().await;
+                }
+                Err(err) => warn!("Failed to construct car transmitter session: {err:?}"),
+            }
+        }
+
+        // Snapshot once; the callback captures this exact generation, never
+        // the mutable next-car slot. Channel closure also revokes admission.
+        let car = self
+            .last_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(ProdGadgetSession::is_live);
+        // Once the manager owns the picked-up guard, ReadyForPickup would
+        // mean another transmitter is pending, not that this epoch is ready.
+        let car_live = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting)))
+            && car.is_some();
+        if car_live {
+            if self.rx.is_none() {
+                let car = car.unwrap();
+                let sink_car = car.clone();
+                let mut rx = CarPlayWirelessGadget::new(
+                    self.cfg.homekit_rx.clone(),
+                    self.cfg.mfi.clone(),
+                    AirPlayServerShared::new(),
+                    &self.cfg.bt_name,
+                    &self.cfg.hci,
+                    &self.cfg.iface,
+                    &self.cfg.ssid,
+                    Some(&self.cfg.passphrase),
+                    self.cfg.wpa,
+                    self.cfg.channel,
+                    Some(&self.cfg.bt_cache_file),
+                    move || {
+                        if !sink_car.is_live() {
+                            return CarPlayRxSession::reject();
+                        }
+                        CarPlayRxSession::new(TxAdapter::new(sink_car.proxy_tx.clone()))
+                    },
+                );
+                rx.child_mut()
+                    .set_connection_admission(move || car.is_live());
+                self.rx.replace(rx);
+            }
+            let _ = self.rx.reconcile().await;
+        } else {
+            self.revoke_car().await;
+        }
+        // The manager can exit during RX reconcile; close that generation
+        // before exposing any ready state.
+        let car_live = car_live && car_session_alive(self.last_tx.lock().unwrap().as_ref());
+        if !car_live {
+            self.revoke_car().await;
+        }
+        let tx = self.tx.as_ref().unwrap();
+        let rx_receiving = self
+            .rx
+            .as_ref()
+            .is_some_and(|rx| matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving)));
+        let tx_ready = car_live && tx_is_ready(tx.state());
+        let tx_transmitting = car_live && matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
         if let Some(status) = self.status.as_ref() {
             use crate::status::LinkState;
             let (car, failed) = match self.tx.as_ref().map(|tx| tx.state()) {
@@ -219,116 +420,94 @@ impl Reconcilable for ProdGadget {
             status.transport(car, inviting, failed);
         }
 
-        let Ok(_status) = prev.as_ref() else {
-            let err = prev.err().unwrap();
-
-            if update.elapsed() > Self::RESTART_DELAY {
-                return LocalState::Initial.into();
-            }
-
-            return err.into();
-        };
-
-        let shared = AirPlayServerShared::new();
-
-        if self.rx.is_none() {
-            self.rx.replace(CarPlayWirelessGadget::new(
-                self.cfg.homekit_rx.clone(),
-                self.cfg.mfi.clone(),
-                shared.clone(),
-                &self.cfg.bt_name,
-                &self.cfg.hci,
-                &self.cfg.iface,
-                &self.cfg.ssid,
-                Some(&self.cfg.passphrase),
-                self.cfg.wpa,
-                self.cfg.channel,
-                Some(&self.cfg.bt_cache_file),
-                {
-                    let car = self.last_tx.clone();
-
-                    move || {
-                        let Some(car) = car.lock().unwrap().clone() else {
-                            return CarPlayRxSession::reject();
-                        };
-
-                        let sess = TxAdapter::new(car.proxy_tx.clone());
-                        CarPlayRxSession::new(sess)
-                    }
-                },
-            ));
-        }
-
-        if self.tx.is_none() {
-            let gadget = CarPlayUsbClientGadget::new(
-                "default",
-                "aa:bb:cc:dd:ee:ff",
-                self.cfg.udc_tx.as_deref(),
-                self.cfg.homekit_tx.clone(),
-                false,
-            )
-            .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
-            self.tx.replace(gadget);
-        }
-        let mut pending_transmitter = self.pending_transmitter.lock().await;
-
-        // Transmitter reached error status after successful handshake, but before being picked up by the receiver.
-        if let Err(err) = pending_transmitter.reconcile().await {
-            return Err(err)?;
-        }
-
-        let tx = self.tx.as_mut().unwrap();
-        let rx = self.rx.as_mut().unwrap();
-        if pending_transmitter.is_none()
-            && let Some(transmitter) = tx.child_mut().pop_transmitter()
-        {
-            debug!("Got a transmitter");
-            // pending_transmitter.replace(transmitter);
-
-            let proxy_chan = mpsc::unbounded();
-            let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
-
-            let transmitter2 = CarManager::new_with_status(
-                transmitter,
-                proxy_chan.1,
-                self.cfg.persist_dir.clone(),
-                self.cfg.hci.clone(),
-                self.status.clone(),
-            );
-            transmitter2.await.expect("TODO").background();
-            self.last_tx.lock().unwrap().replace(car_state);
-        }
-
-        // TODO: this doesn't properly go back to `blocked` after transmit session is closed
-        rx.child_mut()
-            .set_invites_blocked(self.last_tx.lock().unwrap().is_none());
-
         match _status {
             ProdGadgetState::Initial => ProdGadgetState::WaitingForUdc.into(),
             ProdGadgetState::WaitingForUdc => ProdGadgetState::WaitingForUsbTransmitterGadget.into(),
             ProdGadgetState::WaitingForUsbTransmitterGadget => ProdGadgetState::WaitingForWirelessCarPlayGadget.into(),
             ProdGadgetState::WaitingForWirelessCarPlayGadget => ProdGadgetState::WaitingForCar.into(),
-            ProdGadgetState::WaitingForCar => match tx.state() {
-                Ok(CarPlayUsbClientGadgetStatus::Transmitting | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup) => {
+            ProdGadgetState::WaitingForCar => {
+                if tx_ready {
                     ProdGadgetState::WaitingForIPhone.into()
-                }
-
-                _ if pending_transmitter.is_some() => ProdGadgetState::WaitingForIPhone.into(),
-                _ => ProdGadgetState::WaitingForCar.into(),
-            },
-            ProdGadgetState::WaitingForIPhone => match rx.state() {
-                Ok(CarPlayWirelessGadgetState::Receiving) => ProdGadgetState::Running.into(),
-                _ => ProdGadgetState::WaitingForIPhone.into(),
-            },
-            ProdGadgetState::Running => {
-                let still_transmitting = matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
-                let still_receiving = matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving));
-
-                match still_receiving && still_transmitting {
-                    true => ProdGadgetState::Running.into(),
-                    false => ProdGadgetState::WaitingForCar.into(),
+                } else {
+                    ProdGadgetState::WaitingForCar.into()
                 }
             }
+            ProdGadgetState::WaitingForIPhone => waiting_for_iphone_next_state(tx_ready, rx_receiving, tx_transmitting).into(),
+            ProdGadgetState::Running => running_next_state(rx_receiving, tx_transmitting).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_gating_tests {
+    use super::*;
+
+    fn make_session() -> (ProdGadgetSession, catplay_util::mpsc::UnboundedReceiver<TxAdapterOp>) {
+        let (tx, rx) = catplay_util::mpsc::unbounded();
+        (ProdGadgetSession::new(tx), rx)
+    }
+
+    #[test]
+    fn revocation_fences_old_callback_even_with_open_proxy_and_new_car() {
+        let (old_car, _old_rx) = make_session();
+        let old_callback = old_car.clone();
+        assert!(old_callback.is_live());
+        old_car.revoke();
+        let (new_car, _new_rx) = make_session();
+        assert!(new_car.is_live());
+        assert!(!old_callback.is_live());
+        assert!(!old_callback.proxy_tx.is_closed());
+        assert!(!tx_is_ready(&Ok(CarPlayUsbClientGadgetStatus::WaitingForInvite)));
+        assert!(tx_is_ready(&Ok(CarPlayUsbClientGadgetStatus::Transmitting)));
+    }
+
+    #[test]
+    fn stale_transmitter_is_cleared_when_car_session_closes() {
+        let (session, rx) = make_session();
+        assert!(!stale_car_session(Some(&session)));
+        assert!(car_session_alive(Some(&session)));
+        drop(rx);
+        assert!(stale_car_session(Some(&session)));
+        assert!(!car_session_alive(Some(&session)));
+        assert!(!car_session_alive(None));
+    }
+
+    #[test]
+    fn two_sided_running_requires_rx_receiving_and_tx_transmitting() {
+        assert_eq!(waiting_for_iphone_next_state(true, true, true), ProdGadgetState::Running);
+        assert_eq!(waiting_for_iphone_next_state(true, true, false), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(true, false, true), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(false, true, true), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(true, true), ProdGadgetState::Running);
+        assert_eq!(running_next_state(false, true), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(true, false), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn car_loss_transitions_running_back_to_waiting_for_car() {
+        assert_eq!(running_next_state(true, false), ProdGadgetState::WaitingForCar);
+        assert_eq!(running_next_state(false, false), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn normal_reconnect_waits_for_car_then_iphone_then_running() {
+        assert_eq!(waiting_for_iphone_next_state(true, false, false), ProdGadgetState::WaitingForIPhone);
+        assert_eq!(waiting_for_iphone_next_state(true, true, true), ProdGadgetState::Running);
+        assert_eq!(running_next_state(false, true), ProdGadgetState::WaitingForCar);
+    }
+
+    #[test]
+    fn closed_car_session_blocks_readiness_even_if_tx_state_is_transmitting() {
+        let (session, rx) = make_session();
+        assert!(car_session_alive(Some(&session)));
+        drop(rx);
+        let car_live = car_session_alive(Some(&session));
+        let tx_ready = car_live && true;
+        let tx_transmitting = car_live && true;
+        assert_eq!(
+            waiting_for_iphone_next_state(tx_ready, true, tx_transmitting),
+            ProdGadgetState::WaitingForCar
+        );
+        assert_eq!(running_next_state(true, tx_transmitting), ProdGadgetState::WaitingForCar);
     }
 }

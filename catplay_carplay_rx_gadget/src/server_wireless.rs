@@ -48,6 +48,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     sink: Arc<dyn Fn() -> T + Send + Sync + 'static>,
 
     invites_blocked: bool,
+    admission: Arc<dyn Fn() -> bool + Send + Sync>,
     last_mac: Option<MacAddr6>,
 
     // BT "last-connect" cache file
@@ -95,6 +96,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 shared,
                 sink: Arc::new(sink),
                 invites_blocked: false,
+                admission: Arc::new(|| true),
                 last_mac: None,
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
@@ -146,14 +148,8 @@ pub enum CarPlayWirelessGadgetState {
 }
 
 // Status evaluation separated from syscalls for hardware-free fixtures.
-fn check_network_health(
-    iface: &str,
-    running: io::Result<bool>,
-    multicast: io::Result<()>,
-) -> Result<(), CarPlayWirelessGadgetError> {
-    let is_running = running.map_err(|_| CarPlayWirelessGadgetError::InterfaceNotRunning {
-        iface: iface.into(),
-    })?;
+fn check_network_health(iface: &str, running: io::Result<bool>, multicast: io::Result<()>) -> Result<(), CarPlayWirelessGadgetError> {
+    let is_running = running.map_err(|_| CarPlayWirelessGadgetError::InterfaceNotRunning { iface: iface.into() })?;
     if !is_running {
         return Err(CarPlayWirelessGadgetError::InterfaceNotRunning { iface: iface.into() });
     }
@@ -168,13 +164,41 @@ fn check_network_health(
 // for local state transitions.
 fn poll_interval(status: &Result<CarPlayWirelessGadgetState, CarPlayWirelessGadgetError>) -> Duration {
     match status {
-        Err(_) | Ok(CarPlayWirelessGadgetState::WaitingForBluetooth { .. })
+        Err(_)
+        | Ok(CarPlayWirelessGadgetState::WaitingForBluetooth { .. })
         | Ok(CarPlayWirelessGadgetState::StartingBluetoothPower { .. }) => Duration::from_millis(500),
         Ok(CarPlayWirelessGadgetState::WaitingForInterface { .. })
         | Ok(CarPlayWirelessGadgetState::WaitingForInterfaceRunning { .. })
         | Ok(CarPlayWirelessGadgetState::WaitingForStableMulticast { .. }) => Duration::from_millis(250),
-        Ok(CarPlayWirelessGadgetState::Inviting | CarPlayWirelessGadgetState::Receiving | CarPlayWirelessGadgetState::Passive) => Duration::from_millis(500),
+        Ok(CarPlayWirelessGadgetState::Inviting | CarPlayWirelessGadgetState::Receiving | CarPlayWirelessGadgetState::Passive) => {
+            Duration::from_millis(500)
+        }
         Ok(_) => Duration::from_millis(50),
+    }
+}
+
+fn cached_peer_to_page(invites_blocked: bool, last_bt_peer: Option<MacAddr6>) -> Option<MacAddr6> {
+    if invites_blocked { None } else { last_bt_peer }
+}
+
+fn idle_invite_state(invites_blocked: bool) -> LocalState {
+    if invites_blocked {
+        LocalState::Passive
+    } else {
+        LocalState::Inviting
+    }
+}
+
+fn reconnect_peer_on_session_end(
+    is_receiving: bool,
+    invites_blocked: bool,
+    has_active_session: bool,
+    peer: Option<MacAddr6>,
+) -> Option<MacAddr6> {
+    if is_receiving && !has_active_session {
+        cached_peer_to_page(invites_blocked, peer)
+    } else {
+        None
     }
 }
 
@@ -265,17 +289,28 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         None
     }
 
+    pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
+        self.admission = Arc::new(admission);
+    }
+
     pub fn set_invites_blocked(&mut self, blocked: bool) {
         self.invites_blocked = blocked;
+        if blocked {
+            self.last_bt_peer_task.take();
+            if let Some(server) = self.server.as_mut() {
+                server.stop_inviting();
+            }
+        }
     }
 }
 
 impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
     async fn shutdown(&mut self) {
-        self.server.take().shutdown().await;
-
-        self.bluetooth.take();
         self.last_bt_peer_task.take();
+        if let Some(mut bluetooth) = self.bluetooth.take() {
+            bluetooth.shutdown().await;
+        }
+        self.server.take().shutdown().await;
     }
 }
 
@@ -296,11 +331,13 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
         if new.is_err() {
             debug!("Cleaning up due to error state");
+            self.last_bt_peer_task.take();
+            if let Some(mut bluetooth) = self.bluetooth.take() {
+                bluetooth.shutdown().await;
+            }
             if let Some(mut server) = self.server.take() {
                 server.shutdown().await;
             }
-            self.bluetooth.take();
-            self.last_bt_peer_task.take();
             self.last_multicast_check = None;
             self.last_mac.take();
         }
@@ -321,12 +358,20 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             return err.into();
         };
 
+        if !(self.admission)() {
+            self.set_invites_blocked(true);
+            return LocalState::Passive.into();
+        }
         self.load_bt_last_connect();
         self.sync_bt_last_connect();
 
         // BlueZ may exit without Profile1.Release. Recover the registered
         // iAP2 profile rather than leaving a stale advertisement/session.
-        if self.bluetooth.as_ref().is_some_and(|bt| !bt.is_iap2_registered()) {
+        if self
+            .bluetooth
+            .as_ref()
+            .is_some_and(|bt| !bt.is_iap2_registered())
+        {
             return LocalError::Bluetooth(ArcBox::new(BluetoothError::ProfileLost)).into();
         }
 
@@ -334,7 +379,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
         // disappear without renumbering. Probe link on each steady tick and
         // multicast at a bounded interval.
         if self.server.is_some() {
-            let should_probe_multicast = self.last_multicast_check
+            let should_probe_multicast = self
+                .last_multicast_check
                 .is_none_or(|last| last.elapsed() >= Self::MULTICAST_HEALTH_INTERVAL);
             let running = NcmHelper::is_iface_running(&self.iface);
             let multicast = if should_probe_multicast {
@@ -396,6 +442,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
+                let admission = self.admission.clone();
+                mgr.set_connection_admission(move || admission());
                 mgr.start()
                     .await
                     .map_err(|e| LocalError::Bluetooth(e.into()))?;
@@ -461,7 +509,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::WaitingForInterfaceRunning {
                         iface: iface.clone(),
                         mac: *mac,
-                    }.into();
+                    }
+                    .into();
                 }
                 let stable = NcmHelper::is_mdns_v6_stable(iface);
 
@@ -504,24 +553,37 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
                 self.server.replace(server);
 
-                if let Some(last_bt_peer) = self.last_bt_peer {
+                if let Some(peer_mac) = cached_peer_to_page(self.invites_blocked, self.last_bt_peer) {
                     return LocalState::StartingLastConnect {
                         hci: self.hci.clone(),
                         mac: *mac,
-                        peer_mac: last_bt_peer,
+                        peer_mac,
                     }
                     .into();
                 }
 
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
-                }
+                idle_invite_state(self.invites_blocked).into()
             }
             LocalState::StartingLastConnect { hci, peer_mac, .. } => {
+                if self.invites_blocked {
+                    self.last_bt_peer_task.take();
+                    if let Some(server) = self.server.as_mut() {
+                        server.stop_inviting();
+                    }
+                    return LocalState::Passive.into();
+                }
+
                 if self.last_bt_peer_task.is_none() {
                     let hci = hci.clone();
                     let peer_mac = *peer_mac;
+                    let admission = self.admission.clone();
+                    let Some(pager) = self
+                        .bluetooth
+                        .as_ref()
+                        .and_then(BluetoothManager::iap2_pager)
+                    else {
+                        return LocalError::Bluetooth(ArcBox::new(BluetoothError::ProfileLost)).into();
+                    };
                     let task = spawn(async move {
                         const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
                         const INVITE_RETRY: Duration = Duration::from_millis(100);
@@ -535,9 +597,17 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                         let mut slow = false;
 
                         loop {
-                            match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
+                            if !admission() {
+                                return;
+                            }
+                            match pager
+                                .connect(&hci, &peer_mac.to_string(), || admission())
+                                .await
+                            {
                                 Ok(_) => {
-                                    info!("Successful reconnect to iPhone peer {peer_mac}");
+                                    if admission() {
+                                        info!("Successful reconnect to iPhone peer {peer_mac}");
+                                    }
                                     return;
                                 }
                                 Err(err) => {
@@ -564,10 +634,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     });
                     self.last_bt_peer_task.replace(task);
                 }
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
-                }
+                LocalState::Inviting.into()
             }
             LocalState::Inviting {} => {
                 if self.find_active_session().is_some() {
@@ -578,19 +645,21 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalError::UnexpectedState.into();
                 };
 
-                server.start_inviting();
-
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
+                if self.invites_blocked {
+                    self.last_bt_peer_task.take();
+                    server.stop_inviting();
+                    return LocalState::Passive.into();
                 }
+
+                server.start_inviting();
+                LocalState::Inviting.into()
             }
             LocalState::Receiving | LocalState::Passive => {
                 let Some(server) = self.server.as_mut() else {
                     return LocalError::UnexpectedState.into();
                 };
 
-                if _status == &LocalState::Receiving {
+                if _status == &LocalState::Receiving || self.invites_blocked {
                     self.last_bt_peer_task.take(); // Stop last connect task now
                 }
 
@@ -598,10 +667,13 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 // The session just ended (e.g. the phone's Wi-Fi went away). The phone dropped its Bluetooth
                 // link when the session started, so nothing brings it back unless we page it again.
-                if _status == &LocalState::Receiving
-                    && self.find_active_session().is_none()
-                    && let Some(mac) = self.last_mac
-                    && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
+                let has_active_session = self.find_active_session().is_some();
+                if let Some(peer_mac) = reconnect_peer_on_session_end(
+                    _status == &LocalState::Receiving,
+                    self.invites_blocked,
+                    has_active_session,
+                    self.get_bt_last_connect().or(self.last_bt_peer),
+                ) && let Some(mac) = self.last_mac
                 {
                     info!("Session ended, reconnecting to iPhone peer {peer_mac}");
                     return LocalState::StartingLastConnect {
@@ -612,10 +684,24 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .into();
                 }
 
-                match self.find_active_session() {
-                    None if self.invites_blocked => LocalState::Passive.into(),
-                    None => LocalState::Inviting.into(),
-                    Some(_) => LocalState::Receiving.into(),
+                match has_active_session {
+                    false if !self.invites_blocked => {
+                        if let Some(mac) = self.last_mac
+                            && let Some(peer_mac) =
+                                cached_peer_to_page(self.invites_blocked, self.get_bt_last_connect().or(self.last_bt_peer))
+                        {
+                            LocalState::StartingLastConnect {
+                                hci: self.hci.clone(),
+                                mac,
+                                peer_mac,
+                            }
+                            .into()
+                        } else {
+                            LocalState::Inviting.into()
+                        }
+                    }
+                    false => LocalState::Passive.into(),
+                    true => LocalState::Receiving.into(),
                 }
             }
         }
@@ -630,18 +716,28 @@ mod runtime_readiness_recovery_tests {
     #[test]
     fn slow_polling_when_bluez_missing_or_power_attempt_repeats() {
         let mac = MacAddr6::new(0, 1, 2, 3, 4, 5);
-        assert_eq!(poll_interval(&Ok(LocalState::WaitingForBluetooth { hci: "hci1".into() })),
-            Duration::from_millis(500));
-        assert_eq!(poll_interval(&Ok(LocalState::StartingBluetoothPower { hci: "hci1".into(), mac })),
-            Duration::from_millis(500));
-        assert_eq!(poll_interval(&Ok(LocalState::WaitingForInterface { iface: "wlan0".into() })),
-            Duration::from_millis(250));
+        assert_eq!(
+            poll_interval(&Ok(LocalState::WaitingForBluetooth { hci: "hci1".into() })),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            poll_interval(&Ok(LocalState::StartingBluetoothPower { hci: "hci1".into(), mac })),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            poll_interval(&Ok(LocalState::WaitingForInterface { iface: "wlan0".into() })),
+            Duration::from_millis(250)
+        );
         assert_eq!(poll_interval(&Ok(LocalState::Inviting)), Duration::from_millis(500));
-        assert_eq!(poll_interval(&Ok(LocalState::StartingServer { iface: "wlan0".into(), mac })),
-            Duration::from_millis(50));
+        assert_eq!(
+            poll_interval(&Ok(LocalState::StartingServer {
+                iface: "wlan0".into(),
+                mac
+            })),
+            Duration::from_millis(50)
+        );
         assert_eq!(poll_interval(&Err(LocalError::UnexpectedState)), Duration::from_millis(500));
     }
-
 
     #[test]
     fn running_and_multicast_are_both_required() {
@@ -669,5 +765,59 @@ mod runtime_readiness_recovery_tests {
             assert!(result.is_err());
         }
         assert!(check_network_health("wlan0", Ok(true), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn cached_peer_is_not_paged_when_invites_blocked() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(cached_peer_to_page(true, Some(peer)), None);
+        assert_eq!(cached_peer_to_page(true, None), None);
+    }
+
+    #[test]
+    fn cached_peer_pages_only_when_invites_allowed() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(cached_peer_to_page(false, Some(peer)), Some(peer));
+        assert_eq!(cached_peer_to_page(false, None), None);
+    }
+
+    #[test]
+    fn idle_invite_state_reflects_car_readiness() {
+        assert_eq!(idle_invite_state(true), LocalState::Passive);
+        assert_eq!(idle_invite_state(false), LocalState::Inviting);
+    }
+
+    #[test]
+    fn no_car_with_cached_peer_blocks_paging() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(reconnect_peer_on_session_end(true, true, false, Some(peer)), None);
+        assert_eq!(cached_peer_to_page(true, Some(peer)), None);
+    }
+
+    #[test]
+    fn car_loss_during_session_blocks_reconnect_paging() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(reconnect_peer_on_session_end(true, true, false, Some(peer)), None);
+        assert_eq!(reconnect_peer_on_session_end(true, true, true, Some(peer)), None);
+    }
+
+    #[test]
+    fn cancellation_and_reenable_controls_cached_peer_paging() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(cached_peer_to_page(true, Some(peer)), None);
+        assert_eq!(cached_peer_to_page(false, Some(peer)), Some(peer));
+        assert_eq!(idle_invite_state(true), LocalState::Passive);
+        assert_eq!(idle_invite_state(false), LocalState::Inviting);
+        // Re-enable with no active session should page cached peer again.
+        assert_eq!(reconnect_peer_on_session_end(false, false, false, Some(peer)), None);
+        assert_eq!(cached_peer_to_page(false, Some(peer)), Some(peer));
+    }
+
+    #[test]
+    fn normal_reconnect_pages_cached_peer_when_car_ready() {
+        let peer = MacAddr6::new(0, 1, 2, 3, 4, 5);
+        assert_eq!(reconnect_peer_on_session_end(true, false, false, Some(peer)), Some(peer));
+        assert_eq!(reconnect_peer_on_session_end(false, false, false, Some(peer)), None);
+        assert_eq!(reconnect_peer_on_session_end(true, false, true, Some(peer)), None);
     }
 }
