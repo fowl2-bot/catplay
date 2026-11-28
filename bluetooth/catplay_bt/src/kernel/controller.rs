@@ -121,10 +121,25 @@ async fn discoverable(mgmt: &mut Management, enabled: bool) -> io::Result<()> {
 }
 
 async fn close_pairing(mgmt: &mut Management) -> io::Result<()> {
-    // Attempt both even if the first command fails.
-    let first = discoverable(mgmt, false).await;
-    let second = mgmt.set(MgmtOp::SetBondable, false).await;
-    first.and(second)
+    // Closing bond admission is unconditional. Linux rejects SetDiscoverable
+    // even with value zero if connectability is already disabled.
+    let bondable = mgmt.set(MgmtOp::SetBondable, false).await;
+    let discoverability = match mgmt.info().await {
+        Ok(info) if info.settings & mgmt::DISCOVERABLE != 0 => discoverable(mgmt, false).await,
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    };
+    bondable.and(discoverability)
+}
+
+// A peer may disconnect before a queued pairing response reaches MGMT.
+// Only this well-defined race is benign; transport/protocol faults propagate.
+async fn pairing_reply(mgmt: &mut Management, op: MgmtOp, address: [u8; 6]) -> io::Result<bool> {
+    match mgmt.command(op, &addr_payload(address)).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 async fn configure(mgmt: &mut Management, keys: &Keys, alias: &str, phone: bool) -> io::Result<()> {
@@ -144,6 +159,7 @@ async fn configure(mgmt: &mut Management, keys: &Keys, alias: &str, phone: bool)
         .map_err(io::Error::other)?
         .to_vec();
     uuid.push(0);
+    mgmt.command(MgmtOp::RemoveUuid, &[0; 16]).await?;
     mgmt.command(MgmtOp::AddUuid, &uuid).await?;
     if !phone {
         let mut class = CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES;
@@ -300,7 +316,7 @@ async fn run(
                 let now = Instant::now();
                 if let Some(address) = policy.expire(now) {
                     if pending.take().is_some() {
-                        mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                        pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                     } else {
                         forget(mgmt, store, &mut keys, &trusted, address).await?;
                     }
@@ -315,14 +331,15 @@ async fn run(
                 let (request, _, address) = pending.take().unwrap();
                 let now = Instant::now();
                 if accepted && policy.can_confirm(&request, now) {
-                    mgmt.command(MgmtOp::UserConfirmReply, &addr_payload(address)).await?;
-                    if !policy.confirm(&request, Instant::now()) {
+                    if !pairing_reply(mgmt, MgmtOp::UserConfirmReply, address).await? {
+                        policy.cancel();
+                    } else if !policy.confirm(&request, Instant::now()) {
                         forget(mgmt, store, &mut keys, &trusted, address).await?;
                         policy.cancel();
                     }
                 } else {
                     policy.cancel();
-                    mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                    pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                 }
             }
             command = commands.recv() => match command {
@@ -337,7 +354,7 @@ async fn run(
                     if !policy.is_open(Instant::now()) {
                         if let Some(address) = policy.expire(Instant::now()) {
                             if pending.take().is_some() {
-                                mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                                pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                             } else {
                                 forget(mgmt, store, &mut keys, &trusted, address).await?;
                             }
@@ -389,16 +406,21 @@ async fn run(
                             pairing.store(request.clone());
                             pending = Some((request, response, address));
                         } else {
-                            mgmt.command(MgmtOp::UserConfirmNegReply, &addr_payload(address)).await?;
+                            pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                         }
                     }
                     MgmtEv::PinCodeRequest | MgmtEv::UserPasskeyRequest => {
                         let address = event_address(data).ok_or_else(invalid)?;
                         let op = if event.kind() == MgmtEv::PinCodeRequest { MgmtOp::PinCodeNegReply } else { MgmtOp::UserPasskeyNegReply };
-                        mgmt.command(op, &addr_payload(address)).await?;
+                        pairing_reply(mgmt, op, address).await?;
                     }
                     MgmtEv::NewLinkKey => {
                         let address = event_address(data.get(1..).ok_or_else(invalid)?).ok_or_else(invalid)?;
+                        // A non-persistent notification does not replace a stored
+                        // bond. Do not let an unsolicited transient key erase it.
+                        if data.first() == Some(&0) && keys.contains_key(&address) && !policy.matches(address) {
+                            continue;
+                        }
                         match policy.candidate(data, &keys, Instant::now()) {
                             Ok(key) => {
                                 // Persist before admitting RFCOMM connections.
@@ -407,7 +429,7 @@ async fn run(
                                 trusted.write().unwrap().insert(address);
                                 close_pairing(mgmt).await?;
                                 window_active = false;
-                    window.store(false, Ordering::Release);
+                                window.store(false, Ordering::Release);
                             }
                             Err(_) => {
                                 forget(mgmt, store, &mut keys, &trusted, address).await?;
@@ -479,6 +501,50 @@ mod tests {
     async fn complete(peer: &UnixDatagram, op: MgmtOp) {
         let [lo, hi] = (op as u16).to_le_bytes();
         packet(peer, 1, &[lo, hi, 0]).await;
+    }
+
+    async fn info_complete(peer: &UnixDatagram, settings: u32) {
+        let mut data = vec![4, 0, 0]; // ReadInfo command complete
+        let mut info = [0; 17];
+        info[0] = 1;
+        info[13..17].copy_from_slice(&settings.to_le_bytes());
+        data.extend_from_slice(&info);
+        packet(peer, 1, &data).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_start_closes_bonding_without_invalid_discoverability_command() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let actor = tokio::spawn(async move { close_pairing(&mut mgmt).await.unwrap() });
+        expect_command(&peer, MgmtOp::SetBondable, &[0]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::ReadInfo, &[]).await;
+        info_complete(&peer, 0).await;
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnected_pairing_reply_is_benign_but_other_errors_propagate() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let address = [1; 6];
+        let actor = tokio::spawn(async move {
+            assert!(!pairing_reply(&mut mgmt, MgmtOp::UserConfirmReply, address).await.unwrap());
+            assert!(pairing_reply(&mut mgmt, MgmtOp::UserConfirmNegReply, address).await.is_err());
+        });
+        for (op, status) in [(MgmtOp::UserConfirmReply, 2), (MgmtOp::UserConfirmNegReply, 0x0b)] {
+            expect_command(&peer, op, &addr_payload(address)).await;
+            let [lo, hi] = (op as u16).to_le_bytes();
+            packet(&peer, 2, &[lo, hi, status]).await;
+        }
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -569,11 +635,13 @@ mod tests {
         packet(&peer, 0x0009, &key).await;
         assert!(trusted.read().unwrap().is_empty());
         complete(&peer, MgmtOp::UserConfirmReply).await;
-        expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
-        assert!(trusted.read().unwrap().contains(&address));
-        complete(&peer, MgmtOp::SetDiscoverable).await;
         expect_command(&peer, MgmtOp::SetBondable, &[0]).await;
+        assert!(trusted.read().unwrap().contains(&address));
         complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::ReadInfo, &[]).await;
+        info_complete(&peer, mgmt::POWERED | mgmt::CONNECTABLE | mgmt::DISCOVERABLE).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
+        complete(&peer, MgmtOp::SetDiscoverable).await;
         drop(handle);
         timeout(Duration::from_secs(2), actor)
             .await

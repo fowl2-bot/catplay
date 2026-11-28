@@ -85,20 +85,35 @@ async fn connect<T>(fd: OwnedFd, address: &T) -> io::Result<AsyncFd<OwnedFd>> {
     let fd = AsyncFd::new(fd)?;
     fd.async_io(tokio::io::Interest::WRITABLE, |fd| {
         let raw = fd.as_raw_fd();
+        check_connect_ready(raw)?;
         let mut error = 0i32;
         let mut length = size_of::<i32>() as libc::socklen_t;
         check(unsafe { libc::getsockopt(raw, libc::SOL_SOCKET, libc::SO_ERROR, (&mut error as *mut i32).cast(), &mut length) })?;
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error));
         }
-        // A Bluetooth socket may signal writable and then hang up before
-        // SO_ERROR is queried. Verify that the connection was established.
+        // POLLOUT alone is not success: reject hangup or a lost peer.
         let mut peer = std::mem::MaybeUninit::<libc::sockaddr_storage>::uninit();
         let mut length = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         check(unsafe { libc::getpeername(raw, peer.as_mut_ptr().cast(), &mut length) })
     })
     .await?;
     Ok(fd)
+}
+
+// Tokio readiness may be speculative. Linux Bluetooth getpeername can
+// succeed during BT_CONNECT, so require actual poll readiness first.
+fn check_connect_ready(raw: RawFd) -> io::Result<()> {
+    let mut pollfd = libc::pollfd { fd: raw, events: libc::POLLOUT, revents: 0 };
+    let count = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if count < 0 { return Err(io::Error::last_os_error()); }
+    if count == 0 { return Err(io::ErrorKind::WouldBlock.into()); }
+    if pollfd.revents & libc::POLLNVAL != 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+    if pollfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    if pollfd.revents & libc::POLLOUT == 0 { return Err(io::ErrorKind::WouldBlock.into()); }
+    Ok(())
 }
 
 pub fn management() -> io::Result<AsyncFd<OwnedFd>> {
@@ -220,6 +235,22 @@ fn send(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_writability_requires_actual_poll_ready() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        assert!(check_connect_ready(write.as_raw_fd()).is_ok());
+        let buf = [0u8; 4096];
+        loop {
+            if unsafe { libc::write(write.as_raw_fd(), buf.as_ptr().cast(), buf.len()) } < 0 { break; }
+        }
+        assert_eq!(check_connect_ready(write.as_raw_fd()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(read);
+        assert_eq!(check_connect_ready(write.as_raw_fd()).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
 
     #[test]
     fn linux_sockaddr_layout_and_address_order() {
