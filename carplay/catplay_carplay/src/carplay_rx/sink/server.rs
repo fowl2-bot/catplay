@@ -121,7 +121,12 @@ impl AirPlayServer {
 
 impl AsyncShutdown for AirPlayServer {
     async fn shutdown(&mut self) {
-        // TODO
+        self.stop_inviting();
+        self.bonjour_entry.take();
+        self.bonjour.take();
+        if let Some(mut listener) = self.listener_handle.take() {
+            listener.shutdown().await;
+        }
     }
 }
 

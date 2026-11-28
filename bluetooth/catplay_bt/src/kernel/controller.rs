@@ -27,14 +27,15 @@ use crate::{
     MgmtEv, MgmtOp, PairingRequest, PairingStore, uuid_string_to_mgmt_le_bytes,
 };
 
-type Callback = Arc<dyn Fn(IapConnection) + Send + Sync>;
+type Callback = Arc<dyn Fn(IapConnection) -> bool + Send + Sync>;
+type Admission = Arc<dyn Fn() -> bool + Send + Sync>;
 type Trusted = Arc<RwLock<BTreeSet<[u8; 6]>>>;
 type Reply = oneshot::Sender<io::Result<()>>;
 
 enum Command {
     OpenPairing(Instant, Option<Reply>),
     Disconnect(MacAddr6, Reply),
-    Invite(MacAddr6, Reply),
+    Invite(MacAddr6, Admission, Reply),
 }
 
 #[derive(Clone)]
@@ -85,7 +86,14 @@ impl ControllerHandle {
         self.command(|reply| Command::Disconnect(peer, reply)).await
     }
     pub async fn invite(&self, peer: MacAddr6) -> io::Result<()> {
-        self.command(|reply| Command::Invite(peer, reply)).await
+        self.invite_admitted(peer, Arc::new(|| true)).await
+    }
+
+    pub async fn invite_admitted(&self, peer: MacAddr6, admission: Admission) -> io::Result<()> {
+        if !admission() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission revoked"));
+        }
+        self.command(|reply| Command::Invite(peer, admission, reply)).await
     }
 }
 
@@ -180,7 +188,7 @@ impl Controller {
         alias: &str,
         state: &Path,
         phone: bool,
-        on_connection: impl Fn(IapConnection) + Send + Sync + 'static,
+        on_connection: impl Fn(IapConnection) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let index = mgmt::parse_adapter(adapter)?;
         let mut mgmt = Management::new(index)?;
@@ -371,8 +379,10 @@ async fn run(
                     let result = mgmt.command(MgmtOp::Disconnect, &addr_payload(socket::to_wire(peer))).await.map(drop);
                     let _ = reply.send(result);
                 }
-                Some(Command::Invite(peer, reply)) => {
-                    if !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
+                Some(Command::Invite(peer, admission, mut reply)) => {
+                    if reply.is_closed() || !admission() {
+                        let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission revoked")));
+                    } else if !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
                         let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer is not bonded")));
                     } else if !invites.is_empty() {
                         let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Bluetooth invitation in progress")));
@@ -380,14 +390,23 @@ async fn run(
                         let callback = callback.clone();
                         let trusted = trusted.clone();
                         invites.spawn(async move {
-                            let result = transport::connect(local, peer, if phone { IAP_SERVER_UUID } else { IAP_CLIENT_UUID }).await
-                                .and_then(|conn| {
-                                    if !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
-                                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer bond was revoked"));
-                                    }
-                                    callback(conn);
-                                    Ok(())
-                                });
+                            if reply.is_closed() || !admission() {
+                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission revoked")));
+                                return;
+                            }
+                            let result = tokio::select! {
+                                biased;
+                                _ = reply.closed() => return,
+                                result = transport::connect(local, peer, if phone { IAP_SERVER_UUID } else { IAP_CLIENT_UUID }) => result,
+                            }.and_then(|conn| {
+                                if reply.is_closed() || !admission() || !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
+                                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission or bond revoked"));
+                                }
+                                if !callback(conn) {
+                                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth session rejected"));
+                                }
+                                Ok(())
+                            });
                             let _ = reply.send(result);
                         });
                     }
@@ -416,9 +435,23 @@ async fn run(
                     }
                     MgmtEv::NewLinkKey => {
                         let address = event_address(data.get(1..).ok_or_else(invalid)?).ok_or_else(invalid)?;
-                        // A non-persistent notification does not replace a stored
-                        // bond. Do not let an unsolicited transient key erase it.
-                        if data.first() == Some(&0) && keys.contains_key(&address) && !policy.matches(address) {
+                        // A transient notification cannot replace a durable bond.
+                        // Only an identical authenticated key may keep admission;
+                        // a different or malformed key revokes runtime admission
+                        // and disconnects without destroying the stored record.
+                        if let Some(stored) = keys.get(&address).filter(|_| data.first() == Some(&0)) {
+                            if bonds::Key::parse(&data[1..]).ok().as_ref() != Some(stored) {
+                                trusted.write().unwrap().remove(&address);
+                                match mgmt.command(MgmtOp::Disconnect, &addr_payload(address)).await {
+                                    Ok(_) => {}
+                                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            if policy.matches(address) {
+                                policy.cancel();
+                                pending = None;
+                            }
                             continue;
                         }
                         match policy.candidate(data, &keys, Instant::now()) {
@@ -642,6 +675,30 @@ mod tests {
         info_complete(&peer, mgmt::POWERED | mgmt::CONNECTABLE | mgmt::DISCOVERABLE).await;
         expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
         complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        // A revoked registration or abandoned caller cannot start paging.
+        let peer_mac = socket::from_wire(address);
+        assert_eq!(handle.invite_admitted(peer_mac, Arc::new(|| false)).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let (reply, rejected) = oneshot::channel();
+        handle.tx.send(Command::Invite(peer_mac, Arc::new(|| false), reply)).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), rejected).await.unwrap().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let (reply, abandoned) = oneshot::channel();
+        drop(abandoned);
+        handle.tx.send(Command::Invite(peer_mac, Arc::new(|| panic!("abandoned invitation must not be dispatched")), reply)).await.unwrap();
+
+        // An identical transient key preserves the durable bond; a different
+        // transient key must never gain admission or erase the saved bond.
+        key[0] = 0;
+        packet(&peer, 0x0009, &key).await;
+        packet(&peer, 0x000f, &confirmation).await;
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        assert!(trusted.read().unwrap().contains(&address));
+        complete(&peer, MgmtOp::UserConfirmNegReply).await;
+        key[9] ^= 1;
+        packet(&peer, 0x0009, &key).await;
+        expect_command(&peer, MgmtOp::Disconnect, &addr_payload(address)).await;
+        assert!(!trusted.read().unwrap().contains(&address));
+        complete(&peer, MgmtOp::Disconnect).await;
         drop(handle);
         timeout(Duration::from_secs(2), actor)
             .await

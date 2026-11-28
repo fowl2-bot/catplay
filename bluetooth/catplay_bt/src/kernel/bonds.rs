@@ -14,7 +14,7 @@ const KEY_SIZE: usize = 25;
 pub const MAX_KEYS: usize = 64;
 const MAX_SIZE: usize = MAGIC.len() + MAX_KEYS * KEY_SIZE;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Key([u8; KEY_SIZE]);
 
 pub type Keys = BTreeMap<[u8; 6], Key>;

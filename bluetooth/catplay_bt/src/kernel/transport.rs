@@ -63,7 +63,7 @@ impl Listener {
 
     pub async fn run(
         self,
-        on_connection: impl Fn(IapConnection) + Send + Sync,
+        on_connection: impl Fn(IapConnection) -> bool + Send + Sync,
         admitted: impl Fn(MacAddr6) -> bool + Send + Sync,
     ) -> io::Result<()> {
         let permits = Arc::new(Semaphore::new(MAX_SDP_SESSIONS));
@@ -85,7 +85,7 @@ impl Listener {
                     let fd = fd?;
                     let Ok(peer) = get_rfcomm_peer_mac(fd.as_raw_fd()) else { continue; };
                     if admitted(peer) {
-                        on_connection(IapConnection::new(false, fd, peer, self.local));
+                        let _ = on_connection(IapConnection::new(false, fd, peer, self.local));
                     }
                 }
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
