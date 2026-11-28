@@ -1,10 +1,12 @@
 mod mfi_device;
+#[cfg(target_os = "linux")]
 mod mfi_device_i2c;
 #[cfg(feature = "local")]
 mod mfi_device_local;
 mod mfi_error;
 
 pub use mfi_device::*;
+#[cfg(target_os = "linux")]
 pub use mfi_device_i2c::*;
 #[cfg(feature = "local")]
 pub use mfi_device_local::*;

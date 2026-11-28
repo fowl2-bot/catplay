@@ -3,7 +3,6 @@ extern crate std;
 
 use std::{
     collections::VecDeque,
-    eprintln,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,22 +23,31 @@ pub struct LowPriorityWorker<T: Send + 'static> {
 }
 
 fn set_thread_name(name: &str) {
-    use std::ffi::CString;
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
 
-    let mut bytes = name.as_bytes();
-    if bytes.len() > 15 {
-        bytes = &bytes[..15];
-    }
+        let mut bytes = name.as_bytes();
+        if bytes.len() > 15 {
+            bytes = &bytes[..15];
+        }
 
-    let cstr = CString::new(bytes).unwrap();
+        let cstr = CString::new(bytes).unwrap();
 
-    unsafe {
-        let rc = libc::pthread_setname_np(libc::pthread_self(), cstr.as_ptr());
+        unsafe {
+            let rc = libc::pthread_setname_np(libc::pthread_self(), cstr.as_ptr());
 
-        if rc != 0 {
-            eprintln!("pthread_setname_np failed: {}", std::io::Error::from_raw_os_error(rc));
+            if rc != 0 {
+                std::eprintln!(
+                    "pthread_setname_np failed: {}",
+                    std::io::Error::from_raw_os_error(rc)
+                );
+            }
         }
     }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
 }
 
 impl<T: Send + 'static> LowPriorityWorker<T> {
@@ -94,8 +102,9 @@ impl<T: Send + 'static> LowPriorityWorker<T> {
         cv: Arc<Condvar>,
         shutdown: Arc<AtomicBool>,
     ) {
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
+        #[cfg(target_os = "linux")]
         unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
             libc::setpriority(libc::PRIO_PROCESS, tid, 19);
         }
 

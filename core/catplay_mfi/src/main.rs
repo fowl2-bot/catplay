@@ -1,10 +1,13 @@
+#[cfg(target_os = "linux")]
 use std::{env, sync::Arc};
 
+#[cfg(target_os = "linux")]
 use catplay_mfi::{
     MfiDevice, MfiDeviceI2C, MfiResult,
     server::{MfiDeviceRemoteClient, MfiDeviceServer},
 };
 
+#[cfg(target_os = "linux")]
 fn main() -> MfiResult<()> {
     let args: Vec<String> = env::args().collect();
     let bus_offset = 0;
@@ -44,4 +47,10 @@ fn main() -> MfiResult<()> {
 
     println!("./catplay_mfi test|server|client <0.0.0.0:9000>");
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("The MFi I2C diagnostic utility requires Linux; use the portable library with an authorized remote backend.");
+    std::process::ExitCode::FAILURE
 }

@@ -1,4 +1,5 @@
 pub mod futures_xordered;
+#[cfg(unix)]
 pub mod io;
 pub mod mpsc;
 pub mod notify;
