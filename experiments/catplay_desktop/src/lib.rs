@@ -1,0 +1,321 @@
+//! Offline desktop presentation primitives. No transport, radio, authentication
+//! or hardware side effects. The receiver adapter must own the session generation.
+use catplay_hid::TouchScreenSingleReport;
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub generation: u64,
+    pub pts_us: u64,
+    pub keyframe: bool,
+    pub annex_b: Vec<u8>,
+}
+
+/// Negotiated interleaved signed 16-bit PCM, scoped to an audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub id: u64,
+    pub rate: u32,
+    pub channels: u16,
+}
+
+/// Common presentation interface. Implemented by both synthetic media and the
+/// actual CatPlay receiver adapter; no radio/protocol work in this crate.
+pub trait PresentationSource: Send + Sync + 'static {
+    fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
+    fn is_current(&self, generation: u64) -> bool;
+    fn decoder_failed(&self, generation: u64);
+    fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
+    fn audio_format(&self) -> Option<PcmFormat>;
+    fn read_pcm(&self, id: u64, out: &mut [i16]);
+    /// HID coordinate range, which is independent of decoded raster size.
+    fn display_size(&self) -> (u16, u16);
+}
+
+#[cfg(feature = "desktop")]
+pub mod presentation;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    Stale,
+    AwaitingKeyframe,
+    ResetAndRequestKeyframe,
+}
+
+/// A bounded encoded access-unit queue. Overflow loses the decoding chain,
+/// not just a frame. The consumer must reset its decoder when reset is returned.
+pub struct VideoQueue {
+    frames: VecDeque<Frame>,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+    generation: Option<u64>,
+    last_pts: Option<u64>,
+    awaiting_keyframe: bool,
+}
+
+impl VideoQueue {
+    pub fn new(max_frames: usize, max_bytes: usize) -> Self {
+        assert!(max_frames > 0 && max_bytes > 0);
+        Self {
+            frames: VecDeque::new(),
+            bytes: 0,
+            max_frames,
+            max_bytes,
+            generation: None,
+            last_pts: None,
+            awaiting_keyframe: true,
+        }
+    }
+    /// Call before accepting frames for a newly negotiated codec configuration.
+    pub fn start(&mut self, generation: u64) {
+        self.generation = Some(generation);
+        self.reset();
+    }
+    pub fn close(&mut self) {
+        self.generation = None;
+        self.reset();
+    }
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+        self.last_pts = None;
+        self.awaiting_keyframe = true;
+    }
+    pub fn push(&mut self, frame: Frame) -> Admission {
+        if self.generation != Some(frame.generation) {
+            return Admission::Stale;
+        }
+        if frame.annex_b.is_empty() || frame.annex_b.len() > self.max_bytes {
+            self.reset();
+            return Admission::ResetAndRequestKeyframe;
+        }
+        if self.awaiting_keyframe && !frame.keyframe {
+            return Admission::AwaitingKeyframe;
+        }
+        if self.frames.len() == self.max_frames
+            || frame.annex_b.len() > self.max_bytes - self.bytes
+            || self.last_pts.is_some_and(|p| frame.pts_us < p)
+        {
+            self.reset();
+            return Admission::ResetAndRequestKeyframe;
+        }
+        self.awaiting_keyframe = false;
+        self.last_pts = Some(frame.pts_us);
+        self.bytes += frame.annex_b.len();
+        self.frames.push_back(frame);
+        Admission::Accepted
+    }
+    pub fn pop(&mut self) -> Option<Frame> {
+        let f = self.frames.pop_front()?;
+        self.bytes -= f.annex_b.len();
+        Some(f)
+    }
+}
+
+/// Maps physical client coordinates into the advertised HID range.
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub window: (u32, u32),
+    pub display: (u16, u16),
+}
+impl Viewport {
+    pub fn map(self, x: f64, y: f64, clamp: bool) -> Option<(u16, u16)> {
+        let (ww, wh) = (f64::from(self.window.0), f64::from(self.window.1));
+        let (dw, dh) = (f64::from(self.display.0), f64::from(self.display.1));
+        if ww <= 0. || wh <= 0. || dw <= 0. || dh <= 0. || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let scale = (ww / dw).min(wh / dh);
+        let (w, h) = (dw * scale, dh * scale);
+        let (x, y) = ((x - (ww - w) / 2.) / w, (y - (wh - h) / 2.) / h);
+        if !clamp && (!(0. ..1.).contains(&x) || !(0. ..1.).contains(&y)) {
+            return None;
+        }
+        Some(((x.clamp(0., 1.) * dw).round() as u16, (y.clamp(0., 1.) * dh).round() as u16))
+    }
+}
+
+#[derive(Default)]
+pub struct Touch {
+    held: bool,
+    last: Option<(u16, u16)>,
+}
+impl Touch {
+    pub fn update(&mut self, viewport: Viewport, pressed: bool, pos: Option<(f64, f64)>, active: bool) -> Option<[u8; 5]> {
+        let was_held = self.held;
+        self.held = pressed;
+        if !pressed || !active {
+            return self.cancel();
+        }
+        // A press that began outside the projected screen must never become
+        // a touch just because the pointer subsequently moves into it.
+        if was_held && self.last.is_none() {
+            return None;
+        }
+        let Some((x, y)) = pos.and_then(|(x, y)| viewport.map(x, y, self.last.is_some())) else {
+            return self.cancel();
+        };
+        if self.last == Some((x, y)) {
+            return None;
+        }
+        self.last = Some((x, y));
+        Some(TouchScreenSingleReport::new(true, x, y).to_bytes())
+    }
+    pub fn cancel(&mut self) -> Option<[u8; 5]> {
+        self.last
+            .take()
+            .map(|(x, y)| TouchScreenSingleReport::new(false, x, y).to_bytes())
+    }
+}
+
+/// Bounded, preallocated PCM FIFO for the synthetic source. Real receiver
+/// integration must adapt its absolute CatPlay ring timeline, not replace it.
+pub struct Pcm {
+    samples: VecDeque<i16>,
+    capacity: usize,
+    playing: bool,
+    pub missing: u64,
+}
+impl Pcm {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity,
+            playing: false,
+            missing: 0,
+        }
+    }
+    pub fn push(&mut self, data: &[i16]) -> bool {
+        if data.len() > self.capacity - self.samples.len() {
+            return false;
+        }
+        self.samples.extend(data.iter().copied());
+        true
+    }
+    pub fn start(&mut self) {
+        self.playing = true;
+    }
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+    pub fn stop(&mut self) {
+        self.pause();
+        self.samples.clear();
+    }
+    pub fn fill(&mut self, out: &mut [i16]) {
+        for v in out {
+            *v = if self.playing {
+                self.samples.pop_front().unwrap_or_else(|| {
+                    self.missing = self.missing.saturating_add(1);
+                    0
+                })
+            } else {
+                0
+            };
+        }
+    }
+}
+
+#[cfg(feature = "software-video")]
+pub mod software;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn f(g: u64, pts: u64, key: bool) -> Frame {
+        Frame {
+            generation: g,
+            pts_us: pts,
+            keyframe: key,
+            annex_b: vec![1, 2],
+        }
+    }
+    #[test]
+    fn queue_overflow_requires_new_keyframe() {
+        let mut q = VideoQueue::new(2, 4);
+        q.start(7);
+        assert_eq!(q.push(f(7, 0, false)), Admission::AwaitingKeyframe);
+        assert_eq!(q.push(f(7, 0, true)), Admission::Accepted);
+        assert_eq!(q.push(f(7, 1, false)), Admission::Accepted);
+        assert_eq!(q.push(f(7, 2, false)), Admission::ResetAndRequestKeyframe);
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.push(f(7, 3, false)), Admission::AwaitingKeyframe);
+        assert_eq!(q.push(f(7, 4, true)), Admission::Accepted);
+        assert_eq!(q.pop(), Some(f(7, 4, true)));
+    }
+    #[test]
+    fn rejects_stale_or_closed_generation() {
+        let mut q = VideoQueue::new(2, 4);
+        q.start(1);
+        q.start(2);
+        assert_eq!(q.push(f(1, 0, true)), Admission::Stale);
+        q.close();
+        assert_eq!(q.push(f(2, 0, true)), Admission::Stale);
+    }
+    #[test]
+    fn oversize_and_regressed_pts_reset() {
+        let mut q = VideoQueue::new(3, 4);
+        q.start(1);
+        assert_eq!(q.push(f(1, 10, true)), Admission::Accepted);
+        q.pop();
+        assert_eq!(q.push(f(1, 9, false)), Admission::ResetAndRequestKeyframe);
+        let mut frame = f(1, 10, true);
+        frame.annex_b = vec![0; 5];
+        assert_eq!(q.push(frame), Admission::ResetAndRequestKeyframe);
+    }
+    #[test]
+    fn touch_letterbox_and_release() {
+        let v = Viewport {
+            window: (1000, 1000),
+            display: (800, 480),
+        };
+        assert_eq!(v.map(500., 500., false), Some((400, 240)));
+        assert_eq!(v.map(500., 50., false), None);
+        let mut t = Touch::default();
+        assert!(t.update(v, true, Some((500., 50.)), true).is_none());
+        assert!(t.update(v, true, Some((500., 500.)), true).is_none());
+        t.update(v, false, None, true);
+        assert_eq!(
+            t.update(v, true, Some((500., 500.)), true),
+            Some(TouchScreenSingleReport::new(true, 400, 240).to_bytes())
+        );
+        assert_eq!(
+            t.update(v, true, Some((1200., 500.)), true),
+            Some(TouchScreenSingleReport::new(true, 800, 240).to_bytes())
+        );
+        assert_eq!(
+            t.update(v, true, None, false),
+            Some(TouchScreenSingleReport::new(false, 800, 240).to_bytes())
+        );
+        assert!(t.cancel().is_none());
+        assert!(t.update(v, true, Some((500., 500.)), true).is_none());
+        t.update(v, false, None, true);
+        assert!(t.update(v, true, Some((500., 500.)), true).is_some());
+    }
+    #[test]
+    fn pcm_lifecycle_and_gap() {
+        let mut p = Pcm::new(4);
+        assert!(p.push(&[1, 2, 3]));
+        assert!(!p.push(&[4, 5]));
+        let mut out = [9; 2];
+        p.fill(&mut out);
+        assert_eq!(out, [0, 0]);
+        p.start();
+        p.fill(&mut out);
+        assert_eq!(out, [1, 2]);
+        p.pause();
+        p.fill(&mut out);
+        assert_eq!(out, [0, 0]);
+        p.start();
+        p.fill(&mut out);
+        assert_eq!(out, [3, 0]);
+        assert_eq!(p.missing, 1);
+        p.stop();
+        p.start();
+        p.fill(&mut out);
+        assert_eq!(out, [0, 0]);
+    }
+}

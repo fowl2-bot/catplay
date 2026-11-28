@@ -1,0 +1,21 @@
+[package]
+name = "catplay_desktop_receiver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+catplay_desktop = { path = "../catplay_desktop" }
+catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }
+catplay_hid = { path = "../../carplay/catplay_hid" }
+catplay_util = { path = "../../core/catplay_util" }
+async-trait = "0.1.89"
+
+[patch.crates-io]
+libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
+
+[dev-dependencies]
+futures = "0.3.31"
+bytes = "1.10.1"

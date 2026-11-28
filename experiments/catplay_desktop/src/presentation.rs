@@ -1,0 +1,240 @@
+//! Native window/audio implementation, independent of CatPlay transport.
+//! Software decoding is a lab fallback, not a certified live receiver.
+use crate::{
+    PcmFormat, PresentationSource, Touch, Viewport,
+    software::{DecodedFrame, H264Decoder},
+};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use std::{
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+struct Output {
+    _stream: cpal::Stream,
+    failed: Arc<AtomicBool>,
+}
+fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
+    if fmt.rate == 0 || !matches!(fmt.channels, 1 | 2) {
+        return Err("unsupported PCM geometry".into());
+    }
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("no audio output device")?;
+    let configs = device.supported_output_configs()?;
+    let rate = cpal::SampleRate(fmt.rate);
+    let supported = configs
+        .filter(|c| c.channels() == fmt.channels && c.min_sample_rate() <= rate && rate <= c.max_sample_rate())
+        .filter(|c| {
+            matches!(
+                c.sample_format(),
+                cpal::SampleFormat::I16 | cpal::SampleFormat::F32 | cpal::SampleFormat::U16
+            )
+        })
+        .min_by_key(|c| match c.sample_format() {
+            cpal::SampleFormat::I16 => 0,
+            cpal::SampleFormat::F32 => 1,
+            _ => 2,
+        })
+        .ok_or("output device does not support negotiated PCM rate/channels")?
+        .with_sample_rate(rate);
+    let config = supported.config();
+    let failed = Arc::new(AtomicBool::new(false));
+    let callback_failed = failed.clone();
+    let err = move |_| {
+        callback_failed.store(true, Ordering::Release);
+    };
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::I16 => {
+            device.build_output_stream(&config, move |out: &mut [i16], _| source.read_pcm(fmt.id, out), err, None)?
+        }
+        cpal::SampleFormat::F32 => {
+            let mut scratch = [0i16; 4096];
+            device.build_output_stream(
+                &config,
+                move |out: &mut [f32], _| {
+                    for part in out.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..part.len()];
+                        source.read_pcm(fmt.id, buf);
+                        for (out, sample) in part.iter_mut().zip(buf.iter()) {
+                            *out = f32::from(*sample) / 32768.;
+                        }
+                    }
+                },
+                err,
+                None,
+            )?
+        }
+        cpal::SampleFormat::U16 => {
+            let mut scratch = [0i16; 4096];
+            device.build_output_stream(
+                &config,
+                move |out: &mut [u16], _| {
+                    for part in out.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..part.len()];
+                        source.read_pcm(fmt.id, buf);
+                        for (out, sample) in part.iter_mut().zip(buf.iter()) {
+                            *out = (i32::from(*sample) + 32768) as u16;
+                        }
+                    }
+                },
+                err,
+                None,
+            )?
+        }
+        _ => return Err("unsupported output format".into()),
+    };
+    stream.play()?;
+    Ok(Output { _stream: stream, failed })
+}
+
+/// Runs on the window-owner thread. Receiver and transport remain on their
+/// own workers. No radio, authentication or network side effects here.
+/// Holds at most one future decoded frame and one currently displayed frame.
+#[derive(Debug, Default)]
+pub struct PresentationStats {
+    pub frames: u64,
+    pub submissions: u64,
+}
+
+pub fn run_source(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+) -> Result<PresentationStats, Box<dyn Error>> {
+    let (dw, dh) = source.display_size();
+    if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
+        return Err("unsupported display geometry".into());
+    }
+    let (w, h) = (usize::from(dw), usize::from(dh));
+    let mut window = Window::new(
+        title,
+        w,
+        h,
+        WindowOptions {
+            resize: true,
+            scale_mode: ScaleMode::AspectRatioStretch,
+            ..Default::default()
+        },
+    )?;
+    window.set_target_fps(120);
+    let mut decoder = H264Decoder::new()?;
+    let mut pending: Option<(Instant, DecodedFrame)> = None;
+    let mut shown: Option<DecodedFrame> = None;
+    let blank = vec![0; w * h];
+    let mut touch = Touch::default();
+    let mut audio_format = None;
+    let mut output: Option<Output> = None;
+    let start = Instant::now();
+    let mut stats = PresentationStats::default();
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
+            if pending
+                .as_ref()
+                .is_some_and(|(_, f)| !source.is_current(f.generation))
+            {
+                pending = None;
+            }
+            if shown
+                .as_ref()
+                .is_some_and(|f| !source.is_current(f.generation))
+            {
+                shown = None;
+                touch.cancel();
+            }
+            if pending.is_none() {
+                if let Some((deadline, packet)) = source.pop_video() {
+                    if source.is_current(packet.generation) {
+                        match decoder.decode(&packet) {
+                            Ok(Some(f)) if f.width * h == f.height * w => pending = Some((deadline, f)),
+                            Ok(Some(_)) | Err(_) => {
+                                decoder.reset()?;
+                                source.decoder_failed(packet.generation);
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
+            if pending
+                .as_ref()
+                .is_some_and(|(deadline, _)| *deadline <= Instant::now())
+            {
+                let (_, frame) = pending.take().unwrap();
+                if source.is_current(frame.generation) {
+                    if shown
+                        .as_ref()
+                        .is_some_and(|f| f.generation != frame.generation)
+                    {
+                        touch.cancel();
+                    }
+                    shown = Some(frame);
+                    stats.frames += 1;
+                }
+            }
+            if play_audio {
+                let fmt = source.audio_format();
+                if fmt != audio_format {
+                    output = None;
+                    audio_format = fmt;
+                    if let Some(fmt) = fmt {
+                        match open_audio(source.clone(), fmt) {
+                            Ok(o) => output = Some(o),
+                            Err(e) => eprintln!("audio unavailable: {e}"),
+                        }
+                    }
+                }
+                if output
+                    .as_ref()
+                    .is_some_and(|o| o.failed.load(Ordering::Acquire))
+                {
+                    output = None;
+                    eprintln!("audio device failed; waiting for stream change");
+                }
+            }
+            let (ww, wh) = window.get_size();
+            let pos = window
+                .get_unscaled_mouse_pos(MouseMode::Pass)
+                .map(|(x, y)| (f64::from(x), f64::from(y)));
+            let active = window.is_active()
+                && shown
+                    .as_ref()
+                    .is_some_and(|f| source.is_current(f.generation));
+            if let Some(report) = touch.update(
+                Viewport {
+                    window: (ww as u32, wh as u32),
+                    display: (dw, dh),
+                },
+                window.get_mouse_down(MouseButton::Left),
+                pos,
+                active,
+            ) {
+                if let Some(f) = shown.as_ref() {
+                    source.send_touch(f.generation, report);
+                }
+            }
+            // Check again immediately before submission. Native window submission
+            // and receiver ownership change are not atomic; next tick clears the
+            // surface. Strict GPU fencing is a later hardware-integration gate.
+            if let Some(f) = shown.as_ref().filter(|f| source.is_current(f.generation)) {
+                window.update_with_buffer(&f.pixels, f.width, f.height)?;
+                stats.submissions += 1;
+            } else {
+                window.update_with_buffer(&blank, w, h)?;
+            }
+        }
+        Ok(())
+    })();
+    if let (Some(f), Some(report)) = (shown, touch.cancel()) {
+        source.send_touch(f.generation, report);
+    }
+    drop(output);
+    result?;
+    Ok(stats)
+}
