@@ -75,6 +75,23 @@ pub struct Management {
     poisoned: bool,
 }
 
+// Retain the exact kernel status inside io::Error. ErrorKind::Other also
+// represents transport/protocol failures and must not be treated as a
+// peer-specific MGMT command completion.
+#[derive(Debug, thiserror::Error)]
+#[error("Bluetooth management {op:?}: {status}")]
+struct CommandFailure {
+    op: MgmtOp,
+    status: MgmtStatus,
+}
+
+pub(super) fn failed_with_status(error: &io::Error, op: MgmtOp, status: MgmtStatus) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<CommandFailure>())
+        .is_some_and(|failure| failure.op == op && failure.status == status)
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Bluetooth management packet")
 }
@@ -178,7 +195,7 @@ impl Management {
             MgmtStatus::NotSupported | MgmtStatus::UnknownCommand => io::ErrorKind::Unsupported,
             _ => io::ErrorKind::Other,
         };
-        Err(io::Error::new(kind, format!("Bluetooth management {op:?}: {status}")))
+        Err(io::Error::new(kind, CommandFailure { op, status }))
     }
 
     pub async fn set(&mut self, op: MgmtOp, enabled: bool) -> io::Result<()> {

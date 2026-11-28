@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, IAP_CLIENT_UUID, IAP_SERVER_UUID, IapConnection,
-    MgmtEv, MgmtOp, PairingRequest, PairingStore, uuid_string_to_mgmt_le_bytes,
+    MgmtEv, MgmtOp, MgmtStatus, PairingRequest, PairingStore, uuid_string_to_mgmt_le_bytes,
 };
 
 type Callback = Arc<dyn Fn(IapConnection) -> bool + Send + Sync>;
@@ -93,7 +93,8 @@ impl ControllerHandle {
         if !admission() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission revoked"));
         }
-        self.command(|reply| Command::Invite(peer, admission, reply)).await
+        self.command(|reply| Command::Invite(peer, admission, reply))
+            .await
     }
 }
 
@@ -157,6 +158,19 @@ async fn pairing_reply_typed(mgmt: &mut Management, op: MgmtOp, address: [u8; 7]
     match mgmt.command(op, &address).await {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+        // Linux user_pairing_resp maps a missing LE SMP channel/state to
+        // MGMT_STATUS_FAILED even when the ACL connection still exists.
+        // An unsupported LE peer's negative reply must not stop Classic.
+        // Match the exact completed command/status, never generic IO errors
+        // or positive replies (which can authorize a bond).
+        Err(error)
+            if matches!(address[6], 1 | 2)
+                && matches!(op, MgmtOp::UserConfirmNegReply | MgmtOp::UserPasskeyNegReply)
+                && mgmt::failed_with_status(&error, op, MgmtStatus::Failed) =>
+        {
+            log::debug!("LE pairing rejection no longer has a live SMP request");
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
@@ -560,6 +574,13 @@ mod tests {
         packet(peer, 1, &[lo, hi, 0]).await;
     }
 
+    async fn complete_address(peer: &UnixDatagram, op: MgmtOp, status: u8, address: &[u8]) {
+        let [lo, hi] = (op as u16).to_le_bytes();
+        let mut response = vec![lo, hi, status];
+        response.extend_from_slice(address);
+        packet(peer, 1, &response).await;
+    }
+
     async fn info_complete(peer: &UnixDatagram, settings: u32) {
         let mut data = vec![4, 0, 0]; // ReadInfo command complete
         let mut info = [0; 17];
@@ -593,7 +614,10 @@ mod tests {
         complete(&peer, MgmtOp::SetBondable).await;
         expect_command(&peer, MgmtOp::ReadInfo, &[]).await;
         info_complete(&peer, 0).await;
-        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), actor)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -605,15 +629,82 @@ mod tests {
         let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
         let address = [1; 6];
         let actor = tokio::spawn(async move {
-            assert!(!pairing_reply(&mut mgmt, MgmtOp::UserConfirmReply, address).await.unwrap());
-            assert!(pairing_reply(&mut mgmt, MgmtOp::UserConfirmNegReply, address).await.is_err());
+            assert!(
+                !pairing_reply(&mut mgmt, MgmtOp::UserConfirmReply, address)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                pairing_reply(&mut mgmt, MgmtOp::UserConfirmNegReply, address)
+                    .await
+                    .is_err()
+            );
         });
         for (op, status) in [(MgmtOp::UserConfirmReply, 2), (MgmtOp::UserConfirmNegReply, 0x0b)] {
             expect_command(&peer, op, &addr_payload(address)).await;
             let [lo, hi] = (op as u16).to_le_bytes();
             packet(&peer, 2, &[lo, hi, status]).await;
         }
-        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), actor)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn le_smp_failure_is_benign_only_for_negative_le_replies() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let cases = [
+            (MgmtOp::UserConfirmNegReply, 1, 3, true),
+            (MgmtOp::UserPasskeyNegReply, 2, 3, true),
+            (MgmtOp::UserConfirmNegReply, 0, 3, false),
+            (MgmtOp::UserConfirmReply, 1, 3, false),
+            (MgmtOp::UserConfirmNegReply, 2, 0x0b, false),
+            (MgmtOp::UserPasskeyNegReply, 1, 0x14, false),
+        ];
+        let actor = tokio::spawn(async move {
+            for (op, kind, status, benign) in cases {
+                let mut address = addr_payload([1; 6]);
+                address[6] = kind;
+                let result = pairing_reply_typed(&mut mgmt, op, address).await;
+                if benign {
+                    assert!(!result.unwrap());
+                } else {
+                    assert!(mgmt::failed_with_status(&result.unwrap_err(), op, MgmtStatus::from(status)));
+                }
+            }
+            let mut address = addr_payload([1; 6]);
+            address[6] = 2;
+            // A malformed frame poisons the MGMT connection. Neither the
+            // protocol error nor subsequent generic Other error is benign.
+            let error = pairing_reply_typed(&mut mgmt, MgmtOp::UserConfirmNegReply, address)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let error = pairing_reply_typed(&mut mgmt, MgmtOp::UserConfirmNegReply, address)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert!(!mgmt::failed_with_status(&error, MgmtOp::UserConfirmNegReply, MgmtStatus::Failed));
+        });
+        for (op, kind, status, _) in cases {
+            let mut address = addr_payload([1; 6]);
+            address[6] = kind;
+            expect_command(&peer, op, &address).await;
+            complete_address(&peer, op, status, &address).await;
+        }
+        let mut address = addr_payload([1; 6]);
+        address[6] = 2;
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &address).await;
+        peer.send(&[1, 0, 1]).await.unwrap();
+        timeout(Duration::from_secs(2), actor)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -699,10 +790,12 @@ mod tests {
             le[6] = kind;
             packet(&peer, 0x000f, &le).await;
             expect_command(&peer, MgmtOp::UserConfirmNegReply, &le[..7]).await;
-            complete(&peer, MgmtOp::UserConfirmNegReply).await;
+            // A live LE ACL with vanished SMP returns Failed, not
+            // NotConnected; the Classic confirmation must remain pending.
+            complete_address(&peer, MgmtOp::UserConfirmNegReply, 3, &le[..7]).await;
             packet(&peer, 0x0010, &le[..7]).await;
             expect_command(&peer, MgmtOp::UserPasskeyNegReply, &le[..7]).await;
-            complete(&peer, MgmtOp::UserPasskeyNegReply).await;
+            complete_address(&peer, MgmtOp::UserPasskeyNegReply, 3, &le[..7]).await;
         }
         assert!(handle.resolve_pairing(&request, true));
         expect_command(&peer, MgmtOp::UserConfirmReply, &addr_payload(address)).await;
@@ -726,13 +819,40 @@ mod tests {
 
         // A revoked registration or abandoned caller cannot start paging.
         let peer_mac = socket::from_wire(address);
-        assert_eq!(handle.invite_admitted(peer_mac, Arc::new(|| false)).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            handle
+                .invite_admitted(peer_mac, Arc::new(|| false))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let (reply, rejected) = oneshot::channel();
-        handle.tx.send(Command::Invite(peer_mac, Arc::new(|| false), reply)).await.unwrap();
-        assert_eq!(timeout(Duration::from_secs(2), rejected).await.unwrap().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        handle
+            .tx
+            .send(Command::Invite(peer_mac, Arc::new(|| false), reply))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), rejected)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let (reply, abandoned) = oneshot::channel();
         drop(abandoned);
-        handle.tx.send(Command::Invite(peer_mac, Arc::new(|| panic!("abandoned invitation must not be dispatched")), reply)).await.unwrap();
+        handle
+            .tx
+            .send(Command::Invite(
+                peer_mac,
+                Arc::new(|| panic!("abandoned invitation must not be dispatched")),
+                reply,
+            ))
+            .await
+            .unwrap();
 
         // Unpairing an LE identity with the same address must not delete
         // the Classic bond or terminate the owner.
