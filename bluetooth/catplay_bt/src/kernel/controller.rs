@@ -109,11 +109,18 @@ fn addr_payload(address: [u8; 6]) -> [u8; 7] {
     payload
 }
 
-fn event_address(data: &[u8]) -> Option<[u8; 6]> {
-    if data.len() < 7 || data[6] != 0 || data[..6] == [0; 6] {
+// MGMT carries a typed address: BR/EDR, LE public or LE random.
+fn typed_event_address(data: &[u8]) -> Option<[u8; 7]> {
+    let address: [u8; 7] = data.get(..7)?.try_into().ok()?;
+    if address[6] > 2 || address[..6] == [0; 6] {
         return None;
     }
-    Some(data[..6].try_into().unwrap())
+    Some(address)
+}
+
+fn event_address(data: &[u8]) -> Option<[u8; 6]> {
+    let address = typed_event_address(data)?;
+    (address[6] == 0).then(|| address[..6].try_into().unwrap())
 }
 
 fn invalid() -> io::Error {
@@ -143,7 +150,11 @@ async fn close_pairing(mgmt: &mut Management) -> io::Result<()> {
 // A peer may disconnect before a queued pairing response reaches MGMT.
 // Only this well-defined race is benign; transport/protocol faults propagate.
 async fn pairing_reply(mgmt: &mut Management, op: MgmtOp, address: [u8; 6]) -> io::Result<bool> {
-    match mgmt.command(op, &addr_payload(address)).await {
+    pairing_reply_typed(mgmt, op, addr_payload(address)).await
+}
+
+async fn pairing_reply_typed(mgmt: &mut Management, op: MgmtOp, address: [u8; 7]) -> io::Result<bool> {
+    match mgmt.command(op, &address).await {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
         Err(error) => Err(error),
@@ -418,6 +429,13 @@ async fn run(
                 let data = &event.data;
                 match event.kind() {
                     MgmtEv::UserConfirmRequest => {
+                        let typed = typed_event_address(data).ok_or_else(invalid)?;
+                        if data.len() != 12 { return Err(invalid()); }
+                        if typed[6] != 0 {
+                            // LE pairing is unsupported, not a Classic owner fault.
+                            pairing_reply_typed(mgmt, MgmtOp::UserConfirmNegReply, typed).await?;
+                            continue;
+                        }
                         let address = event_address(data).ok_or_else(invalid)?;
                         let request = Confirmation::parse(data).ok()
                             .and_then(|confirmation| policy.begin(confirmation, adapter, Instant::now()));
@@ -429,9 +447,12 @@ async fn run(
                         }
                     }
                     MgmtEv::PinCodeRequest | MgmtEv::UserPasskeyRequest => {
-                        let address = event_address(data).ok_or_else(invalid)?;
-                        let op = if event.kind() == MgmtEv::PinCodeRequest { MgmtOp::PinCodeNegReply } else { MgmtOp::UserPasskeyNegReply };
-                        pairing_reply(mgmt, op, address).await?;
+                        let address = typed_event_address(data).ok_or_else(invalid)?;
+                        let (op, length) = if event.kind() == MgmtEv::PinCodeRequest {
+                            (MgmtOp::PinCodeNegReply, 8)
+                        } else { (MgmtOp::UserPasskeyNegReply, 7) };
+                        if data.len() != length { return Err(invalid()); }
+                        pairing_reply_typed(mgmt, op, address).await?;
                     }
                     MgmtEv::NewLinkKey => {
                         let address = event_address(data.get(1..).ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -474,6 +495,9 @@ async fn run(
                         }
                     }
                     MgmtEv::DeviceUnpaired => {
+                        let typed = typed_event_address(data).ok_or_else(invalid)?;
+                        if data.len() != 7 { return Err(invalid()); }
+                        if typed[6] != 0 { continue; }
                         let address = event_address(data).ok_or_else(invalid)?;
                         trusted.write().unwrap().remove(&address);
                         if keys.remove(&address).is_some() { store.write(&keys)?; }
@@ -543,6 +567,18 @@ mod tests {
         info[13..17].copy_from_slice(&settings.to_le_bytes());
         data.extend_from_slice(&info);
         packet(peer, 1, &data).await;
+    }
+
+    #[test]
+    fn typed_addresses_do_not_alias_classic_and_reject_malformed() {
+        for kind in [0, 1, 2] {
+            let address = [1, 2, 3, 4, 5, 6, kind];
+            assert_eq!(typed_event_address(&address), Some(address));
+            assert_eq!(event_address(&address).is_some(), kind == 0);
+        }
+        assert!(typed_event_address(&[1; 6]).is_none());
+        assert!(typed_event_address(&[1, 2, 3, 4, 5, 6, 3]).is_none());
+        assert!(typed_event_address(&[0; 7]).is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -656,6 +692,18 @@ mod tests {
         .unwrap();
         assert_eq!(request.passkey, 123456);
         assert!(trusted.read().unwrap().is_empty());
+        // Both LE address types can legitimately arrive on a dual-mode
+        // adapter. Reject with the original type and preserve Classic SSP.
+        for kind in [1, 2] {
+            let mut le = confirmation.clone();
+            le[6] = kind;
+            packet(&peer, 0x000f, &le).await;
+            expect_command(&peer, MgmtOp::UserConfirmNegReply, &le[..7]).await;
+            complete(&peer, MgmtOp::UserConfirmNegReply).await;
+            packet(&peer, 0x0010, &le[..7]).await;
+            expect_command(&peer, MgmtOp::UserPasskeyNegReply, &le[..7]).await;
+            complete(&peer, MgmtOp::UserPasskeyNegReply).await;
+        }
         assert!(handle.resolve_pairing(&request, true));
         expect_command(&peer, MgmtOp::UserConfirmReply, &addr_payload(address)).await;
 
@@ -685,6 +733,19 @@ mod tests {
         let (reply, abandoned) = oneshot::channel();
         drop(abandoned);
         handle.tx.send(Command::Invite(peer_mac, Arc::new(|| panic!("abandoned invitation must not be dispatched")), reply)).await.unwrap();
+
+        // Unpairing an LE identity with the same address must not delete
+        // the Classic bond or terminate the owner.
+        for kind in [1, 2] {
+            let mut le = addr_payload(address);
+            le[6] = kind;
+            packet(&peer, 0x0016, &le).await;
+        }
+        // A subsequent command acts as a barrier for the queued LE events.
+        packet(&peer, 0x000f, &confirmation).await;
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        assert!(trusted.read().unwrap().contains(&address));
+        complete(&peer, MgmtOp::UserConfirmNegReply).await;
 
         // An identical transient key preserves the durable bond; a different
         // transient key must never gain admission or erase the saved bond.
