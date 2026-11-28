@@ -77,7 +77,7 @@ pub fn generate_iap2_sdp(server_uuid: String, channel: u16) -> String {
     )
 }
 
-pub(crate) type BluezIapConnectionHandler = Arc<dyn Fn(IapConnection) + Send + Sync>;
+pub(crate) type BluezIapConnectionHandler = Arc<dyn Fn(IapConnection) -> bool + Send + Sync>;
 pub(crate) type DbusVariant = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
 
 pub struct IapProfile {
@@ -108,13 +108,13 @@ impl IapProfile {
         (self.release_callback.lock().unwrap())();
     }
 
-    fn new_connection(&self, device: &str, fd: DbusOwnedFd, _opts: HashMap<String, DbusVariant>) {
+    fn new_connection(&self, device: &str, fd: DbusOwnedFd, _opts: HashMap<String, DbusVariant>) -> bool {
         let raw_fd = fd.as_fd().as_raw_fd();
         let peer = get_rfcomm_peer_mac(raw_fd).ok();
         let local = get_rfcomm_local_mac(raw_fd).ok();
         let (Some(peer), Some(local)) = (peer, local) else {
             debug!("invalid peer/local addresses, dropping connection");
-            return;
+            return false;
         };
 
         debug!(
@@ -122,7 +122,7 @@ impl IapProfile {
             device, peer, local, self.path
         );
         let conn = IapConnection::new(self.is_client_profile, fd, peer, local);
-        (self.on_connection)(conn);
+        (self.on_connection)(conn)
     }
 
     fn request_disconnection(&self, device: &str) {
@@ -172,8 +172,11 @@ pub(crate) fn register_iap_profile_interface(cr: &mut Crossroads, path: &'static
             ("device", "fd", "fd_properties"),
             (),
             |_, profile: &mut IapProfile, (device, fd, opts): (dbus::Path<'static>, DbusOwnedFd, HashMap<String, DbusVariant>)| {
-                profile.new_connection(&device.to_string(), fd, opts);
-                Ok(())
+                if profile.new_connection(&device.to_string(), fd, opts) {
+                    Ok(())
+                } else {
+                    Err(dbus_crossroads::MethodErr::failed("iAP2 connection admission revoked"))
+                }
             },
         );
 

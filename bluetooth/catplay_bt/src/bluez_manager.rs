@@ -9,7 +9,7 @@ use macaddr::MacAddr6;
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -35,7 +35,11 @@ impl DbusConnection {
             let _ = resource.await;
         });
 
-        Ok(Self { conn, resource_task, registration: None })
+        Ok(Self {
+            conn,
+            resource_task,
+            registration: None,
+        })
     }
 
     async fn new_async(registration: Option<(Arc<AtomicU32>, u32)>) -> BluezResult<Self> {
@@ -61,17 +65,24 @@ impl DbusConnection {
             conn.add_match_no_cb(&owner_rule.match_str()).await?;
             let state = state.clone();
             let token = *token;
-            conn.start_receive(owner_rule, Box::new(move |msg, _| {
-                if let Ok((name, old_owner, new_owner)) = msg.read3::<String, String, String>()
-                    && bluez_owner_changed(&name, &old_owner, &new_owner)
-                {
-                    retire_registration(&state, token);
-                }
-                true
-            }));
+            conn.start_receive(
+                owner_rule,
+                Box::new(move |msg, _| {
+                    if let Ok((name, old_owner, new_owner)) = msg.read3::<String, String, String>()
+                        && bluez_owner_changed(&name, &old_owner, &new_owner)
+                    {
+                        retire_registration(&state, token);
+                    }
+                    true
+                }),
+            );
         }
 
-        Ok(Self { conn, resource_task, registration })
+        Ok(Self {
+            conn,
+            resource_task,
+            registration,
+        })
     }
 }
 
@@ -98,6 +109,7 @@ pub struct BluezManager {
 
     iap2_conn: Option<DbusConnection>,
     iap2_registered: Arc<AtomicU32>,
+    iap2_dispatch: Arc<Mutex<()>>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -132,6 +144,38 @@ pub(crate) fn bluez_parse_path(path: &str) -> Option<(String, String)> {
     Some((iface.to_string(), mac))
 }
 
+/// A paging handle bound to the unique D-Bus profile owner and registration.
+/// Never send a queued invitation through a fresh client connection.
+#[derive(Clone)]
+pub struct Iap2Pager {
+    conn: Weak<SyncConnection>,
+    registered: Arc<AtomicU32>,
+    token: u32,
+    dispatch: Arc<Mutex<()>>,
+}
+
+impl Iap2Pager {
+    pub async fn connect(&self, adapter: &str, addr: &str, admit: impl FnOnce() -> bool) -> BluezResult<()> {
+        let pending = {
+            let _dispatch = self.dispatch.lock().unwrap();
+            if self.registered.load(Ordering::Acquire) != self.token || !admit() {
+                return Err(BluezError::Task("iAP2 registration revoked".into()));
+            }
+            let conn = self
+                .conn
+                .upgrade()
+                .ok_or_else(|| BluezError::Task("iAP2 profile owner closed".into()))?;
+            let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.replace(':', "_"));
+            let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn);
+            // dbus::nonblock::Proxy::method_call dispatches synchronously
+            // before returning its future. Serialize that with retirement.
+            proxy.method_call::<(), _, _, _>("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),))
+        };
+        pending.await?;
+        Ok(())
+    }
+}
+
 static TOKENS: AtomicU32 = AtomicU32::new(0);
 
 impl Default for BluezManager {
@@ -149,6 +193,7 @@ impl BluezManager {
 
             iap2_conn: None,
             iap2_registered: Arc::new(AtomicU32::new(0)),
+            iap2_dispatch: Arc::new(Mutex::new(())),
         }
     }
 
@@ -173,7 +218,10 @@ impl BluezManager {
     /// Resolve only the exact request that was displayed to the user.
     pub fn resolve_pairing_request(&self, expected: &PairingRequest, accept: bool) -> bool {
         self.is_pin_agent_active()
-            && self.agent_store.as_ref().is_some_and(|store| store.resolve_if_current(expected, accept))
+            && self
+                .agent_store
+                .as_ref()
+                .is_some_and(|store| store.resolve_if_current(expected, accept))
     }
 
     /// Gets a copy of pending pairing request (if pin agent is active).
@@ -184,14 +232,12 @@ impl BluezManager {
         agent_store.get_pending()
     }
 
-    pub async fn register_iap2<F: Fn(IapConnection) + Send + Sync + 'static>(
+    pub async fn register_iap2<F: Fn(IapConnection) -> bool + Send + Sync + 'static>(
         &mut self,
         // true if iPhone, false if Accessory
         server: bool,
         on_conn: F,
     ) -> BluezResult<()> {
-        let on_conn: BluezIapConnectionHandler = Arc::new(on_conn);
-
         let server_path = "/org/bluez/iap_server";
         let client_path: &'static str = "/org/bluez/iap_client";
 
@@ -199,6 +245,9 @@ impl BluezManager {
         let iap2_registered0 = iap2_registered.clone();
 
         let token = TOKENS.fetch_add(1, Ordering::Release) + 1; // at least 1
+        let admitted = self.iap2_registered.clone();
+        let on_conn: BluezIapConnectionHandler =
+            Arc::new(move |connection| admitted.load(Ordering::Acquire) == token && on_conn(connection));
 
         let server_profile = IapProfile::new(false, server_path, on_conn.clone(), move || {
             debug!("Server profile released");
@@ -210,7 +259,7 @@ impl BluezManager {
             let _ = iap2_registered0.compare_exchange(token, 0, Ordering::Acquire, Ordering::Acquire);
         });
 
-        self.iap2_conn = None;
+        self.unregister_iap2();
         self.iap2_registered.store(token, Ordering::Release);
 
         let conn = DbusConnection::new_async(Some((self.iap2_registered.clone(), token)))
@@ -313,10 +362,57 @@ impl BluezManager {
         Ok(())
     }
 
+    pub fn iap2_pager(&self) -> Option<Iap2Pager> {
+        let token = self.iap2_registered.load(Ordering::Acquire);
+        let conn = self.iap2_conn.as_ref()?;
+        (token != 0).then(|| Iap2Pager {
+            conn: Arc::downgrade(&conn.conn),
+            registered: self.iap2_registered.clone(),
+            token,
+            dispatch: self.iap2_dispatch.clone(),
+        })
+    }
+
+    fn retire_iap2_owner(&mut self) -> Option<DbusConnection> {
+        let _dispatch = self.iap2_dispatch.lock().unwrap();
+        self.iap2_registered.store(0, Ordering::Release);
+        self.iap2_conn.take()
+    }
+
     pub fn unregister_iap2(&mut self) {
         debug!("Unregistering iAP2 protocol");
-        self.iap2_conn = None; // Just drop the D-BUS conn
-        self.iap2_registered.store(0, Ordering::Release);
+        self.retire_iap2_owner();
+    }
+
+    /// Explicitly remove the old profiles on their owner connection. Calls
+    /// already sent by the pager precede this barrier on that same connection.
+    /// BlueZ 5.86 removes the profile's outstanding IO and pending callbacks.
+    pub async fn unregister_iap2_and_wait(&mut self) {
+        let Some(conn) = self.retire_iap2_owner() else {
+            return;
+        };
+        let proxy = Proxy::new("org.bluez", "/org/bluez", Duration::from_secs(2), conn.conn.clone());
+        let client = proxy.method_call::<(), _, _, _>(
+            "org.bluez.ProfileManager1",
+            "UnregisterProfile",
+            (dbus::Path::from("/org/bluez/iap_client"),),
+        );
+        let server = proxy.method_call::<(), _, _, _>(
+            "org.bluez.ProfileManager1",
+            "UnregisterProfile",
+            (dbus::Path::from("/org/bluez/iap_server"),),
+        );
+        let marker = proxy.method_call::<(), _, _, _>(
+            "org.bluez.ProfileManager1",
+            "UnregisterProfile",
+            (dbus::Path::from("/org/bluez/iap_v2"),),
+        );
+        let (client, server, _marker) = tokio::join!(client, server, marker);
+        if client.is_err() || server.is_err() {
+            debug!("Profile unregister did not acknowledge; closing revoked unique owner: {client:?}, {server:?}");
+        }
+        // Unique owner disconnect is the fallback. Callback admission was
+        // already revoked before awaiting this best-effort remote barrier.
     }
 
     /// Pings device to connect to iAP2 profile (as an accessory pinging an iPhone)
@@ -500,7 +596,7 @@ impl BluezManager {
 
 #[cfg(test)]
 mod registration_recovery_tests {
-    use super::{bluez_owner_changed, retire_registration, AtomicU32, Ordering};
+    use super::{AtomicU32, Ordering, bluez_owner_changed, retire_registration};
 
     #[test]
     fn bluez_service_loss_or_restart_invalidates_registration_only() {
@@ -526,5 +622,37 @@ mod registration_recovery_tests {
         assert_eq!(registration.load(Ordering::Acquire), 11);
         retire_registration(&registration, 11);
         assert_eq!(registration.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod pager_fence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_pager_and_unready_car_reject_before_bus_dispatch() {
+        let registered = Arc::new(AtomicU32::new(2));
+        let pager = Iap2Pager {
+            conn: Weak::new(),
+            registered,
+            token: 1,
+            dispatch: Arc::new(Mutex::new(())),
+        };
+        let stale = pager
+            .connect("hci0", "00:01:02:03:04:05", || true)
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("registration revoked"));
+        pager.registered.store(1, Ordering::Release);
+        let unready = pager
+            .connect("hci0", "00:01:02:03:04:05", || false)
+            .await
+            .unwrap_err();
+        assert!(unready.to_string().contains("registration revoked"));
+        let no_owner = pager
+            .connect("hci0", "00:01:02:03:04:05", || true)
+            .await
+            .unwrap_err();
+        assert!(no_owner.to_string().contains("owner closed"));
     }
 }

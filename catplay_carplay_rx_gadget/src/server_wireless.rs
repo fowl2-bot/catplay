@@ -48,6 +48,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     sink: Arc<dyn Fn() -> T + Send + Sync + 'static>,
 
     invites_blocked: bool,
+    admission: Arc<dyn Fn() -> bool + Send + Sync>,
     last_mac: Option<MacAddr6>,
 
     // BT "last-connect" cache file
@@ -95,6 +96,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 shared,
                 sink: Arc::new(sink),
                 invites_blocked: false,
+                admission: Arc::new(|| true),
                 last_mac: None,
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
@@ -287,6 +289,10 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         None
     }
 
+    pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
+        self.admission = Arc::new(admission);
+    }
+
     pub fn set_invites_blocked(&mut self, blocked: bool) {
         self.invites_blocked = blocked;
         if blocked {
@@ -300,10 +306,11 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
 
 impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
     async fn shutdown(&mut self) {
-        self.server.take().shutdown().await;
-
-        self.bluetooth.take();
         self.last_bt_peer_task.take();
+        if let Some(mut bluetooth) = self.bluetooth.take() {
+            bluetooth.shutdown().await;
+        }
+        self.server.take().shutdown().await;
     }
 }
 
@@ -324,11 +331,13 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
         if new.is_err() {
             debug!("Cleaning up due to error state");
+            self.last_bt_peer_task.take();
+            if let Some(mut bluetooth) = self.bluetooth.take() {
+                bluetooth.shutdown().await;
+            }
             if let Some(mut server) = self.server.take() {
                 server.shutdown().await;
             }
-            self.bluetooth.take();
-            self.last_bt_peer_task.take();
             self.last_multicast_check = None;
             self.last_mac.take();
         }
@@ -349,6 +358,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             return err.into();
         };
 
+        if !(self.admission)() {
+            self.set_invites_blocked(true);
+            return LocalState::Passive.into();
+        }
         self.load_bt_last_connect();
         self.sync_bt_last_connect();
 
@@ -429,6 +442,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
+                let admission = self.admission.clone();
+                mgr.set_connection_admission(move || admission());
                 mgr.start()
                     .await
                     .map_err(|e| LocalError::Bluetooth(e.into()))?;
@@ -561,6 +576,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 if self.last_bt_peer_task.is_none() {
                     let hci = hci.clone();
                     let peer_mac = *peer_mac;
+                    let admission = self.admission.clone();
+                    let Some(pager) = self
+                        .bluetooth
+                        .as_ref()
+                        .and_then(BluetoothManager::iap2_pager)
+                    else {
+                        return LocalError::Bluetooth(ArcBox::new(BluetoothError::ProfileLost)).into();
+                    };
                     let task = spawn(async move {
                         const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
                         const INVITE_RETRY: Duration = Duration::from_millis(100);
@@ -574,9 +597,17 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                         let mut slow = false;
 
                         loop {
-                            match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
+                            if !admission() {
+                                return;
+                            }
+                            match pager
+                                .connect(&hci, &peer_mac.to_string(), || admission())
+                                .await
+                            {
                                 Ok(_) => {
-                                    info!("Successful reconnect to iPhone peer {peer_mac}");
+                                    if admission() {
+                                        info!("Successful reconnect to iPhone peer {peer_mac}");
+                                    }
                                     return;
                                 }
                                 Err(err) => {
