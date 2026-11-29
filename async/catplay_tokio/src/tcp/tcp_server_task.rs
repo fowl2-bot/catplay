@@ -51,7 +51,9 @@ where
             let factory = factory.clone();
             let listener = TokioTcpListener::from_std(listener)?;
             let token = token.clone();
-            outer.push(Box::pin(async move { Self::listener_loop(ip, listener, factory, token).await }) as ListenerFuture);
+            outer.push(Box::pin(
+                async move { Self::listener_loop(ip, listener, factory, token).await },
+            ) as ListenerFuture);
         }
 
         Ok(Self {
@@ -132,6 +134,7 @@ where
                         Ok(v) => v,
                         Err(err) => {
                             match err.raw_os_error() {
+                                #[cfg(target_os = "linux")]
                                 Some(libc::ENODEV) | Some(libc::EBADF) | Some(libc::EINVAL) => {
                                     warn!("TcpServer listener for {ip}: device gone: {err:?}");
                                 }
