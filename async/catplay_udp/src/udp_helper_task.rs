@@ -2,15 +2,20 @@ use std::{
     io::{self, ErrorKind},
     marker::PhantomData,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    os::fd::AsRawFd,
     sync::{Arc, Mutex},
 };
+
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
+#[cfg(not(target_os = "linux"))]
+use tokio::net::UdpSocket as TokioUdpSocket;
 
 use crate::{AlignedOffsetBuf, UdpSender, UdpSession, UdpSocketPeer};
 use log::{debug, trace};
 use std::net::UdpSocket as StdUdpSocket;
 use tokio::{
-    io::unix::AsyncFd,
     select,
     sync::{Mutex as TokioMutex, Notify, mpsc, watch},
     task::JoinHandle,
@@ -36,7 +41,12 @@ pub(crate) struct Inner<F: UdpSession> {
 pub struct UdpHelperTask<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> {
     pub(crate) inner: Arc<Inner<F>>,
     icmp_error: mpsc::Receiver<io::Error>,
+    #[cfg(target_os = "linux")]
     fd: AsyncFd<i32>,
+    #[cfg(not(target_os = "linux"))]
+    readiness: TokioUdpSocket,
+    #[cfg(not(target_os = "linux"))]
+    receive_scratch: Box<[u8]>,
     peer_sink: Option<UdpHelperSink<F>>,
     batch: Box<[AlignedOffsetBuf<DATAGRAM_SIZE, PAD>]>,
 }
@@ -112,19 +122,37 @@ impl<F: UdpSession> UdpSocketPeer<F> for UdpHelperSink<F> {
     }
 }
 
-impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelperTask<DATAGRAM_SIZE, PAD, F> {
+impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession>
+    UdpHelperTask<DATAGRAM_SIZE, PAD, F>
+{
     fn new(inner: Arc<Inner<F>>, icmp_error: mpsc::Receiver<io::Error>) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let fd = AsyncFd::new(inner.socket.as_raw_fd())?;
+        #[cfg(not(target_os = "linux"))]
+        let readiness = TokioUdpSocket::from_std(inner.socket.try_clone()?)?;
         Ok(Self {
             inner,
             icmp_error,
+            #[cfg(target_os = "linux")]
             fd,
+            #[cfg(not(target_os = "linux"))]
+            readiness,
+            #[cfg(not(target_os = "linux"))]
+            receive_scratch: vec![0; 65536].into_boxed_slice(),
             peer_sink: None,
+            #[cfg(target_os = "linux")]
             batch: AlignedOffsetBuf::<DATAGRAM_SIZE, PAD>::new_batch_alloc(DATAGRAM_BATCH_SIZE),
+            #[cfg(not(target_os = "linux"))]
+            batch: AlignedOffsetBuf::<DATAGRAM_SIZE, PAD>::new_batch_zeroed_alloc(
+                DATAGRAM_BATCH_SIZE,
+            ),
         })
     }
 
-    fn bind_inner(addr: SocketAddr, session: F) -> Result<(Arc<Inner<F>>, mpsc::Receiver<io::Error>, SocketAddr), F::Error> {
+    fn bind_inner(
+        addr: SocketAddr,
+        session: F,
+    ) -> Result<(Arc<Inner<F>>, mpsc::Receiver<io::Error>, SocketAddr), F::Error> {
         let socket = StdUdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         let local = socket.local_addr()?;
@@ -150,7 +178,10 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelperTask<
         Ok((Self::new(inner, icmp_error)?, local))
     }
 
-    pub fn connect(addr: SocketAddr, session: F) -> Result<(Self, SocketAddr, UdpHelperSink<F>), F::Error> {
+    pub fn connect(
+        addr: SocketAddr,
+        session: F,
+    ) -> Result<(Self, SocketAddr, UdpHelperSink<F>), F::Error> {
         let bind_addr = if addr.is_ipv6() {
             SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into()
         } else {
@@ -163,11 +194,15 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelperTask<
     }
 
     #[allow(clippy::type_complexity)]
-    pub fn local_pair(session1: F, session2: F) -> Result<((Self, UdpHelperSink<F>), (Self, UdpHelperSink<F>)), F::Error> {
-        let bind_all = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into();
-        let (task1, local) = Self::bind(bind_all, session1)?;
-        let (task2, local, task2_sink) = Self::connect(local, session2)?;
-        let task1_sink = task1.connect_finish(local)?;
+    pub fn local_pair(
+        session1: F,
+        session2: F,
+    ) -> Result<((Self, UdpHelperSink<F>), (Self, UdpHelperSink<F>)), F::Error> {
+        let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into();
+        let (task1, local1) = Self::bind(loopback, session1)?;
+        let (task2, local2) = Self::bind(loopback, session2)?;
+        let task2_sink = task2.connect_finish(local1)?;
+        let task1_sink = task1.connect_finish(local2)?;
 
         Ok(((task1, task1_sink), (task2, task2_sink)))
     }
@@ -181,7 +216,10 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelperTask<
         Self::finish_peer_inner(&self.inner, remote)
     }
 
-    pub(crate) fn finish_peer_inner(inner: &Arc<Inner<F>>, remote: SocketAddr) -> Result<UdpHelperSink<F>, F::Error> {
+    pub(crate) fn finish_peer_inner(
+        inner: &Arc<Inner<F>>,
+        remote: SocketAddr,
+    ) -> Result<UdpHelperSink<F>, F::Error> {
         inner.set_peer.lock().unwrap().replace(remote);
         inner.connect_event_pending.notify_one();
         Ok(UdpHelperSink::new(inner.clone(), Some(remote)))
@@ -257,52 +295,105 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelperTask<
                 debug!("Returning on ICMP error: {err:?}");
                 UdpSleepOutcome::Error(err.into())
             }
-            ret = self.fd.readable() => {
-                let mut guard = match ret {
-                    Err(err) => {
-                        debug!("Returing on AsyncFd readable() err: {err:?}");
-                        return UdpSleepOutcome::Error(err.into());
-                    },
-                    Ok(v) => v
-                };
-
-                let mut error_pending: Option<_> = None;
-                let inner = self.inner.clone();
-                let fd = &self.fd;
-                let mut bufs = unsafe {
-                    AlignedOffsetBuf::build_recv_slices_from_slice::<DATAGRAM_BATCH_SIZE>(&mut self.batch)
-                };
-
-                while error_pending.is_none() && match fd.recvmmsg(&mut bufs, &mut |data, peer| {
-                    let Some(peer) = peer else {
-                        debug!("Datagram dropped due to invalid peer");
-                        return;
-                    };
-
-                    if error_pending.is_some() {
-                        return;
-                    }
-
-                    let sink = UdpHelperSink::new(inner.clone(), Some(peer));
-                    if let Err(err) = session.on_datagram(data, peer, &sink) && error_pending.is_none() {
-                        debug!("Error pending: {err:?}");
-                        error_pending.replace(err);
-                    }
-                }) {
-                    Ok(more) => more,
-                    Err(err) => {
-                        debug!("Returning on recvmmsg err: {err:?}");
-                        return UdpSleepOutcome::Error(err.into());
-                    }
-                } {}
-
-                guard.clear_ready();
-
-                match error_pending {
-                    Some(err) => UdpSleepOutcome::Error(err),
-                    None => UdpSleepOutcome::Continue,
+            ret = Self::readable(
+                #[cfg(target_os = "linux")] &self.fd,
+                #[cfg(not(target_os = "linux"))] &self.readiness,
+            ) => {
+                match ret {
+                    Ok(ready) => Self::receive_ready(
+                        &self.inner,
+                        ready,
+                        #[cfg(target_os = "linux")] &self.fd,
+                        #[cfg(not(target_os = "linux"))] &self.readiness,
+                        #[cfg(not(target_os = "linux"))] &mut self.receive_scratch,
+                        &mut self.batch,
+                        session,
+                    ),
+                    Err(err) => UdpSleepOutcome::Error(err.into()),
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn readable(
+        fd: &AsyncFd<i32>,
+    ) -> io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, i32>> {
+        fd.readable().await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn readable(socket: &TokioUdpSocket) -> io::Result<()> {
+        socket.readable().await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn receive_ready(
+        inner: &Arc<Inner<F>>,
+        mut guard: tokio::io::unix::AsyncFdReadyGuard<'_, i32>,
+        fd: &AsyncFd<i32>,
+        batch: &mut [AlignedOffsetBuf<DATAGRAM_SIZE, PAD>],
+        session: &mut F,
+    ) -> UdpSleepOutcome<F::Error> {
+        let mut error_pending = None;
+        let mut bufs =
+            unsafe { AlignedOffsetBuf::build_recv_slices_from_slice::<DATAGRAM_BATCH_SIZE>(batch) };
+        while error_pending.is_none()
+            && match fd.recvmmsg(&mut bufs, &mut |data, peer| {
+                let Some(peer) = peer else {
+                    debug!("Datagram dropped due to invalid peer");
+                    return;
+                };
+                if error_pending.is_some() {
+                    return;
+                }
+                let sink = UdpHelperSink::new(inner.clone(), Some(peer));
+                if let Err(err) = session.on_datagram(data, peer, &sink) {
+                    error_pending = Some(err);
+                }
+            }) {
+                Ok(more) => more,
+                Err(err) => return UdpSleepOutcome::Error(err.into()),
+            }
+        {}
+        guard.clear_ready();
+        match error_pending {
+            Some(err) => UdpSleepOutcome::Error(err),
+            None => UdpSleepOutcome::Continue,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn receive_ready(
+        inner: &Arc<Inner<F>>,
+        _: (),
+        socket: &TokioUdpSocket,
+        scratch: &mut [u8],
+        batch: &mut [AlignedOffsetBuf<DATAGRAM_SIZE, PAD>],
+        session: &mut F,
+    ) -> UdpSleepOutcome<F::Error> {
+        // Bound work per readiness event so cancellation and timers remain
+        // responsive even with a continuously readable socket.
+        for buf in batch.iter_mut() {
+            if inner.cancel_token.is_cancelled() {
+                return UdpSleepOutcome::Cancelled;
+            }
+            match socket.try_recv_from(scratch) {
+                Ok((n, peer)) => {
+                    let n = n.min(DATAGRAM_SIZE);
+                    // Buffer was fully initialized at construction; keep
+                    // the same payload alignment as the Linux fast path.
+                    let data = unsafe { buf.uninit_slice_mut() };
+                    data[..n].copy_from_slice(&scratch[..n]);
+                    let sink = UdpHelperSink::new(inner.clone(), Some(peer));
+                    if let Err(err) = session.on_datagram(&mut data[..n], peer, &sink) {
+                        return UdpSleepOutcome::Error(err);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return UdpSleepOutcome::Error(err.into()),
+            }
+        }
+        UdpSleepOutcome::Continue
     }
 }

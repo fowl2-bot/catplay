@@ -1,8 +1,15 @@
+#[cfg(target_os = "linux")]
 use libc::{iovec, mmsghdr, msghdr, sendmmsg, sockaddr_storage};
-use std::{io, mem::MaybeUninit, net::SocketAddr, os::fd::AsRawFd};
+#[cfg(not(target_os = "linux"))]
+use std::net::UdpSocket;
+use std::{io, net::SocketAddr};
+#[cfg(target_os = "linux")]
+use std::{mem::MaybeUninit, os::fd::AsRawFd};
 
+#[cfg(target_os = "linux")]
 use super::{sockaddr_storage_to_std, socketaddr_to_storage};
 
+#[cfg(target_os = "linux")]
 const IOV_MAX: usize = 128;
 
 /// Implements missing recvmmsg/sendmmsg functions from standard library to reduce overhead of RTP streaming.
@@ -22,6 +29,7 @@ pub trait UdpSender {
         F: FnMut(&mut [u8], Option<SocketAddr>);
 }
 
+#[cfg(target_os = "linux")]
 fn sendmmsg_parts(fd: &dyn AsRawFd, bufs: &[&[u8]], peer: Option<SocketAddr>) -> io::Result<usize> {
     let iov_size = bufs.len().min(IOV_MAX);
 
@@ -86,6 +94,7 @@ fn sendmmsg_parts(fd: &dyn AsRawFd, bufs: &[&[u8]], peer: Option<SocketAddr>) ->
     Ok(ret as usize)
 }
 
+#[cfg(target_os = "linux")]
 impl<S: AsRawFd> UdpSender for S {
     fn sendmmsg(&self, bufs: &[&[u8]], peer: Option<SocketAddr>) -> io::Result<usize> {
         if bufs.is_empty() {
@@ -111,6 +120,9 @@ impl<S: AsRawFd> UdpSender for S {
     where
         F: FnMut(&mut [u8], Option<SocketAddr>),
     {
+        if bufs.is_empty() {
+            return Ok(false);
+        }
         let mut iovecs: [_; IOV_MAX] = [MaybeUninit::<iovec>::uninit(); IOV_MAX];
         let mut addrs = [MaybeUninit::<sockaddr_storage>::uninit(); IOV_MAX];
         let mut hdrs = [MaybeUninit::<mmsghdr>::uninit(); IOV_MAX];
@@ -174,5 +186,152 @@ impl<S: AsRawFd> UdpSender for S {
         }
 
         Ok(true) // more data
+    }
+}
+
+/// Portable fallback for a nonblocking UDP socket. Retains datagram
+/// boundaries and reports the successfully sent prefix (including empty
+/// datagrams). A hard error before any progress is returned to the caller.
+#[cfg(not(target_os = "linux"))]
+impl UdpSender for UdpSocket {
+    fn sendmmsg(&self, bufs: &[&[u8]], peer: Option<SocketAddr>) -> io::Result<usize> {
+        let mut count = 0;
+        for buf in bufs {
+            let result = match peer {
+                Some(addr) => self.send_to(buf, addr),
+                None => self.send(buf),
+            };
+            match result {
+                Ok(n) if n == buf.len() => count += 1,
+                Ok(_) => {
+                    return if count > 0 {
+                        Ok(count)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "partial UDP datagram",
+                        ))
+                    };
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock || count > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    }
+
+    fn recvmmsg<F>(&self, bufs: &mut [&mut [u8]], on_data: &mut F) -> io::Result<bool>
+    where
+        F: FnMut(&mut [u8], Option<SocketAddr>),
+    {
+        // A full-size scratch datagram avoids Winsock WSAEMSGSIZE on
+        // caller buffers smaller than the received packet. Match Linux
+        // recvmmsg's existing clipped-delivery behavior.
+        let mut scratch = [0u8; 65536];
+        for buf in bufs.iter_mut().take(128) {
+            match self.recv_from(&mut scratch) {
+                Ok((n, peer)) => {
+                    let n = n.min(buf.len());
+                    buf[..n].copy_from_slice(&scratch[..n]);
+                    on_data(&mut buf[..n], Some(peer));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(!bufs.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    fn drain(socket: &UdpSocket, expected: usize) -> Vec<(Vec<u8>, Option<SocketAddr>)> {
+        let mut packets = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while packets.len() < expected && Instant::now() < deadline {
+            let mut a = [0u8; 8];
+            let mut b = [0u8; 8];
+            let mut bufs = [&mut a[..], &mut b[..]];
+            socket
+                .recvmmsg(&mut bufs, &mut |data, peer| {
+                    packets.push((data.to_vec(), peer))
+                })
+                .unwrap();
+            if packets.len() < expected {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        packets
+    }
+    fn roundtrip(addr: &str) {
+        let sender = UdpSocket::bind(addr).unwrap();
+        let receiver = UdpSocket::bind(addr).unwrap();
+        sender.set_nonblocking(true).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let local = sender.local_addr().unwrap();
+        let peer = receiver.local_addr().unwrap();
+        let large = [0x5a; 32];
+        assert_eq!(sender.sendmmsg(&[], Some(peer)).unwrap(), 0);
+        assert_eq!(
+            sender.sendmmsg(&[b"one", b"", &large], Some(peer)).unwrap(),
+            3
+        );
+        let received = drain(&receiver, 3);
+        assert_eq!(
+            received,
+            vec![
+                (b"one".to_vec(), Some(local)),
+                (vec![], Some(local)),
+                (vec![0x5a; 8], Some(local))
+            ]
+        );
+        sender.connect(peer).unwrap();
+        receiver.connect(local).unwrap();
+        assert_eq!(sender.sendmmsg(&[b"two", b"three"], None).unwrap(), 2);
+        assert_eq!(
+            drain(&receiver, 2),
+            vec![
+                (b"two".to_vec(), Some(local)),
+                (b"three".to_vec(), Some(local))
+            ]
+        );
+        let mut bufs: [&mut [u8]; 0] = [];
+        assert!(
+            !receiver
+                .recvmmsg(&mut bufs, &mut |_, _| panic!("unexpected datagram"))
+                .unwrap()
+        );
+    }
+    #[test]
+    fn ipv4_batch_and_peer_identity() {
+        roundtrip("127.0.0.1:0");
+    }
+    #[test]
+    fn ipv6_batch_and_peer_identity() {
+        roundtrip("[::1]:0");
+    }
+    #[test]
+    fn send_reports_prefix_when_later_datagram_is_oversized() {
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.set_nonblocking(true).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let peer = receiver.local_addr().unwrap();
+        let oversized = vec![1; 65536];
+        assert_eq!(
+            sender
+                .sendmmsg(&[b"ok", &oversized, b"not sent"], Some(peer))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            drain(&receiver, 1),
+            vec![(b"ok".to_vec(), Some(sender.local_addr().unwrap()))]
+        );
+        assert!(sender.sendmmsg(&[&oversized], Some(peer)).is_err());
     }
 }

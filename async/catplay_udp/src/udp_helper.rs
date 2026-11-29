@@ -10,7 +10,9 @@ pub struct UdpHelper<const DATAGRAM_SIZE_MAX: usize, const PAD: usize, F: UdpSes
     eof_consumed: bool,
 }
 
-impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventSleeper for UdpHelper<DATAGRAM_SIZE, PAD, F> {
+impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventSleeper
+    for UdpHelper<DATAGRAM_SIZE, PAD, F>
+{
     async fn sleep(&mut self) -> Option<EventToken> {
         if self.eof_consumed {
             return None;
@@ -22,7 +24,9 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventSleeper f
     }
 }
 
-impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventReconciler for UdpHelper<DATAGRAM_SIZE, PAD, F> {
+impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventReconciler
+    for UdpHelper<DATAGRAM_SIZE, PAD, F>
+{
     type Error = Option<F::Error>;
 
     async fn reconcile(&mut self) -> Result<(), Option<F::Error>> {
@@ -55,8 +59,12 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelper<DATA
     /// Connect to remote using provided bind address and return local bind address (corrected for port) and [UdpHelperSink].
     ///
     /// Returned [UdpHelperSink] is a utility that allows OOB datagram sends from any thread.
-    pub fn connect(addr: SocketAddr, session: F) -> Result<(Self, SocketAddr, UdpHelperSink<F>), F::Error> {
-        let (task, local_addr, sink) = UdpHelperTask::<DATAGRAM_SIZE, PAD, F>::connect(addr, session)?;
+    pub fn connect(
+        addr: SocketAddr,
+        session: F,
+    ) -> Result<(Self, SocketAddr, UdpHelperSink<F>), F::Error> {
+        let (task, local_addr, sink) =
+            UdpHelperTask::<DATAGRAM_SIZE, PAD, F>::connect(addr, session)?;
         Ok((Self::start(task), local_addr, sink))
     }
 
@@ -70,9 +78,16 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelper<DATA
 
     /// Create a local pair of connected sockets.
     #[allow(clippy::type_complexity)]
-    pub fn local_pair(session1: F, session2: F) -> Result<((Self, UdpHelperSink<F>), (Self, UdpHelperSink<F>)), F::Error> {
-        let ((task1, task1_sink), (task2, task2_sink)) = UdpHelperTask::<DATAGRAM_SIZE, PAD, F>::local_pair(session1, session2)?;
-        Ok(((Self::start(task1), task1_sink), (Self::start(task2), task2_sink)))
+    pub fn local_pair(
+        session1: F,
+        session2: F,
+    ) -> Result<((Self, UdpHelperSink<F>), (Self, UdpHelperSink<F>)), F::Error> {
+        let ((task1, task1_sink), (task2, task2_sink)) =
+            UdpHelperTask::<DATAGRAM_SIZE, PAD, F>::local_pair(session1, session2)?;
+        Ok((
+            (Self::start(task1), task1_sink),
+            (Self::start(task2), task2_sink),
+        ))
     }
 
     /// Complete the two-way connect process started by `bind()`, return [UdpHelperSink].
@@ -114,7 +129,9 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelper<DATA
     }
 }
 
-impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> AsyncShutdown for UdpHelper<DATAGRAM_SIZE, PAD, F> {
+impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> AsyncShutdown
+    for UdpHelper<DATAGRAM_SIZE, PAD, F>
+{
     async fn shutdown(&mut self) {
         debug!("UdpHelper shutdown was called!");
         self.inner.cancel_token.cancel();
@@ -128,7 +145,9 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> AsyncShutdown 
     }
 }
 
-impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> Drop for UdpHelper<DATAGRAM_SIZE, PAD, F> {
+impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> Drop
+    for UdpHelper<DATAGRAM_SIZE, PAD, F>
+{
     fn drop(&mut self) {
         debug!("UdpHelper was dropped!");
         self.inner.cancel_token.cancel();
@@ -190,7 +209,12 @@ mod tests {
     impl UdpSession for SessionTest {
         type Error = BasicIoError;
 
-        fn on_datagram(&mut self, data: &mut [u8], _peer: std::net::SocketAddr, sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
+        fn on_datagram(
+            &mut self,
+            data: &mut [u8],
+            _peer: std::net::SocketAddr,
+            sink: &dyn UdpSocketPeer<Self>,
+        ) -> Result<(), Self::Error> {
             debug!("Received {data:?}");
             if data == [2, 2, 2, 2] {
                 self.had_recv = true;
@@ -208,7 +232,11 @@ mod tests {
             Ok(())
         }
 
-        fn on_connect(&mut self, _peer: std::net::SocketAddr, sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
+        fn on_connect(
+            &mut self,
+            _peer: std::net::SocketAddr,
+            sink: &dyn UdpSocketPeer<Self>,
+        ) -> Result<(), Self::Error> {
             let _ = sink.send(&[2, 2, 2, 2]);
             let _ = sink.send_multiple(&[&[3, 3, 3, 3], &[4, 4, 4, 4]]);
             self.had_connect = true;
@@ -236,7 +264,9 @@ mod tests {
     #[tokio::test]
     async fn test_basic_session() {
         setup_test_logger(true);
-        let (socket1, socket2) = UdpHelper::<1500, 0, _>::local_pair(SessionTest::default(), SessionTest::default()).unwrap();
+        let (socket1, socket2) =
+            UdpHelper::<1500, 0, _>::local_pair(SessionTest::default(), SessionTest::default())
+                .unwrap();
 
         sleep(Duration::from_secs(1)).await;
 
@@ -261,7 +291,9 @@ mod tests {
     #[tokio::test]
     async fn test_icmp_oob() {
         setup_test_logger(true);
-        let (socket1, mut socket2) = UdpHelper::<1500, 0, _>::local_pair(SessionNoOp::default(), SessionNoOp::default()).unwrap();
+        let (socket1, mut socket2) =
+            UdpHelper::<1500, 0, _>::local_pair(SessionNoOp::default(), SessionNoOp::default())
+                .unwrap();
 
         // sleep(Duration::from_secs(1)).await;
         drop(socket1);
@@ -275,7 +307,9 @@ mod tests {
             sleep(Duration::from_secs(1)).await;
         }
 
-        socket2.0.wait().await;
+        tokio::time::timeout(Duration::from_secs(3), socket2.0.wait())
+            .await
+            .expect("UDP ICMP must reach EOF");
         assert!(socket2.0.eof());
 
         let status = socket2.0.status().err().unwrap().map_or(Ok(()), Err);
