@@ -550,54 +550,66 @@ mod imp {
                     // Do not let the bridge task keep the daemon (and therefore
                     // its browse sender) alive in a reference cycle.
                     let Some(inner) = weak.upgrade() else { return };
-                    let backend = MdnsSdBackend { inner };
-                    if backend.inner.disabled.load(Ordering::Acquire) {
+                    if inner.disabled.load(Ordering::Acquire) {
                         return;
                     }
-                    match event {
-                        ServiceEvent::ServiceResolved(service) => {
-                            let fullname = service.get_fullname().to_string();
-                            let snapshot = backend.inner.snapshot.lock().unwrap().clone();
-                            let result = resolved_addresses(&service, &snapshot, backend.inner.btype).and_then(|addresses| {
-                                meta_from_service_parts(
-                                    snapshot.name.clone(),
-                                    &fullname,
-                                    service.get_hostname(),
-                                    service.get_port(),
-                                    addresses,
-                                    service.get_properties().clone().into_property_map_str(),
-                                    backend.inner.btype,
-                                    &snapshot,
-                                )
-                            });
-                            match result {
-                                Ok(meta) => {
-                                    backend.inner.observed.lock().unwrap().insert(
-                                        fullname,
-                                        PortableObserved {
-                                            meta: meta.clone(),
-                                            expires_at: Instant::now() + OBSERVED_TTL,
-                                        },
-                                    );
-                                    let _ = backend.inner.event_tx.send(BackendEvent::Resolved(meta));
-                                }
-                                Err(err) => debug!("dropping out-of-scope mdns-sd result {fullname}: {err}"),
-                            }
-                        }
-                        ServiceEvent::ServiceRemoved(fullname, _) => {
-                            if let Ok(fullname) = fqdn(&fullname)
-                                && let Ok((_, service_type)) = split_fullname(&fullname)
-                            {
-                                backend.remove_observed(&fullname, &service_type);
-                            }
-                        }
-                        _ => {}
-                    }
+                    handle_browse_event(&inner, event);
                 }
                 if let Some(inner) = weak.upgrade() {
                     inner.browsers.lock().unwrap().remove(&service_type);
                 }
             });
+        }
+    }
+
+    /// Handle one mdns-sd browse event against the shared portable state.
+    /// Extracted from the bridge task so the DNS-SD field-order contract
+    /// (notably `ServiceRemoved(service_type, fullname)` in 0.22.0) is
+    /// directly unit-testable.
+    fn handle_browse_event(inner: &Arc<PortableInner>, event: ServiceEvent) {
+        let backend = MdnsSdBackend { inner: inner.clone() };
+        match event {
+            ServiceEvent::ServiceResolved(service) => {
+                let fullname = service.get_fullname().to_string();
+                let snapshot = backend.inner.snapshot.lock().unwrap().clone();
+                let result = resolved_addresses(&service, &snapshot, backend.inner.btype).and_then(|addresses| {
+                    meta_from_service_parts(
+                        snapshot.name.clone(),
+                        &fullname,
+                        service.get_hostname(),
+                        service.get_port(),
+                        addresses,
+                        service.get_properties().clone().into_property_map_str(),
+                        backend.inner.btype,
+                        &snapshot,
+                    )
+                });
+                match result {
+                    Ok(meta) => {
+                        backend.inner.observed.lock().unwrap().insert(
+                            fullname,
+                            PortableObserved {
+                                meta: meta.clone(),
+                                expires_at: Instant::now() + OBSERVED_TTL,
+                            },
+                        );
+                        let _ = backend.inner.event_tx.send(BackendEvent::Resolved(meta));
+                    }
+                    Err(err) => debug!("dropping out-of-scope mdns-sd result {fullname}: {err}"),
+                }
+            }
+            // mdns-sd 0.22.0: ServiceRemoved(service_type, fullname).
+            // The SECOND field is the removed instance fullname; the
+            // first is only the browse service type (crate doc:
+            // "A service instance (service_type, fullname) was removed").
+            ServiceEvent::ServiceRemoved(_browse_type, removed_fullname) => {
+                if let Ok(fullname) = fqdn(&removed_fullname)
+                    && let Ok((_, service_type)) = split_fullname(&fullname)
+                {
+                    backend.remove_observed(&fullname, &service_type);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -650,6 +662,75 @@ mod imp {
                 },
             ));
             assert!(!scoped_ip_matches_snapshot(&foreign_v4, &snapshot, 7));
+        }
+
+        #[tokio::test]
+        async fn service_removed_binds_fullname_not_browse_type() {
+            // mdns-sd 0.22.0 contract: ServiceRemoved(service_type, fullname).
+            // The browse type is the FIRST field; the removed instance fullname
+            // is the SECOND. Regression guard: rev/2 bound them reversed, so
+            // removal events were silently dropped and stopped peers lingered
+            // until OBSERVED_TTL.
+            let snapshot = InterfaceSnapshot::from_records(
+                "Ethernet",
+                BonjourType::Ipv4,
+                vec![AdapterRecord {
+                    name: "Ethernet".into(),
+                    adapter_id: Some("adapter-a".into()),
+                    index: Some(7),
+                    ip: "192.0.2.10".parse().unwrap(),
+                    up: true,
+                }],
+            )
+            .unwrap();
+            let (event_tx, mut event_rx) = broadcast::channel(8);
+            let meta = BonjourMeta {
+                iface: "Ethernet".into(),
+                hostname: "headunit.local.".into(),
+                port: 5000,
+                ips: vec!["192.0.2.10".parse().unwrap()],
+                addrs: vec![],
+                txt: HashMap::new(),
+                service_type: "_carplay-ctrl._tcp.local.".into(),
+                instance_name: "Dawn HU".into(),
+                fullname: "Dawn HU._carplay-ctrl._tcp.local.".into(),
+            };
+            let inner = Arc::new(PortableInner {
+                selector: "Ethernet".into(),
+                btype: BonjourType::Ipv4,
+                snapshot: Mutex::new(snapshot),
+                disabled: AtomicBool::new(false),
+                daemon: Mutex::new(None),
+                registrations: Mutex::new(HashMap::new()),
+                observed: Mutex::new({
+                    let mut map = HashMap::new();
+                    map.insert(
+                        "Dawn HU._carplay-ctrl._tcp.local.".to_string(),
+                        PortableObserved {
+                            meta,
+                            expires_at: Instant::now() + OBSERVED_TTL,
+                        },
+                    );
+                    map
+                }),
+                browsers: Mutex::new(HashSet::new()),
+                event_tx,
+            });
+            handle_browse_event(
+                &inner,
+                mdns_sd::ServiceEvent::ServiceRemoved("_carplay-ctrl._tcp.local.".into(), "Dawn HU._carplay-ctrl._tcp.local.".into()),
+            );
+            assert!(
+                inner.observed.lock().unwrap().is_empty(),
+                "ServiceRemoved must evict the observed instance"
+            );
+            match event_rx.try_recv() {
+                Ok(BackendEvent::Removed { service_type, fullname }) => {
+                    assert_eq!(fullname, "Dawn HU._carplay-ctrl._tcp.local.");
+                    assert_eq!(service_type, "_carplay-ctrl._tcp.local.");
+                }
+                other => panic!("expected BackendEvent::Removed, got {other:?}"),
+            }
         }
 
         #[tokio::test]
