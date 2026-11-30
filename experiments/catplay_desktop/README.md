@@ -16,14 +16,27 @@ cargo run --locked --features desktop -- --window-smoke
 cargo run --locked --features desktop
 ```
 Native x64 Windows MSVC is the primary target (Rust 1.100.1, VS 2026 Build
-Tools 18.12.1); Linux desktop requires C++ compiler, ALSA and X11 development
-packages. Default features do not require multimedia or native UI dependencies.
-On small hosts set CARGO_BUILD_JOBS=2. OpenH264 builds C++ sources via Cargo.
-The headless command decodes 30 generated frames without opening devices.
-The window smoke submits synthetic frames to a native window for three seconds;
-the normal window runs for 60 seconds or until Escape. Optional --audio opens
-CPAL output for a quiet generated tone; headless mode cannot open audio/window.
-No input is sent to a phone.
+Tools 18.12.1). If a native MSVC toolchain (jDev) is unavailable, a GNU
+fallback build may be used only when explicitly labeled as a GNU fallback; it
+is not MSVC/runtime validation. Linux desktop requires C++ compiler, ALSA and
+X11 development packages. Default features do not require multimedia or native
+UI dependencies. On small hosts set CARGO_BUILD_JOBS=2. OpenH264 builds C++
+sources via Cargo. The headless command decodes 30 generated frames without
+opening devices. The window smoke submits synthetic frames to a native window
+for three seconds; the normal window runs for 60 seconds or until Escape.
+Optional --audio opens CPAL output for a quiet generated tone; headless mode
+cannot open audio/window. No input is sent to a phone.
+
+## Bootstrap and orderly shutdown
+
+`catplay_desktop::bootstrap` installs best-effort process signal handlers
+(SIGINT/SIGTERM on Unix, console control events on Windows) that set an atomic
+shutdown flag. `presentation::run_source_with_shutdown` checks that flag in the
+window loop and exits cleanly: the last touch is released, audio output is
+dropped, and the process exits without leaking window/audio handles or
+background presentation threads. Startup errors are reported with step context
+and non-zero exit. No live radio, device, or audio validation is performed by
+this bootstrap.
 
 ## Architecture and tradeoffs
 
