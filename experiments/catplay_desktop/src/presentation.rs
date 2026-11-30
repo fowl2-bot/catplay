@@ -377,6 +377,7 @@ pub fn run_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Frame;
     use std::sync::Mutex;
 
     struct MockSource {
@@ -412,7 +413,7 @@ mod tests {
                 .is_some_and(|(_, g)| g == generation)
         }
         fn can_retain(&self, ownership_epoch: u64) -> bool {
-            self.retain_epoch.lock().unwrap() == &Some(ownership_epoch)
+            *self.retain_epoch.lock().unwrap() == Some(ownership_epoch)
         }
         fn decoder_failed(&self, _: u64) {}
         fn send_touch(&self, _: u64, _: [u8; 5]) -> bool {

@@ -74,11 +74,14 @@ impl State {
             handle.send_hid_report(Instant::now(), &self.hid, &report);
         }
     }
-    fn bump_ownership(&mut self) {
+    fn bump_epoch(&mut self) {
         self.ownership_epoch = self
             .ownership_epoch
             .checked_add(1)
             .expect("desktop ownership epoch exhausted");
+    }
+    fn bump_ownership(&mut self) {
+        self.bump_epoch();
         self.telemetry.ownership_revocations += 1;
     }
     fn reset_video(&mut self) {
@@ -360,7 +363,7 @@ impl AirPlayReceiverSink for Receiver {
         let id = s.next();
         s.screen = Some(id);
         s.configured = false;
-        s.bump_ownership();
+        s.bump_epoch();
         s.reset_video();
         Ok(Box::new(Screen {
             desktop: self.desktop.clone(),
@@ -456,7 +459,7 @@ impl ScreenReceiverSink for Screen {
             return Err(RtspError::Closed);
         }
         s.release_touch();
-        s.bump_ownership();
+        s.bump_epoch();
         s.reset_video();
         s.configured = true;
         self.config = Some(config);
