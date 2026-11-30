@@ -8,6 +8,7 @@ catplay_netif = { path = "../core/catplay_netif" }
 catplay_iap2_usb = { path = "../usb/catplay_iap2_usb", optional = true }
 catplay_iap2_usb_gadget = { path = "../usb/catplay_iap2_usb_gadget", optional = true }
 catplay_iap2_client = { path = "../async/catplay_iap2_client" }
+catplay_bt = { path = "../bluetooth/catplay_bt" }
 catplay_iap2_bt = { path = "../bluetooth/catplay_iap2_bt" }
 catplay_bt = { path = "../bluetooth/catplay_bt" }
 catplay_util = { path = "../core/catplay_util" }

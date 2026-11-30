@@ -10,6 +10,8 @@ table=catplay_lab_447
 receiver_mode=0
 receiver_pid=
 bluez_inhibited=0
+pairing_created=0
+pairing_dir=/run/catplay-lab-pairing-447
 if [[ $# == 3 && $1 == --receiver ]]; then
     receiver_mode=1
     receiver_binary=$2
@@ -29,6 +31,7 @@ if (( receiver_mode )); then
     [[ $(systemctl is-active bluetooth.service) == active ]]
     [[ $(systemctl is-enabled bluetooth.service) == enabled ]]
     [[ -z $(bluetoothctl devices Connected) ]]
+    [[ ! -e "$pairing_dir" ]]
     [[ $(sysctl -n net.ipv4.ip_local_port_range | tr '\t' ' ') == '32768 60999' ]]
     signer=$(ss -H -lnt 'sport = :19002' | awk '{print $4}')
     [[ "$signer" == 127.0.0.1:19002 ]]
@@ -59,6 +62,7 @@ cleanup() {
         kill -INT "$receiver_pid" 2>/dev/null
         wait "$receiver_pid" 2>/dev/null
     fi
+    if (( pairing_created )); then rm -rf -- "$pairing_dir" || rc=1; fi
     if (( bluez_inhibited )); then
         systemctl unmask --runtime bluetooth.service >/dev/null 2>&1 || rc=1
         systemctl start bluetooth.service || rc=1
@@ -179,6 +183,9 @@ print(p["wifi-security"]["psk"])
 PY2
 )
     export CATPLAY_LAB_WIFI_PASSWORD
+    mkdir -m 700 "$pairing_dir"
+    pairing_created=1
+    export CATPLAY_LAB_PAIRING_DIR="$pairing_dir"
     export CATPLAY_BT_BACKEND=kernel
     export CATPLAY_BT_STATE_DIR="$bond_dir"
     export RUST_LOG=off
@@ -198,6 +205,8 @@ for ((n=0;n<36;n++)); do
     printf 'STATIONS=%s LEASES=%s\n' "$stations" "$leases"
     if (( receiver_mode )); then
         grep -qx 'MFi certificate available (not logged)' "$dir/receiver.log" && echo "MFI_CERTIFICATE_AVAILABLE"
+        grep -E '^RECEIVER_PHASE=[a-z_]+$' "$dir/receiver.log" | tail -1 || :
+        grep -E '^PAIRING_(WINDOW_OPEN|CONFIRMATION_PENDING|DECISION_ACCEPTED=(true|false))$' "$dir/receiver.log" | tail -1 || :
         grep -qx 'screen stream opened' "$dir/receiver.log" && echo "SCREEN_STREAM_OPENED"
         if grep -Eq '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log"; then
             grep -E '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log" | tail -1

@@ -1,6 +1,8 @@
 //! Headless wireless receiver bring-up probe. Requires an explicitly approved lab
 //! radio configuration and a private, authenticated tunnel to the MFi backend.
-use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, fs, io, net::SocketAddr, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::PathBuf, sync::Arc, time::Duration};
+
+use catplay_bt::{BluetoothBackend, PairingRequest, configured_backend, kernel_owner};
 
 use async_trait::async_trait;
 use catplay_carplay::{
@@ -10,7 +12,7 @@ use catplay_carplay::{
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::EncodedVideoFrame,
 };
-use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, WirelessIdentityPaths};
+use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetState, WirelessIdentityPaths};
 use catplay_hap::HomekitStorageFile;
 use catplay_mfi::{MfiDevice, server::MfiDeviceRemoteClient};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
@@ -21,6 +23,103 @@ fn signer_address(value: &str) -> Result<SocketAddr, &'static str> {
         return Err("MFi endpoint must be a nonzero loopback socket; use a private tunnel");
     }
     Ok(addr)
+}
+
+// Optional lab-only local operator channel. The controller still enforces
+// its 120-second window and 30-second per-request deadline.
+struct LocalPairing {
+    dir: PathBuf,
+    opened: bool,
+    sequence: u64,
+    last: Option<PairingRequest>,
+}
+
+fn response_matches(answer: &str, sequence: u64, passkey: u32) -> bool {
+    answer.trim() == format!("accept {sequence} {passkey:06}")
+}
+
+impl LocalPairing {
+    fn new(dir: PathBuf) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(&dir)?;
+        if !dir.is_absolute() || !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o777 != 0o700 || fs::read_dir(&dir)?.next().is_some() {
+            return Err(io::Error::other("pairing directory must be fresh, absolute, root-owned and mode 0700"));
+        }
+        if configured_backend()? != BluetoothBackend::Kernel {
+            return Err(io::Error::other("local pairing requires kernel Bluetooth backend"));
+        }
+        Ok(Self { dir, opened: false, sequence: 0, last: None })
+    }
+
+    fn clear(&self) {
+        for name in ["request", "response", "request.tmp"] {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+    }
+
+    async fn tick(&mut self, adapter: &str) -> io::Result<()> {
+        let Some(handle) = kernel_owner(adapter) else {
+            self.clear();
+            self.last = None;
+            return Ok(());
+        };
+        if !self.opened {
+            handle.open_pairing().await?;
+            self.opened = true;
+            eprintln!("PAIRING_WINDOW_OPEN");
+        }
+        let Some(req) = handle.pending_pairing() else {
+            self.clear();
+            self.last = None;
+            return Ok(());
+        };
+        if !self.last.as_ref().is_some_and(|previous| previous.same_request(&req)) {
+            self.clear();
+            self.sequence += 1;
+            let tmp = self.dir.join("request.tmp");
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            writeln!(file, "{} {:06}", self.sequence, req.passkey)?;
+            fs::rename(tmp, self.dir.join("request"))?;
+            self.last = Some(req.clone());
+            eprintln!("PAIRING_CONFIRMATION_PENDING");
+        }
+        match fs::read_to_string(self.dir.join("response")) {
+            Ok(answer) => {
+                fs::remove_file(self.dir.join("response"))?;
+                let accept = response_matches(&answer, self.sequence, req.passkey);
+                if handle.resolve_pairing(&req, accept) {
+                    self.clear();
+                    eprintln!("PAIRING_DECISION_ACCEPTED={accept}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalPairing {
+    fn drop(&mut self) { self.clear(); }
+}
+
+fn phase(state: &Result<CarPlayWirelessGadgetState, catplay_carplay_rx_gadget::CarPlayWirelessGadgetError>) -> &'static str {
+    use CarPlayWirelessGadgetState::*;
+    match state {
+        Ok(Initial) => "initial",
+        Ok(WaitingForBluetooth { .. }) => "waiting_bluetooth",
+        Ok(StartingBluetooth { .. }) => "starting_bluetooth",
+        Ok(StartingBluetoothPower { .. }) => "powering_bluetooth",
+        Ok(WaitingForInterface { .. }) => "waiting_interface",
+        Ok(WaitingForInterfaceRunning { .. }) => "waiting_interface_running",
+        Ok(WaitingForStableMulticast { .. }) => "waiting_multicast",
+        Ok(StartingServer { .. }) => "starting_server",
+        Ok(StartingLastConnect { .. }) => "starting_last_connect",
+        Ok(Inviting) => "inviting",
+        Ok(Receiving) => "receiving",
+        Ok(Passive) => "passive",
+        Err(_) => "error",
+    }
 }
 
 struct Probe;
@@ -113,6 +212,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => HomekitStorageFile::memory(),
     };
     let bt_cache = state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned());
+    let mut pairing = std::env::var_os("CATPLAY_LAB_PAIRING_DIR").map(|p| LocalPairing::new(p.into())).transpose()?;
 
     let mfi = Arc::new(MfiDeviceRemoteClient::new(addr.to_string())?);
     if mfi.read_certificate()?.is_empty() {
@@ -131,8 +231,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         loop {
             let _ = receiver.reconcile().await;
             if previous.as_ref() != Some(receiver.state()) {
-                eprintln!("receiver state changed; error={}", receiver.state().is_err());
+                eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
                 previous = Some(receiver.state().clone());
+            }
+            if let Some(local) = pairing.as_mut() {
+                if let Err(e) = local.tick(&hci).await {
+                    receiver.shutdown().await;
+                    return Err(e.into());
+                }
             }
             tokio::select! {
                 result = &mut stop => {
@@ -151,6 +257,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn numeric_comparison_requires_current_sequence_and_exact_code() {
+        assert!(response_matches("accept 3 012345\n", 3, 12345));
+        for answer in ["accept 2 012345", "accept 3 12345", "accept 3 012346", "yes", "reject 3 012345"] {
+            assert!(!response_matches(answer, 3, 12345));
+        }
+    }
     #[test]
     fn signer_must_be_private_loopback() {
         assert!(signer_address("127.0.0.1:9000").is_ok());
