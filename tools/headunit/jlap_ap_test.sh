@@ -76,12 +76,15 @@ firewall=1
 nmcli --offline connection add type wifi ifname "$iface" con-name "$profile" autoconnect no ssid "$ssid" -- connection.uuid "$uuid" 802-11-wireless.mode ap 802-11-wireless.band bg 802-11-wireless.channel 6 802-11-wireless-security.key-mgmt wpa-psk 802-11-wireless-security.proto rsn 802-11-wireless-security.pairwise ccmp 802-11-wireless-security.group ccmp ipv4.method manual ipv4.addresses 10.42.77.1/24 ipv4.never-default yes ipv6.method link-local ipv6.never-default yes > "$dir/profile"
 python3 - "$dir/profile" <<'PY2'
 from pathlib import Path
+import os
 import secrets
 import sys
 p = Path(sys.argv[1])
 data = p.read_text()
 assert "[wifi-security]\n" in data
-p.write_text(data.replace("[wifi-security]\n", "[wifi-security]\npsk=" + secrets.token_hex(16) + "\n", 1))
+password = os.environ.get("CATPLAY_AP_TEST_PSK") or secrets.token_hex(16)
+assert 8 <= len(password) <= 63 and password.isascii() and password.isalnum()
+p.write_text(data.replace("[wifi-security]\n", "[wifi-security]\npsk=" + password + "\n", 1))
 PY2
 installed=1
 install -m 600 "$dir/profile" "$keyfile"
