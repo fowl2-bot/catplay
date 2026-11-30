@@ -1,0 +1,18 @@
+[package]
+name = "catplay_desktop_mic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+cpal-capture = ["dep:cpal"]
+
+[dependencies]
+catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }
+cpal = { version = "=0.16.0", optional = true, default-features = false }
+
+[dev-dependencies]
+catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }

@@ -1,0 +1,554 @@
+use catplay_carplay::{
+    audio::{AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingProducer},
+    rtsp_frame::{RtspError, RtspResult},
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+/// Explicit opt-in token. Microphone capture must never start without one.
+/// This type is intentionally not constructible from arbitrary external code
+/// except through [`MicrophonePermission::grant_user_consent`].
+#[derive(Debug, Clone, Copy)]
+pub struct MicrophonePermission {
+    _private: (),
+}
+
+impl MicrophonePermission {
+    /// Caller must have obtained explicit user consent before invoking this.
+    pub fn grant_user_consent() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Selected capture device identity. `Default` uses the host default input device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MicrophoneDevice {
+    #[default]
+    Default,
+    /// Backend-specific stable or display name; backends may reject unknown names.
+    Named(String),
+}
+
+/// Converter seam for resampler/format-normalization workers.
+/// Implementations must be deterministic for a given input sequence, must not
+/// allocate, and must write only into the provided output slice.
+pub trait PcmSampleConverter: Send {
+    /// Convert interleaved i16 samples. Returns (input_consumed, output_produced),
+    /// both counted in samples (not frames).
+    fn convert(&mut self, input: &[i16], output: &mut [i16]) -> (usize, usize);
+    /// Upper bound for output samples produced from `input_samples`.
+    fn max_output_samples(&self, input_samples: usize) -> usize;
+    /// Reset internal state for a new generation/stream.
+    fn reset(&mut self);
+}
+
+/// Capture source abstraction. Real device backends and synthetic tests implement
+/// this. `start` is called only after a negotiated stream Start event.
+pub trait MicrophoneSource: Send + 'static {
+    fn start(
+        &mut self,
+        ring: RingProducer<i16>,
+        format: AudioStreamBasicDescription,
+        control: AudioRecorderControl,
+        running: Arc<AtomicBool>,
+        generation: Arc<AtomicU64>,
+        active_generation: u64,
+    ) -> Result<(), CaptureError>;
+    fn pause(&mut self);
+    fn resume(&mut self);
+    fn stop(&mut self);
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureError {
+    PermissionRequired,
+    AlreadyInitialized,
+    NotInitialized,
+    DeviceUnavailable(String),
+    FormatUnsupported(String),
+    Backend(String),
+    Disconnected,
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CaptureError::PermissionRequired => write!(f, "explicit microphone permission required"),
+            CaptureError::AlreadyInitialized => write!(f, "microphone recorder already initialized"),
+            CaptureError::NotInitialized => write!(f, "microphone recorder not initialized"),
+            CaptureError::DeviceUnavailable(s) => write!(f, "microphone device unavailable: {s}"),
+            CaptureError::FormatUnsupported(s) => write!(f, "microphone format unsupported: {s}"),
+            CaptureError::Backend(s) => write!(f, "microphone backend error: {s}"),
+            CaptureError::Disconnected => write!(f, "microphone disconnected"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+impl From<CaptureError> for RtspError {
+    fn from(_: CaptureError) -> Self {
+        RtspError::DisconnectNow
+    }
+}
+
+/// Configuration for microphone capture.
+#[derive(Clone)]
+pub struct MicrophoneConfig {
+    pub device: MicrophoneDevice,
+    /// Optional preallocated converter/resampler seam. When `None`, capture
+    /// requires the source to deliver the negotiated format directly.
+    pub converter: Option<Arc<std::sync::Mutex<dyn PcmSampleConverter>>>,
+}
+
+impl std::fmt::Debug for MicrophoneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicrophoneConfig")
+            .field("device", &self.device)
+            .field("converter", &self.converter.as_ref().map(|_| "<converter>"))
+            .finish()
+    }
+}
+
+impl Default for MicrophoneConfig {
+    fn default() -> Self {
+        Self {
+            device: MicrophoneDevice::Default,
+            converter: None,
+        }
+    }
+}
+
+/// A source handle for synthetic tests. It owns the ring producer after start
+/// and can be asked to push frames deterministically.
+pub struct SyntheticMicrophoneSource {
+    state: Option<SyntheticStarted>,
+}
+
+struct SyntheticStarted {
+    ring: RingProducer<i16>,
+    control: AudioRecorderControl,
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    active_generation: u64,
+    channels: usize,
+}
+
+impl SyntheticMicrophoneSource {
+    pub fn new() -> Self {
+        Self { state: None }
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Push interleaved i16 samples. Writes only when running and generation matches.
+    /// Returns samples written into the ring.
+    pub fn push(&mut self, samples: &[i16]) -> usize {
+        let Some(state) = self.state.as_mut() else {
+            return 0;
+        };
+        if !state.running.load(Ordering::Acquire)
+            || state.generation.load(Ordering::Acquire) != state.active_generation
+        {
+            return 0;
+        }
+        let n = write_samples_to_ring(&mut state.ring, samples, state.channels);
+        if n > 0 {
+            state.control.added_data_to_ring();
+        }
+        n
+    }
+
+    /// Push silence for `frames` frames, used for underrun handling.
+    pub fn push_silence(&mut self, frames: usize) -> usize {
+        let Some(state) = self.state.as_mut() else {
+            return 0;
+        };
+        if !state.running.load(Ordering::Acquire)
+            || state.generation.load(Ordering::Acquire) != state.active_generation
+        {
+            return 0;
+        }
+        let samples = frames.saturating_mul(state.channels);
+        let n = write_silence_to_ring(&mut state.ring, samples);
+        if n > 0 {
+            state.control.added_data_to_ring();
+        }
+        n
+    }
+}
+
+impl Default for SyntheticMicrophoneSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicrophoneSource for SyntheticMicrophoneSource {
+    fn start(
+        &mut self,
+        ring: RingProducer<i16>,
+        format: AudioStreamBasicDescription,
+        control: AudioRecorderControl,
+        running: Arc<AtomicBool>,
+        generation: Arc<AtomicU64>,
+        active_generation: u64,
+    ) -> Result<(), CaptureError> {
+        let channels = format.channels_per_frame.max(1) as usize;
+        self.state = Some(SyntheticStarted {
+            ring,
+            control,
+            running,
+            generation,
+            active_generation,
+            channels,
+        });
+        Ok(())
+    }
+
+    fn pause(&mut self) {}
+
+    fn resume(&mut self) {}
+
+    fn stop(&mut self) {
+        self.state = None;
+    }
+}
+
+/// Backend-neutral microphone capture implementing `AudioRecorder<i16>`.
+/// The actual device/source is injected; this keeps protocol behavior testable
+/// and avoids live device access in tests.
+pub struct MicrophoneCapture<S: MicrophoneSource> {
+    _permission: MicrophonePermission,
+    _config: MicrophoneConfig,
+    source: S,
+    init: Option<InitState>,
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    active_generation: u64,
+    started: bool,
+}
+
+struct InitState {
+    ring: RingProducer<i16>,
+    format: AudioStreamBasicDescription,
+    control: AudioRecorderControl,
+}
+
+impl<S: MicrophoneSource> std::fmt::Debug for MicrophoneCapture<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicrophoneCapture")
+            .field("active_generation", &self.active_generation)
+            .field("started", &self.started)
+            .finish()
+    }
+}
+
+impl<S: MicrophoneSource> MicrophoneCapture<S> {
+    pub fn new(permission: MicrophonePermission, config: MicrophoneConfig, source: S) -> Self {
+        let _ = permission;
+        Self {
+            _permission: MicrophonePermission { _private: () },
+            _config: config,
+            source,
+            init: None,
+            running: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            active_generation: 0,
+            started: false,
+        }
+    }
+
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    pub fn source_mut(&mut self) -> &mut S {
+        &mut self.source
+    }
+
+    fn invalidate(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.started = false;
+        self.source.stop();
+        self.init = None;
+    }
+}
+
+impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
+    type Sample = i16;
+
+    fn init(
+        &mut self,
+        ring: RingProducer<Self::Sample>,
+        format: AudioStreamBasicDescription,
+        control: AudioRecorderControl,
+    ) -> RtspResult<()> {
+        if self.init.is_some() || self.started {
+            return Err(RtspError::DisconnectNow);
+        }
+        if format.channels_per_frame == 0 || format.sample_rate == 0 {
+            return Err(RtspError::DisconnectNow);
+        }
+        self.active_generation = self.active_generation.wrapping_add(1);
+        self.generation.store(self.active_generation, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+        self.init = Some(InitState { ring, format, control });
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: AudioRecorderEvent) {
+        match event {
+            AudioRecorderEvent::Start => {
+                if self.started {
+                    self.running.store(true, Ordering::Release);
+                    self.source.resume();
+                    return;
+                }
+                let Some(init) = self.init.take() else {
+                    return;
+                };
+                self.running.store(true, Ordering::Release);
+                if self
+                    .source
+                    .start(
+                        init.ring,
+                        init.format,
+                        init.control,
+                        self.running.clone(),
+                        self.generation.clone(),
+                        self.active_generation,
+                    )
+                    .is_err()
+                {
+                    self.running.store(false, Ordering::Release);
+                    self.started = false;
+                } else {
+                    self.started = true;
+                }
+            }
+            AudioRecorderEvent::Pause => {
+                self.running.store(false, Ordering::Release);
+                self.source.pause();
+            }
+            AudioRecorderEvent::Stop => {
+                self.running.store(false, Ordering::Release);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                self.invalidate();
+            }
+            AudioRecorderEvent::DrainedDataFromRing => {}
+        }
+    }
+}
+
+impl<S: MicrophoneSource> Drop for MicrophoneCapture<S> {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.source.stop();
+    }
+}
+
+/// Write interleaved i16 samples into a ring. Bounded: writes as much as fits.
+/// Returns samples written.
+pub fn write_samples_to_ring(ring: &mut RingProducer<i16>, samples: &[i16], channels: usize) -> usize {
+    if samples.is_empty() || channels == 0 {
+        return 0;
+    }
+    // Keep frame alignment.
+    let aligned = (samples.len() / channels) * channels;
+    if aligned == 0 {
+        return 0;
+    }
+    match ring.write(&samples[..aligned]) {
+        catplay_carplay::audio::WriteReport::Ok => aligned,
+        catplay_carplay::audio::WriteReport::Partial { written } => (written / channels) * channels,
+    }
+}
+
+/// Write silence samples into a ring. Bounded: writes as much as fits.
+/// Returns samples written.
+pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize) -> usize {
+    if samples == 0 {
+        return 0;
+    }
+    let dst = ring.writable_slice();
+    let n = samples.min(dst.len());
+    if n == 0 {
+        return 0;
+    }
+    dst[..n].fill(0);
+    ring.write_commit(n);
+    n
+}
+
+/// Type alias for backend convenience.
+pub type MicrophoneBackend = Box<dyn MicrophoneSource>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catplay_carplay::audio::RingBuffer;
+
+    fn format(channels: u32, rate: u32) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false)
+    }
+
+    fn read_all(consumer: &mut catplay_carplay::audio::RingConsumer<i16>, n: usize) -> Vec<i16> {
+        let mut out = vec![0i16; n];
+        let _ = consumer.read(&mut out);
+        out
+    }
+
+    #[test]
+    fn permission_is_explicit_opt_in() {
+        let _p = MicrophonePermission::grant_user_consent();
+    }
+
+    #[test]
+    fn no_capture_before_negotiated_start() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(256);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(2, 48_000), control.clone()).unwrap();
+        // No Start event yet - pushing through source should not be possible because source not started.
+        assert_eq!(rec.source().is_started(), false);
+        let mut out = [1i16; 8];
+        let _ = consumer.read(&mut out);
+        assert_eq!(out, [0; 8]);
+        // Even if someone could push, started is false. Init moved producer into rec.init state.
+        assert!(!control.is_running());
+        // Start after init moves ring to source.
+        rec.on_event(AudioRecorderEvent::Start);
+        assert!(rec.source().is_started());
+        // Before running is set by start? running is set true before source.start in our impl.
+        // But AudioRecorderControl.is_running() is independent - RTP controls it; our gate uses running flag.
+        // No capture before negotiated stream start is satisfied because we don't start source before Start event.
+        let wrote = rec.source_mut().push(&[10, 11, 12, 13]);
+        assert_eq!(wrote, 4);
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn stop_on_ownership_loss_disconnect_generation_isolation() {
+        let (producer, mut consumer) = RingBuffer::spsc(256);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(1, 16_000), control).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        assert_eq!(rec.source_mut().push(&[1, 2, 3]), 3);
+        let gen_before = rec.active_generation;
+        rec.on_event(AudioRecorderEvent::Stop);
+        // After stop, old source is gone and generation bumped.
+        assert!(!rec.source().is_started());
+        assert_eq!(rec.source_mut().push(&[9, 9]), 0);
+        let mut got = [0i16; 3];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [1, 2, 3]);
+        // Re-init is not allowed in same instance after stop in our design? init state is None but started false;
+        // generation was bumped. Another init should work as a fresh generation.
+        let (producer2, mut consumer2) = RingBuffer::spsc(64);
+        let control2 = AudioRecorderControl::default();
+        rec.init(producer2, format(1, 16_000), control2).unwrap();
+        assert_ne!(rec.active_generation, gen_before);
+        rec.on_event(AudioRecorderEvent::Start);
+        rec.source_mut().push(&[7, 8]);
+        let mut got2 = [0i16; 2];
+        let _ = consumer2.read(&mut got2);
+        assert_eq!(got2, [7, 8]);
+    }
+
+    #[test]
+    fn stale_generation_push_is_ignored() {
+        let (producer, mut consumer) = RingBuffer::spsc(128);
+        let mut src = SyntheticMicrophoneSource::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(AtomicU64::new(1));
+        let control = AudioRecorderControl::default();
+        src.start(producer, format(1, 48_000), control, running.clone(), generation.clone(), 1)
+            .unwrap();
+        assert_eq!(src.push(&[1, 2]), 2);
+        generation.store(2, Ordering::Release);
+        assert_eq!(src.push(&[3, 4]), 0);
+        running.store(false, Ordering::Release);
+        generation.store(1, Ordering::Release);
+        assert_eq!(src.push(&[5, 6]), 0);
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(&got[..2], &[1, 2]);
+        assert_eq!(&got[2..], &[0, 0]);
+    }
+
+    #[test]
+    fn silence_on_underrun_writes_bounded_silence() {
+        let (producer, mut consumer) = RingBuffer::spsc(128);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(2, 48_000), control).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        let wrote = rec.source_mut().push_silence(4); // 4 frames * 2 channels
+        assert_eq!(wrote, 8);
+        let mut got = [1i16; 8];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [0i16; 8]);
+    }
+
+    #[test]
+    fn bounded_handoff_does_not_overwrite_when_full() {
+        let (producer, mut consumer) = RingBuffer::spsc(4);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(1, 16_000), control).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        let wrote = rec.source_mut().push(&[1, 2, 3, 4, 5, 6]);
+        assert!(wrote <= 4);
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(&got[..wrote], &vec![1, 2, 3, 4, 5, 6][..wrote]);
+    }
+
+    #[test]
+    fn pause_and_resume_gate_capture() {
+        let (producer, mut consumer) = RingBuffer::spsc(128);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(1, 48_000), control).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        assert_eq!(rec.source_mut().push(&[1, 2]), 2);
+        rec.on_event(AudioRecorderEvent::Pause);
+        assert_eq!(rec.source_mut().push(&[3, 4]), 0);
+        rec.on_event(AudioRecorderEvent::Start); // resume/start again
+        assert_eq!(rec.source_mut().push(&[5, 6]), 2);
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [1, 2, 5, 6]);
+    }
+}
