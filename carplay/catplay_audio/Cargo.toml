@@ -10,6 +10,7 @@ aac_dec = ["dep:fdk-aac"]
 opus_enc = ["dep:opus2"]
 opus_dec = ["dep:opus2"]
 alac = ["dep:alac"]
+bundled-opus = ["opus2?/bundled"]
 
 [dependencies]
 catplay_ring = { path = "../catplay_ring" }

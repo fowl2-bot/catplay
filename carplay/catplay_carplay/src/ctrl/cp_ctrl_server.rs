@@ -1,9 +1,8 @@
 use std::io;
 
-use catplay_bonjour::{
-    Bonjour, BonjourCached, BonjourEntryHandle, BonjourLiveCache, BonjourType,
-    raw::{CarplayCtrlAnnounceParams, MdnsAnnouncer},
-};
+#[cfg(target_os = "linux")]
+use catplay_bonjour::raw::{CarplayCtrlAnnounceParams, MdnsAnnouncer};
+use catplay_bonjour::{Bonjour, BonjourCached, BonjourEntryHandle, BonjourLiveCache, BonjourType};
 use catplay_tokio::TcpServer;
 use catplay_util::{AsyncShutdown, EventSleeper, mpsc, notify::Notify};
 use log::{debug, warn};
@@ -17,6 +16,7 @@ use crate::{
 #[sleep_fut(self.car_cache.changed())]
 pub struct CarPlayCtrlServer {
     _bonjour: Bonjour,
+    #[cfg(target_os = "linux")]
     bonjour_id: String,
     bonjour_handle: Option<BonjourEntryHandle>,
     bonjour_handle_info: Option<BonjourEntryHandle>,
@@ -26,7 +26,9 @@ pub struct CarPlayCtrlServer {
     #[sleep]
     invite_rx: mpsc::UnboundedReceiver<CarPlayCtrlInvite>,
     invite_status: InviteStatus,
+    #[cfg(target_os = "linux")]
     port: u16,
+    #[cfg(target_os = "linux")]
     iface: String,
 
     car_cache: BonjourLiveCache<AirPlayBonjourEntry>,
@@ -83,14 +85,17 @@ impl CarPlayCtrlServer {
 
         Ok(Self {
             _bonjour: bonjour,
+            #[cfg(target_os = "linux")]
             bonjour_id: bonjour_id.into(),
             bonjour_handle,
             bonjour_handle_info,
+            #[cfg(target_os = "linux")]
             port,
             server,
             invite_rx,
             invite_status,
             car_cache,
+            #[cfg(target_os = "linux")]
             iface: iface.into(),
             notify: Notify::new(),
             had_first_invite: false,
@@ -105,6 +110,7 @@ impl CarPlayCtrlServer {
             handle.reannounce();
         }
 
+        #[cfg(target_os = "linux")]
         if !Self::USE_BONJOUR {
             let announcer = MdnsAnnouncer::new(&self.iface)?;
             let Some(addr_v6_ll) = announcer.ll_addr else {

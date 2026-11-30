@@ -1,4 +1,6 @@
-use catplay_hap::aes::{Aes128CtrKernelStream, Aes128CtrOpenSsl, Aes128CtrSoft};
+#[cfg(target_os = "linux")]
+use catplay_hap::aes::Aes128CtrKernelStream;
+use catplay_hap::aes::{Aes128CtrOpenSsl, Aes128CtrSoft};
 
 use std::hint::black_box;
 use std::sync::{
@@ -152,6 +154,7 @@ fn spawn_cpu_burners(stop: Arc<AtomicBool>, count: usize) -> Vec<thread::JoinHan
     handles
 }
 
+#[cfg(target_os = "linux")]
 fn run_kernel_ctr_stress() {
     if !stress_enabled() {
         return;
@@ -216,23 +219,26 @@ fn verify_test_vectors() {
     cipher.apply_keystream(&mut output);
     print_vector_result("soft", &output);
 
-    let mut output = TEST_PLAINTEXT;
-    match Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV) {
-        Ok(mut cipher) => {
-            eprintln!(
-                "aes_ctr/kernel keystream-only: {}",
-                if cipher.uses_keystream_only() {
-                    "enabled"
-                } else {
-                    "unsupported; fallback=legacy encrypt/XOR"
+    #[cfg(target_os = "linux")]
+    {
+        let mut output = TEST_PLAINTEXT;
+        match Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV) {
+            Ok(mut cipher) => {
+                eprintln!(
+                    "aes_ctr/kernel keystream-only: {}",
+                    if cipher.uses_keystream_only() {
+                        "enabled"
+                    } else {
+                        "unsupported; fallback=legacy encrypt/XOR"
+                    }
+                );
+                match cipher.apply_keystream(&mut output) {
+                    Ok(()) => print_vector_result("kernel", &output),
+                    Err(err) => eprintln!("aes_ctr/kernel test-vector: err apply={err:?} output={}", hex(&output)),
                 }
-            );
-            match cipher.apply_keystream(&mut output) {
-                Ok(()) => print_vector_result("kernel", &output),
-                Err(err) => eprintln!("aes_ctr/kernel test-vector: err apply={err:?} output={}", hex(&output)),
             }
+            Err(err) => eprintln!("aes_ctr/kernel test-vector: err init={err:?}"),
         }
-        Err(err) => eprintln!("aes_ctr/kernel test-vector: err init={err:?}"),
     }
 }
 
@@ -271,24 +277,27 @@ fn verify_test_vectors_ext() {
         );
     }
 
-    let mut output = expected.clone();
-    let mut cipher = Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV).expect("AF_ALG ctr(aes) init failed");
-    cipher
-        .apply_keystream(&mut output)
-        .expect("AF_ALG ctr(aes) apply failed");
-    warn_if_fake_encryption("kernel", &expected, &output);
-    let mut cipher = Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV).expect("AF_ALG ctr(aes) init failed");
-    cipher
-        .apply_keystream(&mut output)
-        .expect("AF_ALG ctr(aes) apply failed");
-    if output == expected {
-        eprintln!("aes_ctr/kernel ext-round-trip: OK");
-    } else {
-        eprintln!(
-            "aes_ctr/kernel ext-round-trip: err expected={} output={}",
-            hex(&expected),
-            hex(&output)
-        );
+    #[cfg(target_os = "linux")]
+    {
+        let mut output = expected.clone();
+        let mut cipher = Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV).expect("AF_ALG ctr(aes) init failed");
+        cipher
+            .apply_keystream(&mut output)
+            .expect("AF_ALG ctr(aes) apply failed");
+        warn_if_fake_encryption("kernel", &expected, &output);
+        let mut cipher = Aes128CtrKernelStream::new(&TEST_KEY, &TEST_IV).expect("AF_ALG ctr(aes) init failed");
+        cipher
+            .apply_keystream(&mut output)
+            .expect("AF_ALG ctr(aes) apply failed");
+        if output == expected {
+            eprintln!("aes_ctr/kernel ext-round-trip: OK");
+        } else {
+            eprintln!(
+                "aes_ctr/kernel ext-round-trip: err expected={} output={}",
+                hex(&expected),
+                hex(&output)
+            );
+        }
     }
 }
 
@@ -297,6 +306,7 @@ fn aes_ctr_throughput(c: &mut Criterion) {
     for _ in 0..10 {
         verify_test_vectors_ext();
     }
+    #[cfg(target_os = "linux")]
     run_kernel_ctr_stress();
 
     let mut group = c.benchmark_group("aes_ctr");
@@ -320,6 +330,7 @@ fn aes_ctr_throughput(c: &mut Criterion) {
         });
     });
 
+    #[cfg(target_os = "linux")]
     group.bench_function("kernel", |b| {
         let mut cipher = Aes128CtrKernelStream::new(&KEY, &IV)
             .expect("AF_ALG ctr(aes) init failed");

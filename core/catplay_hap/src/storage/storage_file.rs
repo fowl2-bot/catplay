@@ -6,7 +6,6 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, BufWriter, Read, Write},
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::Mutex,
 };
@@ -133,7 +132,7 @@ impl HomekitStorageFile {
 
     pub fn file_try(file_path: &str) -> Result<HomekitStorageRef, HomekitStorageError> {
         let path = Path::new(&file_path);
-        if !path.exists() || path.metadata()?.size() == 0 {
+        if !path.exists() || path.metadata()?.len() == 0 {
             info!("Initializing HomeKit with random identity");
             let me = Self::random_identity(Some(file_path));
             me.flush()?;

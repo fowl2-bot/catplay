@@ -50,6 +50,7 @@ std = [
 ]
 # If OpenSSL then OpenSSL for PairSetup, else Ring
 openssl = ["dep:openssl", "std"]
+vendored-openssl = ["openssl", "openssl/vendored"]
 # If fast_chacha then fast_chacha for HomeKitCipher, else Ring
 fast_chacha = []
 # Prefer AF_ALG AES-CTR backend when available.

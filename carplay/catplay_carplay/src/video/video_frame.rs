@@ -1,4 +1,5 @@
 use bytes::BytesMut;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 
 #[allow(unused)]
@@ -36,6 +37,7 @@ pub enum YuvLayout {
     Nv12,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct DmaBufPlane {
     pub fd: OwnedFd,
@@ -44,6 +46,7 @@ pub struct DmaBufPlane {
     pub modifier: u64,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct DmaBufFrame {
     pub width: u32,
@@ -77,6 +80,7 @@ pub trait YuvDecoded {
         [yuv[0].as_ptr(), yuv[1].as_ptr(), yuv[2].as_ptr()]
     }
 
+    #[cfg(unix)]
     fn dmabuf(&self) -> Option<&DmaBufFrame> {
         None
     }

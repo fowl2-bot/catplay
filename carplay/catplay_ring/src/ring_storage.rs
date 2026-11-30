@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use log::warn;
+#[cfg(unix)]
 use std::{
     mem,
     ptr::{self, NonNull},

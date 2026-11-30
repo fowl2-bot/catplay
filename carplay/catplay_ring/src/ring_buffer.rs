@@ -5,10 +5,9 @@ use std::{
     }, time::{Duration, Instant},
 };
 
-use crate::{
-    Bitmap,
-    ring_storage::{RingStorage, mmap_aligned_capacity},
-};
+#[cfg(unix)]
+use crate::ring_storage::mmap_aligned_capacity;
+use crate::{Bitmap, ring_storage::RingStorage};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum RingSegment<'a, T> {
@@ -491,12 +490,9 @@ impl<T: Copy + Default> RingBuffer<T> {
     }
 
     pub fn spsc(size: usize) -> (RingProducer<T>, RingConsumer<T>) {
-        let mut size = size.max(1).next_power_of_two();
-
+        let size = size.max(1).next_power_of_two();
         #[cfg(unix)]
-        if let Some(aligned) = mmap_aligned_capacity::<T>(size) {
-            size = aligned;
-        }
+        let size = mmap_aligned_capacity::<T>(size).unwrap_or(size);
 
         Self::new_unsplit(size).split()
     }
