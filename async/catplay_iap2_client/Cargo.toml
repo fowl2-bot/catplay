@@ -15,7 +15,6 @@ log = "0.4.28"
 thiserror = "2.0.17"
 bytes = "1.10.1"
 macaddr = "1.0.1"
-libc = "0.2"
 
 tokio = { version = "1.48.0", features = [
     "rt",
@@ -36,3 +35,6 @@ tokio = ["dep:tokio", "dep:tokio-util", "dep:futures"]
 mfi = ["dep:catplay_mfi"]
 
 default = ["tokio", "mfi"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

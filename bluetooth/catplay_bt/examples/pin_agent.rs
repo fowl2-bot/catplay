@@ -1,3 +1,10 @@
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("This example requires Linux Bluetooth");
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
 use std::error::Error;
 use std::time::Duration;
 
@@ -8,7 +15,7 @@ use log::info;
 use tokio::time::sleep;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
+async pub fn main() -> Result<(), Box<dyn Error>> {
     setup_test_logger(false);
     let mut mgr = BluezManager::new();
 
@@ -30,4 +37,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         sleep(Duration::from_millis(100)).await;
     }
+}
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux::main().unwrap();
 }

@@ -8,12 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{get_rfcomm_local_mac, get_rfcomm_peer_mac};
+use crate::{IAP_SERVER_UUID, IAP_CLIENT_UUID, get_rfcomm_local_mac, get_rfcomm_peer_mac};
 
 // pub const IAP_UUID: &str = "02030302-1d19-415f-86f2-22a2106a0a77"; // 0000fef0-0000-1000-8000-00805f9b34fb";
-pub const IAP_SERVER_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
-pub const IAP_CLIENT_UUID: &str = "00000000-deca-fade-deca-deafdecacafe";
-
 // iPhone exposes this UUID as "Wireless iAP v2". Doesn't seem to be used for anything.
 pub const IAP_V2_UUID: &str = "02030302-1d19-415f-86f2-22a2106a0a77";
 pub const IAP_CHANNEL: u16 = 19;
