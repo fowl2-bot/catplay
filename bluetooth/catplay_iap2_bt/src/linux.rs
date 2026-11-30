@@ -3,7 +3,7 @@ use std::{io, str::FromStr};
 use std::{net::TcpStream, os::fd::OwnedFd, sync::Mutex};
 use std::{sync::Arc, time::Duration};
 
-use catplay_bt::{BluetoothBackend, KernelController, KernelControllerHandle, configured_backend, kernel_address, require_kernel_owner, IapConnection, BluezError, BluezManager, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, HciSocket};
+use catplay_bt::{BluetoothBackend, KernelController, KernelControllerHandle, PairingMode, configured_backend, kernel_address, require_kernel_owner, IapConnection, BluezError, BluezManager, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, HciSocket};
 use catplay_iap2_client::{
     CsmRemote, CsmSession, CsmSessionCallback,
     tokio::{AsyncClient, AsyncClientStream},
@@ -157,8 +157,19 @@ impl BluetoothManager {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "kernel Bluetooth requires CATPLAY_BT_STATE_DIR"))?;
             self.registration_live.send_replace(false);
             self.registration_live = tokio::sync::watch::channel(true).0;
+            let mode = match std::env::var("CATPLAY_BT_PAIRING_MODE").as_deref() {
+                Ok("numeric") | Err(std::env::VarError::NotPresent) => PairingMode::NumericComparison,
+                Ok("just-works-lab") => PairingMode::JustWorks,
+                Ok(_) | Err(_) => {
+                    self.registration_live.send_replace(false);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "CATPLAY_BT_PAIRING_MODE must be numeric or just-works-lab",
+                    ).into());
+                }
+            };
             let callback = self.iap_callback(true);
-            let owner = KernelController::start(&self.adapter, alias, std::path::Path::new(&path), self.server, callback).await;
+            let owner = KernelController::start_with_mode(&self.adapter, alias, std::path::Path::new(&path), self.server, mode, callback).await;
             let owner = match owner {
                 Ok(owner) => owner,
                 Err(error) => {

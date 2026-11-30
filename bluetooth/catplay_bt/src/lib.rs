@@ -22,6 +22,8 @@ pub use backend::*;
 #[cfg(target_os = "linux")]
 pub use kernel::controller::{Controller as KernelController, ControllerHandle as KernelControllerHandle};
 #[cfg(target_os = "linux")]
+pub use kernel::pairing::PairingMode;
+#[cfg(target_os = "linux")]
 pub use bluez_manager::*;
 #[cfg(target_os = "linux")]
 pub use bluez_pin_agent::*;

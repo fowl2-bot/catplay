@@ -20,21 +20,47 @@ use crate::bluez_parse_path;
 type ArcMutexOption<T> = Arc<Mutex<Option<T>>>;
 type ArcMutex<T> = Arc<Mutex<T>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingKind {
+    NumericComparison,
+    JustWorks,
+}
+
 #[derive(Clone, Debug)]
 pub struct PairingRequest {
     pub hci: String,
     pub remote_mac: String,
     pub remote_name: Option<String>,
+    /// Numeric comparison passkey. Zero and meaningless for `PairingKind::JustWorks`.
     pub passkey: u32,
+    pub kind: PairingKind,
     responder: ArcMutexOption<oneshot::Sender<bool>>,
 }
 
 impl PairingRequest {
-    pub(crate) fn new(hci: String, remote_mac: String, remote_name: Option<String>, passkey: u32)
-        -> (Self, oneshot::Receiver<bool>)
-    {
+    pub(crate) fn new(
+        hci: String,
+        remote_mac: String,
+        remote_name: Option<String>,
+        passkey: u32,
+        kind: PairingKind,
+    ) -> (Self, oneshot::Receiver<bool>) {
         let (tx, rx) = oneshot::channel();
-        (Self { hci, remote_mac, remote_name, passkey, responder: Arc::new(Mutex::new(Some(tx))) }, rx)
+        (
+            Self {
+                hci,
+                remote_mac,
+                remote_name,
+                passkey,
+                kind,
+                responder: Arc::new(Mutex::new(Some(tx))),
+            },
+            rx,
+        )
+    }
+
+    pub fn is_just_works(&self) -> bool {
+        self.kind == PairingKind::JustWorks
     }
 
     /// Clones of the same pending confirmation share a responder. A new request
@@ -309,7 +335,7 @@ impl BluezPinAgent {
             return Err(MethodErr::failed("unparsable remote"));
         };
 
-        let (req, rx) = PairingRequest::new(hci, remote_mac, Self::get_remote_name(device), passkey);
+        let (req, rx) = PairingRequest::new(hci, remote_mac, Self::get_remote_name(device), passkey, PairingKind::NumericComparison);
         self.pending.store(req);
 
         Ok(rx)
@@ -463,6 +489,7 @@ mod pairing_identity_tests {
                 remote_mac: "fixture".into(),
                 remote_name: Some("fixture".into()),
                 passkey: 123456,
+                kind: PairingKind::NumericComparison,
                 responder: Arc::new(Mutex::new(Some(tx))),
             },
             rx,

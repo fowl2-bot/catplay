@@ -12,8 +12,8 @@ const BTPROTO_L2CAP: libc::c_int = 0;
 const BTPROTO_RFCOMM: libc::c_int = 3;
 const SOL_BLUETOOTH: libc::c_int = 274;
 const BT_SECURITY: libc::c_int = 4;
-// Require an authenticated SSP link key and encryption.
-const BT_SECURITY_HIGH: u8 = 3;
+pub const BT_SECURITY_MEDIUM: u8 = 2;
+pub const BT_SECURITY_HIGH: u8 = 3;
 
 #[repr(C)]
 struct SockAddrL2 {
@@ -159,9 +159,8 @@ pub async fn sdp_connect(local: MacAddr6, peer: MacAddr6) -> io::Result<AsyncFd<
     connect(fd, &l2cap(peer, 1)).await
 }
 
-fn secure_rfcomm() -> io::Result<OwnedFd> {
-    let fd = open(libc::SOCK_STREAM, BTPROTO_RFCOMM)?;
-    let option = [BT_SECURITY_HIGH, 0];
+pub fn set_security(fd: &impl AsRawFd, level: u8) -> io::Result<()> {
+    let option = [level, 0];
     check(unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
@@ -170,18 +169,23 @@ fn secure_rfcomm() -> io::Result<OwnedFd> {
             option.as_ptr().cast(),
             option.len() as libc::socklen_t,
         )
-    })?;
+    })
+}
+
+fn secure_rfcomm(level: u8) -> io::Result<OwnedFd> {
+    let fd = open(libc::SOCK_STREAM, BTPROTO_RFCOMM)?;
+    set_security(&fd, level)?;
     Ok(fd)
 }
 
-pub fn rfcomm_listener(local: MacAddr6, channel: u8) -> io::Result<AsyncFd<OwnedFd>> {
-    let fd = secure_rfcomm()?;
+pub fn rfcomm_listener(local: MacAddr6, channel: u8, security: u8) -> io::Result<AsyncFd<OwnedFd>> {
+    let fd = secure_rfcomm(security)?;
     bind(&fd, &rfcomm(local, channel))?;
     listen(fd)
 }
 
-pub async fn rfcomm_connect(local: MacAddr6, peer: MacAddr6, channel: u8) -> io::Result<OwnedFd> {
-    let fd = secure_rfcomm()?;
+pub async fn rfcomm_connect(local: MacAddr6, peer: MacAddr6, channel: u8, security: u8) -> io::Result<OwnedFd> {
+    let fd = secure_rfcomm(security)?;
     bind(&fd, &rfcomm(local, 0))?;
     Ok(connect(fd, &rfcomm(peer, channel)).await?.into_inner())
 }

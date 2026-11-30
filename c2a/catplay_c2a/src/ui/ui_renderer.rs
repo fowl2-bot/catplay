@@ -351,7 +351,7 @@ fn native_dashboard_pairing_encodes_and_redacts_debug() {
     let state = UiState::NativePairing {
         token: 1,
         device: "fixture-name".into(),
-        pin: 123456,
+        pin: Some(123456),
     };
     assert!(!format!("{state:?}").contains("123456"));
     assert!(!format!("{:?}", state.as_ops(800, 480, 160.0)).contains("123456"));
@@ -396,7 +396,7 @@ fn native_dashboard_export_preview() {
         .update(UiState::NativePairing {
             token: 1,
             device: "Demo phone".into(),
-            pin: 123456,
+            pin: Some(123456),
         })
         .unwrap();
     renderer

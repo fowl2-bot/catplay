@@ -2,7 +2,7 @@
 mod bonds;
 pub(crate) mod controller;
 pub(crate) mod mgmt;
-mod pairing;
+pub mod pairing;
 mod sdp;
 mod socket;
 mod transport;

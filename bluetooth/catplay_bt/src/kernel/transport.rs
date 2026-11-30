@@ -52,13 +52,17 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn bind(local: MacAddr6, phone: bool) -> io::Result<Self> {
+    pub fn bind(local: MacAddr6, phone: bool, security: u8) -> io::Result<Self> {
         Ok(Self {
             local,
             phone,
             sdp: socket::sdp_listener(local)?,
-            rfcomm: socket::rfcomm_listener(local, IAP_CHANNEL as u8)?,
+            rfcomm: socket::rfcomm_listener(local, IAP_CHANNEL as u8, security)?,
         })
+    }
+
+    pub fn set_security(&self, level: u8) -> io::Result<()> {
+        socket::set_security(self.rfcomm.get_ref(), level)
     }
 
     pub async fn run(
@@ -94,7 +98,12 @@ impl Listener {
     }
 }
 
-pub async fn connect(local: MacAddr6, peer: MacAddr6, remote_uuid: &str) -> io::Result<IapConnection> {
+pub async fn connect(
+    local: MacAddr6,
+    peer: MacAddr6,
+    remote_uuid: &str,
+    security: u8,
+) -> io::Result<IapConnection> {
     timeout(CONNECT_TIMEOUT, async {
         let fd = socket::sdp_connect(local, peer).await?;
         let mut discovery = sdp::Discovery::new(remote_uuid);
@@ -110,7 +119,7 @@ pub async fn connect(local: MacAddr6, peer: MacAddr6, remote_uuid: &str) -> io::
             }
         };
         drop(fd);
-        let fd = socket::rfcomm_connect(local, peer, channel).await?;
+        let fd = socket::rfcomm_connect(local, peer, channel, security).await?;
         Ok(IapConnection::new(true, fd, peer, local))
     })
     .await

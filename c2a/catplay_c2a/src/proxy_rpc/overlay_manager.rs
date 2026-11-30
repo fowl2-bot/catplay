@@ -456,7 +456,7 @@ impl OverlayManager {
                 if let Some(request) = self
                     .policy
                     .pending_pairing()
-                    .filter(|r| r.passkey <= 999999)
+                    .filter(|r| r.is_just_works() || r.passkey <= 999999)
                 {
                     if !self
                         .pairing
@@ -479,7 +479,7 @@ impl OverlayManager {
                                     String::new()
                                 }
                             }),
-                            pin: req.passkey,
+                            pin: if req.is_just_works() { None } else { Some(req.passkey) },
                         });
                     } else {
                         dashboard.deactivate();

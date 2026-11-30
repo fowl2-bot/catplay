@@ -28,7 +28,7 @@ const BG_COLOR: u32 = 0xFF0000FF;
 pub enum UiState {
     Hidden,
     NativeDashboard(View),
-    NativePairing { token: u64, device: String, pin: u32 },
+    NativePairing { token: u64, device: String, pin: Option<u32> },
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
     Pairing { device: String, pin: String },
@@ -297,7 +297,7 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
     });
 }
 
-fn native_pairing_ops(device: &str, pin: u32, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::{
         controller::PAIR_CONFIRM,
         layout::{Geometry, Rect},
@@ -318,38 +318,36 @@ fn native_pairing_ops(device: &str, pin: u32, width: i32, height: i32, dpi: f32)
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .take(32)
         .collect();
+    let (title, detail, action) = if let Some(pin) = pin {
+        (
+            "Confirm Bluetooth pairing".to_owned(),
+            format!("Match code: {pin:06}"),
+            "> Confirm matching code".to_owned(),
+        )
+    } else {
+        (
+            "Lab Just Works pairing".to_owned(),
+            "No numeric code; no MITM protection".to_owned(),
+            "> Accept this pairing request".to_owned(),
+        )
+    };
     let lines = [
         (
-            Rect {
-                x: 60,
-                y: 60,
-                w: 880,
-                h: 150,
-            },
-            "Confirm Bluetooth pairing".to_owned(),
+            Rect { x: 60, y: 60, w: 880, h: 150 },
+            title,
             0xF5F8FCFF,
         ),
         (
-            Rect {
-                x: 60,
-                y: 230,
-                w: 880,
-                h: 150,
-            },
+            Rect { x: 60, y: 230, w: 880, h: 150 },
             format!("Device: {}", if name.is_empty() { "Unknown" } else { &name }),
             0xE0E7EFFF,
         ),
         (
-            Rect {
-                x: 60,
-                y: 400,
-                w: 880,
-                h: 180,
-            },
-            format!("Match code: {pin:06}"),
+            Rect { x: 60, y: 400, w: 880, h: 180 },
+            detail,
             0xF5F8FCFF,
         ),
-        (PAIR_CONFIRM, "> Confirm matching code".to_owned(), 0x80E3D5FF),
+        (PAIR_CONFIRM, action, 0x80E3D5FF),
     ];
     ops.push(ASSET_OPS[1].clone());
     for (bounds, text, color) in lines {
