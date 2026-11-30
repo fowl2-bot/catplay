@@ -18,8 +18,8 @@ use catplay_carplay::{
     events::CommandQueue,
     modes::{ResourceConstraint, ResourceManager, ResourceState},
     msg::{
-        AudioFormat, AudioType, InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio, StreamDescriptionResponse,
-        StreamDescriptionScreen, StreamType, TeardownPayload,
+        AudioFormat, AudioType, Display, InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
+        StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
     },
     rtsp_frame::{RtspMethod, RtspRequest},
     rtsp_session::{

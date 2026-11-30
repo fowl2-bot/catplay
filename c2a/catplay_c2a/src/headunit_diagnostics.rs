@@ -72,6 +72,7 @@ fn display_capabilities(display: &Display) -> DisplayCapabilities {
         high_fidelity_touch: display.features.contains(DisplayFeature::HIGHFI_TOUCH),
         touchpad: display.features.contains(DisplayFeature::TOUCHPAD),
         primary_input_device: display.primary_input_device.as_ref().map(|v| match v {
+            PrimaryInputDevice::Unknown => "unknown",
             PrimaryInputDevice::TouchScreen => "touch_screen",
             PrimaryInputDevice::Touchpad => "touchpad",
             PrimaryInputDevice::Knob => "knob",

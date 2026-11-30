@@ -12,6 +12,7 @@ use catplay_lingo::{
     lingos::{LingoMessage, lingo_0x3 as display, lingo_0x4 as extended, lingo_0xa as audio},
     wire::{Outgoing, TransactionIntent},
 };
+use catplay_mfi::{MfiVersion, detect_mfi_version};
 use log::{debug, warn};
 
 #[derive(Default)]
@@ -717,9 +718,16 @@ impl CsmSession for CarPlayClientSession {
         }
 
         if let Some(_response) = packet.cast::<AuthenticationCertificate>() {
+            let certificate_len = _response.authentication_certificate.data.len();
+            let mfi_version = detect_mfi_version(&_response.authentication_certificate.data);
+            let challenge_len = match mfi_version {
+                MfiVersion::V2 => 20,
+                MfiVersion::V3 => 32,
+            };
+            debug!("Detected {mfi_version:?} device from {certificate_len}-byte certificate; sending {challenge_len}-byte challenge");
             self.send(
                 &RequestAuthenticationChallengeResponse {
-                    authentication_challenge: vec![0x42u8; 20].into(),
+                    authentication_challenge: vec![0x42u8; challenge_len].into(),
                 },
                 &_handle,
             )?;
@@ -780,7 +788,7 @@ impl CsmSession for CarPlayClientSession {
                 //     &_handle,
                 // )?;
             }
-            
+
             // iPhone does this GPS probe, but:
             // - it's probably irrelevant for compatibility
             // - by placing it here we don't properly gate it to be after power negotiations
@@ -799,7 +807,6 @@ impl CsmSession for CarPlayClientSession {
                     &_handle,
                 )?;
                 self.send(&StopLocationInformation {}, &_handle)?;
-
             }
             /*
                        NowPlayingUpdate { media_item: Some(MediaItem { persistent_id: None, title: None, media_type: [], rating: None, playback_duration_in_ms: None, album_persistent_id: None, album_title: None, album_track_number: None, album_track_count: None, album_disc_number: None, album_disc_count: None, artist_persistent_id: None, artist: None, album_artist_persistent_id: None, album_artist: None, genre_persistent_id: None, genre: None, composer_persistent_id: None, composer: None, is_part_of_compilation: None, is_like_supported: None, is_ban_supported: None, is_liked: None, is_banned: None, is_resident_on_device: None, artwork_file_transfer_id: Some(129), chapter_count: None }), playback_attributes: None }
@@ -819,6 +826,35 @@ impl CsmSession for CarPlayClientSession {
         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
             debug!("Got now playing request??: {snpu:?}");
             self.send_now_playing(_handle.clone())?;
+        }
+
+        if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
+            for &bluetooth_transport_component_identifier in &request.bluetooth_transport_component_identifier {
+                self.send(
+                    &BluetoothConnectionUpdate {
+                        bluetooth_transport_component_identifier,
+                        connected_bluetooth_profiles: Some(ConnectedBluetoothProfiles {
+                            bluetooth_hands_free: CsmFlag::No,
+                            bluetooth_phone_book_access: CsmFlag::No,
+                            bluetooth_audio_video_remote_control: CsmFlag::No,
+                            bluetooth_advanced_audio_distribution: CsmFlag::No,
+                            bluetooth_human_interface_device: CsmFlag::No,
+                            bluetooth_sensor_service: CsmFlag::No,
+                            bluetooth_iap2_link: CsmFlag::Yes,
+                            bluetooth_personal_area_network_access_point: CsmFlag::No,
+                            bluetooth_message_access: CsmFlag::No,
+                            bluetooth_passthrough_service: CsmFlag::No,
+                            bluetooth_gaming_service: CsmFlag::No,
+                            bluetooth_personal_area_network_client: CsmFlag::No,
+                            bluetooth_braille_service: CsmFlag::No,
+                            bluetooth_multi_stream_service: CsmFlag::No,
+                            bluetooth_legatt_client: CsmFlag::No,
+                            bluetooth_lea: CsmFlag::No,
+                        }),
+                    },
+                    &_handle,
+                )?;
+            }
         }
 
         if packet.cast::<PowerSourceUpdate>().is_some() {
@@ -859,26 +895,30 @@ impl CsmSession for CarPlayClientSession {
             }
         }
 
-        if packet.cast::<StartCommunicationsUpdates>().is_some() {
+        if let Some(request) = packet.cast::<StartCommunicationsUpdates>() {
             self.send(
                 &CommunicationsUpdate {
-                    signal_strength: Some(CommunicationsUpdateSignalStrength::Value5Bars),
-                    registration_status: Some(CommunicationsUpdateRegistrationStatus::RegisteredHome),
-                    airplane_mode_status: Some(false),
-                    carrier_name: Some("Mobile".into()),
-                    cellular_supported: Some(true),
-                    telephony_enabled: Some(true),
-                    face_time_audio_enabled: Some(false),
-                    face_time_video_enabled: Some(false),
-                    mute_status: Some(false),
-                    current_call_count: Some(0),
-                    new_voicemail_count: Some(0),
-                    initiate_call_available: Some(false),
-                    end_and_accept_available: Some(false),
-                    hold_and_accept_available: Some(false),
-                    swap_available: Some(false),
-                    merge_available: Some(false),
-                    hold_available: Some(false),
+                    signal_strength: request
+                        .signal_strength
+                        .then_some(CommunicationsUpdateSignalStrength::Value5Bars),
+                    registration_status: request
+                        .registration_status
+                        .then_some(CommunicationsUpdateRegistrationStatus::RegisteredHome),
+                    airplane_mode_status: request.airplane_mode_status.then_some(false),
+                    carrier_name: request.carrier_name.then_some("Mobile".into()),
+                    cellular_supported: request.cellular_supported.then_some(true),
+                    telephony_enabled: request.telephony_enabled.then_some(true),
+                    face_time_audio_enabled: request.face_time_audio_enabled.then_some(false),
+                    face_time_video_enabled: request.face_time_video_enabled.then_some(false),
+                    mute_status: request.mute_status.then_some(false),
+                    current_call_count: request.current_call_count.then_some(0),
+                    new_voicemail_count: request.new_voicemail_count.then_some(0),
+                    initiate_call_available: request.initiate_call_available.then_some(false),
+                    end_and_accept_available: request.end_and_accept_available.then_some(false),
+                    hold_and_accept_available: request.hold_and_accept_available.then_some(false),
+                    swap_available: request.swap_available.then_some(false),
+                    merge_available: request.merge_available.then_some(false),
+                    hold_available: request.hold_available.then_some(false),
                 },
                 &_handle,
             )?;
@@ -921,6 +961,8 @@ mod legacy_tests {
         downgrade: bool,
         remote: CsmRemote,
         csm_count: Mutex<usize>,
+        communications: Mutex<Vec<CommunicationsUpdate>>,
+        authentication_challenge_lengths: Mutex<Vec<usize>>,
         lingo: Mutex<Vec<Outgoing>>,
         lingo_link: Mutex<LingoLinkLayer>,
         sent_ids: Mutex<Vec<Option<u16>>>,
@@ -934,6 +976,8 @@ mod legacy_tests {
                 downgrade,
                 remote: CsmRemote::usb_gadget(),
                 csm_count: Mutex::new(0),
+                communications: Mutex::new(Vec::new()),
+                authentication_challenge_lengths: Mutex::new(Vec::new()),
                 lingo: Mutex::new(Vec::new()),
                 lingo_link: Mutex::new(lingo_link),
                 sent_ids: Mutex::new(Vec::new()),
@@ -965,7 +1009,19 @@ mod legacy_tests {
                 CsmSessionStatus::Writable
             }
         }
-        fn send(&self, _: &dyn AsCsmPacket) -> CsmSessionResult<()> {
+        fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
+            if let Some(update) = packet.as_csm().cast::<CommunicationsUpdate>() {
+                self.communications.lock().unwrap().push(update.clone());
+            }
+            if let Some(challenge) = packet
+                .as_csm()
+                .cast::<RequestAuthenticationChallengeResponse>()
+            {
+                self.authentication_challenge_lengths
+                    .lock()
+                    .unwrap()
+                    .push(challenge.authentication_challenge.data.len());
+            }
             *self.csm_count.lock().unwrap() += 1;
             Ok(())
         }
@@ -1002,6 +1058,176 @@ mod legacy_tests {
         fn send_file(&self, _: u8, _: u16, _: &[u8], _: Vec<u8>) {}
     }
 
+    fn communications_reply(request: StartCommunicationsUpdates) -> CommunicationsUpdate {
+        let handle = Handle::new(false);
+        let mut session = CarPlayClientSession::default();
+        futures::executor::block_on(session.start(handle.clone())).unwrap();
+        futures::executor::block_on(session.respond(request.into(), handle.clone())).unwrap();
+        let updates = handle.communications.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        updates[0].clone()
+    }
+
+    fn communications_param_ids(update: &CommunicationsUpdate) -> Vec<u16> {
+        use catplay_csm::decoder::{CsmPayloadEncode, CsmReader};
+
+        let bytes = update.serialize();
+        let mut reader = CsmReader::new(&bytes);
+        let mut ids = Vec::new();
+        reader.stream_all(|param| ids.push(param.id));
+        assert!(reader.take_error().is_none());
+        ids
+    }
+
+    #[test]
+    fn communications_empty_request_sends_no_params() {
+        let update = communications_reply(StartCommunicationsUpdates::default());
+        assert!(communications_param_ids(&update).is_empty());
+    }
+
+    #[test]
+    fn communications_legacy_request_omits_modern_params() {
+        let update = communications_reply(StartCommunicationsUpdates {
+            signal_strength: CsmFlag::Yes,
+            registration_status: CsmFlag::Yes,
+            airplane_mode_status: CsmFlag::Yes,
+            carrier_name: CsmFlag::Yes,
+            ..Default::default()
+        });
+        assert_eq!(communications_param_ids(&update), vec![0, 1, 2, 4]);
+        assert_eq!(update.airplane_mode_status, Some(false));
+        assert_eq!(update.carrier_name.unwrap().as_str(), "Mobile");
+    }
+
+    #[test]
+    fn communications_each_request_flag_selects_only_its_param() {
+        let cases = [
+            (
+                StartCommunicationsUpdates {
+                    signal_strength: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                0,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    registration_status: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    airplane_mode_status: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    carrier_name: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                4,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    cellular_supported: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                5,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    telephony_enabled: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                6,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    face_time_audio_enabled: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                7,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    face_time_video_enabled: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                8,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    mute_status: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                9,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    current_call_count: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                10,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    new_voicemail_count: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                11,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    initiate_call_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                12,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    end_and_accept_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                13,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    hold_and_accept_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                14,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    swap_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                15,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    merge_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                16,
+            ),
+            (
+                StartCommunicationsUpdates {
+                    hold_available: CsmFlag::Yes,
+                    ..Default::default()
+                },
+                17,
+            ),
+        ];
+        for (request, expected_id) in cases {
+            let update = communications_reply(request);
+            assert_eq!(communications_param_ids(&update), vec![expected_id]);
+        }
+    }
+
     #[test]
     fn downgrade_waits_for_idps_and_replies_with_same_transaction() {
         let handle = Handle::new(true);
@@ -1035,6 +1261,37 @@ mod legacy_tests {
         let handle = Handle::new(false);
         futures::executor::block_on(CarPlayClientSession::default().start(handle.clone())).unwrap();
         assert_eq!(*handle.csm_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn authentication_challenge_size_matches_mfi_certificate_generation() {
+        for (certificate_len, challenge_len) in [(1, 20), (606, 20), (607, 32), (609, 32), (610, 20), (1280, 20)] {
+            let handle = Handle::new(false);
+            let mut session = CarPlayClientSession::default();
+            let packet = AuthenticationCertificate {
+                authentication_certificate: vec![0; certificate_len].into(),
+            }
+            .into();
+
+            futures::executor::block_on(session.respond(packet, handle.clone())).unwrap();
+
+            assert_eq!(*handle.authentication_challenge_lengths.lock().unwrap(), vec![challenge_len]);
+        }
+    }
+
+    #[test]
+    fn authentication_challenge_defaults_unknown_certificate_sizes_to_mfi_v2() {
+        let handle = Handle::new(false);
+        let mut session = CarPlayClientSession::default();
+        for certificate_len in [0, 1281] {
+            let packet = AuthenticationCertificate {
+                authentication_certificate: vec![0; certificate_len].into(),
+            }
+            .into();
+
+            futures::executor::block_on(session.respond(packet, handle.clone())).unwrap();
+        }
+        assert_eq!(*handle.authentication_challenge_lengths.lock().unwrap(), vec![20, 20]);
     }
 
     #[test]
