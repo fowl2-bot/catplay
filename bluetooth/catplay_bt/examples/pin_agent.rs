@@ -15,7 +15,7 @@ use log::info;
 use tokio::time::sleep;
 
 #[tokio::main(flavor = "current_thread")]
-async pub fn main() -> Result<(), Box<dyn Error>> {
+pub async fn main() -> Result<(), Box<dyn Error>> {
     setup_test_logger(false);
     let mut mgr = BluezManager::new();
 

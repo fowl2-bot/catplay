@@ -70,8 +70,8 @@ impl PairingRequest {
 
 type JustWorksGate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
-fn allow_all_just_works(_: &str, _: &str) -> bool {
-    true
+fn deny_all_just_works(_: &str, _: &str) -> bool {
+    false
 }
 
 #[derive(Clone)]
@@ -84,7 +84,9 @@ impl Default for PairingStore {
     fn default() -> Self {
         Self {
             pending: Arc::new(Mutex::new(None)),
-            just_works_gate: Arc::new(Mutex::new(Arc::new(allow_all_just_works))),
+            // Secure default: standard Just Works is rejected unless an explicit
+            // bounded re-pair window is installed by the receiver flow.
+            just_works_gate: Arc::new(Mutex::new(Arc::new(deny_all_just_works))),
         }
     }
 }
@@ -320,7 +322,10 @@ impl BluezPinAgent {
         };
         if !self.pending.just_works_allowed(&adapter, &remote_mac) {
             warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
-            return Err(MethodErr::rejected("Just Works pairing requires explicit bounded authorization"));
+            return Err(MethodErr::from((
+                "org.bluez.Error.Rejected",
+                "Just Works pairing requires explicit bounded authorization",
+            )));
         }
         Ok(())
     }
@@ -514,5 +519,37 @@ mod pairing_identity_tests {
         store.set_just_works_gate(window.gate());
         assert!(store.just_works_allowed("hci0", "AA:BB:CC:DD:EE:FF"));
         assert!(!store.just_works_allowed("hci0", "11:22:33:44:55:66"));
+    }
+
+    #[test]
+    fn default_just_works_gate_denies_unbounded_requests() {
+        let store = BluezPinAgentStore::default();
+        assert!(!store.just_works_allowed("hci0", "AA:BB:CC:DD:EE:FF"));
+    }
+
+    #[test]
+    fn request_authorization_rejects_with_bluez_rejected_error() {
+        let (agent, store) = BluezPinAgent::new(|| {});
+        let err = agent
+            .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            .unwrap_err();
+        assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
+        assert!(!store.just_works_allowed("hci0", "AA:BB:CC:DD:EE:FF"));
+    }
+
+    #[test]
+    fn request_authorization_allows_only_bounded_repair_window() {
+        let (agent, store) = BluezPinAgent::new(|| {});
+        let window = JustWorksRepairWindow::default();
+        window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(60));
+        store.set_just_works_gate(window.gate());
+
+        assert!(agent
+            .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            .is_ok());
+        let err = agent
+            .request_authorization("/org/bluez/hci0/dev_11_22_33_44_55_66")
+            .unwrap_err();
+        assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
     }
 }

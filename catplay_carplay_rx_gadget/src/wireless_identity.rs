@@ -35,8 +35,7 @@ impl WirelessIdentityPaths {
     }
 
     pub fn ensure_private_dir(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        set_private_dir(&self.dir)
+        ensure_private_dir_path(&self.dir)
     }
 
     /// Loads a persisted WPA2 passphrase, or generates and stores a new one.
@@ -44,9 +43,11 @@ impl WirelessIdentityPaths {
     /// WPA2-PSK ASCII constraints and avoids ambiguous symbols.
     pub fn load_or_create_wifi_passphrase(&self) -> io::Result<String> {
         self.ensure_private_dir()?;
-        match fs::read_to_string(self.wifi_secret()) {
+        match read_private_file(&self.wifi_secret()) {
             Ok(existing) => {
-                let pass = existing.trim_end_matches(['\n', '\r']).to_string();
+                let pass = String::from_utf8(existing)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WPA passphrase must be UTF-8"))?;
+                let pass = pass.trim_end_matches(['\n', '\r']).to_string();
                 validate_wpa_passphrase(&pass)?;
                 Ok(pass)
             }
@@ -61,9 +62,12 @@ impl WirelessIdentityPaths {
 
     /// Loads a persisted WPA2 passphrase if present.
     pub fn load_wifi_passphrase(&self) -> io::Result<Option<String>> {
-        match fs::read_to_string(self.wifi_secret()) {
+        self.ensure_private_dir()?;
+        match read_private_file(&self.wifi_secret()) {
             Ok(existing) => {
-                let pass = existing.trim_end_matches(['\n', '\r']).to_string();
+                let pass = String::from_utf8(existing)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WPA passphrase must be UTF-8"))?;
+                let pass = pass.trim_end_matches(['\n', '\r']).to_string();
                 validate_wpa_passphrase(&pass)?;
                 Ok(Some(pass))
             }
@@ -82,9 +86,21 @@ impl WirelessIdentityPaths {
     /// Removes persisted state files but keeps the directory. This is explicit
     /// revocation/reset; it does not touch BlueZ adapter state.
     pub fn reset(&self) -> io::Result<()> {
+        self.ensure_private_dir()?;
         for path in [self.homekit_db(), self.wifi_secret(), self.bt_last_connect()] {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::remove_file(&path)?;
+                }
+                Ok(meta) if meta.is_file() => {
+                    fs::remove_file(&path)?;
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "state file must be a regular file",
+                    ));
+                }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
@@ -123,9 +139,62 @@ fn random_hex_passphrase() -> io::Result<String> {
     Ok(out)
 }
 
+fn reject_symlink(path: &Path, kind: &str) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{kind} must not be a symlink"),
+        ));
+    }
+    Ok(())
+}
+
+fn read_private_file(path: &Path) -> io::Result<Vec<u8>> {
+    reject_symlink(path, "state file")?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "state file must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state file must be private (0600)",
+            ));
+        }
+    }
+    fs::read(path)
+}
+
 fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| io::Error::other("missing parent"))?;
-    let tmp = parent.join(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("state")));
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    ensure_private_dir_path(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state file must not be a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state file must be a regular file",
+            ));
+        }
+    }
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state")
+    ));
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -135,33 +204,89 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = fs::remove_file(path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "state file must be a regular file after rename",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            let _ = fs::remove_file(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state file must be private (0600)",
+            ));
+        }
     }
     sync_dir(parent)?;
     Ok(())
 }
 
-fn set_private_dir(path: &Path) -> io::Result<()> {
+fn ensure_private_dir_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state directory must not be a symlink",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state path is not a directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state directory must not be a symlink",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs::metadata(path)?;
-        if !meta.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "state path is not a directory"));
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state directory must not be a symlink",
+            ));
         }
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state directory must not be a symlink",
+                ));
+            }
         }
-        // Best-effort ownership check: refuse group/world readable dirs.
-        let meta = fs::metadata(path)?;
+        let meta = fs::symlink_metadata(path)?;
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -246,5 +371,57 @@ mod tests {
         assert!(!paths.homekit_db().exists());
         assert!(!paths.bt_last_connect().exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_state_dir() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir();
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link");
+        symlink(&real, &link).unwrap();
+        let paths = WirelessIdentityPaths::new(&link);
+        let err = paths.ensure_private_dir().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_state_files() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir();
+        let outside = dir.join("outside-secret");
+        fs::write(&outside, b"abcdefghijklmnop").unwrap();
+        let paths = WirelessIdentityPaths::new(&dir);
+        symlink(&outside, paths.wifi_secret()).unwrap();
+        let err = paths.load_wifi_passphrase().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = paths.save_wifi_passphrase("abcdefghijklmnop").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_parent_dir_for_writes() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir();
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link");
+        symlink(&real, &link).unwrap();
+        let paths = WirelessIdentityPaths::new(&link);
+        let err = paths.save_wifi_passphrase("abcdefghijklmnop").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // Ensure it did not write through the symlink.
+        assert!(!real.join("wifi_wpa2_psk").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }
