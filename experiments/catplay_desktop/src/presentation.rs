@@ -96,10 +96,20 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
 /// Runs on the window-owner thread. Receiver and transport remain on their
 /// own workers. No radio, authentication or network side effects here.
 /// Holds at most one future decoded frame and one currently displayed frame.
-#[derive(Debug, Default)]
+/// Categorical counts are for offline diagnosis; no payloads, addresses or keys.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PresentationStats {
     pub frames: u64,
     pub submissions: u64,
+    pub black_submissions: u64,
+    pub retained_frames: u64,
+    pub codec_errors: u64,
+    pub generation_changes: u64,
+    pub ownership_clears: u64,
+}
+
+fn clearable(shown: &DecodedFrame, source: &dyn PresentationSource) -> bool {
+    !source.is_current(shown.generation) && !source.can_retain(shown.ownership_epoch)
 }
 
 pub fn run_source(
@@ -143,26 +153,30 @@ pub fn run_source(
         while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
             if pending
                 .as_ref()
-                .is_some_and(|(_, f)| !source.is_current(f.generation))
+                .is_some_and(|(_, f)| clearable(f, &*source))
             {
                 pending = None;
             }
-            if shown
-                .as_ref()
-                .is_some_and(|f| !source.is_current(f.generation))
-            {
+            if shown.as_ref().is_some_and(|f| clearable(f, &*source)) {
                 if let Some(f) = shown.take() {
                     if let Some(report) = touch.cancel() {
                         source.send_touch(f.generation, report);
                     }
                 }
+                stats.ownership_clears += 1;
             }
             if pending.is_none() {
                 if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
                         match decoder.decode(&packet) {
                             Ok(Some(f)) if f.width * h == f.height * w => pending = Some((deadline, f)),
-                            Ok(Some(_)) | Err(_) => {
+                            Ok(Some(_)) => {
+                                stats.codec_errors += 1;
+                                decoder.reset()?;
+                                source.decoder_failed(packet.generation);
+                            }
+                            Err(_) => {
+                                stats.codec_errors += 1;
                                 decoder.reset()?;
                                 source.decoder_failed(packet.generation);
                             }
@@ -181,10 +195,16 @@ pub fn run_source(
                         .as_ref()
                         .is_some_and(|f| f.generation != frame.generation)
                     {
+                        if source.can_retain(shown.as_ref().expect("checked above").ownership_epoch) {
+                            stats.retained_frames = stats.retained_frames.saturating_add(1);
+                        }
+                        stats.generation_changes += 1;
                         if let Some(old) = shown.as_ref() {
                             if let Some(report) = touch.cancel() {
                                 source.send_touch(old.generation, report);
                             }
+                        } else {
+                            touch.cancel();
                         }
                     }
                     shown = Some(frame);
@@ -325,11 +345,23 @@ pub fn run_source(
             // Check again immediately before submission. Native window submission
             // and receiver ownership change are not atomic; next tick clears the
             // surface. Strict GPU fencing is a later hardware-integration gate.
-            if let Some(f) = shown.as_ref().filter(|f| source.is_current(f.generation)) {
+            if let Some(f) = shown
+                .as_ref()
+                .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
+                .filter(|f| f.width * h == f.height * w)
+            {
                 window.update_with_buffer(&f.pixels, f.width, f.height)?;
+                stats.submissions += 1;
+            } else if shown.as_ref().is_some() {
+                // Retained frame is dimensionally incompatible; clear rather than
+                // presenting corrupted geometry.
+                window.update_with_buffer(&blank, w, h)?;
+                stats.black_submissions += 1;
                 stats.submissions += 1;
             } else {
                 window.update_with_buffer(&blank, w, h)?;
+                stats.black_submissions += 1;
+                stats.submissions += 1;
             }
         }
         Ok(())
@@ -340,4 +372,82 @@ pub fn run_source(
     drop(output);
     result?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockSource {
+        current: Mutex<Option<(u64, u64)>>, // (ownership_epoch, generation)
+        retain_epoch: Mutex<Option<u64>>,
+    }
+    impl MockSource {
+        fn new(ownership_epoch: u64, generation: u64) -> Self {
+            Self {
+                current: Mutex::new(Some((ownership_epoch, generation))),
+                retain_epoch: Mutex::new(Some(ownership_epoch)),
+            }
+        }
+        fn revoke(&self) {
+            *self.current.lock().unwrap() = None;
+            *self.retain_epoch.lock().unwrap() = None;
+        }
+        fn resync(&self, generation: u64) {
+            let mut current = self.current.lock().unwrap();
+            if let Some((epoch, _)) = *current {
+                *current = Some((epoch, generation));
+            }
+        }
+    }
+    impl PresentationSource for MockSource {
+        fn pop_video(&self) -> Option<(Instant, Frame)> {
+            None
+        }
+        fn is_current(&self, generation: u64) -> bool {
+            self.current
+                .lock()
+                .unwrap()
+                .is_some_and(|(_, g)| g == generation)
+        }
+        fn can_retain(&self, ownership_epoch: u64) -> bool {
+            self.retain_epoch.lock().unwrap() == &Some(ownership_epoch)
+        }
+        fn decoder_failed(&self, _: u64) {}
+        fn send_touch(&self, _: u64, _: [u8; 5]) -> bool {
+            false
+        }
+        fn audio_format(&self) -> Option<PcmFormat> {
+            None
+        }
+        fn read_pcm(&self, _: u64, out: &mut [i16]) {
+            out.fill(0);
+        }
+        fn display_size(&self) -> (u16, u16) {
+            (800, 480)
+        }
+    }
+
+    fn decoded(ownership_epoch: u64, generation: u64) -> DecodedFrame {
+        DecodedFrame {
+            ownership_epoch,
+            generation,
+            pts_us: 0,
+            width: 800,
+            height: 480,
+            pixels: vec![0; 800 * 480],
+        }
+    }
+
+    #[test]
+    fn resync_retains_but_ownership_revocation_clears() {
+        let source = MockSource::new(1, 10);
+        let shown = decoded(1, 10);
+        assert!(!clearable(&shown, &source));
+        source.resync(11);
+        assert!(!clearable(&shown, &source), "same ownership may retain");
+        source.revoke();
+        assert!(clearable(&shown, &source), "ownership revocation must clear");
+    }
 }
