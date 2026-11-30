@@ -1,0 +1,27 @@
+[package]
+name = "windows-radio-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Offline-first Windows Wi-Fi Direct legacy AP and Bluetooth Classic RFCOMM/SDP capability probe for CatPlay feasibility"
+
+[workspace]
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Rfcomm",
+    "Devices_Enumeration",
+    "Devices_WiFi",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking",
+    "Networking_Sockets",
+    "Security_Credentials",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
+] }
