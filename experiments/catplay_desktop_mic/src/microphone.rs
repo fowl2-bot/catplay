@@ -33,15 +33,31 @@ pub enum MicrophoneDevice {
     Named(String),
 }
 
+/// PCM format spec used by converter seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
 /// Converter seam for resampler/format-normalization workers.
 /// Implementations must be deterministic for a given input sequence, must not
 /// allocate, and must write only into the provided output slice.
+///
+/// `source_format()` describes input accepted by `convert`.
+/// `dest_format()` describes output produced by `convert` and must match the
+/// negotiated AudioRecorder format when used in the capture pipeline.
 pub trait PcmSampleConverter: Send {
+    fn source_format(&self) -> PcmFormat;
+    fn dest_format(&self) -> PcmFormat;
     /// Convert interleaved i16 samples. Returns (input_consumed, output_produced),
     /// both counted in samples (not frames).
     fn convert(&mut self, input: &[i16], output: &mut [i16]) -> (usize, usize);
-    /// Upper bound for output samples produced from `input_samples`.
+    /// Upper bound for output samples produced from `input_samples` source samples.
     fn max_output_samples(&self, input_samples: usize) -> usize;
+    /// Deterministic mapping for silence/underrun duration from source samples to
+    /// destination samples. Used to preserve timeline duration across rate conversion.
+    fn output_samples_for_input(&self, input_samples: usize) -> usize;
     /// Reset internal state for a new generation/stream.
     fn reset(&mut self);
 }
@@ -312,6 +328,11 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         self.generation.store(self.active_generation, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.failed = false;
+        if let Some(conv) = self._config.converter.as_ref() {
+            if let Ok(mut conv) = conv.lock() {
+                conv.reset();
+            }
+        }
         self.control = Some(control.clone());
         self.init = Some(InitState { ring, format, control });
         Ok(())
@@ -382,21 +403,25 @@ impl<S: MicrophoneSource> Drop for MicrophoneCapture<S> {
     }
 }
 
-/// Write interleaved i16 samples into a ring. Bounded: writes as much as fits.
+/// Write interleaved i16 samples into a ring. Bounded and frame-aligned.
+/// Uses writable_slice+write_commit to avoid committing unaligned partial writes.
 /// Returns samples written.
 pub fn write_samples_to_ring(ring: &mut RingProducer<i16>, samples: &[i16], channels: usize) -> usize {
     if samples.is_empty() || channels == 0 {
         return 0;
     }
-    // Keep frame alignment.
     let aligned = (samples.len() / channels) * channels;
     if aligned == 0 {
         return 0;
     }
-    match ring.write(&samples[..aligned]) {
-        catplay_carplay::audio::WriteReport::Ok => aligned,
-        catplay_carplay::audio::WriteReport::Partial { written } => (written / channels) * channels,
+    let dst = ring.writable_slice();
+    let writable = (dst.len().min(aligned) / channels) * channels;
+    if writable == 0 {
+        return 0;
     }
+    dst[..writable].copy_from_slice(&samples[..writable]);
+    ring.write_commit(writable);
+    writable
 }
 
 /// Write silence samples into a ring. Bounded and frame-aligned to `channels`.
@@ -556,6 +581,17 @@ mod tests {
         let mut got = [0i16; 4];
         let _ = consumer.read(&mut got);
         assert_eq!(&got[..wrote], &vec![1, 2, 3, 4, 5, 6][..wrote]);
+    }
+
+    #[test]
+    fn partial_write_commits_only_frame_aligned_samples() {
+        // capacity 4 samples, stereo => 2 frames max
+        let (mut producer, mut consumer) = RingBuffer::spsc(4);
+        let wrote = write_samples_to_ring(&mut producer, &[1, 2, 3, 4, 5, 6], 2);
+        assert_eq!(wrote, 4); // 2 frames
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [1, 2, 3, 4]);
     }
 
     #[test]

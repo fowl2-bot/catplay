@@ -11,7 +11,7 @@ mod cpal_backend;
 
 pub use microphone::{
     CaptureError, MicrophoneBackend, MicrophoneCapture, MicrophoneConfig, MicrophoneDevice,
-    MicrophonePermission, MicrophoneSource, PcmSampleConverter, SyntheticMicrophoneSource,
+    MicrophonePermission, MicrophoneSource, PcmFormat, PcmSampleConverter, SyntheticMicrophoneSource,
     write_samples_to_ring, write_silence_to_ring,
 };
 
