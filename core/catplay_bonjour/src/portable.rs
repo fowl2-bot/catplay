@@ -8,7 +8,7 @@ use crate::{BonjourMeta, BonjourType, interface::InterfaceSnapshot};
 use std::{
     collections::HashSet,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -63,6 +63,12 @@ fn normalized_fullname(instance: &str, service_type: &str) -> io::Result<String>
     Ok(format!("{}.{}", fqdn(instance)?.trim_end_matches('.'), fqdn(service_type)?))
 }
 
+/// Build metadata for a resolved peer. Resolved addresses are remote endpoints,
+/// not addresses that must belong to the local adapter's address set. Callers
+/// must first validate the receiving interface: the portable bridge checks each
+/// mdns-sd `ScopedIp` name/index against the snapshot, and the native bridge uses
+/// its per-family IFLIST gate. This function performs deterministic family
+/// filtering and assigns link-local scope IDs from that validated snapshot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn meta_from_service_parts(
     iface: String,
@@ -124,7 +130,65 @@ pub(crate) fn validate_registration_meta(meta: &BonjourMeta) -> io::Result<()> {
 #[cfg(feature = "mdns-sd")]
 mod imp {
     use super::*;
-    use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+    use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+
+    fn mdns_io(error: mdns_sd::Error) -> io::Error {
+        let kind = match &error {
+            mdns_sd::Error::Again => io::ErrorKind::WouldBlock,
+            mdns_sd::Error::DaemonShutdown => io::ErrorKind::BrokenPipe,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, error.to_string())
+    }
+
+    fn scoped_ip_matches_snapshot(scoped: &ScopedIp, snapshot: &InterfaceSnapshot, expected_index: u32) -> bool {
+        match scoped {
+            ScopedIp::V4(ip) => ip
+                .interface_ids()
+                .iter()
+                .any(|id| id.name == snapshot.name && id.index == expected_index),
+            ScopedIp::V6(ip) => {
+                let id = ip.scope_id();
+                id.name == snapshot.name && id.index == expected_index
+            }
+            _ => false,
+        }
+    }
+
+    fn resolved_addresses(service: &ResolvedService, snapshot: &InterfaceSnapshot, btype: BonjourType) -> io::Result<Vec<IpAddr>> {
+        let mut addresses = Vec::new();
+        for scoped in service.get_addresses() {
+            let ip = scoped.to_ip_addr();
+            let (allowed, expected_index) = match ip {
+                IpAddr::V4(ip) => (
+                    btype != BonjourType::Ipv6 && !ip.is_unspecified() && !ip.is_multicast(),
+                    snapshot.v4_index,
+                ),
+                IpAddr::V6(ip) => (
+                    btype != BonjourType::Ipv4 && !ip.is_unspecified() && !ip.is_multicast(),
+                    snapshot.v6_index,
+                ),
+            };
+            if !allowed {
+                continue;
+            }
+            let Some(expected_index) = expected_index.filter(|index| *index != 0) else {
+                continue;
+            };
+            if scoped_ip_matches_snapshot(scoped, snapshot, expected_index) {
+                addresses.push(ip);
+            }
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "resolved service has no address observed on the pinned adapter",
+            ));
+        }
+        Ok(addresses)
+    }
 
     struct PortableObserved {
         meta: BonjourMeta,
@@ -166,17 +230,7 @@ mod imp {
 
             // The task retains only a Weak reference and exits with the backend.
             let weak = Arc::downgrade(&inner);
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
-                loop {
-                    tick.tick().await;
-                    let Some(inner) = weak.upgrade() else { return };
-                    if let Err(err) = inner.reconcile_once() {
-                        warn!("mdns-sd reconcile failed closed on {}: {err}", inner.selector);
-                        inner.disable();
-                    }
-                }
-            });
+            tokio::spawn(reconcile_loop(weak, iface.to_string(), tokio::time::interval(RECONCILE_INTERVAL)));
             Ok(Self { inner })
         }
 
@@ -187,9 +241,14 @@ mod imp {
                 return Ok(daemon.clone());
             }
             let name = self.inner.snapshot.lock().unwrap().name.clone();
-            // Pin both possible leak paths: the daemon receives the exact
-            // adapter and every ServiceInfo receives its own selector.
-            let daemon = ServiceDaemon::new(Some(IfKind::Name(name)))?;
+            // mdns-sd 0.22 enables all interfaces by default. Disable All first,
+            // then enable the exact adapter; selections are applied in command
+            // order before any later browse/register command.
+            let daemon = ServiceDaemon::new().map_err(mdns_io)?;
+            daemon.disable_interface(IfKind::All).map_err(mdns_io)?;
+            daemon
+                .enable_interface(IfKind::Name(name.clone()))
+                .map_err(mdns_io)?;
             *guard = Some(daemon.clone());
             Ok(daemon)
         }
@@ -213,6 +272,23 @@ mod imp {
         }
     }
 
+    async fn reconcile_loop(weak: Weak<PortableInner>, selector: String, mut tick: tokio::time::Interval) {
+        loop {
+            tick.tick().await;
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.disabled.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(err) = inner.reconcile_once() {
+                warn!("mdns-sd reconcile failed closed on {selector}: {err}");
+                inner.disable();
+                // A disabled backend never resumes. Do not spin on a persistent
+                // adapter mismatch or repeatedly touch DNS-SD after fail-closed.
+                return;
+            }
+        }
+    }
+
     impl PortableInner {
         fn service_info(&self, meta: &BonjourMeta) -> io::Result<ServiceInfo> {
             validate_registration_meta(meta)?;
@@ -224,19 +300,15 @@ mod imp {
                 ));
             }
             let ips = snapshot.registration_addrs(&meta.ips, self.btype)?;
-            let first = ips
-                .first()
-                .copied()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no registration address"))?;
             let mut service = ServiceInfo::new(
                 &meta.service_type,
                 &meta.instance_name,
                 &meta.hostname,
-                first,
+                ips.as_slice(),
                 meta.port,
                 meta.txt.clone(),
-            )?;
-            service.set_addresses(ips.into_iter().collect::<HashSet<_>>());
+            )
+            .map_err(mdns_io)?;
             service.set_interfaces(vec![IfKind::Name(snapshot.name)]);
             Ok(service)
         }
@@ -287,8 +359,8 @@ mod imp {
                         .collect();
                     let service = self.service_info(&meta)?;
                     if let Some(daemon) = daemon.as_ref() {
-                        daemon.unregister(fullname)?;
-                        daemon.register(service)?;
+                        daemon.unregister(fullname).map_err(mdns_io)?;
+                        daemon.register(service).map_err(mdns_io)?;
                     }
                     registration.meta = meta.clone();
                     updates.push(meta);
@@ -378,7 +450,7 @@ mod imp {
                 if let Some(current) = current {
                     current.token.store(true, Ordering::Release);
                 }
-                return Err(err);
+                return Err(mdns_io(err));
             }
             info!("registered {} through mdns-sd on {}", meta.fullname, self.inner.selector);
             let _ = self
@@ -485,16 +557,20 @@ mod imp {
                     match event {
                         ServiceEvent::ServiceResolved(service) => {
                             let fullname = service.get_fullname().to_string();
-                            match meta_from_service_parts(
-                                backend.inner.snapshot.lock().unwrap().name.clone(),
-                                &fullname,
-                                service.get_hostname(),
-                                service.get_port(),
-                                service.get_addresses().iter().copied(),
-                                service.get_properties().clone(),
-                                backend.inner.btype,
-                                &backend.inner.snapshot.lock().unwrap(),
-                            ) {
+                            let snapshot = backend.inner.snapshot.lock().unwrap().clone();
+                            let result = resolved_addresses(&service, &snapshot, backend.inner.btype).and_then(|addresses| {
+                                meta_from_service_parts(
+                                    snapshot.name.clone(),
+                                    &fullname,
+                                    service.get_hostname(),
+                                    service.get_port(),
+                                    addresses,
+                                    service.get_properties().clone().into_property_map_str(),
+                                    backend.inner.btype,
+                                    &snapshot,
+                                )
+                            });
+                            match result {
                                 Ok(meta) => {
                                     backend.inner.observed.lock().unwrap().insert(
                                         fullname,
@@ -515,13 +591,104 @@ mod imp {
                                 backend.remove_observed(&fullname, &service_type);
                             }
                         }
-                        ServiceEvent::ServiceFound(_, _) | ServiceEvent::SearchStarted(_) | ServiceEvent::SearchFailed(_, _) => {}
+                        _ => {}
                     }
                 }
                 if let Some(inner) = weak.upgrade() {
                     inner.browsers.lock().unwrap().remove(&service_type);
                 }
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::interface::AdapterRecord;
+        use mdns_sd::{InterfaceId, ScopedIpV4};
+
+        #[test]
+        fn resolved_scope_ids_must_match_snapshot_name_and_family_index() {
+            let snapshot = InterfaceSnapshot::from_records(
+                "Ethernet",
+                BonjourType::Ipv6AndIpv4,
+                vec![
+                    AdapterRecord {
+                        name: "Ethernet".into(),
+                        adapter_id: Some("adapter-a".into()),
+                        index: Some(7),
+                        ip: "192.0.2.10".parse().unwrap(),
+                        up: true,
+                    },
+                    AdapterRecord {
+                        name: "Ethernet".into(),
+                        adapter_id: Some("adapter-a".into()),
+                        index: Some(9),
+                        ip: "fe80::10".parse().unwrap(),
+                        up: true,
+                    },
+                ],
+            )
+            .unwrap();
+            let v4 = ScopedIp::V4(ScopedIpV4::new(
+                "192.0.2.20".parse().unwrap(),
+                InterfaceId {
+                    name: "Ethernet".into(),
+                    index: 7,
+                },
+            ));
+            let unscoped_v6 = ScopedIp::from("fe80::20".parse::<IpAddr>().unwrap());
+            assert!(scoped_ip_matches_snapshot(&v4, &snapshot, 7));
+            assert!(!scoped_ip_matches_snapshot(&v4, &snapshot, 9));
+            assert!(!scoped_ip_matches_snapshot(&unscoped_v6, &snapshot, 9));
+
+            let foreign_v4 = ScopedIp::V4(ScopedIpV4::new(
+                "192.0.2.20".parse().unwrap(),
+                InterfaceId {
+                    name: "Other".into(),
+                    index: 7,
+                },
+            ));
+            assert!(!scoped_ip_matches_snapshot(&foreign_v4, &snapshot, 7));
+        }
+
+        #[tokio::test]
+        async fn reconcile_failure_disables_and_stops_loop() {
+            let snapshot = InterfaceSnapshot::from_records(
+                "Ethernet",
+                BonjourType::Ipv4,
+                vec![AdapterRecord {
+                    name: "Ethernet".into(),
+                    adapter_id: Some("adapter-a".into()),
+                    index: Some(7),
+                    ip: "192.0.2.10".parse().unwrap(),
+                    up: true,
+                }],
+            )
+            .unwrap();
+            let (event_tx, _) = broadcast::channel(8);
+            let inner = Arc::new(PortableInner {
+                selector: "catplay-definitely-missing-380".into(),
+                btype: BonjourType::Ipv4,
+                snapshot: Mutex::new(snapshot),
+                disabled: AtomicBool::new(false),
+                daemon: Mutex::new(None),
+                registrations: Mutex::new(HashMap::new()),
+                observed: Mutex::new(HashMap::new()),
+                browsers: Mutex::new(HashSet::new()),
+                event_tx,
+            });
+            let weak = Arc::downgrade(&inner);
+            let task = tokio::spawn(reconcile_loop(
+                weak,
+                inner.selector.clone(),
+                tokio::time::interval(Duration::from_millis(1)),
+            ));
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("reconcile loop must stop after failing closed")
+                .unwrap();
+            assert!(inner.disabled.load(Ordering::Acquire));
         }
     }
 }

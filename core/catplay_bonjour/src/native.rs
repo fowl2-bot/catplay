@@ -19,9 +19,9 @@ use windows_sys::Win32::{
     Foundation::ERROR_SUCCESS,
     NetworkManagement::Dns::{
         DNS_QUERY_REQUEST_VERSION1, DNS_SERVICE_BROWSE_REQUEST, DNS_SERVICE_CANCEL, DNS_SERVICE_INSTANCE, DNS_SERVICE_REGISTER_REQUEST,
-        DNS_SERVICE_RESOLVE_REQUEST, DNS_TYPE_PTR, DnsServiceBrowse, DnsServiceBrowseCancel, DnsServiceConstructInstance,
-        DnsServiceDeRegister, DnsServiceFreeInstance, DnsServiceRegister, DnsServiceRegisterCancel, DnsServiceResolve,
-        DnsServiceResolveCancel,
+        DNS_SERVICE_RESOLVE_REQUEST, DNS_TYPE_PTR, DnsFree, DnsFreeRecordList, DnsServiceBrowse, DnsServiceBrowseCancel,
+        DnsServiceConstructInstance, DnsServiceDeRegister, DnsServiceFreeInstance, DnsServiceRegister, DnsServiceRegisterCancel,
+        DnsServiceResolve, DnsServiceResolveCancel,
     },
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_QUIT},
@@ -79,11 +79,22 @@ unsafe fn read_wide(value: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, len) }))
 }
 
+// Windows documents IP4_ADDRESS in host byte order, with 127.0.0.1 represented
+// as 0x7f000001. Converting through big-endian bytes preserves the first octet
+// as the most-significant byte on both little- and big-endian hosts.
+fn ipv4_to_dnsapi(value: Ipv4Addr) -> u32 {
+    u32::from_be_bytes(value.octets())
+}
+
+fn ipv4_from_dnsapi(value: u32) -> Ipv4Addr {
+    Ipv4Addr::from(value.to_be_bytes())
+}
+
 fn instance_addresses(instance: &DNS_SERVICE_INSTANCE) -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     if !instance.ip4Address.is_null() {
         let value = unsafe { *instance.ip4Address };
-        addresses.push(IpAddr::V4(Ipv4Addr::from(value.to_ne_bytes())));
+        addresses.push(IpAddr::V4(ipv4_from_dnsapi(value)));
     }
     if !instance.ip6Address.is_null() {
         let value = unsafe { (*instance.ip6Address).IP6Byte };
@@ -134,7 +145,7 @@ fn construct_instance(meta: &BonjourMeta, plan: &NativeFamilyPlan) -> io::Result
         .collect::<Vec<_>>();
 
     let (ip4, ip6) = match plan.addresses[0] {
-        IpAddr::V4(ip) => (u32::from_ne_bytes(ip.octets()), None),
+        IpAddr::V4(ip) => (ipv4_to_dnsapi(ip), None),
         IpAddr::V6(ip) => {
             let mut value = windows_sys::Win32::NetworkManagement::Dns::IP6_ADDRESS { IP6Byte: [0; 16] };
             value.IP6Byte = ip.octets();
@@ -185,20 +196,20 @@ struct CallbackContext {
     kind: ContextKind,
     expected_index: u32,
     tx: mpsc::Sender<Callback>,
-    // Registration callbacks can outlive DeRegister. Keep the DNSAPI
-    // allocation alive until the final callback releases this context.
-    _instance: Option<Arc<OwnedInstance>>,
 }
 
+// DNSAPI retains a pointer to the CallbackContext allocation, but does not own
+// an Arc reference. The worker's pending map keeps that allocation alive for
+// every callback and drops it only after terminal completion.
 fn context_raw(context: &Arc<CallbackContext>) -> *mut c_void {
-    Arc::into_raw(Arc::clone(context)).cast_mut().cast()
+    Arc::as_ptr(context).cast_mut().cast()
 }
 
-unsafe fn callback_context<'a>(value: *const c_void) -> Option<&'a Arc<CallbackContext>> {
+unsafe fn callback_context<'a>(value: *const c_void) -> Option<&'a CallbackContext> {
     if value.is_null() {
         None
     } else {
-        Some(unsafe { &*(value.cast::<Arc<CallbackContext>>()) })
+        Some(unsafe { &*value.cast::<CallbackContext>() })
     }
 }
 
@@ -206,15 +217,15 @@ unsafe extern "system" fn register_callback(status: u32, context: *const c_void,
     let Some(context) = (unsafe { callback_context(context) }) else {
         return;
     };
-    let owned = unsafe { Arc::from_raw(context) };
-    let _ = owned.tx.send(Callback::Register { id: owned.id, status });
+    let _ = context
+        .tx
+        .send(Callback::Register { id: context.id, status });
 }
 
 unsafe extern "system" fn resolve_callback(status: u32, context: *const c_void, instance: *const DNS_SERVICE_INSTANCE) {
     let Some(context) = (unsafe { callback_context(context) }) else {
         return;
     };
-    let owned = unsafe { Arc::from_raw(context) };
     let resolved = if status == ERROR_SUCCESS && !instance.is_null() {
         let instance = unsafe { &*instance };
         Some(ResolvedInstance {
@@ -228,22 +239,26 @@ unsafe extern "system" fn resolve_callback(status: u32, context: *const c_void, 
     } else {
         None
     };
-    let _ = owned.tx.send(Callback::Resolve {
-        id: owned.id,
+    let _ = context.tx.send(Callback::Resolve {
+        id: context.id,
         status,
         resolved,
     });
 }
 
-unsafe extern "system" fn browse_callback(
-    status: u32,
-    context: *const c_void,
-    record: *const windows_sys::Win32::NetworkManagement::Dns::DNS_RECORDW,
-) {
-    let Some(context) = (unsafe { callback_context(context) }) else {
-        return;
-    };
-    let owned = unsafe { Arc::from_raw(context) };
+struct OwnedRecordList(*const windows_sys::Win32::NetworkManagement::Dns::DNS_RECORDW);
+
+impl Drop for OwnedRecordList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // DnsFree(..., DnsFreeRecordList) is the windows-sys spelling of
+            // the DNS-SD DnsRecordListFree contract for pQueryRecords.
+            unsafe { DnsFree(self.0.cast(), DnsFreeRecordList) };
+        }
+    }
+}
+
+fn browse_records(record: *const windows_sys::Win32::NetworkManagement::Dns::DNS_RECORDW) -> Vec<BrowseRecord> {
     let mut records = Vec::new();
     let mut current = record;
     while !current.is_null() {
@@ -261,8 +276,23 @@ unsafe extern "system" fn browse_callback(
         }
         current = value.pNext;
     }
-    let _ = owned.tx.send(Callback::Browse {
-        id: owned.id,
+    records
+}
+
+unsafe extern "system" fn browse_callback(
+    status: u32,
+    context: *const c_void,
+    record: *const windows_sys::Win32::NetworkManagement::Dns::DNS_RECORDW,
+) {
+    // Free every non-null result list, including error callbacks and callbacks
+    // whose context is no longer present.
+    let _record_list = OwnedRecordList(record);
+    let Some(context) = (unsafe { callback_context(context) }) else {
+        return;
+    };
+    let records = browse_records(record);
+    let _ = context.tx.send(Callback::Browse {
+        id: context.id,
         status,
         records,
     });
@@ -311,12 +341,40 @@ impl Callback {
 }
 
 struct FamilyRegistration {
-    id: u64,
-    request: DNS_SERVICE_REGISTER_REQUEST,
-    cancel: DNS_SERVICE_CANCEL,
+    // DNSAPI retains these addresses until the terminal callback. Box each
+    // input so moving the pending operation cannot invalidate the pointers.
+    request: Box<DNS_SERVICE_REGISTER_REQUEST>,
+    cancel: Box<DNS_SERVICE_CANCEL>,
+    _instance: Arc<OwnedInstance>,
     deregistering: bool,
     registered: bool,
-    _instance: Arc<OwnedInstance>,
+}
+
+struct Browser {
+    _query_name: Box<[u16]>,
+    request: Box<DNS_SERVICE_BROWSE_REQUEST>,
+    cancel: Box<DNS_SERVICE_CANCEL>,
+}
+
+struct ResolveOperation {
+    _query_name: Box<[u16]>,
+    request: Box<DNS_SERVICE_RESOLVE_REQUEST>,
+    cancel: Box<DNS_SERVICE_CANCEL>,
+}
+
+struct BrowserHandle {
+    id: u64,
+}
+
+enum OperationState {
+    Register(FamilyRegistration),
+    Browse(Browser),
+    Resolve(ResolveOperation),
+}
+
+struct PendingOperation {
+    context: Arc<CallbackContext>,
+    state: OperationState,
 }
 
 struct NativeRegistration {
@@ -324,12 +382,7 @@ struct NativeRegistration {
     meta: BonjourMeta,
     token: Arc<AtomicBool>,
     auto_ips: bool,
-    families: Vec<FamilyRegistration>,
-}
-
-struct Browser {
-    id: u64,
-    cancel: DNS_SERVICE_CANCEL,
+    families: Vec<u64>,
 }
 
 struct NativeObserved {
@@ -393,7 +446,6 @@ impl NativeBackend {
                     registrations: HashMap::new(),
                     browsers: HashMap::new(),
                     pending_resolves: HashSet::new(),
-                    resolve_cancels: HashMap::new(),
                     pending: HashMap::new(),
                     next_id: 1,
                     shutting_down: false,
@@ -484,10 +536,9 @@ struct NativeWorker {
     event_tx: broadcast::Sender<BackendEvent>,
     callback_tx: mpsc::Sender<Callback>,
     registrations: HashMap<String, NativeRegistration>,
-    browsers: HashMap<(String, MulticastFamily), Browser>,
+    browsers: HashMap<(String, MulticastFamily), BrowserHandle>,
     pending_resolves: HashSet<(String, MulticastFamily)>,
-    resolve_cancels: HashMap<u64, DNS_SERVICE_CANCEL>,
-    pending: HashMap<u64, Arc<CallbackContext>>,
+    pending: HashMap<u64, PendingOperation>,
     next_id: u64,
     shutting_down: bool,
 }
@@ -561,23 +612,23 @@ impl NativeWorker {
         id
     }
 
-    fn allocate_context(
-        &mut self,
-        kind: ContextKind,
-        expected_index: u32,
-        instance: Option<Arc<OwnedInstance>>,
-    ) -> io::Result<(u64, Arc<CallbackContext>, *mut c_void)> {
+    fn allocate_pending(&mut self, kind: ContextKind, expected_index: u32, state: impl FnOnce(u64, *mut c_void) -> OperationState) -> u64 {
         let id = self.allocate_id();
         let context = Arc::new(CallbackContext {
             id,
             kind,
             expected_index,
             tx: self.callback_tx.clone(),
-            _instance: instance,
         });
         let raw = context_raw(&context);
-        self.pending.insert(id, context.clone());
-        Ok((id, context, raw))
+        self.pending.insert(
+            id,
+            PendingOperation {
+                context,
+                state: state(id, raw),
+            },
+        );
+        id
     }
 
     fn register(&mut self, meta: BonjourMeta) -> io::Result<Arc<AtomicBool>> {
@@ -611,50 +662,58 @@ impl NativeWorker {
             .map(|plan| construct_instance(&registration.meta, plan))
             .collect::<io::Result<Vec<_>>>()?;
         for (plan, instance) in plans.into_iter().zip(instances) {
-            let (id, _context, raw) = self.allocate_context(
+            let id = self.allocate_pending(
                 ContextKind::Register {
                     registration_id,
                     fullname: registration.meta.fullname.clone(),
                     family: plan.family,
                 },
                 plan.index,
-                Some(instance.clone()),
-            )?;
-            let request = DNS_SERVICE_REGISTER_REQUEST {
-                Version: DNS_QUERY_REQUEST_VERSION1,
-                InterfaceIndex: plan.index,
-                pServiceInstance: instance.0.as_ptr(),
-                pRegisterCompletionCallback: Some(register_callback),
-                pQueryContext: raw,
-                hCredentials: null_mut(),
-                unicastEnabled: 0,
+                |_, raw| {
+                    let request = Box::new(DNS_SERVICE_REGISTER_REQUEST {
+                        Version: DNS_QUERY_REQUEST_VERSION1,
+                        InterfaceIndex: plan.index,
+                        pServiceInstance: instance.0.as_ptr(),
+                        pRegisterCompletionCallback: Some(register_callback),
+                        pQueryContext: raw,
+                        hCredentials: null_mut(),
+                        unicastEnabled: 0,
+                    });
+                    OperationState::Register(FamilyRegistration {
+                        request,
+                        cancel: Box::new(unsafe { std::mem::zeroed() }),
+                        _instance: instance,
+                        deregistering: false,
+                        registered: false,
+                    })
+                },
+            );
+            let status = {
+                let pending = self.pending.get_mut(&id).unwrap();
+                let OperationState::Register(family) = &mut pending.state else {
+                    unreachable!()
+                };
+                unsafe { DnsServiceRegister(&*family.request, family.cancel.as_mut()) }
             };
-            let mut cancel: DNS_SERVICE_CANCEL = unsafe { std::mem::zeroed() };
-            let status = unsafe { DnsServiceRegister(&request, &mut cancel) };
             if status != ERROR_SUCCESS && status != ERROR_PENDING {
+                // Removing the pending operation releases the context and its
+                // OwnedInstance (DnsServiceFreeInstance) on synchronous errors.
                 self.pending.remove(&id);
                 token.store(true, Ordering::Release);
-                self.deactivate_families(registration.families);
+                self.deactivate_families(&registration.families);
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     format!("DnsServiceRegister failed with status {status}"),
                 ));
             }
-            registration.families.push(FamilyRegistration {
-                id,
-                request,
-                cancel,
-                deregistering: false,
-                registered: false,
-                _instance: instance,
-            });
+            registration.families.push(id);
         }
 
         let fullname = registration.meta.fullname.clone();
         let event_meta = registration.meta.clone();
         if let Some(old) = self.registrations.insert(fullname.clone(), registration) {
             old.token.store(true, Ordering::Release);
-            self.deactivate_families(old.families);
+            self.deactivate_families(&old.families);
         }
         info!("started native DNS-SD registration for {fullname}");
         let _ = self.event_tx.send(BackendEvent::Resolved(event_meta));
@@ -672,26 +731,42 @@ impl NativeWorker {
         }
         let registration = self.registrations.remove(&meta.fullname).unwrap();
         registration.token.store(true, Ordering::Release);
-        self.deactivate_families(registration.families);
+        self.deactivate_families(&registration.families);
         let _ = self.event_tx.send(BackendEvent::Removed {
             service_type: registration.meta.service_type,
             fullname: registration.meta.fullname,
         });
     }
 
-    fn deactivate_families(&mut self, families: Vec<FamilyRegistration>) {
-        for mut family in families {
-            family.deregistering = true;
-            let status = if family.registered {
-                unsafe { DnsServiceDeRegister(&family.request, &mut family.cancel) }
-            } else {
-                unsafe { DnsServiceRegisterCancel(&family.cancel) }
+    fn deactivate_families(&mut self, families: &[u64]) {
+        for &id in families {
+            self.deactivate_family(id);
+        }
+    }
+
+    fn deactivate_family(&mut self, id: u64) {
+        let status = {
+            let Some(pending) = self.pending.get_mut(&id) else {
+                // A terminal callback already reclaimed this family.
+                return;
             };
-            // Success is asynchronous: retain the callback context and its
-            // DNSAPI instance until the completion callback arrives.
-            if status != ERROR_SUCCESS {
-                self.pending.remove(&family.id);
+            let OperationState::Register(family) = &mut pending.state else {
+                return;
+            };
+            if family.deregistering {
+                return;
             }
+            family.deregistering = true;
+            if family.registered {
+                unsafe { DnsServiceDeRegister(&*family.request, family.cancel.as_mut()) }
+            } else {
+                unsafe { DnsServiceRegisterCancel(&*family.cancel) }
+            }
+        };
+        // ERROR_SUCCESS means the terminal callback is still pending. Keep the
+        // boxed request/cancel/instance storage alive until that callback.
+        if status != ERROR_SUCCESS {
+            self.pending.remove(&id);
         }
     }
 
@@ -716,45 +791,80 @@ impl NativeWorker {
                 }
             };
             let mut query_name = match wide(service_type) {
-                Ok(name) => name,
+                Ok(name) => name.into_boxed_slice(),
                 Err(err) => {
                     warn!("invalid DNS-SD browse name: {err}");
                     continue;
                 }
             };
-            let (id, _context, raw) = match self.allocate_context(
+            let id = self.allocate_pending(
                 ContextKind::Browse {
                     service_type: service_type.to_string(),
                     family,
                 },
                 index,
-                None,
-            ) {
-                Ok(context) => context,
-                Err(err) => {
-                    warn!("cannot allocate DNS-SD browse context: {err}");
-                    continue;
-                }
-            };
-            let request = DNS_SERVICE_BROWSE_REQUEST {
-                Version: DNS_QUERY_REQUEST_VERSION1,
-                InterfaceIndex: index,
-                QueryName: query_name.as_mut_ptr(),
-                Anonymous: windows_sys::Win32::NetworkManagement::Dns::DNS_SERVICE_BROWSE_REQUEST_0 {
-                    pBrowseCallback: Some(browse_callback),
+                |_, raw| {
+                    let request = Box::new(DNS_SERVICE_BROWSE_REQUEST {
+                        Version: DNS_QUERY_REQUEST_VERSION1,
+                        InterfaceIndex: index,
+                        QueryName: query_name.as_mut_ptr(),
+                        Anonymous: windows_sys::Win32::NetworkManagement::Dns::DNS_SERVICE_BROWSE_REQUEST_0 {
+                            pBrowseCallback: Some(browse_callback),
+                        },
+                        pQueryContext: raw,
+                    });
+                    OperationState::Browse(Browser {
+                        _query_name: query_name,
+                        request,
+                        cancel: Box::new(unsafe { std::mem::zeroed() }),
+                    })
                 },
-                pQueryContext: raw,
+            );
+            let status = {
+                let pending = self.pending.get_mut(&id).unwrap();
+                let OperationState::Browse(browser) = &mut pending.state else {
+                    unreachable!()
+                };
+                unsafe { DnsServiceBrowse(&*browser.request, browser.cancel.as_mut()) }
             };
-            let mut cancel: DNS_SERVICE_CANCEL = unsafe { std::mem::zeroed() };
-            let status = unsafe { DnsServiceBrowse(&request, &mut cancel) };
             if status as u32 != ERROR_SUCCESS {
                 self.pending.remove(&id);
                 warn!("DnsServiceBrowse failed for {service_type} with status {status}");
                 continue;
             }
             self.browsers
-                .insert((service_type.to_string(), family), Browser { id, cancel });
+                .insert((service_type.to_string(), family), BrowserHandle { id });
             info!("started native {family:?} DNS-SD browser for {service_type} on index {index}");
+        }
+    }
+
+    fn cancel_browser(&mut self, id: u64) {
+        let status = {
+            let Some(pending) = self.pending.get_mut(&id) else {
+                return;
+            };
+            let OperationState::Browse(browser) = &mut pending.state else {
+                return;
+            };
+            unsafe { DnsServiceBrowseCancel(&*browser.cancel) }
+        };
+        if status as u32 != ERROR_SUCCESS {
+            self.pending.remove(&id);
+        }
+    }
+
+    fn cancel_resolve(&mut self, id: u64) {
+        let status = {
+            let Some(pending) = self.pending.get_mut(&id) else {
+                return;
+            };
+            let OperationState::Resolve(resolve) = &mut pending.state else {
+                return;
+            };
+            unsafe { DnsServiceResolveCancel(&*resolve.cancel) }
+        };
+        if status as u32 != ERROR_SUCCESS {
+            self.pending.remove(&id);
         }
     }
 
@@ -762,7 +872,7 @@ impl NativeWorker {
         let ids = self
             .pending
             .iter()
-            .filter_map(|(id, context)| match &context.kind {
+            .filter_map(|(id, pending)| match &pending.context.kind {
                 ContextKind::Resolve {
                     fullname: name,
                     family: expected,
@@ -772,12 +882,7 @@ impl NativeWorker {
             })
             .collect::<Vec<_>>();
         for id in ids {
-            if let Some(cancel) = self.resolve_cancels.remove(&id) {
-                let status = unsafe { DnsServiceResolveCancel(&cancel) };
-                if status as u32 != ERROR_SUCCESS {
-                    self.pending.remove(&id);
-                }
-            }
+            self.cancel_resolve(id);
         }
         self.pending_resolves
             .remove(&(fullname.to_string(), family));
@@ -790,25 +895,36 @@ impl NativeWorker {
         }
         let snapshot = self.snapshot.lock().unwrap().clone();
         let index = snapshot.index_for(family)?;
-        let mut query_name = wide(&record.target)?;
-        let (id, _context, raw) = self.allocate_context(
+        let mut query_name = wide(&record.target)?.into_boxed_slice();
+        let id = self.allocate_pending(
             ContextKind::Resolve {
                 fullname: record.target.clone(),
                 family,
                 ttl: record.ttl,
             },
             index,
-            None,
-        )?;
-        let request = DNS_SERVICE_RESOLVE_REQUEST {
-            Version: DNS_QUERY_REQUEST_VERSION1,
-            InterfaceIndex: index,
-            QueryName: query_name.as_mut_ptr(),
-            pResolveCompletionCallback: Some(resolve_callback),
-            pQueryContext: raw,
+            |_, raw| {
+                let request = Box::new(DNS_SERVICE_RESOLVE_REQUEST {
+                    Version: DNS_QUERY_REQUEST_VERSION1,
+                    InterfaceIndex: index,
+                    QueryName: query_name.as_mut_ptr(),
+                    pResolveCompletionCallback: Some(resolve_callback),
+                    pQueryContext: raw,
+                });
+                OperationState::Resolve(ResolveOperation {
+                    _query_name: query_name,
+                    request,
+                    cancel: Box::new(unsafe { std::mem::zeroed() }),
+                })
+            },
+        );
+        let status = {
+            let pending = self.pending.get_mut(&id).unwrap();
+            let OperationState::Resolve(resolve) = &mut pending.state else {
+                unreachable!()
+            };
+            unsafe { DnsServiceResolve(&*resolve.request, resolve.cancel.as_mut()) }
         };
-        let mut cancel: DNS_SERVICE_CANCEL = unsafe { std::mem::zeroed() };
-        let status = unsafe { DnsServiceResolve(&request, &mut cancel) };
         if status as u32 != ERROR_SUCCESS {
             self.pending.remove(&id);
             return Err(io::Error::new(
@@ -816,16 +932,15 @@ impl NativeWorker {
                 format!("DnsServiceResolve failed with status {status}"),
             ));
         }
-        // DNS_SERVICE_CANCEL is opaque state owned by DNSAPI. Keep it alive
-        // until Resolve completion/cancellation rather than dropping it here.
-        self.resolve_cancels.insert(id, cancel);
         self.pending_resolves.insert(key);
         Ok(())
     }
 
     fn on_callback(&mut self, callback: Callback) {
         let id = callback.id();
-        let Some(context) = self.pending.get(&id).cloned() else { return };
+        let Some(context) = self.pending.get(&id).map(|pending| pending.context.clone()) else {
+            return;
+        };
         match callback {
             Callback::Register { status, .. } => {
                 let ContextKind::Register {
@@ -837,38 +952,31 @@ impl NativeWorker {
                     unreachable!()
                 };
                 let deregistering = self
-                    .registrations
-                    .get(&fullname)
-                    .filter(|registration| registration.id == registration_id)
-                    .and_then(|registration| {
-                        registration
-                            .families
-                            .iter()
-                            .find(|entry| entry.id == id)
-                            .map(|entry| entry.deregistering)
-                    })
-                    .unwrap_or(true);
+                    .pending
+                    .get(&id)
+                    .is_some_and(|pending| matches!(&pending.state, OperationState::Register(family) if family.deregistering))
+                    || !self
+                        .registrations
+                        .get(&fullname)
+                        .filter(|registration| registration.id == registration_id)
+                        .is_some_and(|registration| registration.families.contains(&id));
                 if status == ERROR_SUCCESS
                     && !deregistering
-                    && let Some(registration) = self
-                        .registrations
-                        .get_mut(&fullname)
-                        .filter(|registration| registration.id == registration_id)
-                    && let Some(entry) = registration
-                        .families
-                        .iter_mut()
-                        .find(|entry| entry.id == id)
+                    && let Some(pending) = self.pending.get_mut(&id)
+                    && let OperationState::Register(family) = &mut pending.state
                 {
-                    entry.registered = true;
+                    family.registered = true;
                 }
                 if deregistering || status != ERROR_SUCCESS {
+                    // Reclaim request/cancel/instance before failing the rest
+                    // of this registration, so no terminal handle is reused.
                     self.pending.remove(&id);
                     if let Some(registration) = self
                         .registrations
                         .get_mut(&fullname)
                         .filter(|registration| registration.id == registration_id)
                     {
-                        registration.families.retain(|entry| entry.id != id);
+                        registration.families.retain(|entry| *entry != id);
                     }
                     if status != ERROR_SUCCESS && status != ERROR_CANCELLED {
                         warn!("native registration {fullname} ({family:?}) completed with status {status}");
@@ -878,7 +986,6 @@ impl NativeWorker {
             }
             Callback::Resolve { status, resolved, .. } => {
                 self.pending.remove(&id);
-                self.resolve_cancels.remove(&id);
                 let ContextKind::Resolve { fullname, family, ttl } = context.kind.clone() else {
                     unreachable!()
                 };
@@ -980,7 +1087,7 @@ impl NativeWorker {
         registration.token.store(true, Ordering::Release);
         // One failed family invalidates the whole dual-stack registration;
         // never leave a partially scoped advertisement running.
-        self.deactivate_families(registration.families);
+        self.deactivate_families(&registration.families);
         let _ = self.event_tx.send(BackendEvent::Removed {
             service_type: registration.meta.service_type,
             fullname: registration.meta.fullname,
@@ -1047,7 +1154,7 @@ impl NativeWorker {
                     .collect();
                 let old = self.registrations.remove(&fullname).unwrap();
                 let token = old.token.clone();
-                self.deactivate_families(old.families);
+                self.deactivate_families(&old.families);
                 if let Err(err) = self.register_with_token(meta, token.clone()) {
                     token.store(true, Ordering::Release);
                     return Err(err);
@@ -1070,24 +1177,24 @@ impl NativeWorker {
         let registrations = std::mem::take(&mut self.registrations);
         for registration in registrations.into_values() {
             registration.token.store(true, Ordering::Release);
-            self.deactivate_families(registration.families);
+            self.deactivate_families(&registration.families);
             let _ = self.event_tx.send(BackendEvent::Removed {
                 service_type: registration.meta.service_type,
                 fullname: registration.meta.fullname,
             });
         }
-        for ((service_type, family), browser) in self.browsers.drain() {
-            let status = unsafe { DnsServiceBrowseCancel(&browser.cancel) };
-            if status as u32 != ERROR_SUCCESS {
-                self.pending.remove(&browser.id);
-            }
+        let browsers = self.browsers.drain().collect::<Vec<_>>();
+        for ((service_type, family), browser) in browsers {
+            self.cancel_browser(browser.id);
             debug!("cancelled native {family:?} browser for {service_type}");
         }
-        for (id, cancel) in self.resolve_cancels.drain() {
-            let status = unsafe { DnsServiceResolveCancel(&cancel) };
-            if status as u32 != ERROR_SUCCESS {
-                self.pending.remove(&id);
-            }
+        let resolve_ids = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| matches!(pending.context.kind, ContextKind::Resolve { .. }).then_some(*id))
+            .collect::<Vec<_>>();
+        for id in resolve_ids {
+            self.cancel_resolve(id);
         }
         self.pending_resolves.clear();
         let observed = std::mem::take(&mut *self.observed.lock().unwrap());
@@ -1155,37 +1262,10 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn callback_context_outlives_cancellation_without_a_daemon() {
-        let (tx, rx) = mpsc::channel();
-        let context = Arc::new(CallbackContext {
-            id: 91,
-            kind: ContextKind::Register {
-                registration_id: 1,
-                fullname: "Synthetic._test._tcp.local.".into(),
-                family: MulticastFamily::Ipv4,
-            },
-            expected_index: 7,
-            tx,
-            _instance: None,
-        });
-        let raw = context_raw(&context);
-        drop(context);
-        unsafe { register_callback(ERROR_CANCELLED, raw, null()) };
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)),
-            Ok(Callback::Register {
-                id: 91,
-                status: ERROR_CANCELLED
-            })
-        ));
-    }
-
-    #[test]
-    fn stale_callback_cannot_remove_replacement_registration() {
+    fn synthetic_worker() -> (NativeWorker, mpsc::Receiver<Callback>) {
         let (event_tx, _) = broadcast::channel(8);
-        let (callback_tx, _) = mpsc::channel();
-        let mut worker = NativeWorker {
+        let (callback_tx, callback_rx) = mpsc::channel();
+        let worker = NativeWorker {
             btype: BonjourType::Ipv4,
             disabled: Arc::new(AtomicBool::new(false)),
             snapshot: Arc::new(Mutex::new(synthetic_snapshot())),
@@ -1195,11 +1275,67 @@ mod tests {
             registrations: HashMap::new(),
             browsers: HashMap::new(),
             pending_resolves: HashSet::new(),
-            resolve_cancels: HashMap::new(),
             pending: HashMap::new(),
-            next_id: 3,
+            next_id: 1,
             shutting_down: false,
         };
+        (worker, callback_rx)
+    }
+
+    #[test]
+    fn browse_context_survives_multiple_results_and_reclaims_on_terminal() {
+        let (mut worker, callbacks) = synthetic_worker();
+        let service_type = "_test._tcp.local.";
+        let key = (service_type.to_string(), MulticastFamily::Ipv4);
+        let mut query_name = wide(service_type).unwrap().into_boxed_slice();
+        let id = worker.allocate_pending(
+            ContextKind::Browse {
+                service_type: service_type.to_string(),
+                family: MulticastFamily::Ipv4,
+            },
+            7,
+            |_, raw| {
+                let request = Box::new(DNS_SERVICE_BROWSE_REQUEST {
+                    Version: DNS_QUERY_REQUEST_VERSION1,
+                    InterfaceIndex: 7,
+                    QueryName: query_name.as_mut_ptr(),
+                    Anonymous: windows_sys::Win32::NetworkManagement::Dns::DNS_SERVICE_BROWSE_REQUEST_0 {
+                        pBrowseCallback: Some(browse_callback),
+                    },
+                    pQueryContext: raw,
+                });
+                OperationState::Browse(Browser {
+                    _query_name: query_name,
+                    request,
+                    cancel: Box::new(unsafe { std::mem::zeroed() }),
+                })
+            },
+        );
+        worker.browsers.insert(key.clone(), BrowserHandle { id });
+        let raw = context_raw(&worker.pending[&id].context);
+        let weak = Arc::downgrade(&worker.pending[&id].context);
+
+        for _ in 0..2 {
+            unsafe { browse_callback(ERROR_SUCCESS, raw, null()) };
+            let callback = callbacks.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(callback.id(), id);
+            worker.on_callback(callback);
+            assert!(worker.pending.contains_key(&id));
+            assert!(worker.browsers.contains_key(&key));
+            assert!(weak.upgrade().is_some());
+        }
+
+        unsafe { browse_callback(ERROR_CANCELLED, raw, null()) };
+        let callback = callbacks.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.on_callback(callback);
+        assert!(!worker.pending.contains_key(&id));
+        assert!(!worker.browsers.contains_key(&key));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn stale_callback_cannot_remove_replacement_registration() {
+        let (mut worker, _) = synthetic_worker();
         let meta = synthetic_meta();
         worker.registrations.insert(
             meta.fullname.clone(),
@@ -1213,6 +1349,25 @@ mod tests {
         );
         worker.remove_failed_registration(1);
         assert!(worker.registrations.contains_key(&meta.fullname));
+    }
+
+    #[test]
+    fn dnsapi_ipv4_byte_order_round_trips_loopback_and_mixed_addresses() {
+        for (address, dnsapi) in [("127.0.0.1", 0x7f00_0001), ("192.168.13.42", 0xc0a8_0d2a)] {
+            let address: Ipv4Addr = address.parse().unwrap();
+            assert_eq!(ipv4_to_dnsapi(address), dnsapi);
+            assert_eq!(ipv4_from_dnsapi(dnsapi), address);
+
+            let plan = NativeFamilyPlan {
+                family: MulticastFamily::Ipv4,
+                index: 7,
+                addresses: vec![IpAddr::V4(address)],
+            };
+            let instance = construct_instance(&synthetic_meta(), &plan).unwrap();
+            let value = instance.get();
+            assert_eq!(unsafe { *value.ip4Address }, dnsapi);
+            assert_eq!(instance_addresses(value), plan.addresses);
+        }
     }
 
     #[test]

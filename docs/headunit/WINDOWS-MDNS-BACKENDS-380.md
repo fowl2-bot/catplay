@@ -5,6 +5,33 @@ This change follows the shared interface/lifecycle plan in PR #4, revision 1
 (`339c6aa9065f5d6a83de5fc9b7771abcd7dab933`). It does not claim live discovery,
 real-network multicast, radio, hardware, or CarPlay interoperability evidence.
 
+## Revision 2 review fixes
+
+PR #32 revision 1 (`95e2e1faef4f6a873c08c33493d8f309de46067d`) received
+request-changes for native DNSAPI ownership/lifetime defects. Revision 2:
+
+- makes the worker's pending map the sole owner of each callback context and
+  DNSAPI operation; callbacks borrow the context without `Arc::from_raw`, and
+  terminal completion reclaims it exactly once;
+- keeps boxed register/browse/resolve requests, cancel handles, UTF-16 query
+  buffers, and registration instances alive until terminal completion, including
+  successful asynchronous cancellation;
+- drops that pending state (and calls `DnsServiceFreeInstance` through
+  `OwnedInstance`) on synchronous start/cancel failures, and skips cancellation
+  for already-terminal family handles;
+- walks every browse result list and frees non-null `pQueryRecords` through
+  `DnsFree(..., DnsFreeRecordList)`, the windows-sys form of the DNS-SD
+  `DnsRecordListFree` contract;
+- converts IPv4 DNSAPI values with explicit big-endian byte semantics and tests
+  `127.0.0.1` and `192.168.13.42`;
+- adapts the portable backend to the real `mdns-sd` 0.22.0 API, pins the daemon
+  with ordered disable-all/enable-one selections, and validates resolved
+  `ScopedIp` interface names/indices against the snapshot;
+- adds synthetic multi-invocation browse ownership/terminal-reclaim coverage,
+  scoped-interface admission coverage, and a reconcile fail-closed loop test;
+- consolidates compatible duplicate lockfile entries so `--locked` resolves,
+  without upgrading unrelated package versions.
+
 ## Selection and compatibility
 
 `catplay_bonjour::BackendSelector` has three fail-closed values:
@@ -44,11 +71,15 @@ that disappear also fail closed.
 ## Portable `mdns-sd`
 
 The daemon and every `ServiceInfo` are pinned to the exact adapter before
-registration/browsing. Resolved metadata is filtered by the requested address
-family, normalized deterministically, and scoped for link-local IPv6. Browse
-and address-change/removal events feed the existing `BonjourMeta` and live-cache
-contracts. The browser bridge holds only a weak backend reference so it cannot
-keep its own daemon/sender alive in a cycle.
+registration/browsing. With `mdns-sd` 0.22.0 this uses ordered daemon selections
+(disable `IfKind::All`, then enable the exact `IfKind::Name`) plus the per-service
+interface selector. Resolved `ScopedIp` entries must report the snapshot's exact
+interface name and per-family index; remote address values are not incorrectly
+required to be local adapter addresses. Accepted metadata is filtered by the
+requested address family, normalized deterministically, and scoped for
+link-local IPv6. Browse and address-change/removal events feed the existing
+`BonjourMeta` and live-cache contracts. The browser bridge holds only a weak
+backend reference so it cannot keep its own daemon/sender alive in a cycle.
 
 `mdns-sd` owns announcement refresh and TTL; the compatibility `reannounce`
 hook validates the registration token but does not manufacture a goodbye/new
@@ -68,69 +99,54 @@ Because one instance has one IPv4 and one IPv6 slot, dual-stack registration
 uses one scoped request per family. More than one same-family address is
 rejected instead of silently discarding addresses.
 
-Callback contexts are reference-counted allocations handed to DNSAPI. The
-worker, cancellation path, and final callback all retain ownership; DNSAPI
-instances remain alive through `DnsServiceRegisterCancel` or
-`DnsServiceDeRegister` completion. Browse/Resolve cancel handles also remain
-alive until completion. Shutdown waits for pending callbacks while continuing
-to pump messages. DNS-SD owns refresh/TTL, so native `reannounce` is a validated
-no-op rather than an invented raw-packet operation.
+DNSAPI receives a pointer to a worker-owned `Arc<CallbackContext>` allocation,
+not a separately owned raw reference. The pending map keeps that allocation and
+the operation's boxed request/cancel/query-name/instance storage alive through
+every nonterminal callback. Only terminal completion or a synchronous API error
+reclaims the pending operation. Browse result lists are freed on every callback.
+Shutdown waits for pending terminal callbacks while continuing to pump messages.
+DNS-SD owns refresh/TTL, so native `reannounce` is a validated no-op rather than
+an invented raw-packet operation.
 
 ## Verification and remaining gates
 
-All new tests are synthetic/loopback only. The Linux loopback socket test binds
-`SO_BINDTODEVICE` to `lo` and exchanges a unicast datagram on `127.0.0.1`; the
-Windows tests compile IPv4 `IP_UNICAST_IF` and IPv6 `IPV6_UNICAST_IF` loopback
-round trips. Native metadata tests call construct/free only, never register or
-browse. The existing `test_wifi_register` is not run because it targets a real
-`wlan0`; the existing loopback registration test and raw encoder test remain in
-the Linux regression run.
+Revision 1's reported `17 passed` came from a mutated, no-default-features source
+mirror and is not accepted as evidence for the committed tree. Revision 2 was
+verified in the real checkout against real crates. The configured shared offline
+cache lacks the required `mdns-sd` 0.22.0 dependency set, so Cargo was allowed to
+fetch crates from crates.io only into an isolated scratch home. The shared cache
+under `/data/workspace/v851se-runtime-tooling` was not mutated.
 
-The configured offline Cargo cache/index has no `mdns-sd` 0.22.0 entry or crate
-archive. The standard repository command therefore exits 101 before compilation:
+Exact commands:
 
 ```sh
 source /data/workspace/v851se-runtime-tooling/native-host-env.sh
-CARGO_BUILD_JOBS=1 cargo test --locked --offline -p catplay_bonjour --lib
-# error: no matching package named `mdns-sd` found (crates.io index)
+export CARGO_HOME=/tmp/opencode/pr32fix-cargo
+export CARGO_TARGET_DIR=/tmp/opencode/pr32fix-target
+export CARGO_BUILD_JOBS=1
+
+cargo test --locked -p catplay_bonjour --lib -- --skip test_wifi_register
+# real-crate Linux: exit 0; 20 passed, 0 failed, 1 filtered out
+
+cargo check --locked --target x86_64-pc-windows-gnu -p catplay_bonjour --tests
+# real-crate Windows GNU cross-check: exit 0
+
+cargo fmt -p catplay_bonjour -- --check
+git diff --check
 ```
 
-The standard Windows command is blocked by the same missing index entry:
-
-```sh
-CARGO_BUILD_JOBS=1 cargo check --locked --offline --target x86_64-pc-windows-gnu \
-  -p catplay_bonjour --tests
-# exit 101: no matching package named `mdns-sd` found
-```
-
-No network fetch was attempted. To validate the code that does not require the
-missing crate, a temporary workspace under `/tmp/opencode/catplay-380-verify`
-mirrored the crate sources with only that optional dependency removed:
-
-```sh
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-linux \
-  cargo test --offline --no-default-features -p catplay_bonjour --lib -- --skip test_wifi_register
-# exit 0: 17 passed, 0 failed
-
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-windows \
-  cargo check --offline --no-default-features --target x86_64-pc-windows-gnu -p catplay_bonjour
-# exit 0
-
-CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-windows \
-  cargo check --offline --no-default-features --target x86_64-pc-windows-gnu -p catplay_bonjour --tests
-# exit 0
-```
-
-An API-shape-only local stub was also used to type-check the portable module's
-internal control flow; it is not evidence against the real crate and is not part
-of the repository.
+The Linux run includes the real `mdns-sd` 0.22.0 crate, the synthetic
+`SO_BINDTODEVICE` loopback datagram, the existing loopback registration test, and
+the raw encoder test. `test_wifi_register` remains filtered because it targets a
+real `wlan0`. The Windows GNU command type-checks the native DNSAPI code and its
+synthetic tests but does not execute them; it is not MSVC or runtime evidence.
+No live discovery, registration, multicast, radio, hardware, or CarPlay
+interoperability test was performed.
 
 Remaining gates:
 
-1. Re-run the default Linux and Windows GNU checks with the real cached
-   `mdns-sd` 0.22.0 crate/index available.
-2. On jDev, run native Windows **MSVC** tests, including DNSAPI construct/free,
-   callback cancellation/lifetime, and IPv4/IPv6 loopback scope tests. GNU
-   cross-check is not MSVC or runtime evidence.
-3. Separately authorize any live discovery/registration or multi-NIC isolation
+1. On jDev, run native Windows **MSVC** tests, including DNSAPI construct/free,
+   callback cancellation/lifetime, browse record-list freeing, and IPv4/IPv6
+   loopback scope tests. GNU cross-check is not MSVC or runtime evidence.
+2. Separately authorize any live discovery/registration or multi-NIC isolation
    test. None was performed here.
