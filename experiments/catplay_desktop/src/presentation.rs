@@ -2,6 +2,7 @@
 //! Software decoding is a lab fallback, not a certified live receiver.
 use crate::{
     PcmFormat, PresentationSource, Touch, Viewport,
+    audio::{AudioConverter, AudioSpec},
     software::{DecodedFrame, H264Decoder},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -19,50 +20,156 @@ struct Output {
     _stream: cpal::Stream,
     failed: Arc<AtomicBool>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct SelectedOutput {
+    sample_format: cpal::SampleFormat,
+    config: cpal::StreamConfig,
+    rate: u32,
+    channels: u16,
+}
+
+fn select_output_config(device: &cpal::Device, src: AudioSpec) -> Result<SelectedOutput, Box<dyn Error>> {
+    let mut best: Option<(i32, SelectedOutput)> = None;
+    for cfg in device.supported_output_configs()? {
+        let sample_format = cfg.sample_format();
+        let fmt_score = match sample_format {
+            cpal::SampleFormat::I16 => 0i32,
+            cpal::SampleFormat::F32 => 1,
+            cpal::SampleFormat::U16 => 2,
+            _ => continue,
+        };
+        let channels = cfg.channels();
+        if !matches!(channels, 1 | 2) {
+            continue;
+        }
+        let min = cfg.min_sample_rate().0;
+        let max = cfg.max_sample_rate().0;
+        let rate = pick_rate(src.rate, min, max);
+        let Some(rate) = rate else { continue };
+        let rate_score = if rate == src.rate { 0 } else { 1 };
+        let ch_score = if channels == src.channels { 0 } else { 1 };
+        // Prefer exact match, then same rate, then same channels, then closest rate.
+        let rate_distance = (rate as i64 - src.rate as i64).unsigned_abs() as i32;
+        let score = rate_score * 10_000 + ch_score * 1_000 + fmt_score * 100 + rate_distance.min(99);
+        let candidate = SelectedOutput {
+            sample_format,
+            config: cfg.with_sample_rate(cpal::SampleRate(rate)).config(),
+            rate,
+            channels,
+        };
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, c)| c)
+        .ok_or_else(|| "output device does not support a convertible PCM config".into())
+}
+
+fn pick_rate(preferred: u32, min: u32, max: u32) -> Option<u32> {
+    if preferred >= min && preferred <= max {
+        return Some(preferred);
+    }
+    // Prefer common CarPlay/device rates within range, closest to preferred.
+    for rate in [48_000u32, 44_100, 24_000, 16_000, 8_000] {
+        if rate >= min && rate <= max {
+            return Some(rate);
+        }
+    }
+    // Fall back to an edge of the supported range, closest to preferred.
+    let lo_dist = preferred.abs_diff(min);
+    let hi_dist = preferred.abs_diff(max);
+    Some(if lo_dist <= hi_dist { min } else { max })
+}
+
+const CALLBACK_SCRATCH_FRAMES: usize = 4096;
+
+fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
+    let dst_channels = converter
+        .as_ref()
+        .map(|c| c.dst().channels as usize)
+        .unwrap_or(fmt.channels as usize);
+    if dst_channels == 0 || out.len() % dst_channels != 0 {
+        out.fill(0);
+        return;
+    }
+    let Some(conv) = converter.as_mut() else {
+        source.read_pcm(fmt.id, out);
+        return;
+    };
+    let dst_frames = out.len() / dst_channels;
+    let mut produced = 0usize;
+    while produced < dst_frames {
+        let remaining = dst_frames - produced;
+        let want_src = conv.max_src_frames_for(remaining).max(1);
+        let src_channels = conv.src().channels as usize;
+        let max_scratch_frames = conv.input_scratch_capacity_frames();
+        let src_frames = want_src.min(max_scratch_frames).max(1);
+        let in_buf = conv.input_scratch_mut(src_frames);
+        let actual_src_frames = in_buf.len() / src_channels.max(1);
+        if actual_src_frames == 0 {
+            for s in &mut out[produced * dst_channels..] {
+                *s = 0;
+            }
+            break;
+        }
+        in_buf.fill(0);
+        source.read_pcm(fmt.id, in_buf);
+        let out_off = produced * dst_channels;
+        let (consumed, got) = conv.convert_from_scratch(actual_src_frames, &mut out[out_off..]);
+        if got == 0 {
+            for s in &mut out[out_off..] {
+                *s = 0;
+            }
+            break;
+        }
+        produced += got;
+        if consumed == 0 && conv.input_scratch_capacity_frames() == 0 {
+            for s in &mut out[produced * dst_channels..] {
+                *s = 0;
+            }
+            break;
+        }
+    }
+}
+
 fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
-    if fmt.rate == 0 || !matches!(fmt.channels, 1 | 2) {
+    let src = AudioSpec::new(fmt.rate, fmt.channels);
+    if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
     }
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("no audio output device")?;
-    let configs = device.supported_output_configs()?;
-    let rate = cpal::SampleRate(fmt.rate);
-    let supported = configs
-        .filter(|c| c.channels() == fmt.channels && c.min_sample_rate() <= rate && rate <= c.max_sample_rate())
-        .filter(|c| {
-            matches!(
-                c.sample_format(),
-                cpal::SampleFormat::I16 | cpal::SampleFormat::F32 | cpal::SampleFormat::U16
-            )
-        })
-        .min_by_key(|c| match c.sample_format() {
-            cpal::SampleFormat::I16 => 0,
-            cpal::SampleFormat::F32 => 1,
-            _ => 2,
-        })
-        .ok_or("output device does not support negotiated PCM rate/channels")?
-        .with_sample_rate(rate);
-    let config = supported.config();
+    let selected = select_output_config(&device, src)?;
+    let dst = AudioSpec::new(selected.rate, selected.channels);
+    let mut converter = if src == dst { None } else { Some(AudioConverter::new(src, dst)?) };
+
     let failed = Arc::new(AtomicBool::new(false));
     let callback_failed = failed.clone();
     let err = move |_| {
         callback_failed.store(true, Ordering::Release);
     };
-    let stream = match supported.sample_format() {
-        cpal::SampleFormat::I16 => {
-            device.build_output_stream(&config, move |out: &mut [i16], _| source.read_pcm(fmt.id, out), err, None)?
-        }
+    let config = selected.config.clone();
+    let stream = match selected.sample_format {
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |out: &mut [i16], _| {
+                fill_i16_output(source.as_ref(), fmt, &mut converter, out);
+            },
+            err,
+            None,
+        )?,
         cpal::SampleFormat::F32 => {
-            let mut scratch = [0i16; 4096];
+            let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
             device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
-                    for part in out.chunks_mut(scratch.len()) {
-                        let buf = &mut scratch[..part.len()];
-                        source.read_pcm(fmt.id, buf);
-                        for (out, sample) in part.iter_mut().zip(buf.iter()) {
-                            *out = f32::from(*sample) / 32768.;
+                    for part in out.chunks_mut(i16_scratch.len()) {
+                        let buf = &mut i16_scratch[..part.len()];
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        for (o, s) in part.iter_mut().zip(buf.iter()) {
+                            *o = f32::from(*s) / 32768.0;
                         }
                     }
                 },
@@ -71,15 +178,15 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
             )?
         }
         cpal::SampleFormat::U16 => {
-            let mut scratch = [0i16; 4096];
+            let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
             device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
-                    for part in out.chunks_mut(scratch.len()) {
-                        let buf = &mut scratch[..part.len()];
-                        source.read_pcm(fmt.id, buf);
-                        for (out, sample) in part.iter_mut().zip(buf.iter()) {
-                            *out = (i32::from(*sample) + 32768) as u16;
+                    for part in out.chunks_mut(i16_scratch.len()) {
+                        let buf = &mut i16_scratch[..part.len()];
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        for (o, s) in part.iter_mut().zip(buf.iter()) {
+                            *o = (i32::from(*s) + 32768) as u16;
                         }
                     }
                 },

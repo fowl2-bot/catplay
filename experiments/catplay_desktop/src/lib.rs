@@ -19,6 +19,8 @@ pub struct PcmFormat {
     pub channels: u16,
 }
 
+pub mod audio;
+
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
