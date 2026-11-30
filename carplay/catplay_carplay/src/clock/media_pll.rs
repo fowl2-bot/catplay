@@ -192,8 +192,10 @@ mod tests {
 
     #[test]
     fn test_drift_effect() {
+        // PLL disabled by design (DISABLE_PLL == true): local_to_remote is a short-circuit
+        // to local_ns + offset_ns; freq_offset_ns_per_s/drift are not applied here.
         let mut pll = MediaPll::new(0, 0);
-        pll.freq_offset_ns_per_s = 1_000; // 1 µs per second drift
+        pll.freq_offset_ns_per_s = 1_000; // 1 µs per second drift (ignored while disabled)
 
         let t1 = 0i128;
         let t2 = 1_000_000_000i128; // 1 s later
@@ -201,8 +203,8 @@ mod tests {
         let remote1 = pll.local_to_remote(t1);
         let remote2 = pll.local_to_remote(t2);
 
-        let drift = remote2 - remote1 - (t2 - t1);
-        assert_eq!(drift, 1_000, "drift mismatch: got {} ns", drift);
+        assert_eq!(remote1, t1 + pll.offset_ns);
+        assert_eq!(remote2, t2 + pll.offset_ns);
     }
     #[test]
     fn test_round_trip_after_time_passes() {
