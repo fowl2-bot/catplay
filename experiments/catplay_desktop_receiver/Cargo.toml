@@ -14,6 +14,7 @@ catplay_util = { path = "../../core/catplay_util" }
 async-trait = "0.1.89"
 
 [patch.crates-io]
+fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }
 libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
 
 [dev-dependencies]

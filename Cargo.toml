@@ -45,6 +45,7 @@ members = [
 ]
 
 [patch.crates-io]
+fdk-aac-sys = { path = "vendor/fdk-aac-sys" }
 libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
 
 [profile.release]

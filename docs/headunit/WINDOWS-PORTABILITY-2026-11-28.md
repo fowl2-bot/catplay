@@ -40,23 +40,21 @@ For a Linux-to-Windows GNU check, put an x86-64 MinGW-w64 C/C++ toolchain and
 CMake on `PATH`, and make the Rust Windows GNU target available in the
 selected toolchain. Vendored OpenSSL also needs Perl and Make.
 
-The locked `fdk-aac-sys` 0.5.0 release still contains duplicate MinGW
-overloads. Copy its crate sources to a private directory and apply
-[FDK-AAC's upstream fix](https://github.com/mstorsjo/fdk-aac/commit/1a9100c1b74e7300cfc76bf3f42912f4d4ac91c7)
-inside the copy's `aac` directory. Set `fdk_override` to the absolute path of
-the copied crate (the directory with `Cargo.toml`). Use a Cargo path override
-to keep this patch local to the MinGW check.
+The workspace selects the checked-in `fdk-aac-sys` 0.5.0 source for both
+AAC encoder and decoder. The source includes the upstream MinGW fix for
+duplicate overloads. See the provenance and license notice in
+`vendor/fdk-aac-sys/README.catplay.md`.
 
 ```sh
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo --config "paths = [\"$fdk_override\"]" check --locked \
-    -p catplay_carplay --lib --target x86_64-pc-windows-gnu --features vendored-native
+  cargo check --locked -p catplay_carplay --lib \
+    --target x86_64-pc-windows-gnu --features vendored-native
 ```
 
 For Windows MSVC, use a Visual Studio developer shell with the Windows SDK,
 CMake, and the OpenSSL build prerequisites for MSVC. Use the same Cargo
 command with `--target x86_64-pc-windows-msvc` and omit the MinGW linker
-setting and path override. Alternatively, omit `vendored-native` and supply matching target
+setting. Alternatively, omit `vendored-native` and supply matching target
 OpenSSL and Opus libraries. A Cargo check verifies compilation. Windows
 linking, Opus DLL deployment when linked dynamically, and the Bluetooth
 receiver require separate verification.
