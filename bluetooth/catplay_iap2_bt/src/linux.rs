@@ -287,6 +287,28 @@ impl BluetoothManager {
         self.admission = Arc::new(admission);
     }
 
+    /// Removes a stale BlueZ device record/bond using documented BlueZ APIs.
+    /// This is opt-in recovery; it does not run automatically on every startup.
+    pub async fn remove_bluez_device(&self, addr: MacAddr6) -> BluetoothResult<()> {
+        let Some(bluez) = self.bluez.as_ref() else {
+            return Err(BluetoothError::Bluez(catplay_bt::BluezError::Task(
+                "BlueZ backend not active".into(),
+            )));
+        };
+        bluez.remove_device(&self.adapter, addr).await?;
+        Ok(())
+    }
+
+    pub fn bluez(&self) -> Option<&BluezManager> {
+        self.bluez.as_ref()
+    }
+
+    pub fn set_just_works_gate(&self, gate: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> bool {
+        self.bluez
+            .as_ref()
+            .is_some_and(|bluez| bluez.set_just_works_gate(gate))
+    }
+
     async fn start_iap2(&mut self) -> BluetoothResult<()> {
         self.registration_live.send_replace(false);
         self.registration_live = tokio::sync::watch::channel(true).0;
@@ -323,8 +345,12 @@ impl BluetoothManager {
                 }
             };
             if !registration_admitted(&registration, admission.as_ref()) { return false; }
-            info!("New Bluetooth iAP2 conn from peer: {}", conn.peer);
-            last_connect.lock().unwrap().replace(conn.peer);
+            let previous = last_connect.lock().unwrap().replace(conn.peer);
+            if previous == Some(conn.peer) {
+                info!("Bluetooth iAP2 reconnect from peer: {}", conn.peer);
+            } else {
+                info!("Bluetooth iAP2 fresh connection from peer: {}", conn.peer);
+            }
             let registration = registration.clone();
             let admission = admission.clone();
             let csm = csm.clone();

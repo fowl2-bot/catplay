@@ -301,6 +301,37 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
             }
         }
     }
+
+    /// Explicitly forgets the authorized peer and removes stale BlueZ bond state.
+    /// This is bounded to the known peer identity and never touches unrelated devices.
+    pub async fn forget_authorized_peer(&mut self) -> Result<(), CarPlayWirelessGadgetError> {
+        self.last_bt_peer_task.take();
+        let peer = self.get_bt_last_connect().or(self.last_bt_peer);
+        self.last_bt_peer = None;
+        if let Some(file) = self.bt_last_connect_cache_file.as_ref() {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => warn!("Failed to remove Bluetooth last-connect cache {file}: {err:?}"),
+            }
+        }
+        let Some(peer) = peer else {
+            return Ok(());
+        };
+        let Some(bt) = self.bluetooth.as_ref() else {
+            return Ok(());
+        };
+        match bt.remove_bluez_device(peer).await {
+            Ok(()) => {
+                info!("Removed stale BlueZ bond for authorized peer {peer}");
+                Ok(())
+            }
+            Err(err) => {
+                warn!("Failed to remove stale BlueZ bond for authorized peer {peer}: {err:?}");
+                Err(LocalError::Bluetooth(ArcBox::new(err)))
+            }
+        }
+    }
 }
 
 impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {

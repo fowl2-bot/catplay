@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dbus::MethodErr;
@@ -68,9 +68,25 @@ impl PairingRequest {
     }
 }
 
-#[derive(Clone, Default)]
+type JustWorksGate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+fn allow_all_just_works(_: &str, _: &str) -> bool {
+    true
+}
+
+#[derive(Clone)]
 pub struct PairingStore {
     pending: ArcMutexOption<PairingRequest>,
+    just_works_gate: Arc<Mutex<JustWorksGate>>,
+}
+
+impl Default for PairingStore {
+    fn default() -> Self {
+        Self {
+            pending: Arc::new(Mutex::new(None)),
+            just_works_gate: Arc::new(Mutex::new(Arc::new(allow_all_just_works))),
+        }
+    }
 }
 
 pub type BluezPinAgentStore = PairingStore;
@@ -86,6 +102,19 @@ impl PairingStore {
             .as_ref()
             .cloned()
             .take_if(|p| !p.is_resolved())
+    }
+
+    /// Restricts standard Just Works authorization to an explicit policy.
+    /// The callback receives `(adapter, remote_mac)` and must return true only
+    /// for explicitly authorized, bounded re-pair windows. It must never be used
+    /// to auto-confirm numeric comparison.
+    pub fn set_just_works_gate(&self, gate: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
+        *self.just_works_gate.lock().unwrap() = Arc::new(gate);
+    }
+
+    pub(crate) fn just_works_allowed(&self, adapter: &str, remote_mac: &str) -> bool {
+        let gate = self.just_works_gate.lock().unwrap().clone();
+        gate(adapter, remote_mac)
     }
 
     pub(crate) fn resolve_if_current(&self, expected: &PairingRequest, accept: bool) -> bool {
@@ -104,6 +133,45 @@ impl PairingStore {
         let mut pending = self.pending.lock().unwrap();
         *pending = Some(req);
     }
+}
+
+/// Bounded, explicit Just Works re-pair window for a single authorized peer.
+/// It never allows numeric-comparison auto-confirmation and never grants trust.
+#[derive(Clone, Default)]
+pub struct JustWorksRepairWindow {
+    inner: Arc<Mutex<Option<(String, Instant)>>>,
+}
+
+impl JustWorksRepairWindow {
+    pub fn open(&self, remote_mac: &str, duration: Duration) {
+        let normalized = normalize_mac(remote_mac);
+        *self.inner.lock().unwrap() = Some((normalized, Instant::now() + duration));
+    }
+
+    pub fn close(&self) {
+        *self.inner.lock().unwrap() = None;
+    }
+
+    pub fn allows(&self, remote_mac: &str) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let Some((allowed, deadline)) = guard.as_ref() else {
+            return false;
+        };
+        if Instant::now() >= *deadline {
+            *guard = None;
+            return false;
+        }
+        normalize_mac(remote_mac) == *allowed
+    }
+
+    pub fn gate(&self) -> impl Fn(&str, &str) -> bool + Send + Sync + 'static {
+        let window = self.clone();
+        move |_adapter, remote_mac| window.allows(remote_mac)
+    }
+}
+
+fn normalize_mac(mac: &str) -> String {
+    mac.trim().to_ascii_lowercase()
 }
 
 pub struct BluezPinAgent {
@@ -194,8 +262,7 @@ impl BluezPinAgent {
     }
 
     pub fn new(release_callback: impl FnMut() + Send + 'static) -> (Self, BluezPinAgentStore) {
-        let pending = Arc::new(Mutex::new(None));
-        let agent = BluezPinAgentStore { pending };
+        let agent = BluezPinAgentStore::default();
         let me = Self {
             release_callback: Arc::new(Mutex::new(release_callback)),
             pending: agent.clone(),
@@ -246,8 +313,16 @@ impl BluezPinAgent {
         Ok(rx)
     }
 
-    fn request_authorization(&self, device: &str) {
+    fn request_authorization(&self, device: &str) -> Result<(), MethodErr> {
         debug!("RequestAuthorization for device {}", device);
+        let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
+            return Err(MethodErr::failed("unparsable remote"));
+        };
+        if !self.pending.just_works_allowed(&adapter, &remote_mac) {
+            warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
+            return Err(MethodErr::rejected("Just Works pairing requires explicit bounded authorization"));
+        }
+        Ok(())
     }
 
     fn cancel(&self) {
@@ -353,8 +428,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
             ("device",),
             (),
             |_, agent: &mut BluezPinAgent, (device,): (dbus::Path<'static>,)| {
-                agent.request_authorization(&device.to_string());
-                Ok(())
+                agent.request_authorization(&device.to_string())
             },
         );
 
@@ -392,9 +466,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn pairing_replaced_request_cannot_be_accepted() {
-        let store = BluezPinAgentStore {
-            pending: Arc::new(Mutex::new(None)),
-        };
+        let store = BluezPinAgentStore::default();
         let (old, mut old_rx) = request();
         let (new, mut new_rx) = request();
         store.store(old.clone());
@@ -410,9 +482,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn pairing_cancelled_or_closed_request_cannot_be_accepted() {
-        let store = BluezPinAgentStore {
-            pending: Arc::new(Mutex::new(None)),
-        };
+        let store = BluezPinAgentStore::default();
         let (old, mut rx) = request();
         store.store(old.clone());
         assert!(store.resolve_if_current(&old, false));
@@ -423,5 +493,26 @@ mod pairing_identity_tests {
         store.store(closed.clone());
         assert!(store.get_pending().is_none());
         assert!(!store.resolve_if_current(&closed, true));
+    }
+
+    #[test]
+    fn just_works_repair_window_is_bounded_and_peer_specific() {
+        let window = JustWorksRepairWindow::default();
+        assert!(!window.allows("AA:BB:CC:DD:EE:FF"));
+        window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(120));
+        assert!(window.allows("aa:bb:cc:dd:ee:ff"));
+        assert!(!window.allows("11:22:33:44:55:66"));
+        window.close();
+        assert!(!window.allows("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn just_works_gate_rejects_unapproved_peers() {
+        let store = BluezPinAgentStore::default();
+        let window = JustWorksRepairWindow::default();
+        window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(60));
+        store.set_just_works_gate(window.gate());
+        assert!(store.just_works_allowed("hci0", "AA:BB:CC:DD:EE:FF"));
+        assert!(!store.just_works_allowed("hci0", "11:22:33:44:55:66"));
     }
 }

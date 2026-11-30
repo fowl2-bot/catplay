@@ -232,6 +232,17 @@ impl BluezManager {
         agent_store.get_pending()
     }
 
+    /// Restricts Just Works authorization to an explicit bounded policy.
+    /// This does not affect numeric-comparison confirmation, which still
+    /// requires explicit user resolution.
+    pub fn set_just_works_gate(&self, gate: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> bool {
+        let Some(agent_store) = self.agent_store.as_ref() else {
+            return false;
+        };
+        agent_store.set_just_works_gate(gate);
+        true
+    }
+
     pub async fn register_iap2<F: Fn(IapConnection) -> bool + Send + Sync + 'static>(
         &mut self,
         // true if iPhone, false if Accessory
@@ -591,6 +602,41 @@ impl BluezManager {
         disconnect?;
 
         Ok(())
+    }
+
+    /// Removes a BlueZ device object and its stored bond state.
+    /// This is a documented BlueZ Adapter1 API used for stale-bond recovery.
+    pub async fn remove_device(&self, adapter: &str, addr: MacAddr6) -> BluezResult<()> {
+        let conn = Self::open_client_connection().await?;
+        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.to_string().replace(':', "_"));
+        let adapter_path = format!("/org/bluez/{adapter}");
+        let proxy = Proxy::new("org.bluez", adapter_path, Duration::from_secs(10), conn.conn.clone());
+        let path = dbus::Path::new(device_path).map_err(|e| BluezError::Path(e.to_string()))?;
+        let remove: Result<(), dbus::Error> = proxy
+            .method_call("org.bluez.Adapter1", "RemoveDevice", (path,))
+            .await;
+        remove?;
+        Ok(())
+    }
+
+    async fn get_device_prop(&self, adapter: &str, addr: MacAddr6, key: &str) -> BluezResult<BluezValue> {
+        let conn = Self::open_client_connection().await?;
+        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.to_string().replace(':', "_"));
+        let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
+        let (value,): (BluezValue,) = proxy
+            .method_call("org.freedesktop.DBus.Properties", "Get", ("org.bluez.Device1", key.to_string()))
+            .await?;
+        Ok(value)
+    }
+
+    pub async fn is_device_paired(&self, adapter: &str, addr: MacAddr6) -> BluezResult<bool> {
+        let value = self.get_device_prop(adapter, addr, "Paired").await?;
+        Ok(value.0.as_i64().unwrap_or(0) != 0 || value.0.as_u64().unwrap_or(0) != 0)
+    }
+
+    pub async fn is_device_connected(&self, adapter: &str, addr: MacAddr6) -> BluezResult<bool> {
+        let value = self.get_device_prop(adapter, addr, "Connected").await?;
+        Ok(value.0.as_i64().unwrap_or(0) != 0 || value.0.as_u64().unwrap_or(0) != 0)
     }
 }
 
