@@ -24,3 +24,9 @@ This is an offline preparation for issue #336, not authorization to start a live
 ## Read-only preflight
 
 Run `python3 tools/headunit/jlap_preflight.py` on jLap. It checks supported AP mode, disconnected Wi-Fi, Ethernet default, and port occupancy without inspecting any network credentials or changing the host. This is a preliminary readiness check, not the live gate.
+
+## 5 GHz and offline profile validation
+
+Read-only jLap evidence: Intel Wireless-AC 7265 (8086:095a), iwlwifi, phy0 self-managed AU regulatory domain (global 00 is not the effective PHY domain). Channels 36–48 and 149–165 have no-IR; 52–144 additionally have radar detection. Supported interface combinations include a managed station and AP on one channel, but do not establish regulatory permission to initiate a 5 GHz AP. The upstream iwlwifi documentation (https://wireless.docs.kernel.org/en/latest/en/users/drivers/iwlwifi.html) explicitly describes 2.4 GHz AP support and the 5 GHz limitation from location-aware regulatory (LAR) restrictions. Do not override the regulatory domain/driver to force transmission. Channel 6 has no no-IR flag and is the initial candidate. A separately supported AP-capable 5 GHz adapter is an alternative if necessary.
+
+On jLap, NetworkManager 1.54.3 accepted an offline profile with AP mode, band bg, channel 6, WPA-PSK/RSN/CCMP, static 10.42.77.1/24, ipv4.never-default=true and ipv6.method=link-local. No credentials were supplied and no connection was installed. Candidate subnet has no overlap with currently reported routes (including non-main tables). Dnsmasq 2.92 accepted a syntax-only interface-scoped configuration with port=0, bind-interfaces, DHCP range .10–.20, five-minute lease and empty router/DNS options. This confirms syntax, not actual AP activation, DHCP, routing isolation or iPhone association.
