@@ -62,6 +62,10 @@ pub struct AudioConverter {
 
 const DEFAULT_TAPS: usize = 16;
 const DEFAULT_PHASES: usize = 512;
+const MAX_TAPS: usize = 64;
+const MAX_PHASES: usize = 2048;
+const MAX_RATE: u32 = 192_000;
+const MAX_RATE_RATIO: u32 = 16;
 
 impl AudioConverter {
     pub fn new(src: AudioSpec, dst: AudioSpec) -> Result<Self, ConvertError> {
@@ -70,6 +74,14 @@ impl AudioConverter {
 
     pub fn with_quality(src: AudioSpec, dst: AudioSpec, taps: usize, phases: usize) -> Result<Self, ConvertError> {
         if !src.is_valid() || !dst.is_valid() || taps == 0 || phases == 0 {
+            return Err(ConvertError::InvalidSpec);
+        }
+        if taps > MAX_TAPS || phases > MAX_PHASES || src.rate > MAX_RATE || dst.rate > MAX_RATE {
+            return Err(ConvertError::InvalidSpec);
+        }
+        let ratio_up = dst.rate / src.rate.max(1);
+        let ratio_down = src.rate / dst.rate.max(1);
+        if ratio_up > MAX_RATE_RATIO || ratio_down > MAX_RATE_RATIO {
             return Err(ConvertError::InvalidSpec);
         }
         let step = src.rate as f64 / dst.rate as f64;
@@ -136,12 +148,10 @@ impl AudioConverter {
     }
 
     /// Ensures input scratch can hold `carry_frames + frames` source frames.
-    /// May allocate only for unexpectedly large requests.
+    /// Non-growing: caps at preallocated capacity to avoid RT allocations.
     pub fn ensure_input_scratch(&mut self, frames: usize) {
-        let need = (self.carry_frames + frames).saturating_mul(self.src.channels as usize);
-        if self.input_scratch.len() < need {
-            self.input_scratch.resize(need, 0);
-        }
+        let _ = frames;
+        // Intentionally non-growing. Preallocation is bounded at construction.
     }
 
     /// Returns a mutable slice for `frames` new source frames after carry.
@@ -156,8 +166,11 @@ impl AudioConverter {
     }
 
     /// Convert `src_frames` of new input (appended after carry) into `dst`.
-    /// Returns (new_src_frames_consumed, dst_frames_produced). Unconsumed new
-    /// input is carried internally for the next call. No allocations.
+    ///
+    /// Returns `(accepted_new, dst_frames_produced)`. `accepted_new` frames are
+    /// accepted into converter state and MUST NOT be re-fed by the caller.
+    /// Accepted-but-unconsumed frames are retained internally as bounded carry
+    /// and will be consumed by subsequent calls. No allocations.
     pub fn convert_from_scratch(&mut self, src_frames: usize, dst: &mut [i16]) -> (usize, usize) {
         let dst_ch = self.dst.channels as usize;
         let src_ch = self.src.channels as usize;
@@ -165,28 +178,20 @@ impl AudioConverter {
             return (0, 0);
         }
         let max_new = (self.input_scratch.len() / src_ch).saturating_sub(self.carry_frames);
-        let src_frames = src_frames.min(max_new);
-        let total_src_frames = self.carry_frames + src_frames;
+        let accepted_new = src_frames.min(max_new);
+        let total_src_frames = self.carry_frames + accepted_new;
         let dst_frames = dst.len() / dst_ch;
         if self.src.rate == self.dst.rate {
             let (consumed_total, produced) = self.convert_same_rate(total_src_frames, dst, dst_frames);
-            let consumed_new = consumed_total
-                .saturating_sub(self.carry_frames)
-                .min(src_frames);
             self.carry_frames = total_src_frames.saturating_sub(consumed_total);
-            // For same-rate, carry should be 0 because we consume min(src,dst).
-            // Move any leftover to front just in case.
             if self.carry_frames > 0 {
                 let start = consumed_total * src_ch;
                 let len = self.carry_frames * src_ch;
                 self.input_scratch.copy_within(start..start + len, 0);
             }
-            return (consumed_new, produced);
+            return (accepted_new, produced);
         }
         let (consumed_total, produced) = self.resample(total_src_frames, dst, dst_frames);
-        let consumed_new = consumed_total
-            .saturating_sub(self.carry_frames)
-            .min(src_frames);
         let unconsumed = total_src_frames.saturating_sub(consumed_total);
         if unconsumed > 0 {
             let start = consumed_total * src_ch;
@@ -194,17 +199,19 @@ impl AudioConverter {
             self.input_scratch.copy_within(start..start + len, 0);
         }
         self.carry_frames = unconsumed;
-        (consumed_new, produced)
+        (accepted_new, produced)
     }
 
-    /// Convenience: convert from `src` into `dst`. May allocate if scratch is too small.
+    /// Convenience: convert from `src` into `dst`. Non-allocating; accepts only
+    /// frames that fit in preallocated scratch (caller must not re-feed accepted frames).
     pub fn convert(&mut self, src: &[i16], dst: &mut [i16]) -> (usize, usize) {
         let src_ch = self.src.channels as usize;
         if src_ch == 0 || src.len() % src_ch != 0 {
             return (0, 0);
         }
         let src_frames = src.len() / src_ch;
-        self.ensure_input_scratch(src_frames);
+        let cap = self.input_scratch_capacity_frames();
+        let src_frames = src_frames.min(cap);
         let start = self.carry_frames * src_ch;
         let n = src_frames * src_ch;
         self.input_scratch[start..start + n].copy_from_slice(&src[..n]);
@@ -437,13 +444,16 @@ mod tests {
             let in_slice = &input[pos * src_ch..(pos + take) * src_ch];
             let max_out_frames = ((take as f64 * dst.rate as f64 / src.rate as f64).ceil() as usize) + 64;
             let mut dst_buf = vec![0i16; max_out_frames * dst_ch];
-            let (consumed, produced) = conv.convert(in_slice, &mut dst_buf);
+            let (accepted, produced) = conv.convert(in_slice, &mut dst_buf);
             out.extend_from_slice(&dst_buf[..produced * dst_ch]);
-            assert!(consumed <= take);
-            // All `take` frames were handed to the converter; unconsumed are carried internally.
-            pos += take;
-            if consumed == 0 && produced == 0 && conv.input_scratch_capacity_frames() == 0 {
-                break;
+            assert!(accepted <= take);
+            pos += accepted;
+            if accepted == 0 && produced == 0 {
+                // Scratch full or no progress; drain by producing without new input.
+                let mut drain = vec![0i16; max_out_frames * dst_ch];
+                let (_, p) = conv.convert(&[], &mut drain);
+                out.extend_from_slice(&drain[..p * dst_ch]);
+                if p == 0 { break; }
             }
         }
         // Flush with silence to drain filter tail.
@@ -633,5 +643,98 @@ mod tests {
         let tail2 = &out2[out2.len() / 4..];
         let rms2 = (tail2.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / tail2.len() as f64).sqrt();
         assert!(rms2 > 3000.0, "low freq too attenuated: rms={rms2}");
+    }
+
+    #[test]
+    fn output_capacity_zero_and_one() {
+        let src = AudioSpec::new(48000, 2);
+        let dst = AudioSpec::new(44100, 2);
+        let mut conv = AudioConverter::new(src, dst).unwrap();
+        let input = make_sine(48000, 440.0, 128, 2);
+        let mut out0 = [0i16; 0];
+        let (a0, p0) = conv.convert(&input, &mut out0);
+        assert_eq!(p0, 0);
+        // accepted frames may be carried; no panic, no output.
+        let mut out1 = [0i16; 2]; // 1 frame
+        let mut total_p = 0usize;
+        let mut total_a = a0;
+        let mut src_pos = a0;
+        for _ in 0..4096 {
+            let (a, p) = if src_pos < 128 {
+                let in_slice = &input[src_pos * 2..(src_pos + 1).min(128) * 2];
+                let r = conv.convert(in_slice, &mut out1);
+                src_pos += in_slice.len() / 2;
+                r
+            } else {
+                conv.convert(&[], &mut out1)
+            };
+            total_a += a;
+            total_p += p;
+            if src_pos >= 128 && p == 0 {
+                break;
+            }
+        }
+        assert!(total_p > 0);
+        let _ = total_a;
+    }
+
+    #[test]
+    fn extreme_ratios_bounded() {
+        // Large ratio should be rejected to prevent huge allocations.
+        let bad = AudioConverter::new(AudioSpec::new(8000, 1), AudioSpec::new(192000, 1));
+        assert!(bad.is_err());
+        let bad2 = AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(1000, 1));
+        assert!(bad2.is_err());
+        // Within bound should work.
+        let ok = AudioConverter::new(AudioSpec::new(12000, 1), AudioSpec::new(48000, 1));
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn impulse_timing_stable() {
+        let src = AudioSpec::new(48000, 1);
+        let dst = AudioSpec::new(48000, 1);
+        let mut conv = AudioConverter::new(src, dst).unwrap();
+        let mut input = vec![0i16; 256];
+        input[100] = 10000;
+        let mut out = vec![0i16; 256];
+        let (a, p) = conv.convert(&input, &mut out);
+        assert_eq!(a, 256);
+        assert_eq!(p, 256);
+        let peak = out
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| s.unsigned_abs())
+            .unwrap()
+            .0;
+        assert_eq!(peak, 100, "impulse moved: peak={peak}");
+    }
+
+    #[test]
+    fn no_stale_generation_tail_after_reset() {
+        let src = AudioSpec::new(48000, 1);
+        let dst = AudioSpec::new(44100, 1);
+        let mut conv = AudioConverter::new(src, dst).unwrap();
+        let loud = vec![20000i16; 480];
+        let mut out = vec![0i16; 512];
+        conv.convert(&loud, &mut out);
+        // Reset simulates generation/stream change.
+        conv.reset();
+        let silence = vec![0i16; 4800];
+        let mut all = Vec::new();
+        let mut pos = 0;
+        while pos < silence.len() {
+            let take = (silence.len() - pos).min(128);
+            let mut dst_buf = vec![0i16; 256];
+            let (a, p) = conv.convert(&silence[pos..pos + take], &mut dst_buf);
+            all.extend_from_slice(&dst_buf[..p]);
+            pos += a.max(1);
+            if a == 0 && p == 0 {
+                break;
+            }
+        }
+        let tail = &all[all.len().saturating_sub(256)..];
+        let max_tail = tail.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(max_tail < 50, "stale tail after reset: {max_tail}");
     }
 }
