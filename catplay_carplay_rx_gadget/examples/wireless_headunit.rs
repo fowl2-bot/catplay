@@ -34,8 +34,27 @@ struct LocalPairing {
     last: Option<PairingRequest>,
 }
 
-fn response_matches(answer: &str, sequence: u64, passkey: u32) -> bool {
-    answer.trim() == format!("accept {sequence} {passkey:06}")
+#[derive(Clone, Copy)]
+enum ConsentKind<'a> {
+    Numeric(u32),
+    JustWorks(&'a str),
+}
+
+impl ConsentKind<'_> {
+    fn request(self, sequence: u64) -> String {
+        match self {
+            Self::Numeric(code) => format!("{sequence} {code:06}"),
+            Self::JustWorks(peer) => format!("just-works {sequence} {peer}"),
+        }
+    }
+
+    fn response_matches(self, answer: &str, sequence: u64) -> bool {
+        let expected = match self {
+            Self::Numeric(code) => format!("accept {sequence} {code:06}"),
+            Self::JustWorks(peer) => format!("accept-just-works {sequence} {peer}"),
+        };
+        answer.trim() == expected
+    }
 }
 
 impl LocalPairing {
@@ -78,7 +97,7 @@ impl LocalPairing {
             let tmp = self.dir.join("request.tmp");
             use std::io::Write;
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            writeln!(file, "{} {:06}", self.sequence, req.passkey)?;
+            writeln!(file, "{}", ConsentKind::Numeric(req.passkey).request(self.sequence))?;
             fs::rename(tmp, self.dir.join("request"))?;
             self.last = Some(req.clone());
             eprintln!("PAIRING_CONFIRMATION_PENDING");
@@ -86,7 +105,7 @@ impl LocalPairing {
         match fs::read_to_string(self.dir.join("response")) {
             Ok(answer) => {
                 fs::remove_file(self.dir.join("response"))?;
-                let accept = response_matches(&answer, self.sequence, req.passkey);
+                let accept = ConsentKind::Numeric(req.passkey).response_matches(&answer, self.sequence);
                 let resolved = handle.resolve_pairing(&req, accept);
                 self.clear();
                 self.last = None;
@@ -263,11 +282,30 @@ mod tests {
 
     #[test]
     fn numeric_comparison_requires_current_sequence_and_exact_code() {
-        assert!(response_matches("accept 3 012345\n", 3, 12345));
+        let kind = ConsentKind::Numeric(12345);
+        assert_eq!(kind.request(3), "3 012345");
+        assert!(kind.response_matches("accept 3 012345\n", 3));
         for answer in ["accept 2 012345", "accept 3 12345", "accept 3 012346", "yes", "reject 3 012345"] {
-            assert!(!response_matches(answer, 3, 12345));
+            assert!(!kind.response_matches(answer, 3));
         }
     }
+    #[test]
+    fn just_works_requires_explicit_consent_bound_to_sequence_and_peer() {
+        let kind = ConsentKind::JustWorks("02:00:00:00:00:01");
+        assert_eq!(kind.request(7), "just-works 7 02:00:00:00:00:01");
+        assert!(kind.response_matches("accept-just-works 7 02:00:00:00:00:01\n", 7));
+        for answer in [
+            "accept-just-works 6 02:00:00:00:00:01",
+            "accept-just-works 7 02:00:00:00:00:02",
+            "accept 7 000000",
+            "pair",
+            "reject",
+        ] {
+            assert!(!kind.response_matches(answer, 7));
+        }
+        assert!(!ConsentKind::Numeric(0).response_matches("accept-just-works 7 02:00:00:00:00:01", 7));
+    }
+
     #[test]
     fn signer_must_be_private_loopback() {
         assert!(signer_address("127.0.0.1:9000").is_ok());
