@@ -8,12 +8,12 @@ import subprocess
 import sys
 
 def run(*args):
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=10, env={**os.environ, "LC_ALL": "C"}).strip()
 
 def channel_allowed(phy_info, channel):
     matches = re.findall(r"^\s*\*\s+\d+(?:\.\d+)? MHz \[(\d+)\] (.*)$", phy_info, re.MULTILINE)
-    return any(int(number) == channel and not any(flag in flags.lower()
-        for flag in ("disabled", "no ir", "radar detection")) for number, flags in matches)
+    return any(int(number) == channel and not any(flag in flags.lower().replace("-", " ")
+        for flag in ("disabled", "no ir", "radar detection", "passive")) for number, flags in matches)
 
 def subnet_clear(routes, subnet):
     return not any(ipaddress.ip_network(route["dst"], strict=False).overlaps(subnet)
@@ -27,7 +27,7 @@ def main():
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "default"))
     listeners = run("ss", "-H", "-lnt").splitlines()
     all_routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all"))
-    phy = run("iw", "phy", "phy0", "info")
+    phy = run("iw", "phy", os.path.basename(os.path.realpath("/sys/class/net/wlp2s0/phy80211")), "info")
     tests = {
         "AP supported and managed, Wi-Fi disconnected": len(state) == 3 and state[0].split()[0] == "30" and state[1:] == ["yes", "yes"],
         "Ethernet default route": bool(routes) and all(r.get("dev") == "eno1" for r in routes),
