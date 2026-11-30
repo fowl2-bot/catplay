@@ -1,0 +1,136 @@
+# ISSUE-380: selectable interface-scoped mDNS backends
+
+Base: `58a13faf6d09c17e923c6205aab3747e89565685` (current `main`).
+This change follows the shared interface/lifecycle plan in PR #4, revision 1
+(`339c6aa9065f5d6a83de5fc9b7771abcd7dab933`). It does not claim live discovery,
+real-network multicast, radio, hardware, or CarPlay interoperability evidence.
+
+## Selection and compatibility
+
+`catplay_bonjour::BackendSelector` has three fail-closed values:
+
+- `mdns-sd` — portable `mdns-sd` 0.22.0 backend; the selector default and the
+  backend used by `Bonjour::new`.
+- `native` — Windows DNS-SD (`DNSAPI`) through `windows-sys` 0.59.0.
+- `raw` — the existing Linux `SO_BINDTODEVICE`/netlink implementation.
+
+`Bonjour::with_iface` intentionally selects `raw` on Linux so existing callers
+and the existing raw implementation retain their behavior. On non-Linux it
+uses the portable default instead of compiling Linux socket/netlink code.
+Unknown selector strings, native off Windows, raw off Linux, wildcard/empty
+selectors, and a build without the default `mdns-sd` feature are errors; there
+is no automatic cross-backend or cross-interface fallback.
+
+Only one backend instance should own a given service/interface. The specialized
+raw CarPlay control encoder (PTR/reverse PTR/SRV/TXT/AAAA/device-info/NSEC) is a
+separate compatibility seam and is not replaced by either general DNS-SD API.
+
+## Exact adapter and address policy
+
+`InterfaceSnapshot` resolves an exact enumerated adapter name or permanent
+Windows adapter id. Missing, duplicate/ambiguous, down, unindexed, and index-zero
+adapters fail closed. IPv4 and IPv6 indices are recorded independently; a dual
+stack request requires both families. Auto addresses come only from that
+snapshot. Explicit registration addresses must belong to the selected adapter
+and requested family. Link-local IPv6 `SocketAddr` values carry the enumerated
+IPv6 interface index.
+
+Both selectable backends reconcile the `if-addrs` snapshot every 10 seconds. An
+adapter identity/index change disables the backend, cancels work, and emits
+removals rather than silently following a different adapter. Auto-address
+registrations are refreshed when the address set changes. Explicit addresses
+that disappear also fail closed.
+
+## Portable `mdns-sd`
+
+The daemon and every `ServiceInfo` are pinned to the exact adapter before
+registration/browsing. Resolved metadata is filtered by the requested address
+family, normalized deterministically, and scoped for link-local IPv6. Browse
+and address-change/removal events feed the existing `BonjourMeta` and live-cache
+contracts. The browser bridge holds only a weak backend reference so it cannot
+keep its own daemon/sender alive in a cycle.
+
+`mdns-sd` owns announcement refresh and TTL; the compatibility `reannounce`
+hook validates the registration token but does not manufacture a goodbye/new
+registration cycle.
+
+## Native Windows DNS-SD
+
+The native backend runs DNSAPI on a dedicated Windows message-pump thread.
+Registration, browsing, and resolution use nonzero per-family interface indices.
+Every Browse/Resolve callback is admitted only when the returned instance index
+exactly matches the expected family's IFLIST entry and the expected family is
+present. Results from another adapter or a disallowed family are dropped before
+they reach `BonjourMeta`.
+
+`DnsServiceConstructInstance`/`DnsServiceFreeInstance` own native metadata.
+Because one instance has one IPv4 and one IPv6 slot, dual-stack registration
+uses one scoped request per family. More than one same-family address is
+rejected instead of silently discarding addresses.
+
+Callback contexts are reference-counted allocations handed to DNSAPI. The
+worker, cancellation path, and final callback all retain ownership; DNSAPI
+instances remain alive through `DnsServiceRegisterCancel` or
+`DnsServiceDeRegister` completion. Browse/Resolve cancel handles also remain
+alive until completion. Shutdown waits for pending callbacks while continuing
+to pump messages. DNS-SD owns refresh/TTL, so native `reannounce` is a validated
+no-op rather than an invented raw-packet operation.
+
+## Verification and remaining gates
+
+All new tests are synthetic/loopback only. The Linux loopback socket test binds
+`SO_BINDTODEVICE` to `lo` and exchanges a unicast datagram on `127.0.0.1`; the
+Windows tests compile IPv4 `IP_UNICAST_IF` and IPv6 `IPV6_UNICAST_IF` loopback
+round trips. Native metadata tests call construct/free only, never register or
+browse. The existing `test_wifi_register` is not run because it targets a real
+`wlan0`; the existing loopback registration test and raw encoder test remain in
+the Linux regression run.
+
+The configured offline Cargo cache/index has no `mdns-sd` 0.22.0 entry or crate
+archive. The standard repository command therefore exits 101 before compilation:
+
+```sh
+source /data/workspace/v851se-runtime-tooling/native-host-env.sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline -p catplay_bonjour --lib
+# error: no matching package named `mdns-sd` found (crates.io index)
+```
+
+The standard Windows command is blocked by the same missing index entry:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo check --locked --offline --target x86_64-pc-windows-gnu \
+  -p catplay_bonjour --tests
+# exit 101: no matching package named `mdns-sd` found
+```
+
+No network fetch was attempted. To validate the code that does not require the
+missing crate, a temporary workspace under `/tmp/opencode/catplay-380-verify`
+mirrored the crate sources with only that optional dependency removed:
+
+```sh
+CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-linux \
+  cargo test --offline --no-default-features -p catplay_bonjour --lib -- --skip test_wifi_register
+# exit 0: 17 passed, 0 failed
+
+CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-windows \
+  cargo check --offline --no-default-features --target x86_64-pc-windows-gnu -p catplay_bonjour
+# exit 0
+
+CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/tmp/opencode/catplay-380-windows \
+  cargo check --offline --no-default-features --target x86_64-pc-windows-gnu -p catplay_bonjour --tests
+# exit 0
+```
+
+An API-shape-only local stub was also used to type-check the portable module's
+internal control flow; it is not evidence against the real crate and is not part
+of the repository.
+
+Remaining gates:
+
+1. Re-run the default Linux and Windows GNU checks with the real cached
+   `mdns-sd` 0.22.0 crate/index available.
+2. On jDev, run native Windows **MSVC** tests, including DNSAPI construct/free,
+   callback cancellation/lifetime, and IPv4/IPv6 loopback scope tests. GNU
+   cross-check is not MSVC or runtime evidence.
+3. Separately authorize any live discovery/registration or multi-NIC isolation
+   test. None was performed here.

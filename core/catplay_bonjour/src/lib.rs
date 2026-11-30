@@ -1,10 +1,22 @@
+mod backend;
 mod bonjour;
 mod entry;
 mod entry_handle;
 mod error;
 mod handler;
 mod handler_watch;
+mod interface;
+#[cfg(any(target_os = "windows", test))]
+mod native_policy;
+mod portable;
 
+#[cfg(target_os = "windows")]
+mod native;
+
+pub(crate) use backend::MdnsBackend;
+#[cfg(feature = "mdns-sd")]
+pub(crate) use backend::TrackedRegistration;
+pub use backend::{BackendEvent, BackendSelector};
 pub use bonjour::*;
 pub use entry::*;
 pub use entry_handle::*;

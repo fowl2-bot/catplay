@@ -1,0 +1,86 @@
+use std::{
+    io,
+    str::FromStr,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use tokio::sync::broadcast;
+
+use crate::BonjourMeta;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendEvent {
+    Resolved(BonjourMeta),
+    Removed { service_type: String, fullname: String },
+}
+
+pub(crate) trait MdnsBackend: Send + Sync {
+    fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>>;
+    fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>);
+    fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>);
+    fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
+    fn snapshot_service(&self, service_type: &str) -> Vec<BonjourMeta>;
+    fn query_service(&self, service_type: &str);
+}
+
+/// Runtime transport selection. The portable default is deliberately explicit;
+/// legacy Linux callers can retain the raw SO_BINDTODEVICE/netlink transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackendSelector {
+    #[default]
+    MdnsSd,
+    Native,
+    Raw,
+}
+
+impl BackendSelector {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MdnsSd => "mdns-sd",
+            Self::Native => "native",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+impl FromStr for BackendSelector {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "mdns-sd" => Ok(Self::MdnsSd),
+            "native" => Ok(Self::Native),
+            "raw" => Ok(Self::Raw),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one of: mdns-sd, native, raw")),
+        }
+    }
+}
+
+#[cfg(feature = "mdns-sd")]
+pub(crate) struct TrackedRegistration {
+    pub meta: BonjourMeta,
+    pub token: Arc<AtomicBool>,
+    pub auto_ips: bool,
+}
+
+#[cfg(feature = "mdns-sd")]
+impl TrackedRegistration {
+    pub fn new(meta: BonjourMeta, token: Arc<AtomicBool>) -> Self {
+        let auto_ips = meta.ips.is_empty();
+        Self { meta, token, auto_ips }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_defaults_to_mdns_sd_and_rejects_unknown_values() {
+        assert_eq!(BackendSelector::default(), BackendSelector::MdnsSd);
+        assert_eq!("mdns-sd".parse::<BackendSelector>().unwrap(), BackendSelector::MdnsSd);
+        assert_eq!("native".parse::<BackendSelector>().unwrap(), BackendSelector::Native);
+        assert_eq!("raw".parse::<BackendSelector>().unwrap(), BackendSelector::Raw);
+        assert_eq!("auto".parse::<BackendSelector>().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+}

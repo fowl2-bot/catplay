@@ -12,14 +12,12 @@ use tokio::{sync::watch, time::interval};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    BonjourCached, BonjourEntryType, BonjourError, BonjourHandler, BonjourHandlerWatch, BonjourMeta,
-    entry_handle::BonjourEntryHandle,
-    raw::{MdnsAnnouncer, RawMdnsBackend, RawMdnsEvent},
+    BackendEvent, BackendSelector, BonjourCached, BonjourEntryType, BonjourError, BonjourHandler, BonjourHandlerWatch, BonjourMeta,
+    MdnsBackend, entry_handle::BonjourEntryHandle,
 };
 
-enum BonjourBackend {
-    Raw(Arc<RawMdnsBackend>),
-}
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum BonjourType {
@@ -27,27 +25,79 @@ pub enum BonjourType {
     Ipv4,
     Ipv6AndIpv4,
 }
+
 #[derive(Clone)]
-#[allow(unused)]
 pub struct Bonjour {
-    backend: Arc<BonjourBackend>,
-    iface: Option<String>,
+    backend: Arc<dyn MdnsBackend>,
+    iface: String,
 }
 
 impl Bonjour {
-    pub fn with_iface(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
-        if let Err((family, source)) = MdnsAnnouncer::probe_multicast_stability(iface, btype) {
-            return Err(BonjourError::MulticastUnstable {
-                iface: iface.to_string(),
-                family,
-                source,
-            });
-        }
+    /// Construct the portable backend. This is the selectable API's default.
+    pub fn new(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
+        Self::with_backend(iface, btype, BackendSelector::default())
+    }
 
-        let backend = RawMdnsBackend::new(iface, btype)?;
+    /// Preserve the existing Linux raw transport at the existing call sites.
+    /// Other platforms use the portable default rather than attempting to
+    /// compile the Linux SO_BINDTODEVICE/netlink implementation.
+    pub fn with_iface(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
+        #[cfg(target_os = "linux")]
+        let selector = BackendSelector::Raw;
+        #[cfg(not(target_os = "linux"))]
+        let selector = BackendSelector::default();
+        Self::with_backend(iface, btype, selector)
+    }
+
+    pub fn with_backend(iface: &str, btype: BonjourType, selector: BackendSelector) -> Result<Self, BonjourError> {
+        if iface.is_empty() || iface == "0" {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a non-wildcard interface is required").into());
+        }
+        let backend: Arc<dyn MdnsBackend> = match selector {
+            BackendSelector::MdnsSd => {
+                #[cfg(feature = "mdns-sd")]
+                {
+                    Arc::new(crate::portable::MdnsSdBackend::new(iface, btype)?)
+                }
+                #[cfg(not(feature = "mdns-sd"))]
+                {
+                    let _ = (iface, btype);
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "mdns-sd backend requires the default mdns-sd feature").into());
+                }
+            }
+            BackendSelector::Native => {
+                #[cfg(target_os = "windows")]
+                {
+                    Arc::new(crate::native::NativeBackend::new(iface, btype)?)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = (iface, btype);
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "native DNS-SD backend requires Windows").into());
+                }
+            }
+            BackendSelector::Raw => {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Err((family, source)) = crate::raw::MdnsAnnouncer::probe_multicast_stability(iface, btype) {
+                        return Err(BonjourError::MulticastUnstable {
+                            iface: iface.to_string(),
+                            family,
+                            source,
+                        });
+                    }
+                    Arc::new(RawBackendAdapter::new(crate::raw::RawMdnsBackend::new(iface, btype)?))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (iface, btype);
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "raw SO_BINDTODEVICE/netlink backend requires Linux").into());
+                }
+            }
+        };
         Ok(Self {
-            backend: Arc::new(BonjourBackend::Raw(Arc::new(backend))),
-            iface: Some(iface.to_string()),
+            backend,
+            iface: iface.to_string(),
         })
     }
 
@@ -64,7 +114,7 @@ impl Bonjour {
         let addrs = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
 
         let meta = BonjourMeta {
-            iface: self.iface.clone().unwrap_or_default(),
+            iface: self.iface.clone(),
             hostname: hostname.into(),
             port,
             ips: ips.into(),
@@ -76,89 +126,139 @@ impl Bonjour {
         };
 
         debug!("Registering Bonjour [{}] meta: {:?}", meta.service_type, meta);
+        let reg_token = self.backend.register(&meta)?;
+        info!("Starting advertisement of Bonjour '{}' at {}", meta.instance_name, E::SERVICE_TYPE);
 
-        match self.backend.as_ref() {
-            BonjourBackend::Raw(raw) => {
-                let reg_token = raw.register(&meta)?;
-                info!("Starting advertisement of Bonjour '{}' at {}", meta.instance_name, E::SERVICE_TYPE);
+        let fullname = meta.fullname.clone();
+        let reannounce_backend = self.backend.clone();
+        let reannounce_token = reg_token.clone();
+        let reannounce_fn = Arc::new(move || reannounce_backend.reannounce(&fullname, &reannounce_token));
 
-                let fullname = meta.fullname.clone();
-                let raw_reannounce = raw.clone();
-                let reg_token_reannounce = reg_token.clone();
-                let reannounce_fn = Arc::new(move || raw_reannounce.reannounce(&fullname, &reg_token_reannounce));
-
-                let raw_close = raw.clone();
-                let meta_close = meta.clone();
-                let reg_token_close = reg_token.clone();
-                let close_fn = Arc::new(move || raw_close.unregister(&meta_close, &reg_token_close));
-
-                Ok(BonjourEntryHandle::new(meta, reannounce_fn, close_fn))
-            }
-        }
+        let close_backend = self.backend.clone();
+        let close_meta = meta.clone();
+        let close_token = reg_token;
+        let close_fn = Arc::new(move || close_backend.unregister(&close_meta, &close_token));
+        Ok(BonjourEntryHandle::new(meta, reannounce_fn, close_fn))
     }
 
     pub fn watch<E: BonjourEntryType>(&self) -> BonjourLiveCache<E> {
         let (handler, rx) = BonjourHandlerWatch::<E>::new();
         let handler = Arc::new(handler);
+        let backend = self.backend.clone();
+        let mut events = backend.subscribe();
 
-        let task = match self.backend.as_ref() {
-            BonjourBackend::Raw(raw) => {
-                let handler2 = handler.clone();
-                let mut events = raw.subscribe();
-                let raw = raw.clone();
-                tokio::spawn(async move {
-                    info!("Starting Bonjour observer for {}", handler2.service_type());
-                    handler2.clear_cache();
-                    for meta in raw.snapshot_service(handler2.service_type()) {
-                        let _ = handler2.on_resolved(meta);
+        let task = tokio::spawn(async move {
+            info!("Starting Bonjour observer for {}", handler.service_type());
+            handler.clear_cache();
+            for meta in backend.snapshot_service(handler.service_type()) {
+                let _ = handler.on_resolved(meta);
+            }
+            backend.query_service(handler.service_type());
+            let mut query_tick = interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = query_tick.tick() => {
+                        backend.query_service(handler.service_type());
                     }
-                    raw.query_service(handler2.service_type());
-                    let mut query_tick = interval(Duration::from_secs(5));
-                    loop {
-                        tokio::select! {
-                            _ = query_tick.tick() => {
-                                raw.query_service(handler2.service_type());
+                    event = events.recv() => {
+                        let ev = match event {
+                            Ok(ev) => ev,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(
+                                    "Bonjour observer lagged for {} (skipped {} events), rehydrating cache",
+                                    handler.service_type(),
+                                    skipped
+                                );
+                                handler.clear_cache();
+                                for meta in backend.snapshot_service(handler.service_type()) {
+                                    let _ = handler.on_resolved(meta);
+                                }
+                                backend.query_service(handler.service_type());
+                                continue;
                             }
-                            event = events.recv() => {
-                                let ev = match event {
-                                    Ok(ev) => ev,
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                        warn!(
-                                            "Bonjour observer lagged for {} (skipped {} events), rehydrating cache",
-                                            handler2.service_type(),
-                                            skipped
-                                        );
-                                        handler2.clear_cache();
-                                        for meta in raw.snapshot_service(handler2.service_type()) {
-                                            let _ = handler2.on_resolved(meta);
-                                        }
-                                        raw.query_service(handler2.service_type());
-                                        continue;
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                };
-                                let mut dirty = false;
-                                debug!("Bonjour event: {ev:?}");
-
-                                match ev {
-                                    RawMdnsEvent::Resolved(meta) => dirty |= handler2.on_resolved(meta),
-                                    RawMdnsEvent::Removed { service_type, fullname } => dirty |= handler2.on_removed(&service_type, &fullname),
-                                }
-                                if dirty {
-                                    debug!("Bonjour cache updated ({})", handler2.service_type());
-                                }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        let mut dirty = false;
+                        debug!("Bonjour event: {ev:?}");
+                        match ev {
+                            BackendEvent::Resolved(meta) => dirty |= handler.on_resolved(meta),
+                            BackendEvent::Removed { service_type, fullname } => {
+                                dirty |= handler.on_removed(&service_type, &fullname)
                             }
                         }
+                        if dirty {
+                            debug!("Bonjour cache updated ({})", handler.service_type());
+                        }
                     }
-                })
+                }
             }
-        };
+        });
 
         BonjourLiveCache {
             rx,
             service_type: E::SERVICE_TYPE.into(),
             _task: Arc::new(AbortOnDropHandle::new(task)),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RawBackendAdapter {
+    raw: Arc<crate::raw::RawMdnsBackend>,
+    event_tx: tokio::sync::broadcast::Sender<BackendEvent>,
+    _bridge: AbortOnDropHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl RawBackendAdapter {
+    fn new(raw: crate::raw::RawMdnsBackend) -> Self {
+        let raw = Arc::new(raw);
+        let (event_tx, _) = tokio::sync::broadcast::channel(128);
+        let mut events = raw.subscribe();
+        let tx = event_tx.clone();
+        let bridge = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                let event = match event {
+                    crate::raw::RawMdnsEvent::Resolved(meta) => BackendEvent::Resolved(meta),
+                    crate::raw::RawMdnsEvent::Removed { service_type, fullname } => BackendEvent::Removed { service_type, fullname },
+                };
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            raw,
+            event_tx,
+            _bridge: AbortOnDropHandle::new(bridge),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl MdnsBackend for RawBackendAdapter {
+    fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>> {
+        self.raw.register(meta)
+    }
+
+    fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+        self.raw.unregister(meta, token);
+    }
+
+    fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>) {
+        self.raw.reannounce(fullname, token);
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<BackendEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn snapshot_service(&self, service_type: &str) -> Vec<BonjourMeta> {
+        self.raw.snapshot_service(service_type)
+    }
+
+    fn query_service(&self, service_type: &str) {
+        self.raw.query_service(service_type);
     }
 }
 
@@ -208,6 +308,7 @@ impl Drop for Bonjour {
 mod tests {
     use std::{
         collections::HashMap,
+        io,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
@@ -238,6 +339,33 @@ mod tests {
             output.insert("srcvers".into(), data.srcvers.clone());
             output.insert("id".into(), data.id.clone());
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_backend_fails_closed_off_windows() {
+        let error = Bonjour::with_backend("lo", BonjourType::Ipv4, crate::BackendSelector::Native)
+            .err()
+            .unwrap();
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn raw_backend_fails_closed_off_linux() {
+        let error = Bonjour::with_backend("lo", BonjourType::Ipv4, crate::BackendSelector::Raw)
+            .err()
+            .unwrap();
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(feature = "mdns-sd")]
+    #[test]
+    fn portable_backend_rejects_missing_adapter_without_fallback() {
+        let error = Bonjour::with_backend("catplay-380-definitely-missing", BonjourType::Ipv4, crate::BackendSelector::MdnsSd)
+            .err()
+            .unwrap();
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::NotFound);
     }
 
     #[tokio::test]
