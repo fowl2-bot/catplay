@@ -35,6 +35,9 @@ pub trait PresentationSource: Send + Sync + 'static {
 #[cfg(feature = "desktop")]
 pub mod presentation;
 
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+pub mod win_pointer;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
     Accepted,
@@ -146,7 +149,10 @@ impl Touch {
     pub fn update(&mut self, viewport: Viewport, pressed: bool, pos: Option<(f64, f64)>, active: bool) -> Option<[u8; 5]> {
         let was_held = self.held;
         self.held = pressed;
-        if !pressed || !active {
+        if !pressed {
+            return self.release(pos, viewport);
+        }
+        if !active {
             return self.cancel();
         }
         // A press that began outside the projected screen must never become
@@ -162,6 +168,15 @@ impl Touch {
         }
         self.last = Some((x, y));
         Some(TouchScreenSingleReport::new(true, x, y).to_bytes())
+    }
+    fn release(&mut self, pos: Option<(f64, f64)>, viewport: Viewport) -> Option<[u8; 5]> {
+        let Some((lx, ly)) = self.last.take() else {
+            return None;
+        };
+        let (x, y) = pos
+            .and_then(|(x, y)| viewport.map(x, y, true))
+            .unwrap_or((lx, ly));
+        Some(TouchScreenSingleReport::new(false, x, y).to_bytes())
     }
     pub fn cancel(&mut self) -> Option<[u8; 5]> {
         self.last
@@ -317,5 +332,50 @@ mod tests {
         p.start();
         p.fill(&mut out);
         assert_eq!(out, [0, 0]);
+    }
+
+    #[test]
+    fn touch_focus_regain_requires_fresh_physical_down() {
+        let v = Viewport {
+            window: (1000, 1000),
+            display: (800, 480),
+        };
+        let mut t = Touch::default();
+        assert_eq!(
+            t.update(v, true, Some((500., 500.)), true),
+            Some(TouchScreenSingleReport::new(true, 400, 240).to_bytes())
+        );
+        // Focus loss while physically held: emit release, but do not allow a new
+        // press until the physical button is released.
+        assert_eq!(
+            t.update(v, true, Some((500., 500.)), false),
+            Some(TouchScreenSingleReport::new(false, 400, 240).to_bytes())
+        );
+        assert_eq!(t.update(v, true, Some((500., 500.)), true), None);
+        assert_eq!(t.update(v, true, Some((600., 500.)), true), None);
+        // Fresh physical release, then fresh press.
+        assert_eq!(t.update(v, false, None, true), None);
+        assert_eq!(
+            t.update(v, true, Some((600., 500.)), true),
+            Some(TouchScreenSingleReport::new(true, 480, 240).to_bytes())
+        );
+    }
+
+    #[test]
+    fn touch_up_uses_final_coordinate_when_valid() {
+        let v = Viewport {
+            window: (1000, 1000),
+            display: (800, 480),
+        };
+        let mut t = Touch::default();
+        assert_eq!(
+            t.update(v, true, Some((500., 500.)), true),
+            Some(TouchScreenSingleReport::new(true, 400, 240).to_bytes())
+        );
+        // Final up coordinate is inside content and should be reported.
+        assert_eq!(
+            t.update(v, false, Some((600., 500.)), true),
+            Some(TouchScreenSingleReport::new(false, 480, 240).to_bytes())
+        );
     }
 }

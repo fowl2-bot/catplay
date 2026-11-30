@@ -124,6 +124,8 @@ pub fn run_source(
         },
     )?;
     window.set_target_fps(120);
+    #[cfg(target_os = "windows")]
+    let win_capture = unsafe { crate::win_pointer::Capture::install(crate::win_pointer::active_hwnd()) };
     let mut decoder = H264Decoder::new()?;
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
@@ -133,6 +135,8 @@ pub fn run_source(
     let mut output: Option<Output> = None;
     let start = Instant::now();
     let mut stats = PresentationStats::default();
+    #[cfg(target_os = "windows")]
+    let mut win_active_touch: Option<u32> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
             if pending
@@ -145,8 +149,11 @@ pub fn run_source(
                 .as_ref()
                 .is_some_and(|f| !source.is_current(f.generation))
             {
-                shown = None;
-                touch.cancel();
+                if let Some(f) = shown.take() {
+                    if let Some(report) = touch.cancel() {
+                        source.send_touch(f.generation, report);
+                    }
+                }
             }
             if pending.is_none() {
                 if let Some((deadline, packet)) = source.pop_video() {
@@ -172,7 +179,11 @@ pub fn run_source(
                         .as_ref()
                         .is_some_and(|f| f.generation != frame.generation)
                     {
-                        touch.cancel();
+                        if let Some(old) = shown.as_ref() {
+                            if let Some(report) = touch.cancel() {
+                                source.send_touch(old.generation, report);
+                            }
+                        }
                     }
                     shown = Some(frame);
                     stats.frames += 1;
@@ -199,24 +210,83 @@ pub fn run_source(
                 }
             }
             let (ww, wh) = window.get_size();
-            let pos = window
-                .get_unscaled_mouse_pos(MouseMode::Pass)
-                .map(|(x, y)| (f64::from(x), f64::from(y)));
+            let viewport = Viewport {
+                window: (ww as u32, wh as u32),
+                display: (dw, dh),
+            };
             let active = window.is_active()
                 && shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
-            if let Some(report) = touch.update(
-                Viewport {
-                    window: (ww as u32, wh as u32),
-                    display: (dw, dh),
-                },
-                window.get_mouse_down(MouseButton::Left),
-                pos,
-                active,
-            ) {
-                if let Some(f) = shown.as_ref() {
-                    source.send_touch(f.generation, report);
+
+            let mut pointer_handled = false;
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(cap) = win_capture.as_ref() {
+                    for ev in cap.drain() {
+                        match ev.kind {
+                            crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {}
+                            _ => continue,
+                        }
+                        if let Some(id) = win_active_touch {
+                            if ev.id != id {
+                                continue;
+                            }
+                        }
+                        let is_down_or_update = matches!(
+                            ev.phase,
+                            crate::win_pointer::PointerPhase::Down | crate::win_pointer::PointerPhase::Update
+                        );
+                        if win_active_touch.is_none() && !is_down_or_update {
+                            continue;
+                        }
+                        if win_active_touch.is_none() && is_down_or_update {
+                            win_active_touch = Some(ev.id);
+                        }
+                        let pos = Some((ev.x, ev.y));
+                        let report = if matches!(ev.phase, crate::win_pointer::PointerPhase::Cancel) {
+                            touch.cancel()
+                        } else {
+                            touch.update(viewport, is_down_or_update, pos, active)
+                        };
+                        if let Some(report) = report {
+                            if let Some(f) = shown.as_ref() {
+                                source.send_touch(f.generation, report);
+                            }
+                        }
+                        pointer_handled = true;
+                        if matches!(ev.phase, crate::win_pointer::PointerPhase::Up | crate::win_pointer::PointerPhase::Cancel) {
+                            win_active_touch = None;
+                        }
+                    }
+                    if !active && win_active_touch.is_some() {
+                        if let Some(report) = touch.cancel() {
+                            if let Some(f) = shown.as_ref() {
+                                source.send_touch(f.generation, report);
+                            }
+                        }
+                        win_active_touch = None;
+                        pointer_handled = true;
+                    } else if win_active_touch.is_some() {
+                        // Keep minifb mouse fallback suppressed while a native touch contact is active.
+                        pointer_handled = true;
+                    }
+                }
+            }
+
+            if !pointer_handled {
+                let pos = window
+                    .get_unscaled_mouse_pos(MouseMode::Pass)
+                    .map(|(x, y)| (f64::from(x), f64::from(y)));
+                if let Some(report) = touch.update(
+                    viewport,
+                    window.get_mouse_down(MouseButton::Left),
+                    pos,
+                    active,
+                ) {
+                    if let Some(f) = shown.as_ref() {
+                        source.send_touch(f.generation, report);
+                    }
                 }
             }
             // Check again immediately before submission. Native window submission
