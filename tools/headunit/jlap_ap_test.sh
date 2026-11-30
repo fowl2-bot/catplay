@@ -8,6 +8,9 @@ profile=catplay-lab-447
 ssid=CatPlay-Lab
 table=catplay_lab_447
 [[ $(id -u) == 0 && $(hostname) == jLap ]]
+for cmd in nmcli nft iw ip ss sysctl python3 install mktemp grep; do command -v "$cmd" >/dev/null || exit 1; done
+[[ -x /usr/sbin/dnsmasq ]]
+python3 "$(dirname "$0")/jlap_preflight.py"
 [[ $(nmcli -g GENERAL.STATE device show "$iface" | cut -d' ' -f1) == 30 ]]
 [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding) == 0 ]]
 if nmcli -g NAME connection show | grep -Fxq "$profile"; then echo "Profile collision"; exit 1; fi
@@ -26,20 +29,24 @@ dhcp=
 cleanup() {
     rc=$?
     trap - EXIT
-    if [[ -n "$dhcp" ]]; then kill "$dhcp" 2>/dev/null || :; wait "$dhcp" 2>/dev/null || :; fi
+    set +e
+    if [[ -n "$dhcp" ]]; then kill "$dhcp" 2>/dev/null; wait "$dhcp" 2>/dev/null; fi
     if (( installed )); then
-        nmcli --wait 15 connection down uuid "$uuid" >/dev/null 2>&1 || :
-        nmcli --wait 15 connection delete uuid "$uuid" >/dev/null 2>&1 || :
-        rm -f -- "$keyfile"
+        nmcli --wait 15 connection down uuid "$uuid" >/dev/null 2>&1
+        nmcli --wait 15 connection delete uuid "$uuid" >/dev/null 2>&1
+        rm -f -- "$keyfile" || rc=1
     fi
-    # Keep the isolation policy if the interface failed to return to disconnected.
-    if [[ $(nmcli -g GENERAL.STATE device show "$iface" | cut -d' ' -f1) != 30 ]]; then
+    state=$(nmcli -g GENERAL.STATE device show "$iface") || rc=1
+    if [[ ${state%% *} != 30 ]]; then
         echo "ROLLBACK_INCOMPLETE: Wi-Fi not disconnected; retaining isolation firewall"
-        exit 1
+        rc=1
+    elif (( firewall )); then
+        nft delete table inet "$table" || rc=1
     fi
-    if nmcli -g UUID connection show | grep -Fxq "$uuid"; then echo "ROLLBACK_INCOMPLETE: temporary profile remains"; rc=1; fi
-    if (( firewall )); then nft delete table inet "$table" || rc=1; fi
-    rm -rf -- "$dir"
+    profiles=$(nmcli -g UUID connection show) || rc=1
+    if grep -Fxq "$uuid" <<<"$profiles"; then echo "ROLLBACK_INCOMPLETE: temporary profile remains"; rc=1; fi
+    rm -rf -- "$dir" || rc=1
+    [[ ! -e "$keyfile" && ! -e "$dir" ]] || rc=1
     [[ $(ip -4 route show default) == "$before4" && $(ip -6 route show default) == "$before6" ]] || rc=1
     if (( rc == 0 )); then echo "ROLLBACK_OK"; else echo "TEST_FAILED_OR_ROLLBACK_INCOMPLETE"; fi
     exit "$rc"
@@ -83,7 +90,10 @@ nmcli --wait 30 connection up uuid "$uuid" ifname "$iface" >/dev/null
 [[ $(ip -4 route show default) == "$before4" && $(ip -6 route show default) == "$before6" ]]
 [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding) == 0 ]]
 ip -4 -o addr show dev "$iface" | grep -q '10\.42\.77\.1/24'
-iw dev "$iface" info | grep -E 'type AP|channel 6 '
+radio=$(iw dev "$iface" info)
+grep -Eq '^[[:space:]]*type AP$' <<<"$radio"
+grep -Eq '^[[:space:]]*channel 6 \(2437 MHz\)' <<<"$radio"
+echo "AP_MODE_AND_CHANNEL_VERIFIED"
 cat > "$dir/dnsmasq.conf" <<EOF
 port=0
 interface=$iface
