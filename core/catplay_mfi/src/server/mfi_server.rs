@@ -2,7 +2,7 @@ use log::{debug, warn};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,12 @@ impl MfiDeviceServer {
         let mut last_err = None;
 
         for addr in self.addr.to_socket_addrs()? {
+            if !addr.ip().is_loopback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "MFi signer transport must bind a loopback address; use a private tunnel",
+                ));
+            }
             let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
             socket.set_reuse_address(true)?;
 
@@ -168,6 +174,78 @@ impl MfiDeviceServer {
         }
 
         Ok(())
+    }
+}
+
+/// Offline-only loopback signer transport for tests and local validation.
+///
+/// Binds `127.0.0.1:0`, serves the provided [`MfiDevice`] over the existing
+/// unauthenticated TCP protocol, and stops accepting new connections when
+/// dropped. This is intentionally loopback-only: the protocol has no peer
+/// authentication and must never be exposed on a public listener.
+pub struct OfflineLoopbackSigner {
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl OfflineLoopbackSigner {
+    pub fn start(device: Arc<dyn MfiDevice>) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "offline signer transport must bind loopback",
+            ));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
+        let thread = thread::spawn(move || {
+            while !stop_worker.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Some(_slot) = MfiClientSlot::acquire(&active) else {
+                            warn!("MFI signer client limit reached, rejecting connection");
+                            continue;
+                        };
+                        let mfi_clone = device.clone();
+                        thread::spawn(move || {
+                            let _slot = _slot;
+                            handle_mfi_server_client(stream, mfi_clone);
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        if !stop_worker.load(Ordering::Acquire) {
+                            warn!("Offline MFI signer accept error: {err}");
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+
+        Ok(Self { addr, stop, thread: Some(thread) })
+    }
+
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for OfflineLoopbackSigner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -258,5 +336,76 @@ mod tests {
         assert_eq!(client.read_certificate().unwrap(), vec![0x01, 0x02, 0x03]);
         assert_eq!(client.generate_challenge_response(&[4, 5, 6]).unwrap(), vec![6, 5, 4]);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn server_bind_rejects_non_loopback_addresses() {
+        let signer: Arc<dyn MfiDevice> = Arc::new(FakeSigner);
+        for bad in ["0.0.0.0:0", "192.168.1.10:9000", "[::]:0"] {
+            let mut server = MfiDeviceServer::new(bad.into(), signer.clone());
+            let err = server.bind().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn listen_before_bind_returns_explicit_error() {
+        let signer: Arc<dyn MfiDevice> = Arc::new(FakeSigner);
+        let mut server = MfiDeviceServer::new("127.0.0.1:0".into(), signer);
+        let err = server.listen().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn offline_loopback_mock_serves_signer_transport() {
+        let mock = OfflineLoopbackSigner::start(Arc::new(FakeSigner)).unwrap();
+        assert!(mock.addr().ip().is_loopback());
+        assert_ne!(mock.addr().port(), 0);
+
+        let client = MfiDeviceRemoteClient::new(mock.addr().to_string()).unwrap();
+        assert_eq!(client.read_certificate().unwrap(), vec![0x01, 0x02, 0x03]);
+        assert_eq!(client.generate_challenge_response(&[9, 8, 7]).unwrap(), vec![7, 8, 9]);
+        // Cached certificate should still be readable after server interaction.
+        assert_eq!(client.read_certificate().unwrap(), vec![0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn offline_loopback_mock_failure_after_drop_is_explicit() {
+        let mock = OfflineLoopbackSigner::start(Arc::new(FakeSigner)).unwrap();
+        let addr = mock.addr();
+        drop(mock);
+        // Give the accept thread a moment to observe stop; connect should fail
+        // with a transport IO error rather than hanging or panicking.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let client = MfiDeviceRemoteClient::new(addr.to_string()).unwrap();
+            match client.read_certificate() {
+                Err(crate::MfiI2cError::Io(_)) => break,
+                Err(other) => panic!("unexpected error after mock drop: {other:?}"),
+                Ok(_) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(_) => panic!("mock still accepted after drop"),
+            }
+        }
+    }
+
+    #[test]
+    fn offline_loopback_mock_surfaces_signer_errors() {
+        struct FailingSigner;
+        impl MfiDevice for FailingSigner {
+            fn read_certificate(&self) -> MfiResult<Vec<u8>> {
+                Err(crate::MfiI2cError::Other("synthetic cert failure".into()))
+            }
+            fn generate_challenge_response(&self, _: &[u8]) -> MfiResult<Vec<u8>> {
+                Err(crate::MfiI2cError::Other("synthetic sign failure".into()))
+            }
+        }
+
+        let mock = OfflineLoopbackSigner::start(Arc::new(FailingSigner)).unwrap();
+        let client = MfiDeviceRemoteClient::new(mock.addr().to_string()).unwrap();
+        assert!(matches!(client.read_certificate(), Err(crate::MfiI2cError::Remote(msg)) if msg.contains("synthetic cert failure")));
+        assert!(matches!(
+            client.generate_challenge_response(&[1]),
+            Err(crate::MfiI2cError::Remote(msg)) if msg.contains("synthetic sign failure")
+        ));
     }
 }

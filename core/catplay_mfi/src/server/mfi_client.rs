@@ -51,21 +51,31 @@ pub struct MfiDeviceRemoteClient {
 
 impl MfiDeviceRemoteClient {
     pub fn new(addr: String) -> MfiResult<Self> {
-        let s = Self {
+        // The remote signer protocol is unauthenticated; only loopback targets
+        // reached through a private tunnel are permitted.
+        let _ = first_socket_addr(&addr)?;
+        Ok(Self {
             addr,
             certificate: Mutex::new(Vec::new()),
-        };
-
-        /*debug!("Reading MFI certificate...");
-        s.certificate = Some(s.read_certificate()?); */
-        Ok(s)
+        })
     }
 }
 
+fn ensure_loopback_signer_addr(addr: SocketAddr) -> io::Result<SocketAddr> {
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "MFi signer transport must use a nonzero loopback address; use a private tunnel",
+        ));
+    }
+    Ok(addr)
+}
+
 fn first_socket_addr(remote: &str) -> io::Result<SocketAddr> {
-    remote.to_socket_addrs()?.next().ok_or_else(|| {
+    let addr = remote.to_socket_addrs()?.next().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "remote signer has no socket address")
-    })
+    })?;
+    ensure_loopback_signer_addr(addr)
 }
 
 impl MfiDevice for MfiDeviceRemoteClient {
@@ -163,5 +173,22 @@ mod tests {
     fn empty_remote_address_fails_without_panicking() {
         let err = first_socket_addr("").unwrap_err();
         assert!(matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::AddrNotAvailable));
+    }
+
+    #[test]
+    fn rejects_non_loopback_signer_addresses() {
+        for bad in ["0.0.0.0:9000", "192.168.1.10:9000", "[::]:9000", "[2001:db8::1]:9000"] {
+            let err = MfiDeviceRemoteClient::new(bad.to_string()).err().expect("should fail");
+            assert!(
+                matches!(err, MfiI2cError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+                "{bad}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_loopback_port_zero() {
+        let err = MfiDeviceRemoteClient::new("127.0.0.1:0".to_string()).err().expect("should fail");
+        assert!(matches!(err, MfiI2cError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied));
     }
 }
