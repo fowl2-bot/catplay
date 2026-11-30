@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bounded AP-only lab test. No Bluetooth or signer actions. Root; explicit live approval.
+# Bounded AP-only or full receiver lab test. Root; explicit live approval.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -7,9 +7,34 @@ iface=wlp2s0
 profile=catplay-lab-447
 ssid=CatPlay-Lab
 table=catplay_lab_447
+receiver_mode=0
+receiver_pid=
+bluez_inhibited=0
+if [[ $# == 3 && $1 == --receiver ]]; then
+    receiver_mode=1
+    receiver_binary=$2
+    bond_dir=$3
+elif [[ $# != 0 ]]; then
+    echo "Usage: jlap_ap_test.sh [--receiver BINARY PRIVATE_BOND_DIR]"
+    exit 2
+fi
 [[ $(id -u) == 0 && $(hostname) == jLap ]]
 for cmd in nmcli nft iw ip ss sysctl python3 install mktemp grep; do command -v "$cmd" >/dev/null || exit 1; done
 [[ -x /usr/sbin/dnsmasq ]]
+if (( receiver_mode )); then
+    for cmd in systemctl bluetoothctl timeout pgrep stat; do command -v "$cmd" >/dev/null || exit 1; done
+    [[ -x "$receiver_binary" && "$receiver_binary" == /* ]]
+    [[ "$bond_dir" == /* && -d "$bond_dir" && ! -L "$bond_dir" ]]
+    [[ $(stat -c '%u:%a' "$bond_dir") == 0:700 ]]
+    [[ $(systemctl is-active bluetooth.service) == active ]]
+    [[ $(systemctl is-enabled bluetooth.service) == enabled ]]
+    [[ -z $(bluetoothctl devices Connected) ]]
+    [[ $(sysctl -n net.ipv4.ip_local_port_range | tr '\t' ' ') == '32768 60999' ]]
+    signer=$(ss -H -lnt 'sport = :19002' | awk '{print $4}')
+    [[ "$signer" == 127.0.0.1:19002 ]]
+    # Always use a fresh random WPA key for full receiver tests.
+    unset CATPLAY_AP_TEST_PSK
+fi
 python3 "$(dirname "$0")/jlap_preflight.py"
 [[ $(nmcli -g GENERAL.STATE device show "$iface" | cut -d' ' -f1) == 30 ]]
 [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding) == 0 ]]
@@ -30,6 +55,16 @@ cleanup() {
     rc=$?
     trap - EXIT
     set +e
+    if [[ -n "$receiver_pid" ]]; then
+        kill -INT "$receiver_pid" 2>/dev/null
+        wait "$receiver_pid" 2>/dev/null
+    fi
+    if (( bluez_inhibited )); then
+        systemctl unmask --runtime bluetooth.service >/dev/null 2>&1 || rc=1
+        systemctl start bluetooth.service || rc=1
+        [[ $(systemctl is-active bluetooth.service) == active ]] || rc=1
+        [[ $(systemctl is-enabled bluetooth.service) == enabled ]] || rc=1
+    fi
     if [[ -n "$dhcp" ]]; then kill "$dhcp" 2>/dev/null; wait "$dhcp" 2>/dev/null; fi
     if (( installed )); then
         nmcli --wait 15 connection down uuid "$uuid" >/dev/null 2>&1
@@ -69,6 +104,24 @@ table inet catplay_lab_447 {
   }
 }
 NFT
+if (( receiver_mode )); then
+    # Media listeners are negotiated dynamically and bind the AP address.
+    # Do not admit wildcard listeners in the host ephemeral range.
+    python3 - "$dir/firewall.nft" <<'PY2'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+data = p.read_text()
+rules = """    iifname "wlp2s0" udp dport 5353 accept
+    iifname "wlp2s0" tcp dport 5000 accept
+    iifname "wlp2s0" ip daddr 10.42.77.1 tcp dport 32768-60999 socket wildcard 0 accept
+    iifname "wlp2s0" ip daddr 10.42.77.1 udp dport 32768-60999 socket wildcard 0 accept
+    iifname "wlp2s0" ip6 daddr fe80::/10 tcp dport 32768-60999 socket wildcard 0 accept
+    iifname "wlp2s0" ip6 daddr fe80::/10 udp dport 32768-60999 socket wildcard 0 accept
+"""
+p.write_text(data.replace('    iifname "wlp2s0" counter drop', rules + '    iifname "wlp2s0" counter drop', 1))
+PY2
+fi
 nft -c -f "$dir/firewall.nft"
 nft -f "$dir/firewall.nft"
 firewall=1
@@ -112,13 +165,51 @@ EOF
 dhcp=$!
 sleep 1
 kill -0 "$dhcp"
-echo "AP_READY: CatPlay-Lab, 2.4 GHz channel 6; 180-second window"
+if (( receiver_mode )); then
+    bluez_inhibited=1
+    systemctl mask --runtime --now bluetooth.service >/dev/null
+    if pgrep -x bluetoothd >/dev/null; then echo "Bluetooth manager still running"; exit 1; fi
+    # Read only the newly-generated lab profile inside the local process. Never log it.
+    CATPLAY_LAB_WIFI_PASSWORD=$(python3 - "$dir/profile" <<'PY2'
+import configparser
+import sys
+p = configparser.ConfigParser(interpolation=None)
+p.read(sys.argv[1])
+print(p["wifi-security"]["psk"])
+PY2
+)
+    export CATPLAY_LAB_WIFI_PASSWORD
+    export CATPLAY_BT_BACKEND=kernel
+    export CATPLAY_BT_STATE_DIR="$bond_dir"
+    export RUST_LOG=off
+    timeout --signal=INT --kill-after=8 110 "$receiver_binary" --live hci0 "$iface" "$ssid" 127.0.0.1:19002 >"$dir/receiver.log" 2>&1 &
+    receiver_pid=$!
+    unset CATPLAY_LAB_WIFI_PASSWORD
+    echo "RECEIVER_STARTED: existing bond, 2.4 GHz channel 6, bounded 110-second run"
+else
+    echo "AP_READY: CatPlay-Lab, 2.4 GHz channel 6; 180-second window"
+fi
+frames_seen=0
 for ((n=0;n<36;n++)); do
     kill -0 "$dhcp"
-    # Only count active associations and leases; never print device identifiers.
     stations=$(iw dev "$iface" station dump | grep -c '^Station ' || :)
     leases=0
     if [[ -f "$dir/leases" ]]; then leases=$(wc -l < "$dir/leases"); fi
     printf 'STATIONS=%s LEASES=%s\n' "$stations" "$leases"
+    if (( receiver_mode )); then
+        grep -qx 'MFi certificate available (not logged)' "$dir/receiver.log" && echo "MFI_CERTIFICATE_AVAILABLE"
+        grep -qx 'screen stream opened' "$dir/receiver.log" && echo "SCREEN_STREAM_OPENED"
+        if grep -Eq '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log"; then
+            grep -E '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log" | tail -1
+            frames_seen=1
+        fi
+        if ! kill -0 "$receiver_pid" 2>/dev/null; then
+            if wait "$receiver_pid"; then receiver_rc=0; else receiver_rc=$?; fi
+            receiver_pid=
+            echo "RECEIVER_EXIT=$receiver_rc"
+            break
+        fi
+    fi
     sleep 5
 done
+if (( receiver_mode && ! frames_seen )); then echo "NO_VIDEO_FRAMES_OBSERVED"; exit 1; fi
