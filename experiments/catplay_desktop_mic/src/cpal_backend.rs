@@ -88,13 +88,16 @@ impl MicrophoneSource for CpalMicrophoneSource {
         let converter = self.config.converter.clone();
         let err_running = running.clone();
         let err_generation = generation.clone();
-        let err_control = control.clone();
+        let err_active = active_generation;
         let err_cb = move |_err: cpal::StreamError| {
-            err_running.store(false, Ordering::Release);
-            err_generation.fetch_add(1, Ordering::AcqRel);
-            err_control.pause();
+            // Fence: only invalidate if this stream is still the active generation.
+            if err_generation.load(Ordering::Acquire) == err_active {
+                err_running.store(false, Ordering::Release);
+                err_generation.fetch_add(1, Ordering::AcqRel);
+            }
         };
 
+        let channels = target_channels as usize;
         let stream = match supported.sample_format() {
             cpal::SampleFormat::I16 => build_i16_stream(
                 &device,
@@ -104,6 +107,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                channels,
                 converter,
                 err_cb,
             )?,
@@ -115,6 +119,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                channels,
                 converter,
                 err_cb,
             )?,
@@ -126,6 +131,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                channels,
                 converter,
                 err_cb,
             )?,
@@ -188,6 +194,7 @@ fn build_i16_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    channels: usize,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
@@ -207,7 +214,7 @@ fn build_i16_stream(
                     if consumed == 0 && produced == 0 {
                         // Converter contention or no progress: fill silence for this callback.
                         let silence = in_chunk.len();
-                        let wrote = write_silence_to_ring(&mut ring, silence);
+                        let wrote = write_silence_to_ring(&mut ring, silence, channels);
                         if wrote > 0 {
                             control.added_data_to_ring();
                         }
@@ -215,7 +222,7 @@ fn build_i16_stream(
                     }
                     in_off += consumed;
                     if produced > 0 {
-                        let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], 1);
+                        let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], channels);
                         if wrote > 0 {
                             control.added_data_to_ring();
                         }
@@ -237,6 +244,7 @@ fn build_f32_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    channels: usize,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
@@ -261,7 +269,7 @@ fn build_f32_stream(
                         let (consumed, produced) = convert_or_passthrough(in_chunk, &mut scratch[..], &converter);
                         if consumed == 0 && produced == 0 {
                             let silence = in_chunk.len();
-                            let wrote = write_silence_to_ring(&mut ring, silence);
+                            let wrote = write_silence_to_ring(&mut ring, silence, channels);
                             if wrote > 0 {
                                 control.added_data_to_ring();
                             }
@@ -269,7 +277,7 @@ fn build_f32_stream(
                         }
                         in_off += consumed;
                         if produced > 0 {
-                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], 1);
+                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], channels);
                             if wrote > 0 {
                                 control.added_data_to_ring();
                             }
@@ -292,6 +300,7 @@ fn build_u16_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    channels: usize,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
@@ -315,7 +324,7 @@ fn build_u16_stream(
                         let (consumed, produced) = convert_or_passthrough(in_chunk, &mut scratch[..], &converter);
                         if consumed == 0 && produced == 0 {
                             let silence = in_chunk.len();
-                            let wrote = write_silence_to_ring(&mut ring, silence);
+                            let wrote = write_silence_to_ring(&mut ring, silence, channels);
                             if wrote > 0 {
                                 control.added_data_to_ring();
                             }
@@ -323,7 +332,7 @@ fn build_u16_stream(
                         }
                         in_off += consumed;
                         if produced > 0 {
-                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], 1);
+                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], channels);
                             if wrote > 0 {
                                 control.added_data_to_ring();
                             }

@@ -176,7 +176,7 @@ impl SyntheticMicrophoneSource {
             return 0;
         }
         let samples = frames.saturating_mul(state.channels);
-        let n = write_silence_to_ring(&mut state.ring, samples);
+        let n = write_silence_to_ring(&mut state.ring, samples, state.channels);
         if n > 0 {
             state.control.added_data_to_ring();
         }
@@ -229,10 +229,12 @@ pub struct MicrophoneCapture<S: MicrophoneSource> {
     _config: MicrophoneConfig,
     source: S,
     init: Option<InitState>,
+    control: Option<AudioRecorderControl>,
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
     started: bool,
+    failed: bool,
 }
 
 struct InitState {
@@ -258,10 +260,12 @@ impl<S: MicrophoneSource> MicrophoneCapture<S> {
             _config: config,
             source,
             init: None,
+            control: None,
             running: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             active_generation: 0,
             started: false,
+            failed: false,
         }
     }
 
@@ -273,11 +277,19 @@ impl<S: MicrophoneSource> MicrophoneCapture<S> {
         &mut self.source
     }
 
+    fn pause_control(&self) {
+        if let Some(control) = self.control.as_ref() {
+            control.pause();
+        }
+    }
+
     fn invalidate(&mut self) {
         self.running.store(false, Ordering::Release);
         self.started = false;
+        self.pause_control();
         self.source.stop();
         self.init = None;
+        self.control = None;
     }
 }
 
@@ -299,6 +311,8 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         self.active_generation = self.active_generation.wrapping_add(1);
         self.generation.store(self.active_generation, Ordering::Release);
         self.running.store(false, Ordering::Release);
+        self.failed = false;
+        self.control = Some(control.clone());
         self.init = Some(InitState { ring, format, control });
         Ok(())
     }
@@ -306,36 +320,49 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
     fn on_event(&mut self, event: AudioRecorderEvent) {
         match event {
             AudioRecorderEvent::Start => {
+                if self.failed {
+                    self.pause_control();
+                    return;
+                }
                 if self.started {
                     self.running.store(true, Ordering::Release);
                     self.source.resume();
+                    if let Some(control) = self.control.as_ref() {
+                        control.start();
+                    }
                     return;
                 }
                 let Some(init) = self.init.take() else {
+                    self.pause_control();
                     return;
                 };
                 self.running.store(true, Ordering::Release);
-                if self
-                    .source
-                    .start(
-                        init.ring,
-                        init.format,
-                        init.control,
-                        self.running.clone(),
-                        self.generation.clone(),
-                        self.active_generation,
-                    )
-                    .is_err()
-                {
-                    self.running.store(false, Ordering::Release);
-                    self.started = false;
-                } else {
-                    self.started = true;
+                let control = init.control.clone();
+                match self.source.start(
+                    init.ring,
+                    init.format,
+                    init.control,
+                    self.running.clone(),
+                    self.generation.clone(),
+                    self.active_generation,
+                ) {
+                    Ok(()) => {
+                        self.started = true;
+                        self.failed = false;
+                        control.start();
+                    }
+                    Err(_) => {
+                        self.running.store(false, Ordering::Release);
+                        self.started = false;
+                        self.failed = true;
+                        control.pause();
+                    }
                 }
             }
             AudioRecorderEvent::Pause => {
                 self.running.store(false, Ordering::Release);
                 self.source.pause();
+                self.pause_control();
             }
             AudioRecorderEvent::Stop => {
                 self.running.store(false, Ordering::Release);
@@ -372,20 +399,20 @@ pub fn write_samples_to_ring(ring: &mut RingProducer<i16>, samples: &[i16], chan
     }
 }
 
-/// Write silence samples into a ring. Bounded: writes as much as fits.
+/// Write silence samples into a ring. Bounded and frame-aligned to `channels`.
 /// Returns samples written.
-pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize) -> usize {
-    if samples == 0 {
+pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize, channels: usize) -> usize {
+    if samples == 0 || channels == 0 {
         return 0;
     }
     let dst = ring.writable_slice();
-    let n = samples.min(dst.len());
-    if n == 0 {
+    let aligned = (samples.min(dst.len()) / channels) * channels;
+    if aligned == 0 {
         return 0;
     }
-    dst[..n].fill(0);
-    ring.write_commit(n);
-    n
+    dst[..aligned].fill(0);
+    ring.write_commit(aligned);
+    aligned
 }
 
 /// Type alias for backend convenience.
