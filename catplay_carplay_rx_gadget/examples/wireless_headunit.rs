@@ -87,9 +87,13 @@ impl LocalPairing {
             Ok(answer) => {
                 fs::remove_file(self.dir.join("response"))?;
                 let accept = response_matches(&answer, self.sequence, req.passkey);
-                if handle.resolve_pairing(&req, accept) {
-                    self.clear();
+                let resolved = handle.resolve_pairing(&req, accept);
+                self.clear();
+                self.last = None;
+                if resolved {
                     eprintln!("PAIRING_DECISION_ACCEPTED={accept}");
+                } else {
+                    eprintln!("PAIRING_REQUEST_EXPIRED");
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

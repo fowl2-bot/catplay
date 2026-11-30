@@ -116,8 +116,12 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 data = p.read_text()
-rules = """    iifname "wlp2s0" udp dport 5353 accept
-    iifname "wlp2s0" tcp dport 5000 accept
+rules = """    iifname "wlp2s0" ip daddr 224.0.0.251 udp dport 5353 counter accept
+    iifname "wlp2s0" ip6 daddr ff02::fb udp dport 5353 counter accept
+    iifname "wlp2s0" ip daddr 10.42.77.1 udp sport 5353 udp dport 5353 counter accept
+    iifname "wlp2s0" ip6 daddr fe80::/10 udp sport 5353 udp dport 5353 counter accept
+    iifname "wlp2s0" ip daddr 10.42.77.1 tcp dport 5000 counter accept
+    iifname "wlp2s0" ip6 daddr fe80::/10 tcp dport 5000 counter accept
     iifname "wlp2s0" ip daddr 10.42.77.1 tcp dport 32768-60999 socket wildcard 0 accept
     iifname "wlp2s0" ip daddr 10.42.77.1 udp dport 32768-60999 socket wildcard 0 accept
     iifname "wlp2s0" ip6 daddr fe80::/10 tcp dport 32768-60999 socket wildcard 0 accept
@@ -206,7 +210,7 @@ for ((n=0;n<36;n++)); do
     if (( receiver_mode )); then
         grep -qx 'MFi certificate available (not logged)' "$dir/receiver.log" && echo "MFI_CERTIFICATE_AVAILABLE"
         grep -E '^RECEIVER_PHASE=[a-z_]+$' "$dir/receiver.log" | tail -1 || :
-        grep -E '^PAIRING_(WINDOW_OPEN|CONFIRMATION_PENDING|DECISION_ACCEPTED=(true|false))$' "$dir/receiver.log" | tail -1 || :
+        grep -E '^PAIRING_(WINDOW_OPEN|CONFIRMATION_PENDING|REQUEST_EXPIRED|DECISION_ACCEPTED=(true|false))$' "$dir/receiver.log" | tail -1 || :
         grep -qx 'screen stream opened' "$dir/receiver.log" && echo "SCREEN_STREAM_OPENED"
         if grep -Eq '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log"; then
             grep -E '^frames=[0-9]+ dimensions=[0-9]+x[0-9]+$' "$dir/receiver.log" | tail -1

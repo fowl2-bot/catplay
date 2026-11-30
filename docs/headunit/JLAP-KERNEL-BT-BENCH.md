@@ -34,3 +34,13 @@ On jLap, NetworkManager 1.54.3 accepted an offline profile with AP mode, band bg
 ## AP-only activation test (separate from full receiver)
 
 The operator requested a 2.4 GHz AP test independently of MFi. Before that bounded test, use the reviewed `jlap_ap_test.sh` with exclusive WLAN/host reservations. It requires IPv4/IPv6 forwarding disabled, validates original default routes, installs a temporary nftables table dropping all forwarding and AP-to-host traffic except DHCP and IPv6 neighbour discovery, then creates a private runtime-only NM profile and runs dedicated DHCP. It does not open TCP 5000 or mDNS yet; a full receiver run needs a separate approved interface-scoped policy. The phone can use the local NetworkManager Wi-Fi password display on jLap; never send the generated passphrase to chat. The script reports only counts, and rolls back its own profile, DHCP and firewall on normal exit/signals. A forced SIGKILL or host crash needs explicit recovery verification; leave firewall in place if AP teardown fails. Do not run before independent review of the current script and preflight. Preflight now derives the PHY, sets a predictable locale and subprocess timeout, and checks channel 6, route overlap, TCP 5000, AP management, Ethernet and controller presence. IPv6 link-local and multicast readiness for CarPlay are still runtime gates, not preflight proof.
+
+Receiver-mode ingress is limited to the AP's IPv4 address, IPv6 link-local
+traffic and the mDNS multicast groups. The raw Bonjour backend deliberately
+binds wildcard UDP port 5353 with SO_BINDTODEVICE; do not apply a
+non-wildcard-only socket rule to multicast. An existing system mDNS responder
+may also receive legitimate link-local discovery traffic on this interface;
+the lab firewall does not isolate individual multicast recipients. For
+stronger isolation, use a dedicated network namespace or coordinate excluding
+the AP from the system responder. Never expose unrelated host listeners or
+forward traffic. Counters on mDNS and TCP 5000 rules aid the next live test.
