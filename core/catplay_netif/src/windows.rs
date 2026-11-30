@@ -2,11 +2,12 @@ use std::{
     ffi::CStr,
     io,
     mem::size_of,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     ptr,
 };
 
 use macaddr::MacAddr6;
+use socket2::SockRef;
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR},
     NetworkManagement::{
@@ -30,7 +31,18 @@ pub fn is_iface_running(selector: &str) -> io::Result<bool> {
 }
 
 pub fn is_mdns_v6_stable(selector: &str) -> io::Result<()> {
-    select(selector, &adapters(selector)?)?.require_ipv6_multicast()
+    let adapters = adapters(selector)?;
+    let (source, destination) = select(selector, &adapters)?.multicast_probe_addresses()?;
+    // Bind the preferred scoped link-local source AND pin the egress index.
+    // A successful send proves only local socket/route acceptance, not reception
+    // by a peer or that a DNS-SD daemon is working.
+    let socket = UdpSocket::bind(source)?;
+    socket.set_nonblocking(true)?;
+    SockRef::from(&socket).set_multicast_if_v6(source.scope_id())?;
+    if socket.send_to(b"x", destination)? != 1 {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "incomplete multicast readiness probe"));
+    }
+    Ok(())
 }
 
 /// Explicit local addresses for the dual-stack AirPlay receiver. Link-local

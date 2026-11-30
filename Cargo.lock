@@ -646,6 +646,7 @@ version = "0.1.0"
 dependencies = [
  "libc 0.2.191",
  "macaddr",
+ "socket2",
  "windows-sys 0.61.2",
 ]
 
