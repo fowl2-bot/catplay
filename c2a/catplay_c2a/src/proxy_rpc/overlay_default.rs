@@ -111,8 +111,9 @@ impl OverlayPolicy for OverlayPolicyDefault {
 
         if let Some(req) = self.pending_pairing()
         {
+            let is_just_works = req.is_just_works();
             let device = req.remote_name.unwrap_or_else(|| if self.kernel { req.remote_mac.clone() } else { "unknown".into() });
-            if req.is_just_works() {
+            if is_just_works {
                 return Some(UiState::Pairing {
                     device,
                     pin: "JUST WORKS (no MITM)".into(),

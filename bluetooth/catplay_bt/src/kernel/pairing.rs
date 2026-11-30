@@ -363,4 +363,21 @@ mod tests {
         policy.close();
         assert!(policy.begin(jw_confirmation(addr), "hci0", now).is_none());
     }
+
+    #[test]
+    fn missing_just_works_confirm_event_rejects_new_link_key() {
+        // Regression: on real kernels, NoInputNoOutput local IO causes the kernel
+        // to auto-accept Just Works confirmation without emitting MGMT
+        // UserConfirmRequest. If that missing-confirm path ever surfaces as a
+        // NewLinkKey without an explicit local consent record, admission must
+        // fail closed rather than persisting an unauthenticated key.
+        let mut policy = Policy::new();
+        let now = Instant::now();
+        let addr = [8; 6];
+        policy.open(now, PairingMode::JustWorks);
+        let keys = Keys::new();
+        assert!(policy.candidate(&key(addr, 1, 7), &keys, now).is_err());
+        assert!(policy.candidate(&key(addr, 1, 4), &keys, now).is_err());
+        assert!(policy.is_open(now));
+    }
 }

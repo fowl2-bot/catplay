@@ -208,8 +208,13 @@ async fn pairing_reply_typed(mgmt: &mut Management, op: MgmtOp, address: [u8; 7]
 
 fn io_capability(mode: PairingMode) -> u8 {
     match mode {
-        PairingMode::NumericComparison => 1, // DisplayYesNo
-        PairingMode::JustWorks => 3,         // NoInputNoOutput
+        // Both modes advertise DisplayYesNo: the receiver has a local UI that can
+        // display pairing state and accept/reject. For Just Works, NoInputNoOutput
+        // would make Linux auto-accept the HCI confirmation without emitting
+        // MGMT UserConfirmRequest, so userspace could not record explicit consent
+        // before admitting the link key. DisplayYesNo preserves the confirm_hint=1
+        // UserConfirmRequest path for unauthenticated Just Works on real kernels.
+        PairingMode::NumericComparison | PairingMode::JustWorks => 1, // DisplayYesNo
     }
 }
 
@@ -841,6 +846,8 @@ mod tests {
         assert!(handle.pending_pairing().is_none());
 
         handle.try_open_pairing().unwrap();
+        expect_command(&peer, MgmtOp::SetIoCapability, &[1]).await;
+        complete(&peer, MgmtOp::SetIoCapability).await;
         expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
         complete(&peer, MgmtOp::SetBondable).await;
         expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
@@ -1026,14 +1033,32 @@ mod tests {
         expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
         complete(&peer, MgmtOp::UserConfirmNegReply).await;
 
-        // Open Just Works window: IO capability should be NoInputNoOutput (3)
+        // Open Just Works window: DisplayYesNo preserves kernel confirm_hint=1
+        // consent prompts; NoInputNoOutput would auto-accept without MGMT confirm.
         handle.try_open_just_works_pairing().unwrap();
-        expect_command(&peer, MgmtOp::SetIoCapability, &[3]).await;
+        expect_command(&peer, MgmtOp::SetIoCapability, &[1]).await;
         complete(&peer, MgmtOp::SetIoCapability).await;
         expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
         complete(&peer, MgmtOp::SetBondable).await;
         expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
         complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        // Missing confirm event: kernel auto-accept path must not admit a key.
+        // If no MGMT UserConfirmRequest was received/consented, reject NewLinkKey.
+        let mut rogue_key = [0; 26];
+        rogue_key[0] = 1;
+        rogue_key[1..7].copy_from_slice(&address);
+        rogue_key[8] = 7;
+        rogue_key[9..25].fill(0x11);
+        packet(&peer, 0x0009, &rogue_key).await;
+        expect_command(&peer, MgmtOp::UnpairDevice, &{
+            let mut p = addr_payload(address).to_vec();
+            p.push(1);
+            p
+        })
+        .await;
+        complete(&peer, MgmtOp::UnpairDevice).await;
+        assert!(!trusted.read().unwrap().contains(&address));
 
         // Numeric-comparison confirm_hint=0 rejected in Just Works window
         let mut numeric = addr_payload(address).to_vec();
@@ -1077,14 +1102,8 @@ mod tests {
         complete(&peer, MgmtOp::UnpairDevice).await;
         assert!(!trusted.read().unwrap().contains(&address));
 
-        // Open window again, accept, persist unauthenticated P-256 key (0x07)
+        // Window remains open after a rejected key; reopening is a no-op.
         handle.try_open_just_works_pairing().unwrap();
-        expect_command(&peer, MgmtOp::SetIoCapability, &[3]).await;
-        complete(&peer, MgmtOp::SetIoCapability).await;
-        expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
-        complete(&peer, MgmtOp::SetBondable).await;
-        expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
-        complete(&peer, MgmtOp::SetDiscoverable).await;
         packet(&peer, 0x000f, &jw_confirm).await;
         let request = timeout(Duration::from_secs(2), async {
             loop {
@@ -1123,9 +1142,12 @@ mod tests {
     }
 
     #[test]
-    fn just_works_mode_uses_encrypted_medium_security_and_noinputnooutput() {
+    fn just_works_mode_uses_encrypted_medium_security_and_consent_preserving_io_cap() {
         assert_eq!(io_capability(PairingMode::NumericComparison), 1);
-        assert_eq!(io_capability(PairingMode::JustWorks), 3);
+        // Just Works must not use NoInputNoOutput: Linux auto-accepts that path
+        // without MGMT UserConfirmRequest, so userspace cannot record explicit
+        // local consent before admitting a link key.
+        assert_eq!(io_capability(PairingMode::JustWorks), 1);
         assert_eq!(security_level(PairingMode::NumericComparison), socket::BT_SECURITY_HIGH);
         assert_eq!(security_level(PairingMode::JustWorks), socket::BT_SECURITY_MEDIUM);
     }
@@ -1144,8 +1166,8 @@ mod tests {
         let address = [7, 7, 7, 7, 7, 7];
         let store = Store::open(&dir, mac).unwrap();
         let mut key_bytes = [0u8; 25];
-        key_bytes[0] = 1;
-        key_bytes[1..7].copy_from_slice(&address);
+        key_bytes[0..6].copy_from_slice(&address);
+        key_bytes[6] = 0;
         key_bytes[7] = 7; // unauthenticated P-256
         key_bytes[8..24].fill(0x33);
         let key = bonds::Key::parse(&key_bytes, BondMode::JustWorks).unwrap();
