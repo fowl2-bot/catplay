@@ -142,7 +142,9 @@ impl MfiDeviceServer {
     }
 
     pub fn listen(&mut self) -> Result<(), io::Error> {
-        let listener = self.listener.take().unwrap();
+        let listener = self.listener.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "MFi server must bind before listen")
+        })?;
         debug!("Server listening on {}", self.addr);
         let active = Arc::new(AtomicUsize::new(0));
 
@@ -186,6 +188,12 @@ mod tests {
         fn generate_challenge_response(&self, challenge: &[u8]) -> MfiResult<Vec<u8>> {
             Ok(challenge.iter().rev().copied().collect())
         }
+    }
+
+    #[test]
+    fn unbound_listener_returns_error() {
+        let mut server = MfiDeviceServer::new("127.0.0.1:0".into(), Arc::new(FakeSigner));
+        assert_eq!(server.listen().unwrap_err().kind(), io::ErrorKind::NotConnected);
     }
 
     #[test]
