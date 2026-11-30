@@ -10,16 +10,16 @@ table=catplay_lab_447
 [[ $(id -u) == 0 && $(hostname) == jLap ]]
 [[ $(nmcli -g GENERAL.STATE device show "$iface" | cut -d' ' -f1) == 30 ]]
 [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding) == 0 ]]
-! nmcli -g NAME connection show | grep -Fxq "$profile"
-! nft list table inet "$table" >/dev/null 2>&1
-! ss -H -lun 'sport = :67' | grep -q .
+if nmcli -g NAME connection show | grep -Fxq "$profile"; then echo "Profile collision"; exit 1; fi
+if nft list table inet "$table" >/dev/null 2>&1; then echo "Firewall table collision"; exit 1; fi
+if ss -H -lun 'sport = :67' | grep -q .; then echo 'DHCP port already occupied'; exit 1; fi
 before4=$(ip -4 route show default)
 before6=$(ip -6 route show default)
 [[ "$before4" == *" dev eno1 "* ]]
-dir=$(mktemp -d /run/catplay-ap447.XXXXXXXX)
 uuid=$(cat /proc/sys/kernel/random/uuid)
 keyfile="/run/NetworkManager/system-connections/$profile.nmconnection"
 [[ ! -e "$keyfile" ]]
+dir=$(mktemp -d /run/catplay-ap447.XXXXXXXX)
 firewall=0
 installed=0
 dhcp=
@@ -37,6 +37,7 @@ cleanup() {
         echo "ROLLBACK_INCOMPLETE: Wi-Fi not disconnected; retaining isolation firewall"
         exit 1
     fi
+    if nmcli -g UUID connection show | grep -Fxq "$uuid"; then echo "ROLLBACK_INCOMPLETE: temporary profile remains"; rc=1; fi
     if (( firewall )); then nft delete table inet "$table" || rc=1; fi
     rm -rf -- "$dir"
     [[ $(ip -4 route show default) == "$before4" && $(ip -6 route show default) == "$before6" ]] || rc=1
