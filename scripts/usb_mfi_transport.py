@@ -285,7 +285,10 @@ def build_remote_probe_command(config: TransportConfig, session: str) -> str:
 
 def local_process_cmdline(pid: int) -> list[str]:
     cmdline_path = pathlib.Path(f"/proc/{pid}/cmdline")
-    data = cmdline_path.read_bytes()
+    try:
+        data = cmdline_path.read_bytes()
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return []
     if not data:
         return []
     return [part.decode("utf-8", "replace") for part in data.split(b"\0") if part]
@@ -340,6 +343,8 @@ def terminate_local_process(
     if not verify_local_pid_ownership(
         pid, expected_uid=expected_uid, expected_cmd_substrings=expected_cmd_substrings
     ):
+        if proc.poll() is not None:
+            return
         raise LocalProcessError(f"refusing to terminate unverified local pid {pid}")
     proc.terminate()
     try:
@@ -347,13 +352,19 @@ def terminate_local_process(
         return
     except subprocess.TimeoutExpired:
         pass
-    if proc.poll() is None:
-        if not verify_local_pid_ownership(
-            pid, expected_uid=expected_uid, expected_cmd_substrings=expected_cmd_substrings
-        ):
-            raise LocalProcessError(f"refusing to kill unverified local pid {pid}")
-        proc.kill()
+    if proc.poll() is not None:
+        return
+    if not verify_local_pid_ownership(
+        pid, expected_uid=expected_uid, expected_cmd_substrings=expected_cmd_substrings
+    ):
+        if proc.poll() is not None:
+            return
+        raise LocalProcessError(f"refusing to kill unverified local pid {pid}")
+    proc.kill()
+    try:
         proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _validated_session_name(device_run: str, session: str) -> str:
@@ -408,8 +419,9 @@ class UsbMfiTransport:
     def _remote_expected_cmds(self) -> dict[str, Sequence[str]]:
         d = self._session_dir()
         return {
-            "wrapper": [f"{self.config.device_run}/dropbearmulti", "dropbear", d],
-            "signer": [f"{self.config.device_run}/catplay_mfi_selftestfix", "127.0.0.1:19002", d],
+            # Match actual cmdline tokens (processes launched as ./dropbearmulti).
+            "wrapper": ["dropbearmulti", "dropbear", f"{self.config.device_addr}:{self.config.ssh_port}", d],
+            "signer": ["catplay_mfi_selftestfix", "server", f"127.0.0.1:{self.config.signer_port}"],
         }
 
     def prepare_local(self) -> pathlib.Path:
@@ -580,7 +592,13 @@ class UsbMfiTransport:
             + "; sleep " + str(int(self.config.remote_startup_sleep))
             + "; kill -0 $(cat " + shlex.quote(session_dir + "/signer") + "); echo SIGNER_READY"
         )
-        out = self._serial(cmd)
+        try:
+            out = self._serial(cmd)
+        except SerialCommandError as e:
+            self._report_remote_log(session_dir + "/signer.log")
+            for label in serial_failure_labels(e.stdout, e.stderr):
+                print(label, flush=True)
+            raise
         if "SIGNER_READY" not in out:
             raise RemoteProcessError("signer did not report ready")
 
@@ -655,10 +673,10 @@ class UsbMfiTransport:
             raise TransportError("; ".join(errors))
 
     def run(self) -> int:
-        self.preflight()
-        self.prepare_local()
-        self.add_host_addr()
         try:
+            self.preflight()
+            self.prepare_local()
+            self.add_host_addr()
             known = self.provision_remote()
             print("EPHEMERAL_PUBLIC_KEYS_PROVISIONED", flush=True)
             self.start_remote_dropbear()
@@ -683,12 +701,12 @@ def build_stale_remote_cleanup_command(config: TransportConfig) -> str:
     """
     # Dropbear: owned bench dropbearmulti dropbear bound to USB device addr:port.
     dropbear_markers = [
-        f"{config.device_run}/dropbearmulti",
+        "dropbearmulti",
         "dropbear",
         f"{config.device_addr}:{config.ssh_port}",
     ]
     signer_markers = [
-        f"{config.device_run}/catplay_mfi_selftestfix",
+        "catplay_mfi_selftestfix",
         "server",
         f"127.0.0.1:{config.signer_port}",
     ]
@@ -704,8 +722,10 @@ def build_stale_remote_cleanup_command(config: TransportConfig) -> str:
         return checks
 
     return (
-        "for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do "
+        "self=$$; "
+        + "for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do "
         + "test -d /proc/$pid || continue; "
+        + "test \"$pid\" = \"$self\" && continue; "
         + marker_checks(dropbear_markers)
         + "if test \"$ok\" = 0; then kill -TERM \"$pid\" 2>/dev/null || true; "
         + "for _ in 1 2 3 4 5; do kill -0 \"$pid\" 2>/dev/null || break; sleep 1; done; "
@@ -765,7 +785,11 @@ def terminate_stale_local_forwards(
             expected_cmd_substrings=["ssh", f"127.0.0.1:{port}:127.0.0.1:{port}"],
         ):
             continue
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            killed.append(pid)
+            continue
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not pathlib.Path(f"/proc/{pid}").exists():

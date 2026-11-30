@@ -257,6 +257,47 @@ class TransportTests(unittest.TestCase):
                     pids = t.find_stale_local_forward_pids(19002)
         self.assertEqual(pids, [100])
 
+    def test_remote_expected_cmds_match_realistic_relative_cmdlines(self):
+        cfg = t.TransportConfig()
+        tr = t.UsbMfiTransport(cfg, runner=lambda *a, **k: completed(a[0]), serial_runner=lambda c: "")
+        tr._session = "ssh-test-abc123"
+        tr._tmp = tempfile.TemporaryDirectory()
+        try:
+            expected = tr._remote_expected_cmds()
+            # Realistic cmdlines as launched by the module (relative binary after cd).
+            wrapper_cmd = "./dropbearmulti dropbear -F -E -r /run/catplay-hu-433/ssh-test-abc123/host -D /run/catplay-hu-433/ssh-test-abc123 -k -c /bin/false -p 10.42.0.2:2222 -l usb0 -P /run/catplay-hu-433/ssh-test-abc123/pid"
+            signer_cmd = "./catplay_mfi_selftestfix server 127.0.0.1:19002"
+            for pat in expected["wrapper"]:
+                self.assertIn(pat, wrapper_cmd)
+            for pat in expected["signer"]:
+                self.assertIn(pat, signer_cmd)
+            # Signer marker must not require session dir (it is not in cmdline).
+            self.assertNotIn("ssh-test-abc123", signer_cmd)
+            self.assertFalse(any("ssh-test-abc123" == p or "/ssh-test-abc123" in p for p in expected["signer"]))
+        finally:
+            tr._tmp.cleanup()
+
+    def test_stale_remote_cleanup_matches_realistic_relative_cmdlines(self):
+        cfg = t.TransportConfig()
+        cmd = t.build_stale_remote_cleanup_command(cfg)
+        # Command should match relative/basename markers, not absolute-only paths.
+        self.assertIn("dropbearmulti", cmd)
+        self.assertIn("catplay_mfi_selftestfix", cmd)
+        # Ensure it doesn't require absolute binary path that won't appear in /proc cmdline.
+        self.assertNotIn("/run/catplay-hu-433/dropbearmulti", cmd)
+        self.assertNotIn("/run/catplay-hu-433/catplay_mfi_selftestfix", cmd)
+
+    def test_local_process_cmdline_race_safe(self):
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=FileNotFoundError):
+            self.assertEqual(t.local_process_cmdline(999999), [])
+
+    def test_terminate_local_process_allows_already_dead(self):
+        proc = FakeProc(pid=4321)
+        proc.poll = mock.Mock(return_value=0)
+        with mock.patch.object(t, "verify_local_pid_ownership", return_value=False):
+            t.terminate_local_process(proc, expected_cmd_substrings=["ssh"])  # should not raise
+
 
 if __name__ == "__main__":
     unittest.main()
+
