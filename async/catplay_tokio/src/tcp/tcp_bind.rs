@@ -151,7 +151,7 @@ pub fn bind_iface_ipv4(port: u16, iface: &str) -> io::Result<TcpListener> {
         if bind(
             fd,
             &addr as *const _ as *const sockaddr,
-            std::mem::size_of::<sockaddr_in6>() as u32,
+            std::mem::size_of::<sockaddr_in>() as u32,
         ) != 0
         {
             return Err(io::Error::last_os_error());
