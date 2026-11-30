@@ -5,6 +5,7 @@ edition = "2024"
 description = "USB gadgets core"
 
 [dependencies]
+catplay_netif = { path = "../../core/catplay_netif" }
 catplay_util = { path = "../../core/catplay_util" }
 catplay_iap2_client = { path = "../../async/catplay_iap2_client" }
 catplay_iap2_link = { path = "../../core/catplay_iap2_link" }

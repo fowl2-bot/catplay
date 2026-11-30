@@ -72,14 +72,26 @@ impl AirPlayServer {
         let profile = self.profile;
         let mac_addr = self.mac_addr;
 
-        let listener = TcpServer::bind_iface(&self.iface, self.port, move |peer| {
+        let factory = move |peer| {
             debug!("Accepted connection from peer {peer:?}");
             let sink = (callback)();
 
             let session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
 
             RtspReceiver::new(session)
-        })?;
+        };
+        #[cfg(not(windows))]
+        let listener = TcpServer::bind_iface(&self.iface, self.port, factory)?;
+        #[cfg(windows)]
+        let listener = {
+            let mut listeners = Vec::new();
+            for address in catplay_netif::local_addresses(&self.iface, self.port)? {
+                let listener = std::net::TcpListener::bind(address)?;
+                listener.set_nonblocking(true)?;
+                listeners.push(listener);
+            }
+            TcpServer::new_with_listeners(listeners, factory)?
+        };
         self.listener_handle.replace(listener);
 
         Ok(())

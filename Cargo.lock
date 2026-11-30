@@ -349,6 +349,7 @@ dependencies = [
  "catplay_hap",
  "catplay_iap2_client",
  "catplay_mfi",
+ "catplay_netif",
  "catplay_plist",
  "catplay_ring",
  "catplay_tokio",
@@ -381,8 +382,8 @@ dependencies = [
  "catplay_iap2_client",
  "catplay_iap2_usb",
  "catplay_iap2_usb_gadget",
- "catplay_iap2_usb_host",
  "catplay_mfi",
+ "catplay_netif",
  "catplay_util",
  "futures",
  "log",
@@ -555,6 +556,7 @@ dependencies = [
  "bytes",
  "catplay_iap2_client",
  "catplay_iap2_link",
+ "catplay_netif",
  "catplay_util",
  "futures",
  "libc 0.2.191",
@@ -635,6 +637,15 @@ dependencies = [
  "p256",
  "socket2",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "catplay_netif"
+version = "0.1.0"
+dependencies = [
+ "libc 0.2.191",
+ "macaddr",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -9,6 +9,7 @@ members = [
     "core/catplay_hap",
     "core/catplay_iap2_link",
     "core/catplay_mfi",
+    "core/catplay_netif",
     "core/catplay_tracing",
     "core/catplay_tracing_macro",
 

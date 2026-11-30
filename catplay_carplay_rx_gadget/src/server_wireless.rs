@@ -10,7 +10,6 @@ use catplay_carplay::carplay_rx::{
 };
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_bt::{BluetoothError, BluetoothManager};
-use catplay_iap2_usb::{GadgetError, NcmHelper};
 use catplay_mfi::MfiDeficeRef;
 use catplay_util::{
     AbortOnDropHandle, ArcBox, AsyncShutdown, EventSleeper, Reconcilable, Reconciler, deadline_after, event_select, sleep, spawn,
@@ -119,8 +118,8 @@ pub enum CarPlayWirelessGadgetError {
 
     #[error("MacAddressChanged: {prev} vs {current}")]
     MacAddressChanged { prev: MacAddr6, current: MacAddr6 },
-    #[error("InterfaceGone: {0}")]
-    InterfaceGone(GadgetError),
+    #[error("InterfaceGone: I/O error: {0}")]
+    InterfaceGone(ArcBox<io::Error>),
     #[error("Interface link is not RUNNING: {iface}")]
     InterfaceNotRunning { iface: String },
     #[error("IPv6 multicast readiness was lost: {iface}: {reason}")]
@@ -382,9 +381,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             let should_probe_multicast = self
                 .last_multicast_check
                 .is_none_or(|last| last.elapsed() >= Self::MULTICAST_HEALTH_INTERVAL);
-            let running = NcmHelper::is_iface_running(&self.iface);
+            let running = catplay_netif::is_iface_running(&self.iface);
             let multicast = if should_probe_multicast {
-                NcmHelper::is_mdns_v6_stable(&self.iface)
+                catplay_netif::is_mdns_v6_stable(&self.iface)
             } else {
                 Ok(())
             };
@@ -395,7 +394,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
         }
 
         if let Some(last_mac) = self.last_mac {
-            let mac = NcmHelper::find_mac_address(&self.iface);
+            let mac = catplay_netif::find_mac_address(&self.iface);
             match mac {
                 Ok(v) if v != last_mac => {
                     return Err(LocalError::MacAddressChanged {
@@ -404,7 +403,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     });
                 }
                 Err(err) => {
-                    return Err(LocalError::InterfaceGone(err));
+                    return Err(LocalError::InterfaceGone(err.into()));
                 }
                 _ => {}
             }
@@ -474,7 +473,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 LocalState::WaitingForInterface { iface: self.iface.clone() }.into()
             }
             LocalState::WaitingForInterface { iface } => {
-                let mac = NcmHelper::find_mac_address(iface);
+                let mac = catplay_netif::find_mac_address(iface);
                 match mac {
                     Ok(mac) => {
                         self.last_mac.replace(mac);
@@ -488,7 +487,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 }
             }
             LocalState::WaitingForInterfaceRunning { iface, mac } => {
-                let stable = NcmHelper::is_iface_running(iface);
+                let stable = catplay_netif::is_iface_running(iface);
 
                 match stable {
                     Ok(true) => LocalState::WaitingForStableMulticast {
@@ -505,14 +504,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
 
             LocalState::WaitingForStableMulticast { iface, mac } => {
-                if !matches!(NcmHelper::is_iface_running(iface), Ok(true)) {
+                if !matches!(catplay_netif::is_iface_running(iface), Ok(true)) {
                     return LocalState::WaitingForInterfaceRunning {
                         iface: iface.clone(),
                         mac: *mac,
                     }
                     .into();
                 }
-                let stable = NcmHelper::is_mdns_v6_stable(iface);
+                let stable = catplay_netif::is_mdns_v6_stable(iface);
 
                 match stable {
                     Ok(_) => LocalState::StartingServer {

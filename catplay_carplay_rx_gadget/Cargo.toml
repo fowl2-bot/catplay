@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-catplay_iap2_usb_host = { path = "../usb/catplay_iap2_usb_host" }
-catplay_iap2_usb = { path = "../usb/catplay_iap2_usb" }
+catplay_netif = { path = "../core/catplay_netif" }
+catplay_iap2_usb = { path = "../usb/catplay_iap2_usb", optional = true }
 catplay_iap2_usb_gadget = { path = "../usb/catplay_iap2_usb_gadget", optional = true }
 catplay_iap2_client = { path = "../async/catplay_iap2_client" }
 catplay_iap2_bt = { path = "../bluetooth/catplay_iap2_bt" }
@@ -27,4 +27,4 @@ thiserror = "2.0.17"
 [features]
 # The usb-gadget dependency is not available on riscv32.
 default = []
-usb = ["dep:catplay_iap2_usb_gadget"]
+usb = ["dep:catplay_iap2_usb", "dep:catplay_iap2_usb_gadget"]
