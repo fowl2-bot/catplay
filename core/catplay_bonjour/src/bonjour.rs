@@ -38,14 +38,10 @@ impl Bonjour {
         Self::with_backend(iface, btype, BackendSelector::default())
     }
 
-    /// Preserve the existing Linux raw transport at the existing call sites.
-    /// Other platforms use the portable default rather than attempting to
-    /// compile the Linux SO_BINDTODEVICE/netlink implementation.
+    /// Use the configured interface backend, preserving the historical Linux
+    /// raw transport and portable non-Linux default when no override is set.
     pub fn with_iface(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
-        #[cfg(target_os = "linux")]
-        let selector = BackendSelector::Raw;
-        #[cfg(not(target_os = "linux"))]
-        let selector = BackendSelector::default();
+        let selector = crate::configured_iface_backend()?;
         Self::with_backend(iface, btype, selector)
     }
 

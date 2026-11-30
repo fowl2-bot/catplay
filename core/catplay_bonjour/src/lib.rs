@@ -16,7 +16,7 @@ mod native;
 pub(crate) use backend::MdnsBackend;
 #[cfg(feature = "mdns-sd")]
 pub(crate) use backend::TrackedRegistration;
-pub use backend::{BackendEvent, BackendSelector};
+pub use backend::{BackendEvent, BackendSelector, configured_iface_backend};
 pub use bonjour::*;
 pub use entry::*;
 pub use entry_handle::*;

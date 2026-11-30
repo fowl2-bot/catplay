@@ -56,6 +56,32 @@ impl FromStr for BackendSelector {
     }
 }
 
+/// Preserve the existing with_iface defaults; only explicit overrides change
+/// the backend. A malformed environment value must not silently fall back.
+fn select_for_iface(value: Option<&str>) -> io::Result<BackendSelector> {
+    match value {
+        Some(value) => value.parse(),
+        None => {
+            #[cfg(target_os = "linux")]
+            let default = BackendSelector::Raw;
+            #[cfg(not(target_os = "linux"))]
+            let default = BackendSelector::default();
+            Ok(default)
+        }
+    }
+}
+
+pub fn configured_iface_backend() -> io::Result<BackendSelector> {
+    match std::env::var("CATPLAY_BONJOUR_BACKEND") {
+        Ok(value) => select_for_iface(Some(&value)),
+        Err(std::env::VarError::NotPresent) => select_for_iface(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CATPLAY_BONJOUR_BACKEND must be valid UTF-8",
+        )),
+    }
+}
+
 #[cfg(feature = "mdns-sd")]
 pub(crate) struct TrackedRegistration {
     pub meta: BonjourMeta,
@@ -74,6 +100,24 @@ impl TrackedRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iface_selection_preserves_legacy_defaults_and_accepts_explicit_override() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(select_for_iface(None).unwrap(), BackendSelector::Raw);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(select_for_iface(None).unwrap(), BackendSelector::MdnsSd);
+        for (value, expected) in [
+            ("raw", BackendSelector::Raw),
+            ("mdns-sd", BackendSelector::MdnsSd),
+            ("native", BackendSelector::Native),
+        ] {
+            assert_eq!(select_for_iface(Some(value)).unwrap(), expected);
+        }
+        for value in ["", "auto", "RAW", " mdns-sd"] {
+            assert_eq!(select_for_iface(Some(value)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 
     #[test]
     fn selector_defaults_to_mdns_sd_and_rejects_unknown_values() {

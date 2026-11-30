@@ -41,9 +41,29 @@ request-changes for native DNSAPI ownership/lifetime defects. Revision 2:
 - `native` — Windows DNS-SD (`DNSAPI`) through `windows-sys` 0.59.0.
 - `raw` — the existing Linux `SO_BINDTODEVICE`/netlink implementation.
 
-`Bonjour::with_iface` intentionally selects `raw` on Linux so existing callers
-and the existing raw implementation retain their behavior. On non-Linux it
-uses the portable default instead of compiling Linux socket/netlink code.
+`Bonjour::with_iface` selects `raw` on Linux and `mdns-sd` on other
+platforms by default. ISSUE-450 adds the optional process-level environment
+variable `CATPLAY_BONJOUR_BACKEND=raw|mdns-sd|native` to this entry point.
+Restart CatPlay to switch. This includes AirPlay advertisement, CarPlay
+invitation/browsing and control-server callers of `with_iface`. Explicit
+`Bonjour::with_backend` calls and the portable `Bonjour::new` constructor
+remain independent of the variable. An invalid or unavailable override is
+an error, not a fallback.
+
+For a controlled Linux A/B test, use the same AP, Bluetooth backend, iPhone
+and firmware in successive sessions, changing only `CATPLAY_BONJOUR_BACKEND`.
+Compare mDNS query/response counters and TCP 5000 acceptance, then RTSP
+setup and frames. The specialized raw CarPlay control encoder is unchanged,
+so this is not a replacement of every discovery packet path.
+
+Avahi and `mdns-sd` can share port 5353 when both permit reuse, but same-link
+responders may compete for unicast replies (RFC 6762 section 15). Prefer
+separate interface ownership: system mDNS on Ethernet, CatPlay on the AP.
+The portable backend pins its selections to the chosen interface; that
+does not automatically exclude Avahi from it. Leave the host daemon
+unchanged during an initial test and record any coexistence effects.
+No real-network coexistence or live iPhone result is established by this
+offline change.
 Unknown selector strings, native off Windows, raw off Linux, wildcard/empty
 selectors, and a build without the default `mdns-sd` feature are errors; there
 is no automatic cross-backend or cross-interface fallback.
