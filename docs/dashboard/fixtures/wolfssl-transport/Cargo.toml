@@ -1,0 +1,18 @@
+[package]
+name = "catplay-wolfssl-transport"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = { version = "=1.0.0-alpha.4", default-features = false }
+wolfcrypt-sys = { version = "=0.2.2", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
