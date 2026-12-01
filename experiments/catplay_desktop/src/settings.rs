@@ -435,15 +435,16 @@ pub fn load_settings_or_default(path: &Path) -> Result<DesktopSettings, Settings
 
 /// Atomically persist settings.
 ///
-/// Safe ownership-aware save, safe against symlink attacks even when this
-/// process is elevated (e.g. a root receiver) and the config directory is
-/// user-controlled:
+/// On Unix, reject untrusted directory ancestry before creating settings,
+/// including when the receiver runs elevated. On Windows the path checks
+/// are best-effort; elevated writes in a user-controlled directory require
+/// an ACL/reparse-safe backend before they can be considered secure:
 ///
-/// * the destination directory is created if missing, then **verified**: no
-///   symlink components, a real directory, owned by the effective user, and
-///   not group/world-writable (Unix; on Windows symlink/reparse checks apply);
+/// * on Unix each ancestor is verified before creating the next component;
+///   the final directory must be owned by the effective user and not
+///   group/world-writable; symlink components are rejected;
 /// * a temp file is created **exclusively** (`create_new`, never following a
-///   symlink) with an unpredictable name inside the verified directory, with
+///   symlink) with a unique candidate name inside the verified directory, with
 ///   `0600` permissions on Unix; a pre-existing predictable `*.tmp` sibling
 ///   (the old vulnerable layout) is never opened;
 /// * contents are written, `sync_all`ed, and atomically `rename`d over the
@@ -469,21 +470,73 @@ fn atomic_save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    verify_no_symlink_components(&parent)?;
-    fs::create_dir_all(&parent)?;
-    let parent = canonical_verified_dir(&parent)?;
+    #[cfg(unix)]
+    let parent = prepare_unix_config_dir(&parent)?;
+    #[cfg(not(unix))]
+    let parent = {
+        verify_no_symlink_components(&parent)?;
+        fs::create_dir_all(&parent)?;
+        canonical_verified_dir(&parent)?
+    };
+    let destination = parent.join(&file_name);
     let tmp = create_exclusive_temp(&parent, &file_name, bytes)?;
-    match fs::rename(&tmp, path) {
+    match fs::rename(&tmp, &destination) {
         Ok(()) => {}
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     }
-    sync_dir(&parent);
+    sync_dir(&parent)?;
     Ok(())
 }
 
+/// Establish trust from the root down before creating or opening a child.
+/// For another unprivileged uid, a trusted non-writable ancestor prevents
+/// replacement; a trusted sticky ancestor (e.g. /tmp) protects entries owned
+/// by root or the effective uid. Never traverse an untrusted-owned ancestor.
+#[cfg(unix)]
+fn prepare_unix_config_dir(dir: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let absolute = if dir.is_absolute() { dir.to_path_buf() } else { std::env::current_dir()?.join(dir) };
+    // Reject traversal before even creating a directory.
+    if absolute.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "parent traversal in config path"));
+    }
+    let uid = effective_uid();
+    let mut current = PathBuf::new();
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component.as_os_str());
+        let md = match fs::symlink_metadata(&current) {
+            Ok(md) => md,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // The parent has already been checked. create_dir is exclusive;
+                // if another process wins the race, verify the actual entry.
+                match fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {},
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+                    Err(e) => return Err(e),
+                }
+                fs::symlink_metadata(&current)?
+            }
+            Err(e) => return Err(e),
+        };
+        let final_dir = components.peek().is_none();
+        let trusted_owner = md.uid() == uid || (!final_dir && md.uid() == 0);
+        let writable_by_others = md.mode() & 0o022 != 0;
+        let trusted_sticky = !final_dir && md.mode() & 0o1000 != 0;
+        if md.file_type().is_symlink() || !md.is_dir() || !trusted_owner
+            || (writable_by_others && !trusted_sticky)
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                format!("refusing untrusted config path component: {}", current.display())));
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(not(unix))]
 /// Fail if any existing component of `dir` is a symlink.
 fn verify_no_symlink_components(dir: &Path) -> io::Result<()> {
     let mut acc = PathBuf::new();
@@ -513,6 +566,7 @@ fn verify_no_symlink_components(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 /// Canonicalize `dir`, re-check component symlinks on the resolved path, and
 /// verify ownership; returns the verified directory to create the temp in.
 fn canonical_verified_dir(dir: &Path) -> io::Result<PathBuf> {
@@ -597,7 +651,7 @@ fn effective_uid() -> u32 {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Create a fresh, unpredictable temp sibling exclusively and write `bytes`.
+/// Create a fresh temp sibling exclusively and write `bytes`.
 ///
 /// `create_new` (O_EXCL) never follows a symlink and never truncates an
 /// existing file; the temp is created inside the already-verified directory.
@@ -638,18 +692,12 @@ fn create_exclusive_temp(dir: &Path, file_name: &std::ffi::OsStr, bytes: &[u8]) 
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create exclusive temp file"))
 }
 
-/// fsync a directory so a completed rename is durable (best effort).
-fn sync_dir(dir: &Path) {
+/// On Unix, do not acknowledge a durable save if directory fsync failed.
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        if let Ok(f) = fs::File::open(dir) {
-            let _ = f.sync_all();
-        }
-    }
+    { fs::File::open(dir)?.sync_all() }
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
+    { let _ = dir; Ok(()) }
 }
 
 pub fn settings_summary(settings: &DesktopSettings) -> String {
@@ -910,6 +958,32 @@ mod tests {
     mod symlink_safety {
         use super::*;
         use std::os::unix::fs::symlink;
+
+        #[test]
+        fn rejects_writable_ancestor_even_when_final_directory_is_secure() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = test_dir("unsafe-ancestor");
+            let inner = root.join("secure");
+            fs::create_dir(&inner).unwrap();
+            fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(save_settings(&inner.join(SETTINGS_FILE_NAME), &DesktopSettings::default()).is_err());
+            assert!(fs::read_dir(&inner).unwrap().next().is_none());
+            let missing = root.join("missing").join(SETTINGS_FILE_NAME);
+            assert!(save_settings(&missing, &DesktopSettings::default()).is_err());
+            assert!(!root.join("missing").exists());
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn rejects_parent_traversal_before_creating_components() {
+            let root = test_dir("parent-traversal");
+            let path = root.join("missing").join("..").join(SETTINGS_FILE_NAME);
+            assert!(save_settings(&path, &DesktopSettings::default()).is_err());
+            assert!(fs::read_dir(&root).unwrap().next().is_none());
+            fs::remove_dir_all(&root).unwrap();
+        }
 
         #[test]
         fn predictable_legacy_tmp_symlink_cannot_redirect_writes() {
