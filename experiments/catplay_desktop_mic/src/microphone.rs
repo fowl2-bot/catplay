@@ -71,12 +71,17 @@ pub trait PcmSampleConverter: Send {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GatePhase { Paused, Running, Closed }
+enum GatePhase { Paused, Starting, Running, Closed }
 
 /// One gate per negotiated recorder. Data callbacks hold a nonblocking guard
 /// across conversion and commit; lifecycle transitions wait for that guard
 /// before resetting the converter or dropping the device. Never hold it across
 /// driver play/pause/drop calls.
+///
+/// Startup/resume uses an explicit reservation so revocation during a driver
+/// call cannot let the physical device start or transmit after the lease is
+/// revoked. `Starting` blocks PCM commits like `Paused`, but records that a
+/// driver call is in progress and must be cleaned up before the gate is reused.
 #[derive(Clone)]
 pub struct CaptureGate {
     phase: Arc<Mutex<GatePhase>>,
@@ -102,14 +107,48 @@ impl CaptureGate {
         (*phase == GatePhase::Running).then_some(CaptureGuard { _phase: phase })
     }
 
-    fn start(&self) -> bool {
+    /// Reserve the gate before a driver start/resume call. While reserved,
+    /// callbacks cannot commit PCM and revocation can cancel the startup.
+    fn reserve_start(&self) -> bool {
         let mut phase = self.lock();
-        if *phase == GatePhase::Closed || self.control.is_failed() {
+        if matches!(*phase, GatePhase::Closed | GatePhase::Starting) || self.control.is_failed() {
+            return false;
+        }
+        *phase = GatePhase::Starting;
+        true
+    }
+
+    /// Complete a previously reserved startup. Returns false if the startup was
+    /// cancelled/revoked while the driver call was in progress.
+    fn complete_start(&self) -> bool {
+        let mut phase = self.lock();
+        if *phase != GatePhase::Starting || self.control.is_failed() {
             return false;
         }
         *phase = GatePhase::Running;
         self.control.start();
         true
+    }
+
+    /// Cancel a reserved startup that did not reach a running device.
+    fn cancel_start(&self) {
+        let mut phase = self.lock();
+        if *phase == GatePhase::Starting {
+            *phase = GatePhase::Paused;
+        }
+    }
+
+    #[cfg_attr(not(feature = "cpal-capture"), allow(dead_code))]
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(*self.lock(), GatePhase::Closed)
+    }
+
+    #[allow(dead_code)]
+    fn start(&self) -> bool {
+        if !self.reserve_start() {
+            return false;
+        }
+        self.complete_start()
     }
 
     fn pause(&self) {
@@ -135,7 +174,7 @@ impl CaptureGate {
         }
     }
 
-    fn failed(&self) -> bool { self.control.is_failed() }
+    pub(crate) fn failed(&self) -> bool { self.control.is_failed() }
 }
 
 /// One-shot receiver-owned revocation handle. Revoking before initialization
@@ -439,14 +478,39 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                 if self.failed { return; }
                 let Some(gate) = self.gate.clone() else { return; };
                 if self.started {
+                    if !gate.reserve_start() {
+                        self.failed = true;
+                        self.invalidate();
+                        return;
+                    }
                     self.source.resume();
-                    if !gate.start() { self.failed = true; self.invalidate(); }
+                    if !gate.complete_start() {
+                        self.source.stop();
+                        self.failed = true;
+                        self.invalidate();
+                    }
                     return;
                 }
-                let Some(init) = self.init.take() else { return; };
+                if !gate.reserve_start() {
+                    self.failed = true;
+                    self.invalidate();
+                    return;
+                }
+                let Some(init) = self.init.take() else {
+                    gate.cancel_start();
+                    return;
+                };
                 match self.source.start(init.ring, init.format, init.control, gate.clone()) {
-                    Ok(()) if gate.start() => self.started = true,
-                    _ => {
+                    Ok(()) => {
+                        if gate.complete_start() {
+                            self.started = true;
+                        } else {
+                            self.source.stop();
+                            self.failed = true;
+                            self.invalidate();
+                        }
+                    }
+                    Err(_) => {
                         gate.fail();
                         self.failed = true;
                         self.invalidate();
@@ -794,5 +858,139 @@ mod tests {
         let mut got = [0i16; 4];
         let _ = consumer.read(&mut got);
         assert_eq!(got, [0, 0, 0, 0]);
+    }
+
+    #[derive(Clone)]
+    struct BarrierMicrophoneSource {
+        start_barrier: Arc<std::sync::Barrier>,
+        resume_barrier: Arc<std::sync::Barrier>,
+        stop_count: Arc<std::sync::atomic::AtomicUsize>,
+        state: Arc<Mutex<Option<SyntheticStarted>>>,
+    }
+
+    impl BarrierMicrophoneSource {
+        fn new(start_barrier: Arc<std::sync::Barrier>, resume_barrier: Arc<std::sync::Barrier>) -> Self {
+            Self {
+                start_barrier,
+                resume_barrier,
+                stop_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                state: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    impl MicrophoneSource for BarrierMicrophoneSource {
+        fn start(
+            &mut self,
+            ring: RingProducer<i16>,
+            format: AudioStreamBasicDescription,
+            control: AudioRecorderControl,
+            gate: CaptureGate,
+        ) -> Result<(), CaptureError> {
+            self.start_barrier.wait();
+            self.start_barrier.wait();
+            let channels = format.channels_per_frame.max(1) as usize;
+            *self.state.lock().unwrap() = Some(SyntheticStarted { ring, control, gate, channels });
+            Ok(())
+        }
+
+        fn pause(&mut self) {}
+
+        fn resume(&mut self) {
+            self.resume_barrier.wait();
+            self.resume_barrier.wait();
+        }
+
+        fn stop(&mut self) {
+            self.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.state.lock().unwrap() = None;
+        }
+    }
+
+    #[test]
+    fn revoke_during_driver_startup_prevents_capture_and_cleans_up() {
+        let start_barrier = Arc::new(std::sync::Barrier::new(2));
+        let resume_barrier = Arc::new(std::sync::Barrier::new(2));
+        let source = BarrierMicrophoneSource::new(start_barrier.clone(), resume_barrier);
+        let stop_count = source.stop_count.clone();
+        let lease = Arc::new(MicrophoneLease::default());
+        let (producer, mut consumer) = RingBuffer::spsc(64);
+        let control = AudioRecorderControl::default();
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            source,
+        )
+        .with_lease(lease.clone());
+        rec.init(producer, format(1, 16_000), control.clone()).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            rec.on_event(AudioRecorderEvent::Start);
+            rec
+        });
+
+        start_barrier.wait();
+        lease.revoke();
+        assert!(control.is_failed());
+        start_barrier.wait();
+
+        let mut rec = handle.join().unwrap();
+        assert!(control.is_failed());
+        assert!(!control.is_running());
+        assert!(stop_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        rec.on_event(AudioRecorderEvent::Start);
+        assert!(!control.is_running());
+        let mut got = [7i16; 3];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [0, 0, 0]);
+    }
+
+    #[test]
+    fn revoke_during_driver_resume_prevents_capture_and_cleans_up() {
+        let start_barrier = Arc::new(std::sync::Barrier::new(2));
+        let resume_barrier = Arc::new(std::sync::Barrier::new(2));
+        let source = BarrierMicrophoneSource::new(start_barrier.clone(), resume_barrier.clone());
+        let stop_count = source.stop_count.clone();
+        let lease = Arc::new(MicrophoneLease::default());
+        let (producer, mut consumer) = RingBuffer::spsc(64);
+        let control = AudioRecorderControl::default();
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            source,
+        )
+        .with_lease(lease.clone());
+        rec.init(producer, format(1, 16_000), control.clone()).unwrap();
+
+        // Complete initial start; source.start waits on barriers we release immediately.
+        let handle = std::thread::spawn(move || {
+            rec.on_event(AudioRecorderEvent::Start);
+            rec
+        });
+        start_barrier.wait();
+        start_barrier.wait();
+        let mut rec = handle.join().unwrap();
+        assert!(control.is_running());
+
+        rec.on_event(AudioRecorderEvent::Pause);
+        assert!(!control.is_running());
+
+        let handle = std::thread::spawn(move || {
+            rec.on_event(AudioRecorderEvent::Start); // resume path
+            rec
+        });
+        resume_barrier.wait();
+        lease.revoke();
+        assert!(control.is_failed());
+        resume_barrier.wait();
+
+        let mut rec = handle.join().unwrap();
+        assert!(control.is_failed());
+        assert!(!control.is_running());
+        assert!(stop_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        rec.on_event(AudioRecorderEvent::Start);
+        let mut got = [7i16; 3];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [0, 0, 0]);
     }
 }

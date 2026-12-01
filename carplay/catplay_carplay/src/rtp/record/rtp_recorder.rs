@@ -125,6 +125,21 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         self.pacer.delay(duration);
     }
 
+    /// Discard queued PCM and already-encoded packets so pause/resume cannot
+    /// transmit stale pre-pause audio. Advances the RTP timestamp over dropped
+    /// frames to keep the stream timebase monotonic.
+    pub(crate) fn discard_queued_audio(&mut self) {
+        while let Some(packet) = self.pending_transmit.pop_front() {
+            self.empty_buffers.push_back(packet.buffer);
+        }
+        let readable = self.ring.stat().readable;
+        if readable > 0 {
+            let frames = (readable / self.frame_size_in_samples.get()) as u64;
+            self.ring.read_commit(readable);
+            self.ts += frames;
+        }
+    }
+
     pub fn latency_ms(&self) -> u64 {
         self.latency_ms
     }

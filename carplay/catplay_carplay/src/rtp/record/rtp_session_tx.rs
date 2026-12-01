@@ -106,12 +106,27 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             return Err(RtspError::DisconnectNow);
         }
         let (running, paused_total) = self.control.playback_state();
-        if self.stopped || !self.ready || !running {
+        if self.stopped || !self.ready {
+            return Ok(());
+        }
+        if !running {
+            if let Some(recorder) = self.recorder.as_mut() {
+                let delta = paused_total.saturating_sub(self.applied_pause);
+                if !delta.is_zero() {
+                    recorder.delay_pacing(delta);
+                    self.applied_pause = paused_total;
+                }
+                recorder.discard_queued_audio();
+            }
             return Ok(());
         }
         if let (Some(recorder), Some(peer)) = (self.recorder.as_mut(), peer) {
-            recorder.delay_pacing(paused_total - self.applied_pause);
-            self.applied_pause = paused_total;
+            let delta = paused_total.saturating_sub(self.applied_pause);
+            if !delta.is_zero() {
+                recorder.delay_pacing(delta);
+                self.applied_pause = paused_total;
+                recorder.discard_queued_audio();
+            }
             let consumed = recorder.total_consumed();
             let result = recorder.flush(&mut |batch| {
                 match self.control.when_running(|| peer.send_multiple(batch)) {
@@ -316,7 +331,9 @@ mod tests {
             .write(&[2; 704]);
         control.added_data_to_ring();
         session.reconcile(Some(&peer)).unwrap();
-        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        // Pause purges queued PCM so resume cannot transmit stale pre-pause audio.
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
         assert!(matches!(session.transmit_deadline, Deadline::Never));
         // Consume all pending notifications; start() alone must wake the session.
         session.sleep().await;
@@ -329,6 +346,7 @@ mod tests {
         );
         session.reconcile(Some(&peer)).unwrap();
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
         session.on_eof(None);
         session.reconcile(Some(&peer)).unwrap();
         drop(session);
@@ -342,6 +360,42 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn pause_purges_queued_pcm_and_resume_has_no_stale_audio() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        // Queue audio, then pause before it is flushed.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+        control.pause();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+
+        // New data arriving while paused must also be discarded, not sent on resume.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[2; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 0);
+
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[3; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 2112);
+        assert_eq!(peer.sent.get(), 1);
     }
 
     #[tokio::test]

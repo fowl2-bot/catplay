@@ -130,9 +130,16 @@ impl MicrophoneSource for CpalMicrophoneSource {
             )?,
             _ => return Err(CaptureError::FormatUnsupported("sample format".into())),
         };
+        if gate.is_closed() || gate.failed() {
+            return Err(CaptureError::Disconnected);
+        }
         stream
             .play()
             .map_err(|e| CaptureError::Backend(e.to_string()))?;
+        if gate.is_closed() || gate.failed() {
+            drop(stream);
+            return Err(CaptureError::Disconnected);
+        }
         self.gate = Some(gate);
         self.stream = Some(stream);
         Ok(())
@@ -147,9 +154,14 @@ impl MicrophoneSource for CpalMicrophoneSource {
     }
 
     fn resume(&mut self) {
+        if self.gate.as_ref().is_some_and(|gate| gate.is_closed() || gate.failed()) {
+            return;
+        }
         if let Some(stream) = self.stream.as_ref() {
             if stream.play().is_err() {
                 if let Some(gate) = &self.gate { gate.fail(); }
+            } else if self.gate.as_ref().is_some_and(|gate| gate.is_closed() || gate.failed()) {
+                let _ = stream.pause();
             }
         }
     }
