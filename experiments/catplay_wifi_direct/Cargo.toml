@@ -1,0 +1,22 @@
+[package]
+name = "catplay_wifi_direct"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reusable Windows Wi-Fi Direct legacy AP lifecycle library for CatPlay desktop receiver/app"
+
+[workspace]
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Devices_Enumeration",
+    "Devices_WiFi",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Credentials",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
+] }
