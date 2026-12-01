@@ -102,6 +102,8 @@ pub struct PresentationStats {
     pub frames: u64,
     pub submissions: u64,
     pub black_submissions: u64,
+    pub black_no_frame: u64,
+    pub black_incompatible_retained: u64,
     pub retained_frames: u64,
     pub codec_errors: u64,
     pub generation_changes: u64,
@@ -149,12 +151,15 @@ pub fn run_source(
     let mut win_active_touch: Option<u32> = None;
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
+    let mut last_trace = Instant::now();
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
             if pending
                 .as_ref()
-                .is_some_and(|(_, f)| clearable(f, &*source))
+                .is_some_and(|(_, f)| !source.is_current(f.generation))
             {
+                // Never retain pending decoded frames across generation changes.
+                // Retaining them can block pop/decode until an obsolete deadline.
                 pending = None;
             }
             if shown.as_ref().is_some_and(|f| clearable(f, &*source)) {
@@ -357,11 +362,28 @@ pub fn run_source(
                 // presenting corrupted geometry.
                 window.update_with_buffer(&blank, w, h)?;
                 stats.black_submissions += 1;
+                stats.black_incompatible_retained += 1;
                 stats.submissions += 1;
             } else {
                 window.update_with_buffer(&blank, w, h)?;
                 stats.black_submissions += 1;
+                stats.black_no_frame += 1;
                 stats.submissions += 1;
+            }
+            if last_trace.elapsed() >= Duration::from_secs(5) {
+                eprintln!(
+                    "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
+                    stats.frames,
+                    stats.submissions,
+                    stats.black_submissions,
+                    stats.black_no_frame,
+                    stats.black_incompatible_retained,
+                    stats.retained_frames,
+                    stats.codec_errors,
+                    stats.generation_changes,
+                    stats.ownership_clears
+                );
+                last_trace = Instant::now();
             }
         }
         Ok(())
@@ -450,5 +472,31 @@ mod tests {
         assert!(!clearable(&shown, &source), "same ownership may retain");
         source.revoke();
         assert!(clearable(&shown, &source), "ownership revocation must clear");
+    }
+
+    #[test]
+    fn stale_pending_dropped_on_resync_even_if_same_epoch_retained() {
+        let source = MockSource::new(1, 10);
+        let shown = decoded(1, 10);
+        let pending_old = decoded(1, 10);
+        // Same-epoch decoder resync: old generation is stale, but ownership retained.
+        source.resync(11);
+        assert!(
+            !source.is_current(pending_old.generation),
+            "stale pending generation must be invalid"
+        );
+        assert!(
+            source.can_retain(pending_old.ownership_epoch),
+            "ownership is still retained for shown frame"
+        );
+        assert!(!clearable(&shown, &source), "shown frame may be retained");
+        // Pending must be dropped (not clearable/retainable) to avoid blocking
+        // pop/decode on an obsolete future deadline.
+        assert!(
+            !source.is_current(pending_old.generation),
+            "pending must not block on old generation"
+        );
+        let fresh = decoded(1, 11);
+        assert!(source.is_current(fresh.generation));
     }
 }

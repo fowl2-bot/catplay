@@ -22,6 +22,7 @@ use std::{
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FRAMES: usize = 8;
+const MAX_PRESENT_FUTURE: Duration = Duration::from_millis(500);
 const DISPLAY_UUID: &str = "eaa2a2f5-3d46-4e51-9d87-c78bf2d86a67";
 const HID_UUID: &str = "7a6b0001-10ee-44d7-bd34-6c2b3dd89d4b";
 
@@ -162,8 +163,18 @@ impl Desktop {
         if !s.visible || !s.configured || s.screen.is_none() {
             return None;
         }
-        let frame = s.queue.pop()?;
-        Some((s.origin.checked_add(Duration::from_micros(frame.pts_us))?, frame))
+        loop {
+            let frame = s.queue.pop()?;
+            let Some(deadline) = s.origin.checked_add(Duration::from_micros(frame.pts_us)) else {
+                s.telemetry.invalid_timestamps += 1;
+                continue;
+            };
+            if deadline > Instant::now() + MAX_PRESENT_FUTURE {
+                s.telemetry.invalid_timestamps += 1;
+                continue;
+            }
+            return Some((deadline, frame));
+        }
     }
     /// Must be checked before presenting a decoded frame, including after any
     /// resize, device-loss, decoder-restart or asynchronous presentation.
@@ -897,5 +908,20 @@ mod tests {
         let (_, recovered) = d.pop_video().unwrap();
         assert!(recovered.keyframe);
         assert!(d.is_current(recovered.generation));
+    }
+
+    #[test]
+    fn far_future_pts_is_dropped_as_invalid_timestamp() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        // Far-future PTS should not block presentation recovery.
+        block_on(screen.process_frame(make_encoded_frame(0x41, 10_000_000))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        assert!(frame.keyframe);
+        assert!(d.pop_video().is_none());
+        let t = d.telemetry();
+        assert!(t.invalid_timestamps >= 1);
     }
 }
