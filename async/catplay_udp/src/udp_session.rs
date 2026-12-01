@@ -7,6 +7,9 @@ pub enum UdpError {
     Io(io::Error),
 }
 
+/// Nonblocking socket operations. Implementations must not reenter the
+/// session or its control callbacks: a session may serialize an authorized
+/// send with ownership revocation.
 pub trait UdpSocketPeer<F: UdpSession> {
     fn send(&self, data: &[u8]) -> Result<(), F::Error>;
 

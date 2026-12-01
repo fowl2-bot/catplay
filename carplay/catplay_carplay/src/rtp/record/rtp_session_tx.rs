@@ -145,7 +145,7 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             }
             let Some(peer) = peer else { return Ok(()); };
             let consumed = recorder.total_consumed();
-            let result = recorder.flush_for_epoch(&self.control, snapshot.generation, &mut |batch| {
+            let result = recorder.flush_for_epoch(&self.control, snapshot.generation, snapshot.discard_on_pause, &mut |batch| {
                 match self.control.when_running(snapshot.generation, || peer.send_multiple(batch)) {
                     Some(result) => result,
                     None if self.control.is_failed() => Err(RtspError::DisconnectNow),
@@ -215,7 +215,7 @@ mod tests {
     use super::*;
     use crate::audio::{AudioRecorder, AudioStreamBasicDescription, RingProducer};
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -223,6 +223,7 @@ mod tests {
     struct Peer {
         blocked: Cell<bool>,
         sent: Cell<usize>,
+        packets: RefCell<Vec<Vec<u8>>>,
     }
 
     impl<E: AudioEncoder> UdpSocketPeer<RtpSessionTx<E>> for Peer {
@@ -235,6 +236,7 @@ mod tests {
                 return Ok(0);
             }
             self.sent.set(self.sent.get() + batch.len());
+            self.packets.borrow_mut().extend(batch.iter().map(|packet| packet.to_vec()));
             Ok(batch.len())
         }
     }
@@ -258,6 +260,7 @@ mod tests {
         let peer = Peer {
             blocked: Cell::new(true),
             sent: Cell::new(0),
+            packets: RefCell::new(Vec::new()),
         };
         // Consume start() notification so only the transmit deadline can wake us.
         session.sleep().await;
@@ -313,6 +316,7 @@ mod tests {
             Peer {
                 blocked: Cell::new(false),
                 sent: Cell::new(0),
+            packets: RefCell::new(Vec::new()),
             },
         )
     }
@@ -395,13 +399,14 @@ mod tests {
         // Queue audio, then pause before it is flushed.
         capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
         control.added_data_to_ring();
-        control.pause();
+        control.pause_at_boundary(704);
         session.reconcile(Some(&peer)).unwrap();
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
         assert_eq!(peer.sent.get(), 0);
 
         // New data arriving while paused must also be discarded, not sent on resume.
         capture.lock().unwrap().ring.as_mut().unwrap().write(&[2; 704]);
+        control.pause_at_boundary(1408);
         control.added_data_to_ring();
         session.reconcile(Some(&peer)).unwrap();
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
@@ -431,13 +436,14 @@ mod tests {
 
         capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
         control.added_data_to_ring();
-        control.pause();
+        control.pause_at_boundary(704);
         session.reconcile(Some(&peer)).unwrap();
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
         assert_eq!(peer.sent.get(), 0);
 
         // Stale data arriving while still paused is also discarded.
         capture.lock().unwrap().ring.as_mut().unwrap().write(&[2; 704]);
+        control.pause_at_boundary(1408);
         control.added_data_to_ring();
         session.reconcile(Some(&peer)).unwrap();
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
@@ -633,6 +639,171 @@ mod tests {
         assert!(session.reconcile(Some(&peer)).is_err());
         assert!(session.stopped);
         assert_eq!(capture.lock().unwrap().events, [AudioRecorderEvent::Start, AudioRecorderEvent::Stop]);
+    }
+
+    type EncodeHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    // Deliberately stateful/reentrant: marks the current and previous packet's
+    // PCM. A pause inside encode must neither deadlock nor leak codec history.
+    struct HistoryEncoder {
+        hook: EncodeHook,
+        previous: u8,
+    }
+
+    impl AudioEncoder for HistoryEncoder {
+        type Error = std::convert::Infallible;
+        type Sample = i16;
+
+        fn input_type(&self) -> AudioStreamBasicDescription { TestEncoder.input_type() }
+        fn output_type(&self) -> AudioStreamBasicDescription { TestEncoder.output_type() }
+
+        fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+            self.previous = 0;
+            Ok(true)
+        }
+
+        fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook { hook(); }
+            output[0] = samples[0] as u8;
+            output[1] = self.previous;
+            self.previous = output[0];
+            Ok((2, samples.len()))
+        }
+    }
+
+    fn assert_wire(peer: &Peer, seq: u16, ts: u32, payload: &[u8]) {
+        let packets = peer.packets.borrow();
+        assert_eq!(packets.len(), 1);
+        let packet = &packets[0];
+        assert_eq!(u16::from_be_bytes(packet[2..4].try_into().unwrap()), seq);
+        assert_eq!(u32::from_be_bytes(packet[4..8].try_into().unwrap()), ts);
+        assert_eq!(&packet[12..], payload);
+    }
+
+    #[test]
+    fn pause_during_codec_does_not_consume_fresh_pcm_or_leak_codec_history() {
+        // Execute with a watchdog: an accidental lock around the arbitrary
+        // encoder would deadlock this reentrant interleaving.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let hook: EncodeHook = Arc::new(Mutex::new(None));
+            let (mut session, capture, peer) = session(HistoryEncoder { hook: hook.clone(), previous: 0 });
+            session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+            let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+            control.set_discard_queued_on_pause(true);
+            control.start();
+            capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+            let producer = capture.clone();
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                // These calls are intentionally reentrant into recorder control.
+                assert!(control.is_running());
+                control.pause_at_boundary(704);
+                control.start();
+                producer.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+                control.added_data_to_ring();
+            }));
+            session.reconcile(Some(&peer)).unwrap();
+            assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+            assert_eq!(peer.sent.get(), 0);
+            session.reconcile(Some(&peer)).unwrap();
+            assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+            assert_wire(&peer, 1, 352, &[7, 0]);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("codec must not hold the control lock");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn generic_backpressure_pause_resume_preserves_encoded_payload() {
+        let (mut session, capture, peer) = session(HistoryEncoder {
+            hook: Arc::new(Mutex::new(None)), previous: 0,
+        });
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.start();
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[13; 704]);
+        peer.blocked.set(true);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+        control.pause();
+        session.reconcile(Some(&peer)).unwrap();
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_wire(&peer, 0, 0, &[13, 0]);
+    }
+
+    #[test]
+    fn boundaryless_live_pause_fails_closed() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.pause();
+        control.start();
+        assert!(control.is_failed());
+        assert!(session.reconcile(Some(&peer)).is_err());
+        assert_eq!(peer.sent.get(), 0);
+    }
+
+    #[test]
+    fn live_gap_never_advances_into_future_pcm() {
+        let (mut session, capture, peer) = session(HistoryEncoder {
+            hook: Arc::new(Mutex::new(None)), previous: 0,
+        });
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        capture.lock().unwrap().ring.as_mut().unwrap().advance_timeline(100);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 100);
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 804);
+        assert_wire(&peer, 0, 50, &[7, 0]);
+    }
+
+    #[test]
+    fn live_gap_between_partial_packet_and_fresh_packet_preserves_fresh_pcm() {
+        let (mut session, capture, peer) = session(HistoryEncoder {
+            hook: Arc::new(Mutex::new(None)), previous: 0,
+        });
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        {
+            let mut capture = capture.lock().unwrap();
+            let ring = capture.ring.as_mut().unwrap();
+            ring.write(&[1; 40]);
+            ring.advance_timeline(100);
+            ring.write(&[7; 704]);
+        }
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 844);
+        assert_wire(&peer, 0, 70, &[7, 0]);
+    }
+
+    #[test]
+    fn asynchronous_failure_request_does_not_acquire_control_lock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let control = AudioRecorderControl::default();
+            control.start();
+            let snapshot = control.playback_state();
+            assert!(control.when_running(snapshot.generation, || control.fail_from_callback()).is_some());
+            assert!(control.is_failed());
+            assert!(!control.is_running());
+            assert!(control.when_running(snapshot.generation, || panic!("authorized after failure")).is_none());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("callback failure must not lock");
+        worker.join().unwrap();
     }
 
     struct FailedEncoder;

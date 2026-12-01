@@ -31,6 +31,10 @@ impl AudioEncoder for PcmEncoder {
         self.input
     }
 
+    fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
     fn encode(&mut self, samples: &[Self::Sample], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
         let taken_samples = (output.len() / 2).min(samples.len());
         if taken_samples == 0 {

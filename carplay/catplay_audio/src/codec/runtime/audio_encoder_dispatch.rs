@@ -43,6 +43,16 @@ impl AudioEncoder for Dispatch {
         }
     }
 
+    fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+        match self {
+            #[cfg(feature = "aac_enc")]
+            Dispatch::Aac(enc) => Ok(enc.reset_after_discontinuity()?),
+            #[cfg(feature = "opus_enc")]
+            Dispatch::Opus(enc) => Ok(enc.reset_after_discontinuity()?),
+            Dispatch::Pcm(enc) => Ok(enc.reset_after_discontinuity()?),
+        }
+    }
+
     fn encode(&mut self, samples: &[Self::Sample], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
         match self {
             #[cfg(feature = "aac_enc")]
@@ -95,6 +105,10 @@ impl AudioEncoder for AudioEncoderDispatch {
 
     fn output_type(&self) -> AudioStreamBasicDescription {
         self.codec.output_type()
+    }
+
+    fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+        self.codec.reset_after_discontinuity()
     }
 
     fn encode(&mut self, samples: &[Self::Sample], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
