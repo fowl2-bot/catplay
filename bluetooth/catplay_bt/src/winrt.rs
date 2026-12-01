@@ -14,11 +14,21 @@ use windows::{
             BluetoothAdapter, BluetoothCacheMode, BluetoothDevice, BluetoothError,
             Rfcomm::{RfcommServiceId, RfcommServiceProvider},
         },
-        Enumeration::{DeviceInformation, DevicePairingKinds, DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResultStatus},
+        Enumeration::{
+            DeviceInformation, DevicePairingKinds, DevicePairingProtectionLevel,
+            DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+        },
         Radios::{Radio, RadioState},
     },
-    Foundation::{EventRegistrationToken, TypedEventHandler},
-    Networking::Sockets::{SocketProtectionLevel, StreamSocket, StreamSocketListener},
+    Foundation::{
+        AsyncActionCompletedHandler, AsyncOperationCompletedHandler,
+        AsyncOperationWithProgressCompletedHandler, AsyncStatus, EventRegistrationToken,
+        IAsyncAction, IAsyncOperation, IAsyncOperationWithProgress, TypedEventHandler,
+    },
+    Networking::Sockets::{
+        SocketProtectionLevel, StreamSocket, StreamSocketListener,
+        StreamSocketListenerConnectionReceivedEventArgs,
+    },
     Storage::Streams::{DataReader, DataWriter, InputStreamOptions},
     core::{GUID, IInspectable},
 };
@@ -73,6 +83,73 @@ fn absent(error: &windows::core::Error) -> bool {
     error.code().0 as u32 == 0x80004003
 }
 
+fn canceled(stage: &'static str) -> WindowsBluetoothError {
+    WindowsBluetoothError::WinRt {
+        stage,
+        source: windows::core::Error::from_hresult(windows::core::HRESULT(-2147023673i32)), // ERROR_CANCELLED
+    }
+}
+
+async fn await_action(op: IAsyncAction, stage: &'static str) -> Result<(), WindowsBluetoothError> {
+    if op.Status().at(stage)? == AsyncStatus::Started {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        op.SetCompleted(&AsyncActionCompletedHandler::new(move |_op, _status| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }))
+        .at(stage)?;
+        rx.await.map_err(|_| canceled(stage))?;
+    }
+    op.GetResults().at(stage)
+}
+
+async fn await_operation<T: windows::core::RuntimeType + 'static>(
+    op: IAsyncOperation<T>,
+    stage: &'static str,
+) -> Result<T, WindowsBluetoothError> {
+    if op.Status().at(stage)? == AsyncStatus::Started {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_op, _status| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }))
+        .at(stage)?;
+        rx.await.map_err(|_| canceled(stage))?;
+    }
+    op.GetResults().at(stage)
+}
+
+async fn await_operation_with_progress<T, P>(
+    op: IAsyncOperationWithProgress<T, P>,
+    stage: &'static str,
+) -> Result<T, WindowsBluetoothError>
+where
+    T: windows::core::RuntimeType + 'static,
+    P: windows::core::RuntimeType + 'static,
+{
+    if op.Status().at(stage)? == AsyncStatus::Started {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        op.SetCompleted(&AsyncOperationWithProgressCompletedHandler::new(
+            move |_op, _status| {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            },
+        ))
+        .at(stage)?;
+        rx.await.map_err(|_| canceled(stage))?;
+    }
+    op.GetResults().at(stage)
+}
+
 async fn default_radio(adapter: &str) -> Result<(MacAddr6, Radio), WindowsBluetoothError> {
     match std::env::var("CATPLAY_BT_BACKEND") {
         Ok(value) if value == "winrt" => {}
@@ -83,27 +160,29 @@ async fn default_radio(adapter: &str) -> Result<(MacAddr6, Radio), WindowsBlueto
     if !matches!(adapter, "default" | "hci0") {
         return Err(WindowsBluetoothError::InvalidAdapter(adapter.into()));
     }
-    let adapter = BluetoothAdapter::GetDefaultAsync()
-        .at("query default adapter")?
-        .await
-        .map_err(|source| {
-            if absent(&source) {
-                WindowsBluetoothError::NoAdapter
-            } else {
-                WindowsBluetoothError::WinRt { stage: "query default adapter", source }
-            }
-        })?;
+    let adapter = match await_operation(
+        BluetoothAdapter::GetDefaultAsync().at("query default adapter")?,
+        "query default adapter",
+    )
+    .await
+    {
+        Ok(adapter) => adapter,
+        Err(WindowsBluetoothError::WinRt { source, stage }) if absent(&source) => {
+            return Err(WindowsBluetoothError::NoAdapter);
+        }
+        Err(err) => return Err(err),
+    };
     if !adapter.IsClassicSupported().at("query Classic support")? {
         return Err(WindowsBluetoothError::ClassicUnsupported);
     }
     let mac = mac_from_address(adapter.BluetoothAddress().at("query adapter address")?)?;
-    let radio = adapter.GetRadioAsync().at("query radio")?.await.map_err(|source| {
-        if absent(&source) {
-            WindowsBluetoothError::RadioUnavailable
-        } else {
-            WindowsBluetoothError::WinRt { stage: "query radio", source }
+    let radio = match await_operation(adapter.GetRadioAsync().at("query radio")?, "query radio").await {
+        Ok(radio) => radio,
+        Err(WindowsBluetoothError::WinRt { source, .. }) if absent(&source) => {
+            return Err(WindowsBluetoothError::RadioUnavailable);
         }
-    })?;
+        Err(err) => return Err(err),
+    };
     if radio.State().at("query radio state")? != RadioState::On {
         return Err(WindowsBluetoothError::RadioUnavailable);
     }
@@ -131,22 +210,44 @@ impl WindowsRfcommStream {
     pub fn addresses(&self) -> Result<(MacAddr6, MacAddr6), WindowsBluetoothError> {
         let info = self.0.Information().at("read RFCOMM endpoint information")?;
         let peer = info.RemoteHostName().at("read RFCOMM peer")?.RawName().at("read RFCOMM peer address")?;
-        let local = info.LocalHostName().at("read RFCOMM local endpoint")?.RawName().at("read RFCOMM local address")?;
+        let local = info
+            .LocalAddress()
+            .at("read RFCOMM local endpoint")?
+            .RawName()
+            .at("read RFCOMM local address")?;
         Ok((parse_host_name(&peer.to_string())?, parse_host_name(&local.to_string())?))
     }
 
     /// Connect the WinRT streams to the existing Tokio iAP2 byte-stream
     /// contract. The caller drives this future for the session's lifetime.
     pub async fn bridge(self, pipe: DuplexStream) -> Result<(), WindowsBluetoothError> {
-        let reader = DataReader::CreateDataReader(&self.0.InputStream().at("open RFCOMM input")?).at("create RFCOMM reader")?;
-        reader.SetInputStreamOptions(InputStreamOptions::Partial).at("enable partial RFCOMM reads")?;
-        let output = self.0.OutputStream().at("open RFCOMM output")?;
+        let reader =
+            DataReader::CreateDataReader(&self.0.InputStream().at("open RFCOMM input")?)
+                .at("create RFCOMM reader")?;
+        reader
+            .SetInputStreamOptions(InputStreamOptions::Partial)
+            .at("enable partial RFCOMM reads")?;
+        // IOutputStream is not marked Send/Sync in windows-rs 0.58, but WinRT
+        // socket stream objects are agile and this bridge is driven by a single task.
+        struct SendOutput(windows::Storage::Streams::IOutputStream);
+        unsafe impl Send for SendOutput {}
+        unsafe impl Sync for SendOutput {}
+        impl std::ops::Deref for SendOutput {
+            type Target = windows::Storage::Streams::IOutputStream;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        let output = SendOutput(self.0.OutputStream().at("open RFCOMM output")?);
         let writer = DataWriter::new().at("create RFCOMM buffer writer")?;
         let (mut incoming, mut outgoing) = tokio::io::split(pipe);
         let download = async {
             let mut bytes = [0; CHUNK];
             loop {
-                let n = reader.LoadAsync(CHUNK as u32).at("start RFCOMM read")?.await.at("read RFCOMM stream")? as usize;
+                let load = reader.LoadAsync(CHUNK as u32).at("start RFCOMM read")?;
+                let load: IAsyncOperation<u32> =
+                    windows::core::Interface::cast(&load).at("start RFCOMM read")?;
+                let n = await_operation(load, "read RFCOMM stream").await? as usize;
                 if n == 0 {
                     outgoing.shutdown().await?;
                     return Ok::<_, WindowsBluetoothError>(());
@@ -163,8 +264,13 @@ impl WindowsRfcommStream {
                     return Ok(());
                 }
                 writer.WriteBytes(&bytes[..n]).at("buffer RFCOMM output")?;
-                let buffer = writer.DetachBuffer().at("detach RFCOMM output buffer")?;
-                let written = output.WriteAsync(&buffer).at("start RFCOMM write")?.await.at("write RFCOMM stream")?;
+                let write = {
+                    let buffer = writer.DetachBuffer().at("detach RFCOMM output buffer")?;
+                    output
+                        .WriteAsync(&buffer)
+                        .at("start RFCOMM write")?
+                };
+                let written = await_operation_with_progress(write, "write RFCOMM stream").await?;
                 if written as usize != n {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "short WinRT RFCOMM write").into());
                 }
@@ -178,22 +284,30 @@ impl WindowsRfcommStream {
 
     pub async fn connect(peer: MacAddr6, remote_uuid: GUID) -> Result<Self, WindowsBluetoothError> {
         timeout(DEADLINE, async {
-            let device = BluetoothDevice::FromBluetoothAddressAsync(address_from_mac(peer))
-                .at("look up Bluetooth peer")?
-                .await
-                .map_err(|source| {
-                    if absent(&source) {
-                        WindowsBluetoothError::PeerUnavailable
-                    } else {
-                        WindowsBluetoothError::WinRt { stage: "look up Bluetooth peer", source }
-                    }
-                })?;
+            let device = match await_operation(
+                BluetoothDevice::FromBluetoothAddressAsync(address_from_mac(peer))
+                    .at("look up Bluetooth peer")?,
+                "look up Bluetooth peer",
+            )
+            .await
+            {
+                Ok(device) => device,
+                Err(WindowsBluetoothError::WinRt { source, .. }) if absent(&source) => {
+                    return Err(WindowsBluetoothError::PeerUnavailable);
+                }
+                Err(err) => return Err(err),
+            };
             if !device.DeviceInformation().at("query peer information")?.Pairing().at("query peer pairing")?.IsPaired().at("read peer pairing state")? {
                 return Err(WindowsBluetoothError::PeerUnavailable);
             }
             let id = RfcommServiceId::FromUuid(remote_uuid).at("select remote RFCOMM UUID")?;
-            let result = device.GetRfcommServicesForIdWithCacheModeAsync(&id, BluetoothCacheMode::Uncached)
-                .at("start remote RFCOMM SDP discovery")?.await.at("discover remote RFCOMM service")?;
+            let result = await_operation(
+                device
+                    .GetRfcommServicesForIdWithCacheModeAsync(&id, BluetoothCacheMode::Uncached)
+                    .at("start remote RFCOMM SDP discovery")?,
+                "discover remote RFCOMM service",
+            )
+            .await?;
             let status = result.Error().at("read discovery status")?;
             if status != BluetoothError::Success {
                 return Err(WindowsBluetoothError::Discovery(status));
@@ -206,8 +320,11 @@ impl WindowsRfcommStream {
             let host = service.ConnectionHostName().at("read remote RFCOMM host")?;
             let name = service.ConnectionServiceName().at("read remote RFCOMM service name")?;
             let socket = Self(StreamSocket::new().at("create RFCOMM client socket")?);
-            socket.0.ConnectWithProtectionLevelAsync(&host, &name, PROTECTION)
-                .at("start protected RFCOMM connect")?.await.at("connect protected RFCOMM stream")?;
+            let connect = socket
+                .0
+                .ConnectWithProtectionLevelAsync(&host, &name, PROTECTION)
+                .at("start protected RFCOMM connect")?;
+            await_action(connect, "connect protected RFCOMM stream").await?;
             Ok(socket)
         })
         .await
@@ -239,8 +356,11 @@ impl WindowsRfcommService {
     async fn bind(adapter: &str, uuid: GUID) -> Result<(Self, mpsc::Receiver<WindowsRfcommStream>), WindowsBluetoothError> {
         let (_, radio) = default_radio(adapter).await?;
         let id = RfcommServiceId::FromUuid(uuid).at("select local RFCOMM UUID")?;
-        let provider = RfcommServiceProvider::CreateAsync(&id).at("create RFCOMM provider")?
-            .await.at("open RFCOMM provider")?;
+        let provider = await_operation(
+            RfcommServiceProvider::CreateAsync(&id).at("create RFCOMM provider")?,
+            "open RFCOMM provider",
+        )
+        .await?;
         let listener = StreamSocketListener::new().at("create RFCOMM listener")?;
         let mut service = Self {
             listener,
@@ -255,7 +375,7 @@ impl WindowsRfcommService {
         let live = service.live.clone();
         service.radio_token = Some(service.radio.StateChanged(&TypedEventHandler::<Radio, IInspectable>::new(
             move |radio, _| {
-                if radio.and_then(|radio| radio.State().ok()) != Some(RadioState::On) {
+                if radio.as_ref().and_then(|radio| radio.State().ok()) != Some(RadioState::On) {
                     live.send_replace(false);
                 }
                 Ok(())
@@ -266,20 +386,32 @@ impl WindowsRfcommService {
         }
         let (send, receive) = mpsc::channel(8);
         let live = service.live.subscribe();
-        service.connection_token = Some(service.listener.ConnectionReceived(&TypedEventHandler::new(
-            move |_, args| {
-                if let Some(args) = args {
-                    let stream = WindowsRfcommStream(args.Socket()?);
-                    if *live.borrow() {
-                        // Full queue and closed registration both close the new socket.
-                        let _ = send.try_send(stream);
+        service.connection_token = Some(
+            service
+                .listener
+                .ConnectionReceived(&TypedEventHandler::<
+                    StreamSocketListener,
+                    StreamSocketListenerConnectionReceivedEventArgs,
+                >::new(move |_, args| {
+                    if let Some(args) = args {
+                        let stream = WindowsRfcommStream(args.Socket()?);
+                        if *live.borrow() {
+                            // Full queue and closed registration both close the new socket.
+                            let _ = send.try_send(stream);
+                        }
                     }
-                }
-                Ok(())
-            },
-        )).at("register RFCOMM accept callback")?);
-        service.listener.BindServiceNameWithProtectionLevelAsync(&id.AsString().at("read RFCOMM service name")?, PROTECTION)
-            .at("bind protected RFCOMM listener")?.await.at("listen on allocated RFCOMM channel")?;
+                    Ok(())
+                }))
+                .at("register RFCOMM accept callback")?,
+        );
+        let bind = service
+            .listener
+            .BindServiceNameWithProtectionLevelAsync(
+                &id.AsString().at("read RFCOMM service name")?,
+                PROTECTION,
+            )
+            .at("bind protected RFCOMM listener")?;
+        await_action(bind, "listen on allocated RFCOMM channel").await?;
         let attributes = service.provider.SdpRawAttributes().at("open RFCOMM SDP attributes")?;
         for &(key, bytes) in SDP_ATTRIBUTES {
             let writer = DataWriter::new().at("create SDP buffer writer")?;
@@ -344,10 +476,12 @@ pub async fn pair_device_confirm_only(
     policy: crate::windows_pairing::PairingPolicy,
 ) -> Result<(), WindowsBluetoothError> {
     timeout(DEADLINE, async {
-        let device = BluetoothDevice::FromBluetoothAddressAsync(address_from_mac(peer))
-            .at("look up Bluetooth peer for pairing")?
-            .await
-            .at("open Bluetooth peer for pairing")?;
+        let device = await_operation(
+            BluetoothDevice::FromBluetoothAddressAsync(address_from_mac(peer))
+                .at("look up Bluetooth peer for pairing")?,
+            "open Bluetooth peer for pairing",
+        )
+        .await?;
         let info = device.DeviceInformation().at("read peer device information")?;
         let pairing = info.Pairing().at("read pairing state")?;
         if pairing.IsPaired().at("read paired state")? {
@@ -375,14 +509,17 @@ pub async fn pair_device_confirm_only(
             },
         );
         let token = custom.PairingRequested(&handler).at("register pairing ceremony handler")?;
-        let result = custom
-            .PairAsync(
+        // Reconciled with socket PROTECTION (BluetoothEncryptionWithAuthentication):
+        // request the same minimum pairing protection level for the explicit
+        // ConfirmOnly/Just Works ceremony. Numeric-comparison ConfirmPinMatch is
+        // still cancelled by policy in the PairingRequested handler above.
+        let pair = custom
+            .PairWithProtectionLevelAsync(
                 DevicePairingKinds::ConfirmOnly,
                 DevicePairingProtectionLevel::EncryptionAndAuthentication,
             )
-            .at("start ConfirmOnly pairing")?
-            .await
-            .at("complete pairing ceremony")?;
+            .at("start ConfirmOnly pairing")?;
+        let result = await_operation(pair, "complete pairing ceremony").await?;
         let _ = custom.RemovePairingRequested(token);
         let status = result.Status().at("read pairing result status")?;
         log::info!("Windows Bluetooth pairing: peer {peer} ceremony completed with status {status:?}");
