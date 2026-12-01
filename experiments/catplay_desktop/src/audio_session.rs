@@ -88,9 +88,71 @@ pub struct SessionOutput {
     child: Child,
     pump: Option<JoinHandle<()>>,
     failed: Arc<AtomicBool>,
+    src_spec: AudioSpec,
+    dst: AudioSpec,
+    session_epoch: u64,
+    /// Dormant until `activate`. No source reads + no pump until activation.
+    dormant: bool,
 }
 
 impl SessionOutput {
+    /// Explicit activation AFTER controller matching acceptance (review251).
+    /// No source reads / no pump occurred while dormant. Uses the ORIGINAL
+    /// controller-tagged `session_epoch` (not resampled); rechecks matching +
+    /// validity + unchanged epoch before spawning pump; revoke/reacquire
+    /// between ready and activation kills/flushes. No reads on failure.
+    #[cfg(target_os = "linux")]
+    pub fn activate(&mut self, source: &Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<(), String> {
+        if !self.dormant && self.pump.is_some() {
+            return Ok(()); // already active
+        }
+        if self.failed.load(Ordering::Acquire) {
+            self.terminate_flush();
+            return Err("audio helper failed".into());
+        }
+        // recheck matching + immutable original session epoch before any read/pump
+        if source.audio_format() != Some(fmt)
+            || !source.audio_valid(fmt.id)
+            || source.audio_epoch(fmt.id) != session_epoch
+        {
+            self.terminate_flush();
+            return Err("audio ownership changed between ready and activation; kill/flush".to_string());
+        }
+        let Some(stdin) = self.child.stdin.take() else {
+            self.terminate_flush();
+            return Err("audio helper stdin unavailable".into());
+        };
+        let failed = self.failed.clone();
+        let src_spec = self.src_spec;
+        let dst = self.dst;
+        let pump_source = source.clone();
+        let pump = match std::thread::Builder::new()
+            .name("catplay-audio-session-pump".to_string())
+            .spawn(move || {
+                if let Err(e) = pump_loop(pump_source, fmt, src_spec, dst, stdin, failed.clone(), session_epoch) {
+                    eprintln!("audio session helper pump stopped: {e}");
+                    failed.store(true, Ordering::Release);
+                }
+            }) {
+            Ok(p) => p,
+            Err(e) => {
+                self.terminate_flush();
+                return Err(format!("spawn audio pump thread: {e}"));
+            }
+        };
+        self.pump = Some(pump);
+        self.dormant = false;
+        Ok(())
+    }
+    /// kill+reap child + join pump (flush). bounded.
+    #[cfg(target_os = "linux")]
+    fn terminate_flush(&mut self) {
+        self.failed.store(true, Ordering::Release);
+        terminate_child(&mut self.child);
+        if let Some(p) = self.pump.take() {
+            let _ = p.join();
+        }
+    }
     pub fn failed(&self) -> Arc<AtomicBool> {
         self.failed.clone()
     }
@@ -451,18 +513,20 @@ pub fn spawn_session_output(
     target: &SessionTarget,
     helper_api: AudioBackend,
 ) -> Result<SessionOutput, String> {
-    spawn_session_output_cancellable(source, fmt, dst, target, helper_api, None)
+    let session_epoch = source.audio_epoch(fmt.id);
+    spawn_session_output_cancellable(source, fmt, dst, target, helper_api, session_epoch, None)
 }
 
 /// As [`spawn_session_output`], with a cancellation token checked before spawn
 /// and during the bounded readiness wait; on cancel any helper is killed/flushed.
 #[cfg(target_os = "linux")]
 pub fn spawn_session_output_cancellable(
-    source: Arc<dyn PresentationSource>,
+    _source: Arc<dyn PresentationSource>,
     fmt: PcmFormat,
     dst: AudioSpec,
     target: &SessionTarget,
     helper_api: AudioBackend,
+    session_epoch: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<SessionOutput, String> {
     use std::os::unix::process::CommandExt;
@@ -542,43 +606,21 @@ pub fn spawn_session_output_cancellable(
         terminate_child(&mut child);
         return Err(err);
     }
-    let Some(stdin) = child.stdin.take() else {
+    // stdin NOT taken; no pump; no source reads. DORMANT until `activate`.
+    if child.stdin.is_none() {
         terminate_child(&mut child);
         return Err("audio helper stdin unavailable".into());
-    };
-
-    let failed = Arc::new(AtomicBool::new(false));
-    let pump_failed = failed.clone();
-    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
-    // No pump until the source still matches `fmt` and ownership epoch is
-    // stable for this session; immutable epoch for pump fencing.
-    let pump_epoch = source.audio_epoch(fmt.id);
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire))
-        || source.audio_format() != Some(fmt)
-        || !source.audio_valid(fmt.id)
-    {
-        terminate_child(&mut child);
-        return Err("audio ownership changed before pump; kill/flush".to_string());
     }
-    let pump = match std::thread::Builder::new()
-        .name("catplay-audio-session-pump".to_string())
-        .spawn(move || {
-            if let Err(e) = pump_loop(source, fmt, src_spec, dst, stdin, pump_failed.clone()) {
-                eprintln!("audio session helper pump stopped: {e}");
-                pump_failed.store(true, Ordering::Release);
-            }
-        }) {
-        Ok(pump) => pump,
-        Err(err) => {
-            terminate_child(&mut child);
-            return Err(format!("spawn audio pump thread: {err}"));
-        }
-    };
-
+    let failed = Arc::new(AtomicBool::new(false));
+    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
     Ok(SessionOutput {
         child,
-        pump: Some(pump),
+        pump: None,
         failed,
+        src_spec,
+        dst,
+        session_epoch,
+        dormant: true,
     })
 }
 
@@ -601,6 +643,7 @@ fn pump_loop(
     dst: AudioSpec,
     mut writer: std::process::ChildStdin,
     failed: Arc<AtomicBool>,
+    session_epoch: u64,
 ) -> Result<(), String> {
     let mut converter = if src_spec == dst {
         None
@@ -621,8 +664,9 @@ fn pump_loop(
     // Immutable session epoch fence across callbacks (review239): pump is bound
     // to the epoch it started with; any ownership change stops the pump (no
     // stale queued PCM) + resets converter; helper is killed/flushed on drop.
-    let pump_epoch = source.audio_epoch(fmt.id);
-    let mut fenced_epoch = pump_epoch;
+    // immutable ORIGINAL controller-tagged session epoch; not resampled here.
+    let pump_epoch = session_epoch;
+    let mut fenced_epoch = session_epoch;
 
     while !failed.load(Ordering::Acquire) {
         // Re-check immutable session epoch BEFORE reading/output.
@@ -1450,5 +1494,80 @@ mod tests {
         // fence detected the between-callback change + retained epoch advanced.
         assert_eq!(fenced, 2, "fenced_epoch tracked reacquire");
         assert!(conv_opt.is_some());
+    }
+
+    // ---- review251: dormant output; real startup/pump handoff; no reads before acceptance ----
+    #[cfg(target_os = "linux")]
+    fn dormant_child_session(fmt: PcmFormat, dst: AudioSpec, session_epoch: u64) -> SessionOutput {
+        use std::process::{Command, Stdio};
+        let child = Command::new("/bin/true").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        SessionOutput {
+            child,
+            pump: None,
+            failed: Arc::new(AtomicBool::new(false)),
+            src_spec: AudioSpec::new(fmt.rate, fmt.channels),
+            dst,
+            session_epoch,
+            dormant: true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_startup_pump_handoff_no_reads_before_acceptance() {
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let src = std::sync::Arc::new(EpochSource { epoch: AtomicU64::new(9), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false });
+        // construct DORMANT output; NO source reads before acceptance
+        let mut out = dormant_child_session(fmt, AudioSpec::new(48000, 1), 9);
+        assert!(out.dormant);
+        assert!(out.pump.is_none());
+        assert_eq!(src.reads.load(Ordering::SeqCst), 0, "no reads while dormant/pending");
+        // controller matching acceptance -> activate with ORIGINAL tag epoch
+        out.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 9).unwrap();
+        assert!(!out.dormant);
+        assert!(out.pump.is_some());
+        // no reads occurred before acceptance
+        // (reads may occur on pump after activation; we don't assert total)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn revoke_reacquire_between_ready_and_activation_kills_flushes_no_reads() {
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let src = std::sync::Arc::new(EpochSource { epoch: AtomicU64::new(9), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false });
+        let mut out = dormant_child_session(fmt, AudioSpec::new(48000, 1), 9);
+        // revoke + reacquire between ready and activation: epoch bumped, valid again
+        src.epoch.store(10, Ordering::SeqCst);
+        // original tag epoch 9 no longer matches -> kill/flush, no reads, no pump
+        let r = out.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 9);
+        assert!(r.is_err());
+        assert_eq!(src.reads.load(Ordering::SeqCst), 0, "no reads on failed activation");
+        assert!(out.pump.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancellation_before_activation_kills_flushes_no_reads() {
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let src = std::sync::Arc::new(EpochSource { epoch: AtomicU64::new(9), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false });
+        let mut out = dormant_child_session(fmt, AudioSpec::new(48000, 1), 9);
+        out.failed.store(true, Ordering::SeqCst); // cancelled
+        let r = out.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 9);
+        assert!(r.is_err());
+        assert_eq!(src.reads.load(Ordering::SeqCst), 0);
+        assert!(out.pump.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn activate_uses_original_tag_epoch_not_resampled() {
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let src = std::sync::Arc::new(EpochSource { epoch: AtomicU64::new(4), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false });
+        let mut out = dormant_child_session(fmt, AudioSpec::new(48000, 1), 4);
+        // caller passes ORIGINAL tag 4; source still 4 -> ok
+        out.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 4).unwrap();
+        // a DIFFERENT passed epoch != original tag while source==original tag fails
+        let mut out2 = dormant_child_session(fmt, AudioSpec::new(48000, 1), 4);
+        assert!(out2.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 5).is_err());
     }
 }

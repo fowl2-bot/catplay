@@ -17,7 +17,8 @@ use std::{
 };
 
 enum Output {
-    Cpal { _stream: cpal::Stream, failed: Arc<AtomicBool> },
+    /// Dormant CPAL stream built but NOT playing; no source reads until `activate`.
+    Cpal { stream: cpal::Stream, failed: Arc<AtomicBool>, session_epoch: u64 },
     Session(crate::audio_session::SessionOutput),
 }
 
@@ -26,6 +27,19 @@ impl Output {
         match self {
             Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
             Self::Session(s) => s.failed().load(Ordering::Acquire),
+        }
+    }
+    /// Explicit activation AFTER controller matching acceptance (review251).
+    /// No source reads/play occur while dormant. `session_epoch` is the original
+    /// controller tag threaded into callbacks/pump (not resampled at startup).
+    fn activate(&mut self, source: &Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<(), String> {
+        match self {
+            Self::Cpal { stream, .. } => {
+                // dormant CPAL built earlier; no reads until now
+                stream.play().map_err(|e| format!("cpal play: {e}"))?;
+                Ok(())
+            }
+            Self::Session(s) => s.activate(source, fmt, session_epoch),
         }
     }
 }
@@ -97,7 +111,7 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
     crate::audio_session::fill_output_i16(source, fmt, converter, fenced_epoch, out)
 }
 
-fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
+fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
     let src = AudioSpec::new(fmt.rate, fmt.channels);
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
@@ -117,7 +131,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
     let config = selected.config.clone();
     let stream = match selected.sample_format {
         cpal::SampleFormat::I16 => {
-            let mut fenced_epoch = 0u64;
+            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [i16], _| {
@@ -129,7 +143,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
         }
         cpal::SampleFormat::F32 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
-            let mut fenced_epoch = 0u64;
+            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
@@ -147,7 +161,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
         }
         cpal::SampleFormat::U16 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
-            let mut fenced_epoch = 0u64;
+            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
@@ -165,12 +179,13 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
         }
         _ => return Err("unsupported output format".into()),
     };
-    stream.play()?;
-    Ok(Output::Cpal { _stream: stream, failed })
+    // DORMANT (review251): stream built but NOT playing; no source reads until
+    // `Output::activate` after controller matching acceptance.
+    Ok(Output::Cpal { stream, failed, session_epoch })
 }
 
-fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
-    open_audio_cancellable(source, fmt, None)
+fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
+    open_audio_cancellable(source, fmt, session_epoch, None)
 }
 
 /// As [`open_audio`], with a cancellation token threaded into the session-helper
@@ -178,7 +193,7 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
 /// readiness; any produced helper is killed/flushed on cancel; CPAL result is
 /// dropped on cancel. Returns Err on cancel. Caller (AudioController) only
 /// adopts a result whose (format,epoch) still matches.
-fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, cancel: Option<&AtomicBool>) -> Result<Output, Box<dyn Error>> {
+fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, cancel: Option<&AtomicBool>) -> Result<Output, Box<dyn Error>> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("audio open cancelled".into());
     }
@@ -202,7 +217,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, c
                 // Prefer stable 48k for session helper compatibility; pump converts as needed.
                 let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
                 let dst = AudioSpec::new(48_000, dst_channels);
-                match crate::audio_session::spawn_session_output_cancellable(source.clone(), fmt, dst, &target, decision.effective, cancel) {
+                match crate::audio_session::spawn_session_output_cancellable(source.clone(), fmt, dst, &target, decision.effective, session_epoch, cancel) {
                     Ok(out) => {
                         eprintln!(
                             "audio session helper active: uid={} runtime_dir={} api={}",
@@ -220,7 +235,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, c
                             return Err(format!("session audio backend failed: {e}").into());
                         }
                         eprintln!("audio session helper unavailable ({e}); falling back to cpal");
-                        return open_cpal_output(source, fmt);
+                        return open_cpal_output(source, fmt, session_epoch);
                     }
                 }
             }
@@ -237,6 +252,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, c
                         dst,
                         &target,
                         crate::audio_session::AudioBackend::Pulse,
+                        session_epoch,
                         cancel,
                     ) {
                         Ok(out) => {
@@ -248,7 +264,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, c
                                 return Err(format!("native pulse backend failed: {e}").into());
                             }
                             eprintln!("native pulse backend unavailable ({e}); falling back to cpal");
-                            return open_cpal_output(source, fmt);
+                            return open_cpal_output(source, fmt, session_epoch);
                         }
                     }
                 }
@@ -265,7 +281,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, c
             )
             .into())
         }
-        crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt),
+        crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt, session_epoch),
     }
 }
 
@@ -413,7 +429,17 @@ impl AudioController {
                         self.epoch_seen,
                     );
                     if still_matches {
-                        self.output = Some(o);
+                        // Explicit activation AFTER controller matching acceptance
+                        // (review251): no reads/play occurred while dormant;
+                        // activate rechecks matching + immutable original epoch.
+                        let mut o = o;
+                        match o.activate(source, fmt, p.tag_epoch) {
+                            Ok(()) => self.output = Some(o),
+                            Err(e) => {
+                                drop(o); // kill/flush; not adopted
+                                self.schedule_retry(now, &e);
+                            }
+                        }
                     } else {
                         drop(o); // kill/flush produced helper; not adopted
                     }
@@ -463,7 +489,7 @@ impl AudioController {
                     let _ = tx.send(AudioOpenMsg::Cancelled);
                     return;
                 }
-                let result = open_audio_cancellable(src, fmt, Some(&cancel_worker)).map_err(|e| e.to_string());
+                let result = open_audio_cancellable(src, fmt, tag_epoch, Some(&cancel_worker)).map_err(|e| e.to_string());
                 if cancel_worker.load(Ordering::Acquire) {
                     if let Ok(o) = result {
                         drop(o); // flush produced helper on cancellation
