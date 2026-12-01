@@ -3,6 +3,8 @@
 use catplay_hid::TouchScreenSingleReport;
 use std::collections::VecDeque;
 
+pub mod settings;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub generation: u64,
@@ -34,6 +36,8 @@ pub trait PresentationSource: Send + Sync + 'static {
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
+#[cfg(feature = "desktop")]
+pub mod ui;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {

@@ -1,11 +1,14 @@
 //! Synthetic-only native desktop smoke. No radio or receiver connection.
 use catplay_desktop::{
     Frame, PcmFormat, PresentationSource,
-    presentation::run_source,
+    presentation::run_source_with_ui,
+    settings::{self, DesktopSettings},
     software::{HEIGHT, SyntheticEncoder, SyntheticVideo, WIDTH},
+    ui::SettingsPanel,
 };
 use std::{
     error::Error,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -93,17 +96,48 @@ impl PresentationSource for Synthetic {
         (WIDTH as u16, HEIGHT as u16)
     }
 }
+
+fn parse_arg_value(args: &[String], name: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = args[i].strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let headless = args.iter().any(|s| s == "--headless");
     let play_audio = args.iter().any(|s| s == "--audio");
     let window_smoke = args.iter().any(|s| s == "--window-smoke");
-    if args
-        .iter()
-        .any(|s| s != "--headless" && s != "--audio" && s != "--window-smoke")
-    {
-        return Err("usage: catplay-desktop [--headless | --window-smoke] [--audio]".into());
+    let print_settings = args.iter().any(|s| s == "--print-settings");
+    let config_path = parse_arg_value(&args, "--config")
+        .map(PathBuf::from)
+        .or_else(settings::default_settings_path);
+    let allowed = ["--headless", "--audio", "--window-smoke", "--print-settings", "--config"];
+    for a in &args {
+        if allowed.iter().any(|ok| a == ok) { continue; }
+        if a.starts_with("--config=") { continue; }
+        if args.windows(2).any(|w| w[0] == "--config" && &w[1] == a) { continue; }
+        return Err(format!("usage: catplay-desktop [--headless | --window-smoke] [--audio] [--config <path>] [--print-settings]").into());
     }
+
+    let loaded_settings = match &config_path {
+        Some(path) => settings::load_settings_or_default(path)?,
+        None => DesktopSettings::default(),
+    };
+
+    if print_settings {
+        println!("{}", serde_json::to_string_pretty(&loaded_settings.to_json_value())?);
+        return Ok(());
+    }
+
     if headless && (play_audio || window_smoke) {
         return Err("headless mode never opens audio devices".into());
     }
@@ -111,7 +145,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut video = SyntheticVideo::new()?;
         let mut frames = 0;
         for _ in 0..30 {
-            if video.next_rgb()?.is_some() {
+            if let Some(f) = video.next_rgb().unwrap() {
+                assert_eq!(f.len(), WIDTH * HEIGHT);
+                assert!(f.iter().any(|&p| p != 0));
                 frames += 1;
             }
         }
@@ -121,12 +157,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("synthetic H.264 decoded {frames}/30 frames; no window/audio/radio");
         return Ok(());
     }
-    let stats = run_source(
+
+    let mut panel = SettingsPanel::new(loaded_settings.clone());
+    panel.set_status(format!("Config: {}", config_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".into())));
+    let stats = run_source_with_ui(
         Arc::new(Synthetic::new()?),
-        "CatPlay synthetic desktop (Esc exits)",
+        "CatPlay synthetic desktop (F1 settings, Esc exits)",
         play_audio,
         Some(Duration::from_secs(if window_smoke { 3 } else { 60 })),
+        Some(&mut panel),
+        config_path.as_deref(),
     )?;
+    if panel.dirty() {
+        if let Some(path) = &config_path {
+            let _ = settings::save_settings(path, panel.settings());
+        }
+    }
     println!("Presented {} frames, {} native buffer submissions", stats.frames, stats.submissions);
     if window_smoke && (stats.frames == 0 || stats.submissions == 0) {
         return Err("window smoke presented no video".into());
