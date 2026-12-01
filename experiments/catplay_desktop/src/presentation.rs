@@ -251,6 +251,179 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
     }
 }
 
+/// Bounded off-UI audio startup with bounded retry + cancellation (review229).
+///
+/// Opening the audio output (esp. session-helper startup up to its readiness
+/// timeout) must NOT block the UI thread, and a transient failure must not
+/// permanently suppress retry until the PCM format changes. At most one
+/// startup is in flight; retries are bounded; changing format / revoke /
+/// stop cancels in-flight startup and flushes any produced helper.
+const AUDIO_MAX_RETRIES: u32 = 3;
+const AUDIO_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+enum AudioOpen {
+    Pending(std::sync::mpsc::Receiver<Result<Output, String>>, Arc<AtomicBool>),
+}
+
+struct AudioController {
+    output: Option<Output>,
+    pending: Option<AudioOpen>,
+    audio_format: Option<PcmFormat>,
+    retry_count: u32,
+    next_retry_at: Option<Instant>,
+    epoch_seen: u64,
+    /// While ownership is invalid we flush + hold output silence.
+    revoked: bool,
+}
+
+impl AudioController {
+    fn new() -> Self {
+        Self {
+            output: None,
+            pending: None,
+            audio_format: None,
+            retry_count: 0,
+            next_retry_at: None,
+            epoch_seen: 0,
+            revoked: false,
+        }
+    }
+    fn cancel_pending(&mut self) {
+        if let Some(AudioOpen::Pending(_, cancel)) = self.pending.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+    fn stop_flush_output(&mut self) {
+        if let Some(o) = self.output.take() {
+            drop(o); // SessionOutput drop kills+reaps child + joins pump (flush).
+        }
+    }
+    fn invalidate(&mut self) {
+        self.cancel_pending();
+        self.stop_flush_output();
+        self.revoked = true;
+        self.epoch_seen = 0;
+    }
+    fn output_failed(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.failed())
+    }
+    /// Poll once (non-blocking). Drives off-UI startup, bounded retry, cancel,
+    /// format-change cancellation, and stop/flush on ownership change.
+    fn poll(&mut self, source: &Arc<dyn PresentationSource>, fmt_key: Option<PcmFormat>, play_audio: bool, now: Instant) {
+        if !play_audio {
+            self.cancel_pending();
+            self.stop_flush_output();
+            self.audio_format = None;
+            return;
+        }
+        // Format change / revoke cancels in-flight startup + flushes output.
+        if fmt_key != self.audio_format {
+            self.cancel_pending();
+            self.stop_flush_output();
+            self.audio_format = fmt_key;
+            self.retry_count = 0;
+            self.next_retry_at = None;
+            self.epoch_seen = 0;
+            self.revoked = false;
+        }
+        let Some(fmt) = fmt_key else {
+            self.cancel_pending();
+            self.stop_flush_output();
+            return;
+        };
+        // Ownership revoke: stop/flush helper buffered audio; hold silence.
+        let valid = source.audio_valid(fmt.id);
+        let epoch = source.audio_epoch(fmt.id);
+        if !valid {
+            self.invalidate();
+            return;
+        }
+        if self.revoked || epoch != self.epoch_seen {
+            // ownership changed/acquired: flush stale helper audio.
+            if self.revoked || self.output.is_some() {
+                self.stop_flush_output();
+            }
+            self.revoked = false;
+            self.epoch_seen = epoch;
+            self.retry_count = 0;
+            self.next_retry_at = None;
+        }
+        // Reap an off-UI startup result.
+        if let Some(AudioOpen::Pending(rx, _)) = &self.pending {
+            match rx.try_recv() {
+                Ok(Ok(o)) => {
+                    self.pending = None;
+                    self.output = Some(o);
+                    self.retry_count = 0;
+                }
+                Ok(Err(e)) => {
+                    self.pending = None;
+                    self.retry_count += 1;
+                    if self.retry_count < AUDIO_MAX_RETRIES {
+                        self.next_retry_at = Some(now + AUDIO_RETRY_BACKOFF);
+                    } else {
+                        eprintln!("audio unavailable after bounded retries ({}): {e}", self.retry_count);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.retry_count += 1;
+                    if self.retry_count < AUDIO_MAX_RETRIES {
+                        self.next_retry_at = Some(now + AUDIO_RETRY_BACKOFF);
+                    }
+                }
+            }
+        }
+        // Bounded retry scheduling.
+        if self.output.is_none() && self.pending.is_none() {
+            let ready = self.next_retry_at.is_none_or(|t| now >= t);
+            if ready && self.retry_count < AUDIO_MAX_RETRIES {
+                self.start_async(source, fmt);
+            }
+        }
+    }
+    fn start_async(&mut self, source: &Arc<dyn PresentationSource>, fmt: PcmFormat) {
+        // Move bounded startup OFF the UI thread. At most one in flight.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Output, String>>();
+        let src = source.clone();
+        let cancel_worker = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catplay-audio-open".to_string())
+            .spawn(move || {
+                let result = open_audio(src, fmt).map_err(|e| e.to_string());
+                if cancel_worker.load(Ordering::Acquire) {
+                    if let Ok(o) = result {
+                        drop(o); // flush produced helper on cancellation
+                    }
+                    return;
+                }
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => self.pending = Some(AudioOpen::Pending(rx, cancel)),
+            Err(e) => {
+                self.retry_count += 1;
+                self.next_retry_at = Some(std::time::Instant::now() + AUDIO_RETRY_BACKOFF);
+                eprintln!("audio startup worker spawn failed: {e}");
+            }
+        }
+    }
+    fn failed_flush(&mut self) {
+        if self.output_failed() {
+            self.stop_flush_output();
+            self.retry_count = 0;
+            self.next_retry_at = None;
+            eprintln!("audio device failed; flushing and bounded-retrying");
+        }
+    }
+    fn shutdown(&mut self) {
+        self.cancel_pending();
+        self.stop_flush_output();
+    }
+}
+
 /// Runs on the window-owner thread. Receiver and transport remain on their
 /// own workers. No radio, authentication or network side effects here.
 /// Holds at most one future decoded frame and one currently displayed frame.
@@ -287,8 +460,7 @@ pub fn run_source(
     let mut shown: Option<DecodedFrame> = None;
     let blank = vec![0; w * h];
     let mut touch = Touch::default();
-    let mut audio_format = None;
-    let mut output: Option<Output> = None;
+    let mut audio = AudioController::new();
     let start = Instant::now();
     let mut stats = PresentationStats::default();
     let result = (|| -> Result<(), Box<dyn Error>> {
@@ -338,20 +510,10 @@ pub fn run_source(
             }
             if play_audio {
                 let fmt = source.audio_format();
-                if fmt != audio_format {
-                    output = None;
-                    audio_format = fmt;
-                    if let Some(fmt) = fmt {
-                        match open_audio(source.clone(), fmt) {
-                            Ok(o) => output = Some(o),
-                            Err(e) => eprintln!("audio unavailable: {e}"),
-                        }
-                    }
-                }
-                if output.as_ref().is_some_and(|o| o.failed()) {
-                    output = None;
-                    eprintln!("audio device failed; waiting for stream change");
-                }
+                audio.poll(&source, fmt, true, Instant::now());
+                audio.failed_flush();
+            } else {
+                audio.poll(&source, None, false, Instant::now());
             }
             let (ww, wh) = window.get_size();
             let pos = window
@@ -389,7 +551,7 @@ pub fn run_source(
     if let (Some(f), Some(report)) = (shown, touch.cancel()) {
         source.send_touch(f.generation, report);
     }
-    drop(output);
+    audio.shutdown();
     result?;
     Ok(stats)
 }

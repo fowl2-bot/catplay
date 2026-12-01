@@ -40,6 +40,18 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn audio_valid(&self, id: u64) -> bool {
         self.audio_format().is_some_and(|f| f.id == id)
     }
+    /// Atomic playback validity epoch, paired with [`read_pcm`].
+    ///
+    /// Sources MUST bump this on every ownership change: stream open/close,
+    /// revoke, reacquire, pause, stop, ring replacement, visibility change,
+    /// session reset. It is read atomically (no source lock required) and is
+    /// snapshotted before reading and rechecked before output; any change
+    /// across the read invalidates the samples for this cycle. Default `0`
+    /// means "no epoch tracking" (still rechecks `audio_valid`).
+    fn audio_epoch(&self, id: u64) -> u64 {
+        let _ = id;
+        0
+    }
 }
 
 #[cfg(feature = "desktop")]

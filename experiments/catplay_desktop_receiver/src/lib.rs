@@ -44,8 +44,14 @@ struct State {
     origin: Instant,
     queue: VideoQueue,
     audio: Option<Audio>,
+    /// Atomic playback validity epoch, bumped on every audio ownership change.
+    audio_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 impl State {
+    /// Bump atomic playback validity epoch on any audio ownership change.
+    fn bump_audio_epoch(&self) {
+        self.audio_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     fn next(&mut self) -> u64 {
         self.sequence = self
             .sequence
@@ -70,6 +76,7 @@ impl State {
         self.video_generation = None;
         self.screen = None;
         self.audio = None;
+        self.bump_audio_epoch();
         self.handle = None;
         self.session = None;
         self.visible = false;
@@ -78,7 +85,7 @@ impl State {
     }
 }
 #[derive(Clone)]
-pub struct Desktop(Arc<Mutex<State>>);
+pub struct Desktop(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicU64>);
 impl Default for Desktop {
     fn default() -> Self {
         Self::new()
@@ -86,6 +93,7 @@ impl Default for Desktop {
 }
 impl Desktop {
     pub fn new() -> Self {
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Self(Arc::new(Mutex::new(State {
             sequence: 0,
             session: None,
@@ -106,7 +114,8 @@ impl Desktop {
             origin: Instant::now(),
             queue: VideoQueue::new(4, MAX_BYTES),
             audio: None,
-        })))
+            audio_epoch: epoch.clone(),
+        })), epoch)
     }
     pub fn sink(&self) -> Receiver {
         Receiver {
@@ -228,6 +237,11 @@ impl PresentationSource for Desktop {
         };
         a.id == id && a.playing && a.ring.is_some() && a.format.channels_per_frame > 0
     }
+    fn audio_epoch(&self, _id: u64) -> u64 {
+        // Atomic playback validity epoch; lock-free. Paired with read_pcm and
+        // rechecked before output. Revoked/reacquired ownership bumps it.
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn display_size(&self) -> (u16, u16) {
         (800, 480)
     }
@@ -272,6 +286,7 @@ impl AirPlayReceiverSink for Receiver {
         s.visible = true;
         s.audio_visible = true;
         s.origin = Instant::now();
+        s.bump_audio_epoch();
         Ok(())
     }
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -294,7 +309,11 @@ impl AirPlayReceiverSink for Receiver {
             return;
         }
         let visible = modes.screen.entity() == EntityEnum::Controller;
-        s.audio_visible = modes.main_audio.entity() == EntityEnum::Controller;
+        let audio_visible = modes.main_audio.entity() == EntityEnum::Controller;
+        if audio_visible != s.audio_visible {
+            s.audio_visible = audio_visible;
+            s.bump_audio_epoch();
+        }
         if visible != s.visible {
             s.release_touch();
             s.visible = visible;
@@ -356,6 +375,7 @@ impl AirPlayReceiverSink for Receiver {
             ring: None,
             playing: false,
         });
+        s.bump_audio_epoch();
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
             id,
@@ -489,6 +509,7 @@ impl Player {
         let mut s = self.desktop.0.lock().unwrap();
         if s.audio.as_ref().is_some_and(|a| a.id == self.id) {
             s.audio = None;
+            s.bump_audio_epoch();
         }
     }
 }
@@ -515,6 +536,7 @@ impl AudioPlayer for Player {
             return Err(RtspError::NotSupported);
         }
         a.ring = Some(ring);
+        s.bump_audio_epoch();
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
@@ -529,6 +551,7 @@ impl AudioPlayer for Player {
                 AudioPlayerEvent::Pause => a.playing = false,
                 _ => {}
             }
+            s.bump_audio_epoch();
         }
     }
 }
@@ -687,5 +710,28 @@ mod tests {
         assert_ne!(frame.generation, new.generation);
         block_on(screen.shutdown());
         assert!(!d.is_current(new.generation));
+    }
+
+    #[test]
+    fn atomic_audio_epoch_bumps_on_ownership_change() {
+        let d = Desktop::new();
+        let e0 = d.audio_epoch(0);
+        let format = AudioStreamBasicDescription::fill_pcm(48000, 16, 16, 2, false);
+        let id = {
+            let mut s = d.0.lock().unwrap();
+            s.audio_visible = true;
+            let id = s.next();
+            s.audio = Some(Audio { id, format, ring: None, playing: false });
+            s.bump_audio_epoch();
+            id
+        };
+        let e1 = d.audio_epoch(id);
+        assert!(e1 > e0, "open bumps epoch");
+        // revoke (Stop) bumps
+        let mut player = Player { desktop: d.clone(), id };
+        let epoch_before_stop = d.audio_epoch(id);
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(d.audio_epoch(id) > epoch_before_stop, "stop/revoke bumps epoch");
+        assert!(!d.audio_valid(id), "invalid after stop");
     }
 }
