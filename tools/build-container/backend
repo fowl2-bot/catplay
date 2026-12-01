@@ -5,7 +5,7 @@ mode=${1:-}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 CACHE_ROOT=${CACHE_ROOT:-/cache}
 MSVC_ROOT=${MSVC_ROOT:-/msvc}
-export CARGO_HOME="${CARGO_HOME:-$CACHE_ROOT/cargo}" XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE_ROOT/xwin}" WINEPREFIX="${WINEPREFIX:-$CACHE_ROOT/wine}" WINEDEBUG="${WINEDEBUG:--all}"
+export CARGO_HOME="$CACHE_ROOT/cargo" XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE_ROOT/xwin}" WINEPREFIX="${WINEPREFIX:-$CACHE_ROOT/wine}" WINEDEBUG="${WINEDEBUG:--all}"
 export PATH=/opt/cargo/bin:$PATH
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_ROOT/xwin-cache}"
 export XWIN_ARCH=${XWIN_ARCH:-x86_64}
@@ -43,7 +43,7 @@ case "$mode" in
     wineboot -u
     export PATH="$MSVC_ROOT/bin/x64:$PATH"
     export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$MSVC_ROOT/bin/x64/link"
-    export CC_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" CXX_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" AR_x86_64_pc_windows_msvc=/msvc/bin/x64/lib
+    export CC_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" CXX_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" AR_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/lib"
     exec cargo "$@" --target x86_64-pc-windows-msvc;;
   init-msvc)
     lock_msvc
@@ -52,7 +52,7 @@ case "$mode" in
     if [[ ! -f "$CACHE_ROOT/msvc-ready" ]]; then
       cd "$MSVC_ROOT"
       python3 /opt/msvc-wine/vsdownload.py --accept-license --major 17 --sdk-version 10.0.26100 --dest "$MSVC_ROOT"
-      /opt/msvc-wine/install.sh /msvc
+      /opt/msvc-wine/install.sh "$MSVC_ROOT"
       test -x "$MSVC_ROOT/bin/x64/cl"
       touch "$CACHE_ROOT/msvc-ready"
     fi;;
