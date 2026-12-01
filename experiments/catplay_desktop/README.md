@@ -36,7 +36,12 @@ audio output separation:
   is discoverable; otherwise in-process CPAL.
 - Session target discovery uses only non-secret metadata: `CATPLAY_DESKTOP_UID`,
   `SUDO_UID`, `PKEXEC_UID`, and `CATPLAY_XDG_RUNTIME_DIR` or `/run/user/<uid>`.
-  The runtime dir must exist and be owned by the target uid.
+  The runtime dir must exist and be owned by the target uid, which must have
+  an actual non-root passwd account. Session separation requires Linux 5.11+
+  for atomic close-on-exec marking and an elevated parent. Supplementary
+  groups are cleared; the helper uses the user's session socket, not direct
+  device-group access. A startup error or missing readiness marker after two
+  seconds aborts the helper; auto mode then falls back to in-process CPAL.
 - The helper process receives only minimal env (`XDG_RUNTIME_DIR`, optional
   PipeWire/Pulse socket paths inside runtime dir, `PATH`, `LANG`) and raw i16
   PCM over stdin. No radio/socket/auth/session secrets are forwarded.

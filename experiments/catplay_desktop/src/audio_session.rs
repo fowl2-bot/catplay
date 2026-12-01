@@ -93,8 +93,7 @@ impl Drop for SessionOutput {
         self.failed.store(true, Ordering::Release);
         // Kill/reap child first so a pump blocked in write_all unblocks with
         // BrokenPipe/EPIPE, then join pump for bounded cleanup.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_child(&mut self.child);
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
@@ -114,7 +113,7 @@ pub fn is_helper_mode() -> bool {
 
 /// Discover a safe desktop-user session target. No secrets are read; only
 /// uid/runtime dir metadata from env/filesystem is used.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn discover_session_target() -> Result<SessionTarget, String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -155,55 +154,106 @@ pub fn discover_session_target() -> Result<SessionTarget, String> {
         ));
     }
 
-    let gid = resolve_gid(uid)?;
-    let username = resolve_username(uid);
+    let (gid, username) = resolve_account(uid)?;
     Ok(SessionTarget {
         uid,
         gid,
         runtime_dir,
-        username,
+        username: Some(username),
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn discover_session_target() -> Result<SessionTarget, String> {
-    Err("desktop session separation is only supported on Linux/Unix".to_string())
+    Err("desktop session separation is only supported on Linux".to_string())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_uid(value: &str) -> Option<u32> {
     value.trim().parse::<u32>().ok()
 }
 
-#[cfg(unix)]
-fn resolve_gid(uid: u32) -> Result<u32, String> {
-    // Best-effort via passwd entry; fall back to uid as gid only if lookup unavailable.
-    unsafe {
-        let pwd = libc::getpwuid(uid);
-        if !pwd.is_null() {
-            return Ok((*pwd).pw_gid as u32);
+#[cfg(target_os = "linux")]
+fn resolve_account(uid: u32) -> Result<(u32, String), String> {
+    // NSS lookups are performed in the parent, never in a post-fork hook.
+    let mut capacity = 4096usize;
+    loop {
+        let mut buffer = vec![0u8; capacity];
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
+                buffer.len(), &mut result)
+        };
+        if rc == libc::ERANGE && capacity < 1024 * 1024 {
+            capacity *= 2;
+            continue;
         }
+        if rc != 0 || result.is_null() {
+            return Err(format!("desktop account lookup failed for uid {uid} (status {rc})"));
+        }
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_name.is_null() {
+            return Err("desktop account has no name".into());
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
+            .to_str().map_err(|_| "desktop account name is not UTF-8")?.to_owned();
+        return Ok((entry.pw_gid, name));
     }
-    // If passwd lookup fails, use uid as gid - conservative fallback.
-    Ok(uid)
 }
 
-#[cfg(unix)]
-fn resolve_username(uid: u32) -> Option<String> {
-    unsafe {
-        let pwd = libc::getpwuid(uid);
-        if pwd.is_null() {
-            return None;
+#[cfg(target_os = "linux")]
+fn mark_inherited_fds_cloexec() -> std::io::Result<()> {
+    // Do not close the Rust Command exec-error pipe: it must survive until
+    // exec succeeds, including reporting credential/exec failures.
+    const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+    let ret = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) };
+    if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "linux")]
+const READY_MARKER: &[u8] = b"CATPLAY-AUDIO-READY\n";
+
+#[cfg(target_os = "linux")]
+fn wait_helper_ready(child: &mut Child, timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut stdout = child.stdout.take().ok_or("audio helper stdout unavailable")?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut marker = [0u8; READY_MARKER.len()];
+    let mut received = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("audio helper readiness timeout".into());
         }
-        let name = (*pwd).pw_name;
-        if name.is_null() {
-            return None;
+        let mut fd = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let rc = unsafe { libc::poll(&mut fd, 1, millis) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(format!("audio helper readiness poll: {err}"));
         }
-        std::ffi::CStr::from_ptr(name)
-            .to_str()
-            .ok()
-            .map(|s| s.to_string())
+        if rc == 0 { continue; }
+        match stdout.read(&mut marker[received..]) {
+            Ok(0) => return Err("audio helper exited before readiness".into()),
+            Ok(n) => {
+                received += n;
+                if marker[..received] != READY_MARKER[..received] {
+                    return Err("audio helper invalid readiness marker".into());
+                }
+                if received == READY_MARKER.len() { return Ok(()); }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("audio helper readiness read: {err}")),
+        }
     }
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn decide_backend(requested: AudioBackend, elevated: bool) -> AudioSessionDecision {
@@ -228,7 +278,7 @@ pub fn is_elevated() -> bool {
 /// Spawns a session-helper child process that drops to the desktop user and
 /// plays PCM read from its stdin. Returns a handle whose pump thread feeds
 /// converted PCM from `source`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn spawn_session_output(
     source: Arc<dyn PresentationSource>,
     fmt: PcmFormat,
@@ -237,11 +287,18 @@ pub fn spawn_session_output(
 ) -> Result<SessionOutput, String> {
     use std::os::unix::process::CommandExt;
 
+    if target.uid == 0 || !is_elevated() {
+        return Err("session helper requires an elevated parent and non-root target".into());
+    }
+    let (gid, username) = resolve_account(target.uid)?;
+    if gid != target.gid || target.username.as_deref() != Some(username.as_str()) {
+        return Err("desktop account changed or target credentials do not match".into());
+    }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("--audio-helper-session")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .env_clear();
 
@@ -268,51 +325,17 @@ pub fn spawn_session_output(
     }
 
     let uid = target.uid;
-    let gid = target.gid;
-    let username = target.username.clone();
     unsafe {
         cmd.pre_exec(move || {
-            // Close inherited non-CLOEXEC fds (>=3) before dropping privileges.
-            // Rust std error pipe is CLOEXEC and remains open.
-            #[cfg(target_os = "linux")]
+            // Linux >= 5.11: fail closed when CLOEXEC marking is unsupported.
+            // No NSS calls, allocations, or fabricated account names in child.
+            mark_inherited_fds_cloexec()?;
+            // The session socket is owned by the target uid; supplementary
+            // device groups are not needed for session audio. Drop all groups.
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
             {
-                let ret = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
-                if ret != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::ENOSYS) && err.raw_os_error() != Some(libc::EINVAL) {
-                        return Err(err);
-                    }
-                    let max = libc::sysconf(libc::_SC_OPEN_MAX);
-                    let max = if max > 0 { max as libc::c_int } else { 1024 };
-                    for fd in 3..max {
-                        let _ = libc::close(fd);
-                    }
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let max = libc::sysconf(libc::_SC_OPEN_MAX);
-                let max = if max > 0 { max as libc::c_int } else { 1024 };
-                for fd in 3..max {
-                    let _ = libc::close(fd);
-                }
-            }
-
-            // Drop supplementary groups, then gid, then uid while still privileged.
-            // Do NOT also set CommandExt uid/gid; std applies those before pre_exec,
-            // which would clear groups and make initgroups fail with EPERM.
-            let c_user = std::ffi::CString::new(username.as_deref().unwrap_or("user"))
-                .unwrap_or_else(|_| std::ffi::CString::new("user").expect("static"));
-            if libc::initgroups(c_user.as_ptr(), gid) != 0 {
-                let empty: [libc::gid_t; 0] = [];
-                if libc::setgroups(0, empty.as_ptr()) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            if libc::setgid(gid) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::setuid(uid) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -322,27 +345,33 @@ pub fn spawn_session_output(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn audio helper: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "audio helper stdin unavailable".to_string())?;
+    if let Err(err) = wait_helper_ready(&mut child, Duration::from_secs(2)) {
+        terminate_child(&mut child);
+        return Err(err);
+    }
+    let Some(stdin) = child.stdin.take() else {
+        terminate_child(&mut child);
+        return Err("audio helper stdin unavailable".into());
+    };
 
     let failed = Arc::new(AtomicBool::new(false));
     let pump_failed = failed.clone();
-    let pump_child_failed = failed.clone();
     let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
-    let pump = std::thread::Builder::new()
+    let pump = match std::thread::Builder::new()
         .name("catplay-audio-session-pump".to_string())
         .spawn(move || {
             if let Err(e) = pump_loop(source, fmt, src_spec, dst, stdin, pump_failed.clone()) {
                 eprintln!("audio session helper pump stopped: {e}");
                 pump_failed.store(true, Ordering::Release);
             }
-        })
-        .map_err(|e| format!("spawn audio pump thread: {e}"))?;
+        }) {
+        Ok(pump) => pump,
+        Err(err) => {
+            terminate_child(&mut child);
+            return Err(format!("spawn audio pump thread: {err}"));
+        }
+    };
 
-    // Watch child in a detached reaper style? We do simple poll in pump/drop.
-    let _ = pump_child_failed;
     Ok(SessionOutput {
         child,
         pump: Some(pump),
@@ -350,17 +379,17 @@ pub fn spawn_session_output(
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn spawn_session_output(
     _source: Arc<dyn PresentationSource>,
     _fmt: PcmFormat,
     _dst: AudioSpec,
     _target: &SessionTarget,
 ) -> Result<SessionOutput, String> {
-    Err("desktop session separation is only supported on Linux/Unix".to_string())
+    Err("desktop session separation is only supported on Linux".to_string())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn pump_loop(
     source: Arc<dyn PresentationSource>,
     fmt: PcmFormat,
@@ -456,7 +485,7 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
 /// Entry point for the session helper subprocess. Reads raw little-endian i16
 /// PCM from stdin and plays it through CPAL on the desktop user's session.
 /// Returns process exit code.
-#[cfg(all(unix, feature = "desktop"))]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 pub fn run_audio_helper_session_from_env() -> i32 {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::collections::VecDeque;
@@ -603,6 +632,13 @@ pub fn run_audio_helper_session_from_env() -> i32 {
         return 8;
     }
 
+    // Parent must not drain source PCM until the device has actually started.
+    if failed.load(Ordering::Acquire) || std::io::stdout().write_all(READY_MARKER).is_err()
+        || std::io::stdout().flush().is_err()
+    {
+        return 9;
+    }
+
     // Read stdin into bounded ring. Stdin is raw PCM from parent pump.
     let mut stdin = std::io::stdin().lock();
     let mut buf = [0u8; 4096];
@@ -645,7 +681,7 @@ pub fn run_audio_helper_session_from_env() -> i32 {
     0
 }
 
-#[cfg(all(unix, feature = "desktop"))]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 fn fill_from_ring_i16(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, out: &mut [i16]) {
     let mut r = match ring.lock() {
         Ok(g) => g,
@@ -656,7 +692,7 @@ fn fill_from_ring_i16(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16
     }
 }
 
-#[cfg(all(unix, feature = "desktop"))]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 fn push_ring(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, capacity: usize, sample: i16) {
     let mut r = match ring.lock() {
         Ok(g) => g,
@@ -728,6 +764,50 @@ mod tests {
             gid: 1000,
             runtime_dir: PathBuf::from("/run/user/1000"),
             username: Some("alice".to_string()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cloexec_preserves_exec_error_pipe() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("/nonexistent-catplay-audio-helper");
+        unsafe { cmd.pre_exec(mark_inherited_fds_cloexec); }
+        let err = cmd.spawn().expect_err("exec failure must reach parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cloexec_preserves_preexec_error_reporting() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("/bin/true");
+        unsafe {
+            cmd.pre_exec(|| {
+                mark_inherited_fds_cloexec()?;
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            });
+        }
+        let err = cmd.spawn().expect_err("pre-exec failure must reach parent");
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_reports_success_exit_bad_marker_and_timeout() {
+        for (script, expect_ok, timeout) in [
+            ("printf 'CATPLAY-AUDIO-READY\\n'", true, Duration::from_secs(1)),
+            ("printf CATPLAY-; printf 'AUDIO-READY\\n'", true, Duration::from_secs(1)),
+            ("printf CATPLAY-; exec sleep 2", false, Duration::from_millis(25)),
+            ("exit 3", false, Duration::from_secs(1)),
+            ("printf X", false, Duration::from_secs(1)),
+            ("exec sleep 2", false, Duration::from_millis(25)),
+        ] {
+            let mut child = Command::new("/bin/sh").args(["-c", script])
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let result = wait_helper_ready(&mut child, timeout);
+            terminate_child(&mut child);
+            assert_eq!(result.is_ok(), expect_ok, "{script}: {result:?}");
         }
     }
 

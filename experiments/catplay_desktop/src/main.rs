@@ -96,12 +96,12 @@ impl PresentationSource for Synthetic {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|s| s == "--audio-helper-session") {
-        #[cfg(all(unix, feature = "desktop"))]
+        #[cfg(all(target_os = "linux", feature = "desktop"))]
         {
             let code = catplay_desktop::audio_session::run_audio_helper_session_from_env();
             std::process::exit(code);
         }
-        #[cfg(not(all(unix, feature = "desktop")))]
+        #[cfg(not(all(target_os = "linux", feature = "desktop")))]
         {
             return Err("audio helper session is only supported on Linux desktop builds".into());
         }
