@@ -57,7 +57,20 @@ pub trait PcmSampleConverter: Send {
     fn max_output_samples(&self, input_samples: usize) -> usize;
     /// Deterministic mapping for silence/underrun duration from source samples to
     /// destination samples. Used to preserve timeline duration across rate conversion.
-    fn output_samples_for_input(&self, input_samples: usize) -> usize;
+    fn output_samples_for_input(&self, input_samples: usize) -> usize {
+        let src = self.source_format();
+        let dst = self.dest_format();
+        let in_ch = src.channels.max(1) as usize;
+        let out_ch = dst.channels.max(1) as usize;
+        let in_frames = input_samples / in_ch;
+        let out_frames = if src.sample_rate == 0 {
+            in_frames as u64
+        } else {
+            ((in_frames as u64 * dst.sample_rate as u64) + src.sample_rate as u64 - 1)
+                / src.sample_rate as u64
+        };
+        (out_frames as usize).saturating_mul(out_ch)
+    }
     /// Reset internal state for a new generation/stream.
     fn reset(&mut self);
 }
@@ -77,6 +90,11 @@ pub trait MicrophoneSource: Send + 'static {
     fn pause(&mut self);
     fn resume(&mut self);
     fn stop(&mut self);
+    /// Non-blocking check for async backend failure. When true, capture should
+    /// be invalidated and control paused by the owner.
+    fn poll_error(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +161,7 @@ impl Default for MicrophoneConfig {
 /// and can be asked to push frames deterministically.
 pub struct SyntheticMicrophoneSource {
     state: Option<SyntheticStarted>,
+    error: bool,
 }
 
 struct SyntheticStarted {
@@ -156,11 +175,15 @@ struct SyntheticStarted {
 
 impl SyntheticMicrophoneSource {
     pub fn new() -> Self {
-        Self { state: None }
+        Self { state: None, error: false }
     }
 
     pub fn is_started(&self) -> bool {
         self.state.is_some()
+    }
+
+    pub fn set_error(&mut self) {
+        self.error = true;
     }
 
     /// Push interleaved i16 samples. Writes only when running and generation matches.
@@ -234,6 +257,10 @@ impl MicrophoneSource for SyntheticMicrophoneSource {
 
     fn stop(&mut self) {
         self.state = None;
+    }
+
+    fn poll_error(&mut self) -> bool {
+        self.error
     }
 }
 
@@ -339,6 +366,12 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
     }
 
     fn on_event(&mut self, event: AudioRecorderEvent) {
+        if self.started && self.source.poll_error() {
+            self.failed = true;
+            self.running.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.invalidate();
+        }
         match event {
             AudioRecorderEvent::Start => {
                 if self.failed {
@@ -368,9 +401,20 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                     self.active_generation,
                 ) {
                     Ok(()) => {
-                        self.started = true;
-                        self.failed = false;
-                        control.start();
+                        if self.source.poll_error() {
+                            self.running.store(false, Ordering::Release);
+                            self.generation.fetch_add(1, Ordering::AcqRel);
+                            self.started = false;
+                            self.failed = true;
+                            self.source.stop();
+                            self.init = None;
+                            self.control = None;
+                            control.pause();
+                        } else {
+                            self.started = true;
+                            self.failed = false;
+                            control.start();
+                        }
                     }
                     Err(_) => {
                         self.running.store(false, Ordering::Release);
@@ -384,6 +428,11 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                 self.running.store(false, Ordering::Release);
                 self.source.pause();
                 self.pause_control();
+                if let Some(conv) = self._config.converter.as_ref() {
+                    if let Ok(mut conv) = conv.lock() {
+                        conv.reset();
+                    }
+                }
             }
             AudioRecorderEvent::Stop => {
                 self.running.store(false, Ordering::Release);
@@ -405,6 +454,7 @@ impl<S: MicrophoneSource> Drop for MicrophoneCapture<S> {
 
 /// Write interleaved i16 samples into a ring. Bounded and frame-aligned.
 /// Uses writable_slice+write_commit to avoid committing unaligned partial writes.
+/// Respects ring free space to avoid overwriting unread data.
 /// Returns samples written.
 pub fn write_samples_to_ring(ring: &mut RingProducer<i16>, samples: &[i16], channels: usize) -> usize {
     if samples.is_empty() || channels == 0 {
@@ -414,27 +464,34 @@ pub fn write_samples_to_ring(ring: &mut RingProducer<i16>, samples: &[i16], chan
     if aligned == 0 {
         return 0;
     }
-    let dst = ring.writable_slice();
-    let writable = (dst.len().min(aligned) / channels) * channels;
+    let cap = ring.capacity();
+    let readable = ring.stat().readable.min(cap);
+    let free = cap.saturating_sub(readable);
+    let writable = (free.min(aligned) / channels) * channels;
     if writable == 0 {
         return 0;
     }
+    let dst = ring.writable_slice();
     dst[..writable].copy_from_slice(&samples[..writable]);
     ring.write_commit(writable);
     writable
 }
 
 /// Write silence samples into a ring. Bounded and frame-aligned to `channels`.
+/// Respects ring free space to avoid overwriting unread data.
 /// Returns samples written.
 pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize, channels: usize) -> usize {
     if samples == 0 || channels == 0 {
         return 0;
     }
-    let dst = ring.writable_slice();
-    let aligned = (samples.min(dst.len()) / channels) * channels;
+    let cap = ring.capacity();
+    let readable = ring.stat().readable.min(cap);
+    let free = cap.saturating_sub(readable);
+    let aligned = (samples.min(free) / channels) * channels;
     if aligned == 0 {
         return 0;
     }
+    let dst = ring.writable_slice();
     dst[..aligned].fill(0);
     ring.write_commit(aligned);
     aligned
@@ -448,7 +505,7 @@ mod tests {
     use super::*;
     use catplay_carplay::audio::RingBuffer;
 
-    fn format(channels: u32, rate: u32) -> AudioStreamBasicDescription {
+    fn format(channels: u8, rate: u32) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false)
     }
 
@@ -474,18 +531,14 @@ mod tests {
         let control = AudioRecorderControl::default();
         rec.init(producer, format(2, 48_000), control.clone()).unwrap();
         // No Start event yet - pushing through source should not be possible because source not started.
-        assert_eq!(rec.source().is_started(), false);
-        let mut out = [1i16; 8];
-        let _ = consumer.read(&mut out);
-        assert_eq!(out, [0; 8]);
-        // Even if someone could push, started is false. Init moved producer into rec.init state.
+        assert!(!rec.source().is_started());
         assert!(!control.is_running());
+        // Ring should be empty/unreadable before start.
+        assert_eq!(consumer.stat().readable, 0);
         // Start after init moves ring to source.
         rec.on_event(AudioRecorderEvent::Start);
         assert!(rec.source().is_started());
-        // Before running is set by start? running is set true before source.start in our impl.
-        // But AudioRecorderControl.is_running() is independent - RTP controls it; our gate uses running flag.
-        // No capture before negotiated stream start is satisfied because we don't start source before Start event.
+        assert!(control.is_running());
         let wrote = rec.source_mut().push(&[10, 11, 12, 13]);
         assert_eq!(wrote, 4);
         let mut got = [0i16; 4];
@@ -613,5 +666,30 @@ mod tests {
         let mut got = [0i16; 4];
         let _ = consumer.read(&mut got);
         assert_eq!(got, [1, 2, 5, 6]);
+    }
+
+    #[test]
+    fn async_backend_error_invalidates_capture_and_pauses_control() {
+        let (producer, mut consumer) = RingBuffer::spsc(128);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        );
+        let control = AudioRecorderControl::default();
+        rec.init(producer, format(1, 48_000), control.clone()).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        assert!(control.is_running());
+        rec.source_mut().set_error();
+        // Next event observes poll_error and invalidates.
+        rec.on_event(AudioRecorderEvent::DrainedDataFromRing);
+        assert!(!control.is_running());
+        assert!(!rec.source().is_started());
+        // Further Start should not resume dead stream.
+        rec.on_event(AudioRecorderEvent::Start);
+        assert!(!control.is_running());
+        let mut got = [0i16; 4];
+        let _ = consumer.read(&mut got);
+        assert_eq!(got, [0, 0, 0, 0]);
     }
 }

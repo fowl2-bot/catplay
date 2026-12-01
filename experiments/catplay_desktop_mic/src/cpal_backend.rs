@@ -14,11 +14,16 @@ use std::sync::{
 pub struct CpalMicrophoneSource {
     config: MicrophoneConfig,
     stream: Option<cpal::Stream>,
+    error: Arc<AtomicBool>,
 }
 
 impl CpalMicrophoneSource {
     pub fn new(config: MicrophoneConfig) -> Self {
-        Self { config, stream: None }
+        Self {
+            config,
+            stream: None,
+            error: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -33,6 +38,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
         active_generation: u64,
     ) -> Result<(), CaptureError> {
         self.stop();
+        self.error = Arc::new(AtomicBool::new(false));
         if format.channels_per_frame == 0 || format.sample_rate == 0 {
             return Err(CaptureError::FormatUnsupported(
                 "invalid negotiated format".into(),
@@ -113,15 +119,23 @@ impl MicrophoneSource for CpalMicrophoneSource {
         let err_running = running.clone();
         let err_generation = generation.clone();
         let err_active = active_generation;
+        let err_flag = self.error.clone();
+        err_flag.store(false, Ordering::Release);
         let err_cb = move |_err: cpal::StreamError| {
-            // Fence: only invalidate if this stream is still the active generation.
-            if err_generation.load(Ordering::Acquire) == err_active {
+            // Single atomic generation claim to avoid check-then-act races (176 P1).
+            if err_generation
+                .compare_exchange(err_active, err_active.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 err_running.store(false, Ordering::Release);
-                err_generation.fetch_add(1, Ordering::AcqRel);
+                err_flag.store(true, Ordering::Release);
             }
         };
 
         let out_channels = negotiated.channels as usize;
+        let in_channels = actual_source.channels as usize;
+        let src_rate = actual_source.sample_rate;
+        let dst_rate = negotiated.sample_rate;
         let stream = match supported.sample_format() {
             cpal::SampleFormat::I16 => build_i16_stream(
                 &device,
@@ -131,7 +145,10 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                in_channels,
                 out_channels,
+                src_rate,
+                dst_rate,
                 converter,
                 err_cb,
             )?,
@@ -143,7 +160,10 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                in_channels,
                 out_channels,
+                src_rate,
+                dst_rate,
                 converter,
                 err_cb,
             )?,
@@ -155,7 +175,10 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 running,
                 generation,
                 active_generation,
+                in_channels,
                 out_channels,
+                src_rate,
+                dst_rate,
                 converter,
                 err_cb,
             )?,
@@ -182,6 +205,10 @@ impl MicrophoneSource for CpalMicrophoneSource {
 
     fn stop(&mut self) {
         self.stream = None;
+    }
+
+    fn poll_error(&mut self) -> bool {
+        self.error.load(Ordering::Acquire)
     }
 }
 
@@ -268,11 +295,28 @@ fn convert_or_passthrough(
     (n, n)
 }
 
-fn silence_samples_for_input(input_samples: usize, converter: &Converter) -> usize {
+fn silence_samples_for_input(
+    input_samples: usize,
+    converter: &Converter,
+    in_channels: usize,
+    out_channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> usize {
     if let Some(conv) = converter.as_ref() {
         if let Ok(conv) = conv.try_lock() {
             return conv.output_samples_for_input(input_samples);
         }
+        // Contention fallback: use cached immutable timing metadata (176 P2).
+        let in_ch = in_channels.max(1);
+        let out_ch = out_channels.max(1);
+        let in_frames = input_samples / in_ch;
+        let out_frames = if src_rate == 0 {
+            in_frames
+        } else {
+            ((in_frames as u64 * dst_rate as u64) + src_rate as u64 - 1) / src_rate as u64
+        } as usize;
+        return out_frames.saturating_mul(out_ch);
     }
     input_samples
 }
@@ -298,7 +342,10 @@ fn build_i16_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    in_channels: usize,
     out_channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
@@ -313,22 +360,28 @@ fn build_i16_stream(
                 let mut in_off = 0usize;
                 while in_off < data.len() {
                     let in_chunk = &data[in_off..];
+                    let in_chunk = &in_chunk[..(in_chunk.len() / in_channels) * in_channels];
+                    if in_chunk.is_empty() {
+                        break;
+                    }
                     let out_cap = scratch.len();
                     let (consumed, produced) =
                         convert_or_passthrough(in_chunk, &mut scratch[..out_cap], &converter);
+                    let consumed = (consumed / in_channels) * in_channels;
+                    let produced = (produced / out_channels) * out_channels;
                     if consumed == 0 && produced == 0 {
-                        let silence = silence_samples_for_input(in_chunk.len(), &converter);
+                        let silence = silence_samples_for_input(in_chunk.len(), &converter, in_channels, out_channels, src_rate, dst_rate);
                         push_silence(&mut ring, &control, silence, out_channels);
                         break;
                     }
                     in_off += consumed;
                     if produced > 0 {
-                        let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels);
-                        if wrote > 0 {
-                            control.added_data_to_ring();
+                        if !should_capture(&running, &generation, active_generation) {
+                            break;
                         }
-                        if wrote < (produced / out_channels) * out_channels {
-                            // Ring full: drop remaining produced output to preserve bounded RT behavior.
+                        let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels);
+                        if wrote > 0 && should_capture(&running, &generation, active_generation) {
+                            control.added_data_to_ring();
                         }
                     }
                 }
@@ -348,11 +401,16 @@ fn build_f32_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    in_channels: usize,
     out_channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
-    let mut input_i16 = vec![0i16; 4096];
+    let in_channels = in_channels.max(1);
+    let in_chunk_samples = (4096 / in_channels) * in_channels;
+    let mut input_i16 = vec![0i16; in_chunk_samples.max(in_channels)];
     let mut scratch = vec![0i16; 8192];
     device
         .build_input_stream(
@@ -362,6 +420,10 @@ fn build_f32_stream(
                     return;
                 }
                 for chunk in data.chunks(input_i16.len()) {
+                    let chunk = &chunk[..(chunk.len() / in_channels) * in_channels];
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     for (dst, &s) in input_i16[..chunk.len()].iter_mut().zip(chunk.iter()) {
                         let s = (s * 32768.0).clamp(-32768.0, 32767.0);
                         *dst = s as i16;
@@ -372,15 +434,20 @@ fn build_f32_stream(
                         let in_chunk = &input[in_off..];
                         let (consumed, produced) =
                             convert_or_passthrough(in_chunk, &mut scratch[..], &converter);
+                        let consumed = (consumed / in_channels) * in_channels;
+                        let produced = (produced / out_channels.max(1)) * out_channels.max(1);
                         if consumed == 0 && produced == 0 {
-                            let silence = silence_samples_for_input(in_chunk.len(), &converter);
-                            push_silence(&mut ring, &control, silence, out_channels);
+                            let silence = silence_samples_for_input(in_chunk.len(), &converter, in_channels, out_channels.max(1), src_rate, dst_rate);
+                            push_silence(&mut ring, &control, silence, out_channels.max(1));
                             break;
                         }
                         in_off += consumed;
                         if produced > 0 {
-                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels);
-                            if wrote > 0 {
+                            if !should_capture(&running, &generation, active_generation) {
+                                break;
+                            }
+                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels.max(1));
+                            if wrote > 0 && should_capture(&running, &generation, active_generation) {
                                 control.added_data_to_ring();
                             }
                         }
@@ -402,11 +469,16 @@ fn build_u16_stream(
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     active_generation: u64,
+    in_channels: usize,
     out_channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, CaptureError> {
-    let mut input_i16 = vec![0i16; 4096];
+    let in_channels = in_channels.max(1);
+    let in_chunk_samples = (4096 / in_channels) * in_channels;
+    let mut input_i16 = vec![0i16; in_chunk_samples.max(in_channels)];
     let mut scratch = vec![0i16; 8192];
     device
         .build_input_stream(
@@ -416,6 +488,10 @@ fn build_u16_stream(
                     return;
                 }
                 for chunk in data.chunks(input_i16.len()) {
+                    let chunk = &chunk[..(chunk.len() / in_channels) * in_channels];
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     for (dst, &s) in input_i16[..chunk.len()].iter_mut().zip(chunk.iter()) {
                         *dst = (i32::from(s) - 32768) as i16;
                     }
@@ -425,15 +501,20 @@ fn build_u16_stream(
                         let in_chunk = &input[in_off..];
                         let (consumed, produced) =
                             convert_or_passthrough(in_chunk, &mut scratch[..], &converter);
+                        let consumed = (consumed / in_channels) * in_channels;
+                        let produced = (produced / out_channels.max(1)) * out_channels.max(1);
                         if consumed == 0 && produced == 0 {
-                            let silence = silence_samples_for_input(in_chunk.len(), &converter);
-                            push_silence(&mut ring, &control, silence, out_channels);
+                            let silence = silence_samples_for_input(in_chunk.len(), &converter, in_channels, out_channels.max(1), src_rate, dst_rate);
+                            push_silence(&mut ring, &control, silence, out_channels.max(1));
                             break;
                         }
                         in_off += consumed;
                         if produced > 0 {
-                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels);
-                            if wrote > 0 {
+                            if !should_capture(&running, &generation, active_generation) {
+                                break;
+                            }
+                            let wrote = write_samples_to_ring(&mut ring, &scratch[..produced], out_channels.max(1));
+                            if wrote > 0 && should_capture(&running, &generation, active_generation) {
                                 control.added_data_to_ring();
                             }
                         }
