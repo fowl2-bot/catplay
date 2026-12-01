@@ -17,15 +17,6 @@ async-trait = "0.1.89"
 fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }
 libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
 
-[features]
-default = []
-desktop-app = ["catplay_desktop/desktop"]
-
 [dev-dependencies]
 futures = "0.3.31"
 bytes = "1.10.1"
-
-[[bin]]
-name = "catplay-receiver-smoke"
-path = "src/bin/receiver_smoke.rs"
-required-features = ["desktop-app"]
