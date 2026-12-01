@@ -49,6 +49,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     invites_blocked: bool,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     last_mac: Option<MacAddr6>,
+    #[cfg(target_os = "linux")]
     just_works_repair_window: catplay_bt::JustWorksRepairWindow,
 
     // BT "last-connect" cache file
@@ -98,6 +99,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 invites_blocked: false,
                 admission: Arc::new(|| true),
                 last_mac: None,
+                #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
@@ -304,9 +306,10 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
     }
 
-    /// Opens a bounded, peer-specific Just Works re-pair window. Standard
+    /// Linux BlueZ only. Opens a bounded, peer-specific Just Works re-pair window. Standard
     /// Just Works authorization remains denied outside this window, and numeric
     /// comparison still requires explicit user resolution.
+    #[cfg(target_os = "linux")]
     pub fn open_just_works_repair_window(&self, peer: MacAddr6, duration: Duration) {
         self.just_works_repair_window.open(&peer.to_string(), duration);
     }
@@ -315,6 +318,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     /// This is bounded to the known peer identity and never touches unrelated devices.
     /// A bounded Just Works re-pair window is opened for the same peer so recovery
     /// can complete without unconditional trust.
+    #[cfg(target_os = "linux")]
     pub async fn forget_authorized_peer(&mut self) -> Result<(), CarPlayWirelessGadgetError> {
         self.last_bt_peer_task.take();
         let peer = self.get_bt_last_connect().or(self.last_bt_peer);
@@ -494,6 +498,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|e| LocalError::Bluetooth(e.into()))?;
                 // Deny standard Just Works by default; only allow a bounded,
                 // peer-specific re-pair window explicitly opened for recovery.
+                #[cfg(target_os = "linux")]
                 mgr.set_just_works_gate(self.just_works_repair_window.gate());
 
                 self.bluetooth.replace(mgr);
