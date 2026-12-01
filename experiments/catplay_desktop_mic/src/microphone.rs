@@ -2,7 +2,10 @@ use catplay_carplay::{
     audio::{AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingProducer},
     rtsp_frame::{RtspError, RtspResult},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 
 /// Explicit opt-in token. Microphone capture must never start without one.
 /// This type is intentionally not constructible from arbitrary external code
@@ -86,6 +89,7 @@ enum GatePhase { Paused, Starting, Running, Closed }
 pub struct CaptureGate {
     phase: Arc<Mutex<GatePhase>>,
     control: AudioRecorderControl,
+    committed_boundary: Arc<AtomicUsize>,
 }
 
 pub struct CaptureGuard<'a> {
@@ -94,7 +98,18 @@ pub struct CaptureGuard<'a> {
 
 impl CaptureGate {
     fn new(control: AudioRecorderControl) -> Self {
-        Self { phase: Arc::new(Mutex::new(GatePhase::Paused)), control }
+        Self {
+            phase: Arc::new(Mutex::new(GatePhase::Paused)),
+            control,
+            committed_boundary: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Shared producer-commit watermark (ring consumed + readable). Updated by
+    /// capture callbacks after commits; read at pause under the phase lock so
+    /// fast pause/resume can discard exactly pre-pause audio.
+    pub fn committed_boundary_handle(&self) -> Arc<AtomicUsize> {
+        self.committed_boundary.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, GatePhase> {
@@ -155,7 +170,9 @@ impl CaptureGate {
         let mut phase = self.lock();
         if *phase != GatePhase::Closed {
             *phase = GatePhase::Paused;
+            let boundary = self.committed_boundary.load(Ordering::Acquire);
             self.control.pause();
+            self.control.mark_pause_discard_boundary(boundary);
         }
     }
 
@@ -315,6 +332,11 @@ impl SyntheticMicrophoneSource {
         };
         let Some(_guard) = state.gate.try_running() else { return 0; };
         let n = write_samples_to_ring(&mut state.ring, samples, state.channels);
+        let stat = state.ring.stat();
+        state
+            .gate
+            .committed_boundary_handle()
+            .store(stat.consumed.saturating_add(stat.readable), Ordering::Release);
         if n > 0 {
             state.control.added_data_to_ring();
         }
@@ -329,6 +351,11 @@ impl SyntheticMicrophoneSource {
         let Some(_guard) = state.gate.try_running() else { return 0; };
         let samples = frames.saturating_mul(state.channels);
         let n = write_silence_to_ring(&mut state.ring, samples, state.channels);
+        let stat = state.ring.stat();
+        state
+            .gate
+            .committed_boundary_handle()
+            .store(stat.consumed.saturating_add(stat.readable), Ordering::Release);
         if n > 0 {
             state.control.added_data_to_ring();
         }

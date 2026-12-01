@@ -110,6 +110,11 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             return Ok(());
         }
         let discard_on_pause = self.control.discard_queued_on_pause();
+        let pause_boundary = if discard_on_pause {
+            self.control.pause_discard_boundary()
+        } else {
+            None
+        };
         if !running {
             if discard_on_pause {
                 if let Some(recorder) = self.recorder.as_mut() {
@@ -119,7 +124,11 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                         self.applied_pause = paused_total;
                     }
                     let consumed = recorder.total_consumed();
-                    recorder.discard_paused_queued_audio(true);
+                    if let Some(boundary) = pause_boundary {
+                        recorder.mark_pause_discard_boundary(boundary);
+                    } else {
+                        recorder.discard_paused_queued_audio(true);
+                    }
                     if recorder.total_consumed() != consumed {
                         if let Some(sink) = self.recorder_sink.as_mut() {
                             sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
@@ -137,7 +146,13 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             }
             let mut consumed = recorder.total_consumed();
             if discard_on_pause {
+                if let Some(boundary) = pause_boundary {
+                    recorder.mark_pause_discard_boundary(boundary);
+                }
                 recorder.finish_pause_discard();
+                if pause_boundary.is_some() {
+                    self.control.clear_pause_discard_boundary();
+                }
             }
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
@@ -451,6 +466,83 @@ mod tests {
             .events
             .iter()
             .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
+    }
+
+    #[tokio::test]
+    async fn live_capture_fast_pause_resume_without_intervening_reconcile_discards_stale_only() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+
+        // Fast pause/resume with no reconcile in between. Capture boundary at the
+        // actual pause point, as CaptureGate.pause() does under the producer gate.
+        let pause_boundary = {
+            let mut capture = capture.lock().unwrap();
+            let stat = capture.ring.as_mut().unwrap().stat();
+            stat.consumed.saturating_add(stat.readable)
+        };
+        control.pause();
+        control.mark_pause_discard_boundary(pause_boundary);
+        control.start();
+
+        // Fresh post-resume data arrives before transport reconciliation.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
+        assert!(capture
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
+    }
+
+    #[tokio::test]
+    async fn live_capture_fast_pause_resume_discards_stale_pending_packets() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        // Encode stale packet but keep it pending in the transmit queue.
+        peer.blocked.set(true);
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+
+        // Fast pause/resume with no reconcile in between.
+        let pause_boundary = {
+            let mut capture = capture.lock().unwrap();
+            let stat = capture.ring.as_mut().unwrap().stat();
+            stat.consumed.saturating_add(stat.readable)
+        };
+        control.pause();
+        control.mark_pause_discard_boundary(pause_boundary);
+        control.start();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
     }
 
     #[tokio::test]

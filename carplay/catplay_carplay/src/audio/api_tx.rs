@@ -28,6 +28,7 @@ struct RecorderState {
     paused_at: Option<Instant>,
     paused_total: Duration,
     discard_queued_on_pause: bool,
+    pause_discard_boundary: Option<usize>,
 }
 
 /// Controls encoding/transmission independently of writing to the PCM ring.
@@ -81,6 +82,26 @@ impl AudioRecorderControl {
 
     pub fn discard_queued_on_pause(&self) -> bool {
         self.state.lock().unwrap().discard_queued_on_pause
+    }
+
+    /// Capture the producer/consumer ring boundary at pause time. Only meaningful
+    /// when discard-on-pause is enabled; ignored otherwise to preserve generic
+    /// recorder semantics.
+    pub fn mark_pause_discard_boundary(&self, boundary: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.discard_queued_on_pause {
+            state.pause_discard_boundary = Some(
+                state.pause_discard_boundary.unwrap_or(boundary).max(boundary),
+            );
+        }
+    }
+
+    pub(crate) fn pause_discard_boundary(&self) -> Option<usize> {
+        self.state.lock().unwrap().pause_discard_boundary
+    }
+
+    pub(crate) fn clear_pause_discard_boundary(&self) {
+        self.state.lock().unwrap().pause_discard_boundary = None;
     }
 
     pub fn is_failed(&self) -> bool {

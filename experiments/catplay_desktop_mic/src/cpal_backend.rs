@@ -6,7 +6,7 @@ use crate::microphone::{
 };
 use catplay_carplay::audio::{AudioRecorderControl, AudioStreamBasicDescription, RingProducer};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 pub struct CpalMicrophoneSource {
     config: MicrophoneConfig,
@@ -253,6 +253,7 @@ fn build_stream<T: cpal::SizedSample>(
 ) -> Result<cpal::Stream, CaptureError> {
     let mut input = vec![0i16; (4096 / in_channels * in_channels).max(in_channels)];
     let mut scratch = vec![0i16; (8192 / out_channels * out_channels).max(out_channels)];
+    let boundary_handle = gate.committed_boundary_handle();
     device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -288,6 +289,11 @@ fn build_stream<T: cpal::SizedSample>(
                 }
                 Ok(())
             })();
+            let stat = ring.stat();
+            boundary_handle.store(
+                stat.consumed.saturating_add(stat.readable),
+                Ordering::Release,
+            );
             drop(guard);
             if result.is_err() { gate.fail(); }
         },

@@ -157,6 +157,33 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         discard
     }
 
+    /// Apply an explicit pause-discard boundary captured at the producer gate.
+    /// This is authoritative for fast pause/resume where no reconcile ran while
+    /// paused. Pending encoded packets are stale and are drained.
+    pub(crate) fn mark_pause_discard_boundary(&mut self, boundary: usize) {
+        let stat = self.ring.stat();
+        let boundary = boundary.max(stat.consumed);
+        match self.pause_discard_up_to {
+            None => {
+                self.pause_discard_up_to = Some(boundary);
+            }
+            Some(limit) => {
+                self.pause_discard_up_to = Some(limit.max(boundary));
+            }
+        }
+        while let Some(packet) = self.pending_transmit.pop_front() {
+            self.empty_buffers.push_back(packet.buffer);
+        }
+        let Some(limit) = self.pause_discard_up_to else { return; };
+        let discard = limit.saturating_sub(stat.consumed).min(stat.readable);
+        if discard == 0 {
+            return;
+        }
+        let frames = (discard / self.frame_size_in_samples.get()) as u64;
+        self.ring.read_commit(discard);
+        self.ts += frames;
+    }
+
     /// Discard any remaining pre-pause audio up to the pause boundary, then
     /// clear the boundary so post-resume capture flows normally.
     pub(crate) fn finish_pause_discard(&mut self) -> usize {
