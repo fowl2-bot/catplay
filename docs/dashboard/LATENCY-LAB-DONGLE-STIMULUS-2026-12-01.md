@@ -322,3 +322,241 @@ active silent Media stream; exact per-marker frame-to-packet mapping under
 gaps; phone mic selection and same-route capture calibration; #281 real
 clock evidence for native exclusive variant. These are implementation
 and experiment gates, not asserted capabilities.
+
+## 8. Deeper audit: direct upstream observation and common-clock calibration
+
+Follow-up, 2026-12-01; source baseline unchanged. This section refines the
+earlier recommendation, not an implementation or authorization. Prioritize a
+pass-through phone-origin marker as well as a substituted dongle marker.
+The former may answer the upstream question more directly than subtracting
+two uncalibrated acoustic measurements.
+
+### 8.1 Exact ingress and egress observation
+
+The receive-side `carplay/catplay_carplay/src/rtp/play/rtp_player.rs` commits
+decoded PCM to its output ring (`write_commit(decoded_samples)` in the
+normal and alternate decode paths). A marker detector scoped to the
+negotiated phone Media generation at that commit can give a decode-to-ring
+boundary r, including phone render/encode, network and receive jitter/decode.
+Alternatively detect only inside the C2A proxy worker as it consumes the
+source (boundary p); p includes source ring residence and worker scheduling.
+These are different metrics. A timestamp on a callback after correlation
+completes is not a timestamp for the first marker sample. Record monotonic
+brackets on each contributing committed chunk and logical sample ranges,
+then resolve the detected marker's first-frame interval retrospectively.
+If detection spans chunks, retain bounded metadata and a bounded matched
+filter state, not media recordings. Do not claim finer wall-clock arrival
+precision than the timestamp brackets, even with sample-accurate matching.
+
+Preferred first design order:
+1. Passive ingress marker observation and accepted-send marker metadata.
+   No audio injection required; unaffected media path by construction
+   (still needs bounded cost, policy/privacy review, separate implementation
+   authorization). Only inspect during an explicit test and match the known
+   nonce-derived marker, not arbitrary programme content.
+2. Local substitution through the existing PCM proxy when safe.
+3. External calibrated reference for absolute downstream. Browser mode
+   remains useful for changes even without absolute calibration.
+
+The exact ring hazard is in `carplay/catplay_ring/src/ring_buffer.rs`:
+`transfer_from` walks Data, Gap and Overflow, consumes only the available
+timeline, and advances missing samples as gaps. Gap is NOT digital silence.
+`RingSegments` advances consumption unless explicitly abandoned. A generic
+read/modify/write replacement is therefore unsafe. Prefer a scoped
+transform of verified Data segments before destination publish, with
+explicit sample/channel alignment, unchanged gap handling and no change to
+source consumption. Do not wait for a full 50 ms silent span at the expense
+of normal forwarding. If only packet-sized silent runs can be certified
+without buffering, use a shorter coded marker or cancel; do not introduce
+latency to measure latency. An unexpectedly non-silent continuation aborts
+the trial without replacing it; prefix already sent is not retractable.
+Require destination sample offsets to be published with their metadata
+before the recorder can observe the committed data (release/acquire
+ordering); a second asynchronous telemetry queue that races PCM publication
+is insufficient. Use generation plus logical interleaved sample index, not
+a wrapped physical ring address. At recorder input, verify the tag lies in
+the consumed Data interval, divide by channel count for RTP frame index,
+and explicitly invalidate any skipped gap/rewind/encode failure.
+Ordinary off-state must retain the existing transfer path.
+
+`rtp_recorder.rs::drain_encoded_with_clock` samples the pacer clock BEFORE
+the send callback, commits only the accepted prefix and retains a suffix
+after WouldBlock. `rtp_session_tx.rs::flush_recorder` delegates to
+`UdpSocketPeer::send_multiple`; `async/catplay_udp/src/udp_helper_task.rs`
+uses socket sendmmsg. Bracket that actual callback, associate tag metadata
+with the accepted prefix, not pacer commit time, and never assign the
+unsent suffix a send timestamp. Multiple packets accepted in one call
+have a common conservative bracket, not inferred per-packet spacing.
+A later optional TX timestamp would require verification that it describes
+the actual USB/network egress, not just a Linux virtual interface. It cannot
+remove head-unit jitter/playout delay from the metric.
+
+### 8.2 An overdetermined measurement rather than a subtraction
+
+For a phone marker A, observe browser scheduled graph reference P, dongle
+decoded marker r_A (or proxy consume p_A), destination commit q_A, accepted
+send s_A, and acoustic capture index c_A. For a dongle marker B, observe
+q_B, s_B, c_B in the SAME generation and uninterrupted capture. Define
+F(D)=alpha D+beta mapping dongle monotonic to browser monotonic and M(c)
+mapping capture frame to browser time. Treat each event as an interval.
+
+* Direct upstream U_r = F(r_A)-P. No microphone, no HU and no #281
+  exclusive anchor. Still includes the phone graph-to-actual-CarPlay
+  render/encode path and decode; P is a logical reference, not DAC time.
+  U_q and U_s analogous. Clock offset remains a bounded uncertainty.
+* Dongle-local residence Q_A = s_A-r_A (or s_A-q_A) is entirely on D.
+* Acoustic difference residual R =
+  (c_B-c_A)/f_capture - alpha*(s_B-s_A). In common units this is
+  (D_B-D_A)+(air_B-air_A)+(capture_B-capture_A), where D is s-to-speaker.
+  Browser/dongle clock OFFSET cancels exactly; rate error remains.
+  Use actual capture frame intervals, not JS callback intervals.
+* If geometry and capture latency are stable, R measures the CHANGE in
+  downstream delay. It does not measure its absolute level. A shared
+  unknown constant added to both D terms and subtracted from capture
+  produces identical observations. No amount of repetitions or low RTT
+  resolves that structural ambiguity.
+* Closure check: (M(c_A)-P) - U_s - (M(c_B)-F(s_B)) = -R in
+  consistent units. This is an algebraic identity for the same observations,
+  not independent validation. Compare the differential result against
+  independently inserted known delays or an external reference instead.
+* A passive phone marker alone also gives a direct upstream estimate and
+  the combined send-to-capture residual; local marker B is valuable to
+  verify downstream independently of phone waveform generation and to
+  repeat without upstream timing variation.
+
+Illustration only, not observed: suppose A sends at D=1000 ms, B at
+D=1600 ms, microphone detects them 612 ms apart, and alpha=1. Then the
+downstream residual is +12 ms for B. A 20 ms clock-offset mistake has
+no effect on that residual. At 100 ppm relative rate uncertainty the
+600 ms interval contributes ±0.06 ms, but changed mic buffering by 8 ms
+would explain 8 ms of the residual. It would be invalid to label the
+12 ms the absolute downstream latency. A direct r_A observation avoids
+that capture ambiguity for upstream.
+
+Run A/B and B/A (or ABBA blocks), randomize gaps and keep marker spectral
+content, frame position and state matched. Keep reference timing constant
+when changing experimental conditions. AEC may treat a phone-origin
+signal differently from one generated inside the dongle: phone A can be
+present in the phone's echo reference while B is absent. Compare
+correlation shapes, amplitude and rejection rates, not merely lag. If
+processing differs, A/B subtraction is invalid even with unchanged
+reported settings. Prefer same marker envelope and band, with orthogonal
+nonce coding or non-overlapping guard windows; test that cross-template
+correlation is low after codec and DSP. Do not make ultrasonic markers
+the default: speakers, filters, mics and AEC may remove them.
+
+### 8.3 A better physical calibration option: a simultaneous reference
+
+Room EQ Wizard's [measurement/timing reference guide](https://www.roomeqwizard.com/help/help_en-GB/html/makingmeasurements.html)
+(accessed 2026-12-01; undated rolling documentation) is relevant prior
+art: timing from an electrical loopback or a different reference speaker
+can stabilize repeated impulse responses, and asynchronous clock drift
+must be accounted for. Its acoustic reference measures delay relative
+to the reference path, not necessarily an absolute system delay.
+No REW implementation or proprietary assets reused; license not assumed.
+
+A bench reference can eliminate BOTH network clock offset and browser
+capture-latency bias for the calibrated measurement. Two simultaneous
+inputs of one audio interface (not two independent USB microphones):
+channel 1 a safely isolated electrical event or photodiode viewing an
+existing controllable indicator, channel 2 the cabin microphone. The
+reference event must be causally tied to the tagged accepted send,
+with calibrated signed offset delta_ref=t_ref-s and bounded jitter.
+If reference and speaker responses are recorded at indices n_ref,n_mic:
+D_speaker=(n_mic-n_ref)/f_ADC + delta_ref - T_air - delta_channels.
+Calibrate interchannel skew, sample rate and reference path before and
+after. If reference is optical, include LED driver/photodiode/amplifier
+delay; if an acoustic reference transducer is used instead, include its
+emission latency and separate propagation geometry. An existing dongle
+LED is only a candidate after source/board capability and timing are
+verified; do not open, wire or repurpose the device here. A GPIO pulse
+without isolation is not an approved bench connection. A network command
+to a laptop to emit a beep is not a simultaneous timing reference unless
+its variable network/scheduling/DAC latency is independently measured.
+
+A two-channel capture with calibrated send reference gives absolute
+downstream without depending on Safari mic route. To calibrate Safari
+itself, record the same actual car-emitted marker in the reference
+microphone and Safari concurrently; require independently bounded
+mapping between their clocks and known geometric offset, or use a
+shared reference observable in both recordings. A measured differential
+between two reference signals in both recordings aligns rates and
+relative changes, but does NOT by itself identify the fixed offset of
+Safari's ADC-to-graph delivery. Never infer that offset from matching
+one acoustic event with freely fitted clock origins.
+
+### 8.4 Is there a better browser timestamp than AudioWorklet?
+
+New leads, verified 2026-12-01:
+- [W3C WebRTC Encoded Transform, WD 2026-03-19](https://www.w3.org/TR/2026/WD-webrtc-encoded-transform-20260319/)
+  sections 3/4 specify a sender-side captureTime and receiver-side RTP
+  absolute capture time (possibly interpolated or absent), relative to
+  performance.timeOrigin when exposed. This is worth an offline design
+  spike for a **local-only** RTCPeerConnection/encoded transform; it is
+  not proof Safari supplies hardware ADC provenance, nor that encoded
+  frame timing corresponds exactly to the AudioWorklet sample index.
+  Require runtime feature detection and known sample/codec alignment,
+  no STUN/TURN/external peers, no media upload, close on abort; if truly
+  local-only transport cannot be guaranteed, reject. No WebRTC dependency
+  in the first mode. Specification reference only.
+- [Pinned WebKit CoreAudioCaptureUnit.cpp, eaba1c267428516c010a7ede5ae9844a4c8f9ed3](https://chromium.googlesource.com/external/github.com/WebKit/webkit/%2B/eaba1c267428516c010a7ede5ae9844a4c8f9ed3/Source/WebCore/platform/mediastream/mac/CoreAudioCaptureUnit.cpp)
+  (commit date not verified; inspected 2026-12-01), lines 609–620:
+  CoreAudio host/sample timestamps are available internally, but the
+  audioSamplesAvailable call forwards a sample-derived MediaTime. This
+  supports investigating the path, NOT assuming host clock provenance
+  survives browser IPC, WebRTC encoder and graph. Pinned upstream source
+  is not the installed iOS build. No code copied; retain source notices
+  and verify per-file license if any future reuse is proposed.
+- Apple's archived [route change guide](https://developer.apple.com/library/archive/documentation/Audio/Conceptual/AudioSessionProgrammingGuide/HandlingAudioHardwareRouteChanges/HandlingAudioHardwareRouteChanges.html)
+  (2017-era archive), [AVAudioTime](https://developer.apple.com/documentation/avfaudio/avaudiotime),
+  [inputLatency](https://developer.apple.com/documentation/avfaudio/avaudiosession/inputlatency)
+  and [currentRoute](https://developer.apple.com/documentation/avfaudio/avaudiosession/currentroute)
+  (undated API docs, accessed 2026-12-01) give a native iOS alternative:
+  record the input tap's host/sample timestamp validity and sample rate,
+  current physical route, session mode, input latency and route-change
+  notifications. Native code still needs independent timing validation,
+  and session activation may disrupt CarPlay. This is a contingency,
+  not a requirement to ship a native app. API citations only; no sample
+  code reused.
+
+### 8.5 Additional proposed falsification gates
+
+Offline design fixtures (not executed here; research-only):
+- An injected 30 ms upstream delay before r must change U_r and full
+  loop by 30 ms, leave same-state send-to-mic residual unchanged.
+  A 30 ms HU delay must change both acoustic markers by 30 ms if applied
+  to both, so A/B differential remains zero: an intentionally important
+  negative control. If introduced between A/B, residual changes by 30 ms.
+  A 30 ms capture delay has identical acoustic effects to HU delay;
+  external reference or direct ingress observation distinguishes them.
+- A constant +20 ms clock offset changes absolute estimates but leaves
+  R unchanged; 100 ppm skew over 600 ms gives 0.06 ms error. Test both
+  signs and interval arithmetic. A stable 25 ms unknown input delay
+  must never be silently zeroed. Even a perfect correlation score does
+  not fix unobservable latency.
+- Test partial markers at ring boundaries, split stereo frames, gaps,
+  destination capacity changing, cancellation races, accepted send
+  prefix versus unsent suffix, encoder failures and packet wrap. Require
+  exact unchanged off-state transfer/packet behavior; reject incomplete
+  marker IDs rather than reconstructing missing intervals.
+- Define the correlator decision before collecting data: estimate the
+  earliest plausible direct arrival AND strongest peak, retain both
+  when distinguishable, report no unique estimate if competing peaks
+  exceed a predeclared ambiguity threshold. Calibrate threshold against
+  negatives (no marker, different marker, codec, cabin reflections,
+  clipped and voice-processed capture); use >=1000 independent negative
+  windows offline with zero false accepts as an initial gate (rough
+  95% upper probability bound ~0.3% for zero events under independence).
+  Do not interpret synthetic performance as a vehicle result.
+- Assess the practical noise floor using paired differences and report
+  test-retest systematic bound separately. An uncalibrated microphone
+  may suffice for detecting large regressions (e.g. a controlled +50 ms
+  buffer change), even if absolute one-way values remain unavailable.
+  If route or AEC changes, invalidate the entire paired block.
+
+Decision refinement: prioritize a passive tagged phone marker at ingress
+and send boundaries (no injection needed), then a bounded in-stream local
+marker, and only then physical absolute calibration. This yields a useful
+software-only upstream diagnostic and downstream change detector earlier.
+Separate review and authorization still required for implementation and
+for any live activity; #281 remains a distinct exclusive-audio clock issue.
