@@ -43,17 +43,17 @@ checkout and private build caches are mounted; no host-wide home mount or
 hardware devices. Run only trusted source code because it can modify its
 checkout and the shared cache.
 
-Cache locking: MSVC and init-msvc take an exclusive lock on the mutable Wine
-prefix/MSVC install for the whole container run. Xwin uses a separate
-independent lock on the Xwin SDK cache: concurrent Xwin builds take a shared
-lock, and provisioning takes an exclusive lock only while the SDK is being
-downloaded or repaired; already-provisioned Xwin builds therefore remain
-concurrent with each other. Provisioning readiness is detected from
-cargo-xwin's Xwin cache DONE marker for the requested XWIN_ARCH; if the cache
-is incomplete, provisioning is retried under the exclusive Xwin lock. Shell can
-mutate both caches and takes both locks for the whole container run in a fixed
-order: MSVC/Wine lock, then Xwin lock. Lock files are advisory flocks under the
-catplay-build data directory.
+Cache locking is enforced inside the container backend so locks remain held for
+the container lifetime even if the host Podman client is interrupted. MSVC and
+init-msvc take an exclusive advisory flock on the mutable Wine prefix/MSVC
+install for the whole container run. Xwin uses a separate independent exclusive
+advisory flock on the Xwin SDK cache for the whole invocation: cargo-xwin
+v0.24.2 can provision/repair the SDK and rewrites shared xwin/cmake toolchain
+files on every build, so the safe fallback is to serialize Xwin invocations
+rather than allow concurrent shared-cache writes. Linux needs no SDK lock. Shell
+can mutate both caches and takes both locks for the whole container run in a
+fixed order: MSVC/Wine lock, then Xwin lock. Lock files are advisory flocks in
+the mounted catplay-build cache directory.
 
 The checkout is mounted at /work. Linked Git worktrees may refer to Git
 metadata outside the mount; use standalone clones if a build needs that

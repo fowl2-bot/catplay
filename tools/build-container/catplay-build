@@ -11,15 +11,8 @@ cache="$root/cache"
 target="$root/targets/$key/$mode"
 mkdir -p "$cache"/{cargo,xwin,home,msvc} "$target"
 chmod 700 "$cache" "$target"
-# Lock ordering: msvc.lock before xwin.lock. Shell can mutate both caches.
-if [[ "$mode" == msvc || "$mode" == init-msvc || "$mode" == shell ]]; then
-  exec 9>"$root/msvc.lock"
-  flock 9
-fi
-if [[ "$mode" == shell ]]; then
-  exec 8>"$cache/xwin.lock"
-  flock 8
-fi
+# Lock enforcement lives in the container backend so locks remain held for the
+# container lifetime even if the host Podman client is interrupted.
 mounts=(-v "$cache:/cache" -v "$cache/msvc:/msvc" -v "$target:/target")
 work=/work
 if [[ "$mode" != init-msvc ]]; then

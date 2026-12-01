@@ -4,6 +4,7 @@ mode=${1:-}
 [[ $# -gt 0 ]] && shift
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 CACHE_ROOT=${CACHE_ROOT:-/cache}
+MSVC_ROOT=${MSVC_ROOT:-/msvc}
 export CARGO_HOME="${CARGO_HOME:-$CACHE_ROOT/cargo}" XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE_ROOT/xwin}" WINEPREFIX="${WINEPREFIX:-$CACHE_ROOT/wine}" WINEDEBUG="${WINEDEBUG:--all}"
 export PATH=/opt/cargo/bin:$PATH
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_ROOT/xwin-cache}"
@@ -12,56 +13,53 @@ export XDG_RUNTIME_DIR=/tmp/catplay-runtime-$(id -u)
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 mkdir -p "$CARGO_HOME" "$XWIN_CACHE_DIR" "$HOME"
 
+msvc_lock="$CACHE_ROOT/msvc.lock"
 xwin_lock="$CACHE_ROOT/xwin.lock"
-xwin_ready() {
-  local done="$XWIN_CACHE_DIR/xwin/DONE" arch have
-  [[ -f "$done" ]] || return 1
-  have=" $(head -n1 "$done") "
-  IFS=, read -ra _xwin_arches <<< "$XWIN_ARCH"
-  for arch in "${_xwin_arches[@]}"; do
-    [[ "$have" == *" $arch "* ]] || return 1
-  done
+
+lock_msvc() {
+  : > "$msvc_lock"
+  exec 9>"$msvc_lock"
+  flock 9 || { echo 'Failed to lock MSVC/Wine cache.' >&2; exit 1; }
 }
-xwin_provision() {
-  [[ -f $CACHE_ROOT/license-accepted ]] || { echo 'Run catplay-build init-msvc --accept-license after reviewing Microsoft terms.' >&2; exit 2; }
-  cargo xwin cache xwin
+lock_xwin() {
+  : > "$xwin_lock"
+  exec 8>"$xwin_lock"
+  flock 8 || { echo 'Failed to lock Xwin cache.' >&2; exit 1; }
 }
 
 case "$mode" in
   linux) exec cargo "$@";;
   xwin)
-    [[ -f $CACHE_ROOT/license-accepted ]] || { echo 'Run catplay-build init-msvc --accept-license after reviewing Microsoft terms.' >&2; exit 2; }
-    : > "$xwin_lock"
-    exec 9>"$xwin_lock"
-    if ! flock -s 9; then echo 'Failed to lock Xwin cache.' >&2; exit 1; fi
-    if ! xwin_ready; then
-      exec 9>&-
-      exec 9>"$xwin_lock"
-      if ! flock 9; then echo 'Failed to lock Xwin cache for provisioning.' >&2; exit 1; fi
-      if ! xwin_ready; then xwin_provision; fi
-      exec 9>&-
-      exec 9>"$xwin_lock"
-      if ! flock -s 9; then echo 'Failed to lock Xwin cache.' >&2; exit 1; fi
-    fi
+    [[ -f "$CACHE_ROOT/license-accepted" ]] || { echo 'Run catplay-build init-msvc --accept-license after reviewing Microsoft terms.' >&2; exit 2; }
+    # cargo-xwin writes shared xwin/cmake toolchain files on every build and may
+    # provision/repair the SDK; hold a separate exclusive Xwin lock for the whole
+    # invocation. This is independent from the MSVC/Wine lock.
+    lock_xwin
     exec cargo xwin "$@" --target x86_64-pc-windows-msvc;;
   msvc)
-    [[ -f $CACHE_ROOT/msvc-ready && -x /msvc/bin/x64/cl ]] || { echo 'MSVC not initialized.' >&2; exit 2; }
+    lock_msvc
+    [[ -f "$CACHE_ROOT/msvc-ready" && -x "$MSVC_ROOT/bin/x64/cl" ]] || { echo 'MSVC not initialized.' >&2; exit 2; }
     # Wine may lose TEMP/TMP on entering a fresh container.
     wineboot -u
-    export PATH="/msvc/bin/x64:$PATH"
-    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=/msvc/bin/x64/link
-    export CC_x86_64_pc_windows_msvc=/msvc/bin/x64/cl CXX_x86_64_pc_windows_msvc=/msvc/bin/x64/cl AR_x86_64_pc_windows_msvc=/msvc/bin/x64/lib
+    export PATH="$MSVC_ROOT/bin/x64:$PATH"
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$MSVC_ROOT/bin/x64/link"
+    export CC_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" CXX_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" AR_x86_64_pc_windows_msvc=/msvc/bin/x64/lib
     exec cargo "$@" --target x86_64-pc-windows-msvc;;
   init-msvc)
+    lock_msvc
     [[ "${1:-}" == --accept-license ]] || { echo 'Review https://go.microsoft.com/fwlink/?LinkId=2086102 and explicitly pass --accept-license.' >&2; exit 2; }
-    touch $CACHE_ROOT/license-accepted
-    if [[ ! -f $CACHE_ROOT/msvc-ready ]]; then
-      cd /msvc
-      python3 /opt/msvc-wine/vsdownload.py --accept-license --major 17 --sdk-version 10.0.26100 --dest /msvc
+    touch "$CACHE_ROOT/license-accepted"
+    if [[ ! -f "$CACHE_ROOT/msvc-ready" ]]; then
+      cd "$MSVC_ROOT"
+      python3 /opt/msvc-wine/vsdownload.py --accept-license --major 17 --sdk-version 10.0.26100 --dest "$MSVC_ROOT"
       /opt/msvc-wine/install.sh /msvc
-      test -x /msvc/bin/x64/cl
-      touch $CACHE_ROOT/msvc-ready
+      test -x "$MSVC_ROOT/bin/x64/cl"
+      touch "$CACHE_ROOT/msvc-ready"
     fi;;
-  shell) if [[ $# -eq 0 ]]; then exec bash; else exec "$@"; fi;;
+  shell)
+    # Shell can mutate both caches. Fixed lock ordering: MSVC/Wine, then Xwin.
+    lock_msvc
+    lock_xwin
+    if [[ $# -eq 0 ]]; then exec bash; else exec "$@"; fi;;
   *) echo 'usage: catplay-build {linux|xwin|msvc|init-msvc|shell} [arguments]' >&2; exit 2;;
 esac

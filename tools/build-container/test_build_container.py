@@ -9,7 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
-LAUNCHER = ROOT / "catplay-build"
 
 
 def write_exe(path: Path, content: str) -> None:
@@ -24,6 +23,14 @@ class BuildContainerTests(unittest.TestCase):
         self.tmpdir = Path(self.tmp.name)
         self.cache = self.tmpdir / "cache"
         self.cache.mkdir()
+        (self.cache / "msvc/bin/x64").mkdir(parents=True)
+        for n in ["cl", "link", "lib"]:
+            p = self.cache / "msvc/bin/x64" / n
+            p.write_text("")
+            p.chmod(0o755)
+        (self.cache / "msvc-ready").write_text("ok\n")
+        (self.cache / "license-accepted").write_text("ok\n")
+        (self.cache / "home").mkdir(parents=True, exist_ok=True)
         self.bin = self.tmpdir / "bin"
         self.bin.mkdir()
         self.log = self.tmpdir / "log"
@@ -32,13 +39,12 @@ class BuildContainerTests(unittest.TestCase):
         self.env["CACHE_ROOT"] = str(self.cache)
         self.env["HOME"] = str(self.cache / "home")
         self.env["XWIN_ARCH"] = "x86_64"
-        (self.cache / "license-accepted").write_text("ok\n")
-        (self.cache / "home").mkdir(parents=True, exist_ok=True)
+        self.env["MSVC_ROOT"] = str(self.cache / "msvc")
 
     def fake_cargo(self, body: str) -> None:
         write_exe(self.bin / "cargo", "#!/bin/bash\nset -euo pipefail\n" + body)
 
-    def run_backend(self, *args, env=None, check=True):
+    def run_backend(self, *args, env=None, check=True, timeout=30):
         e = self.env.copy()
         if env:
             e.update(env)
@@ -48,48 +54,37 @@ class BuildContainerTests(unittest.TestCase):
             cwd=self.tmpdir,
             text=True,
             capture_output=True,
-            timeout=30,
+            timeout=timeout,
         )
         if check and p.returncode != 0:
             raise AssertionError(f"rc={p.returncode}\nstdout={p.stdout}\nstderr={p.stderr}")
         return p
 
-    def test_xwin_concurrent_first_use_provisions_once(self):
-        self.fake_cargo(textwrap.dedent(r"""
-            echo "$$:$*" >> "$LOG"
-            if [[ "${1:-}" == "xwin" && "${2:-}" == "cache" && "${3:-}" == "xwin" ]]; then
-              echo start >> "$PROV"
-              sleep 0.3
-              mkdir -p "$CACHE_ROOT/xwin/xwin"
-              printf 'x86_64\nfile\n' > "$CACHE_ROOT/xwin/xwin/DONE"
-              echo done >> "$PROV"
-              exit 0
-            fi
-            if [[ "${1:-}" == "xwin" ]]; then
-              [[ -f "$CACHE_ROOT/xwin/xwin/DONE" ]] || { echo missing-done >&2; exit 9; }
-              exit 0
-            fi
-            exit 0
-        """))
-        prov = self.tmpdir / "prov"
-        e = {"LOG": str(self.log), "PROV": str(prov)}
-        p1 = subprocess.Popen(["bash", str(BACKEND), "xwin", "build"], env={**self.env, **e}, cwd=self.tmpdir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p2 = subprocess.Popen(["bash", str(BACKEND), "xwin", "build"], env={**self.env, **e}, cwd=self.tmpdir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        o1, e1 = p1.communicate(timeout=20)
-        o2, e2 = p2.communicate(timeout=20)
-        self.assertEqual(p1.returncode, 0, o1 + e1)
-        self.assertEqual(p2.returncode, 0, o2 + e2)
-        lines = prov.read_text().splitlines()
-        self.assertEqual(lines.count("start"), 1)
-        self.assertEqual(lines.count("done"), 1)
+    def popen_backend(self, *args, env=None):
+        e = self.env.copy()
+        if env:
+            e.update(env)
+        return subprocess.Popen(
+            ["bash", str(BACKEND), *args],
+            env=e,
+            cwd=self.tmpdir,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
 
-    def test_xwin_provisioned_builds_concurrent(self):
-        done = self.cache / "xwin/xwin/DONE"
-        done.parent.mkdir(parents=True, exist_ok=True)
-        done.write_text("x86_64\nfile\n")
+    def wait_for(self, path: Path, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if path.exists():
+                return
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {path}")
+
+    def test_xwin_exclusive_whole_invocation_serializes(self):
         self.fake_cargo(textwrap.dedent(r"""
-            if [[ "${1:-}" == "xwin" && "${2:-}" == "cache" ]]; then echo unexpected >&2; exit 7; fi
-            if [[ "${1:-}" == "xwin" ]]; then
+            if [[ "${1:-}" == xwin ]]; then
               echo start $$ >> "$LOG"
               sleep 0.3
               echo end $$ >> "$LOG"
@@ -98,32 +93,27 @@ class BuildContainerTests(unittest.TestCase):
             exit 0
         """))
         e = {"LOG": str(self.log)}
-        t0 = time.time()
-        p1 = subprocess.Popen(["bash", str(BACKEND), "xwin", "build"], env={**self.env, **e}, cwd=self.tmpdir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p2 = subprocess.Popen(["bash", str(BACKEND), "xwin", "build"], env={**self.env, **e}, cwd=self.tmpdir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p1.communicate(timeout=20)
-        p2.communicate(timeout=20)
-        self.assertEqual(p1.returncode, 0)
-        self.assertEqual(p2.returncode, 0)
-        elapsed = time.time() - t0
-        self.assertLess(elapsed, 0.8)
-        self.assertNotIn("unexpected", self.log.read_text() if self.log.exists() else "")
+        p1 = self.popen_backend("xwin", "build", env=e)
+        p2 = self.popen_backend("xwin", "build", env=e)
+        o1, e1 = p1.communicate(timeout=20)
+        o2, e2 = p2.communicate(timeout=20)
+        self.assertEqual(p1.returncode, 0, o1 + e1)
+        self.assertEqual(p2.returncode, 0, o2 + e2)
+        lines = self.log.read_text().splitlines()
+        starts = [i for i, l in enumerate(lines) if l.startswith("start ")]
+        ends = [i for i, l in enumerate(lines) if l.startswith("end ")]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(ends), 2)
+        # Serialized: second start must be after first end.
+        self.assertTrue(ends[0] < starts[1] or ends[1] < starts[0])
 
-    def test_xwin_provision_failure_then_retry(self):
+    def test_xwin_failure_releases_lock_for_retry(self):
         counter = self.tmpdir / "count"
         counter.write_text("0")
         self.fake_cargo(textwrap.dedent(r"""
-            if [[ "${1:-}" == "xwin" && "${2:-}" == "cache" && "${3:-}" == "xwin" ]]; then
-              n=$(cat "$COUNT")
-              n=$((n+1))
-              echo "$n" > "$COUNT"
-              if [[ "$n" == "1" ]]; then echo fail >&2; exit 3; fi
-              mkdir -p "$CACHE_ROOT/xwin/xwin"
-              printf 'x86_64\nfile\n' > "$CACHE_ROOT/xwin/xwin/DONE"
-              exit 0
-            fi
-            if [[ "${1:-}" == "xwin" ]]; then
-              [[ -f "$CACHE_ROOT/xwin/xwin/DONE" ]] || { echo missing >&2; exit 9; }
+            if [[ "${1:-}" == xwin ]]; then
+              n=$(cat "$COUNT"); n=$((n+1)); echo "$n" > "$COUNT"
+              if [[ "$n" == 1 ]]; then echo fail >&2; exit 3; fi
               exit 0
             fi
             exit 0
@@ -131,86 +121,112 @@ class BuildContainerTests(unittest.TestCase):
         e = {"COUNT": str(counter)}
         p = self.run_backend("xwin", "build", env=e, check=False)
         self.assertNotEqual(p.returncode, 0)
-        self.assertFalse((self.cache / "xwin/xwin/DONE").exists())
         p = self.run_backend("xwin", "build", env=e, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(counter.read_text().strip(), "2")
 
-    def test_xwin_interrupt_provision_then_retry(self):
+    def test_xwin_interrupt_releases_lock_for_retry(self):
         ready = self.tmpdir / "ready"
         self.fake_cargo(textwrap.dedent(r"""
-            if [[ "${1:-}" == "xwin" && "${2:-}" == "cache" && "${3:-}" == "xwin" ]]; then
+            if [[ "${1:-}" == xwin ]]; then
               if [[ ! -f "$READY" ]]; then
                 echo started > "$READY"
                 sleep 30
               fi
-              mkdir -p "$CACHE_ROOT/xwin/xwin"
-              printf 'x86_64\nfile\n' > "$CACHE_ROOT/xwin/xwin/DONE"
-              exit 0
-            fi
-            if [[ "${1:-}" == "xwin" ]]; then
-              [[ -f "$CACHE_ROOT/xwin/xwin/DONE" ]] || { echo missing >&2; exit 9; }
               exit 0
             fi
             exit 0
         """))
         e = {"READY": str(ready)}
-        p = subprocess.Popen(["bash", str(BACKEND), "xwin", "build"], env={**self.env, **e}, cwd=self.tmpdir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        for _ in range(100):
-            if ready.exists():
-                break
-            time.sleep(0.05)
-        self.assertTrue(ready.exists())
+        p = self.popen_backend("xwin", "build", env=e)
+        self.wait_for(ready)
         os.killpg(p.pid, signal.SIGTERM)
         try:
             p.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             p.communicate(timeout=5)
-        self.assertFalse((self.cache / "xwin/xwin/DONE").exists())
         p2 = self.run_backend("xwin", "build", env=e, check=False)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
-        self.assertTrue((self.cache / "xwin/xwin/DONE").exists())
 
-    def test_launcher_shell_takes_xwin_lock(self):
-        # fake podman exits immediately; we test lock ordering by holding xwin lock.
-        write_exe(self.bin / "podman", "#!/bin/bash\nexit 0\n")
+    def test_msvc_and_xwin_overlap_independent_locks(self):
+        # Real overlap proves independent lock files.
+        xwin_started = self.tmpdir / "xwin-started"
+        msvc_started = self.tmpdir / "msvc-started"
+        release = self.tmpdir / "release"
+        self.fake_cargo(textwrap.dedent(r"""
+            if [[ "${1:-}" == xwin ]]; then
+              echo xwin > "$XWIN_STARTED"
+              while [[ ! -f "$RELEASE" ]]; do sleep 0.05; done
+              exit 0
+            fi
+            echo msvc > "$MSVC_STARTED"
+            while [[ ! -f "$RELEASE" ]]; do sleep 0.05; done
+            exit 0
+        """))
+        # fake wineboot for msvc
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        e = {
+            "XWIN_STARTED": str(xwin_started),
+            "MSVC_STARTED": str(msvc_started),
+            "RELEASE": str(release),
+        }
+        px = self.popen_backend("xwin", "build", env=e)
+        pm = self.popen_backend("msvc", "build", env=e)
+        self.wait_for(xwin_started)
+        self.wait_for(msvc_started)
+        release.write_text("go\n")
+        ox, ex = px.communicate(timeout=20)
+        om, em = pm.communicate(timeout=20)
+        self.assertEqual(px.returncode, 0, ox + ex)
+        self.assertEqual(pm.returncode, 0, om + em)
+
+    def test_shell_takes_msvc_then_xwin_lock_order(self):
+        # Hold xwin lock: shell should block on xwin after taking msvc (msvc not
+        # taken by us), so acquiring msvc from here should still be possible? No.
+        # Better: hold msvc lock only, shell must block before command and must NOT
+        # hold xwin lock, so we can acquire xwin lock while shell is blocked.
+        msvc_lock = self.cache / "msvc.lock"
         xwin_lock = self.cache / "xwin.lock"
-        xwin_lock.write_text("")
-        # hold exclusive xwin lock in background, shell should block then succeed after release
-        holder = subprocess.Popen(["bash", "-c", f"exec 8>'{xwin_lock}'; flock 8; echo locked > '{self.tmpdir}/locked'; sleep 0.3"], text=True)
-        for _ in range(100):
-            if (self.tmpdir / "locked").exists():
-                break
-            time.sleep(0.02)
-        env = self.env.copy()
-        env["XDG_DATA_HOME"] = str(self.tmpdir / "data")
-        src = self.tmpdir / "proj"
-        src.mkdir()
-        (src / "Cargo.toml").write_text("[package]\nname='x'\nversion='0.0.0'\n")
-        t0 = time.time()
-        p = subprocess.Popen([str(LAUNCHER), "shell", "true"], cwd=src, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = p.communicate(timeout=20)
+        marker = self.tmpdir / "shell-ran"
+        holder_ready = self.tmpdir / "msvc-held"
+        holder = subprocess.Popen([
+            "bash", "-c",
+            f"exec 9>'{msvc_lock}'; flock 9; echo ok > '{holder_ready}'; sleep 0.4"
+        ], start_new_session=True, text=True)
+        self.wait_for(holder_ready)
+        write_exe(self.bin / "touchcmd", f"#!/bin/bash\ntouch '{marker}'\n")
+        p = self.popen_backend("shell", "touchcmd")
+        time.sleep(0.15)
+        self.assertFalse(marker.exists(), "shell ran command while msvc lock held")
+        # Shell is blocked on msvc; xwin lock should be acquirable (not taken yet).
+        probe = subprocess.run(
+            ["bash", "-c", f"exec 8>'{xwin_lock}'; flock -n 8"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(probe.returncode, 0, "xwin lock was held while shell blocked on msvc")
         holder.wait(timeout=5)
-        elapsed = time.time() - t0
+        out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, out + err)
-        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertTrue(marker.exists())
 
+    def test_shell_holds_both_locks_during_command(self):
+        xwin_lock = self.cache / "xwin.lock"
+        msvc_lock = self.cache / "msvc.lock"
+        started = self.tmpdir / "started"
+        release = self.tmpdir / "release"
+        write_exe(self.bin / "hold", f"#!/bin/bash\ntouch '{started}'\nwhile [[ ! -f '{release}' ]]; do sleep 0.05; done\n")
+        p = self.popen_backend("shell", "hold")
+        self.wait_for(started)
+        # Both locks must be held by shell/backend.
+        m = subprocess.run(["bash", "-c", f"exec 9>'{msvc_lock}'; flock -n 9"], capture_output=True)
+        x = subprocess.run(["bash", "-c", f"exec 8>'{xwin_lock}'; flock -n 8"], capture_output=True)
+        self.assertNotEqual(m.returncode, 0, "msvc lock not held during shell")
+        self.assertNotEqual(x.returncode, 0, "xwin lock not held during shell")
+        release.write_text("go\n")
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, out + err)
 
-    def test_xwin_ignores_msvc_lock(self):
-        # MSVC/Wine lock is independent from Xwin SDK lock.
-        msvc = self.tmpdir / "msvc.lock"
-        msvc.write_text("")
-        done = self.cache / "xwin/xwin/DONE"
-        done.parent.mkdir(parents=True, exist_ok=True)
-        done.write_text("x86_64\nfile\n")
-        self.fake_cargo('if [[ "${1:-}" == xwin ]]; then exit 0; fi\nexit 0\n')
-        holder = subprocess.Popen(["bash", "-c", f"exec 9>'{msvc}'; flock 9; sleep 0.3"], text=True)
-        try:
-            p = self.run_backend("xwin", "build", check=False)
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        finally:
-            holder.wait(timeout=5)
 
 if __name__ == "__main__":
     unittest.main()
