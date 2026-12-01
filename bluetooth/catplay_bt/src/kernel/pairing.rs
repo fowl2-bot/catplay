@@ -129,6 +129,12 @@ impl Policy {
                 (crate::PairingKind::NumericComparison, confirmation.passkey)
             }
             PairingMode::JustWorks if confirmation.just_works => (crate::PairingKind::JustWorks, 0),
+            // Consent-preserving trade-off: in JW mode we advertise DisplayYesNo (not
+            // NoInputNoOutput, which would let the kernel auto-accept without userspace
+            // consent). A remote DisplayYesNo peer (typical iPhone) negotiates SSP Numeric
+            // Comparison (confirm_hint=0), so this reject is correct; operators should use
+            // the default numeric mode for such remotes. JW completion requires a
+            // remote-negotiated Just Works confirmation (confirm_hint=1 observed).
             _ => return None,
         };
         let (request, response) = PairingRequest::new(

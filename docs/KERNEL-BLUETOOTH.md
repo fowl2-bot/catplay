@@ -15,11 +15,22 @@ For a separately authorised test deployment only:
   - `numeric` (default): SSP Numeric Comparison, authenticated link keys only
     (`0x05`/`0x08`), `DisplayYesNo` IO capability, `BT_SECURITY_HIGH` on RFCOMM.
   - `just-works-lab`: explicit opt-in lab mode for SSP Just Works. Never
-    default. Requires `NoInputNoOutput` IO capability, `BT_SECURITY_MEDIUM`
-    (encrypted, no unencrypted fallback), distinct mode-scoped link-key storage
-    (`*.just-works.keys`) and allowlist, and accepts only unauthenticated
-    Just Works link-key types (`0x04`/`0x07`). Numeric Comparison authenticated
-    keys (`0x05`/`0x08`) are rejected in this mode and stored separately.
+    default. Uses `DisplayYesNo` IO capability with the MGMT
+    `UserConfirmRequest` `confirm_hint=1` consent-preserving path: the kernel
+    requests userspace confirmation instead of auto-accepting, and link-key
+    admission remains fail-closed (explicit local accept recorded before any
+    MGMT confirm reply and before admitting/persisting a key). Uses
+    `BT_SECURITY_MEDIUM` (encrypted, no unencrypted fallback), distinct
+    mode-scoped link-key storage (`*.just-works.keys`) and allowlist, and
+    accepts only unauthenticated Just Works link-key types (`0x04`/`0x07`).
+    Numeric Comparison authenticated keys (`0x05`/`0x08`) are rejected in this
+    mode and stored separately. Trade-off: `NoInputNoOutput` would let the
+    kernel auto-accept with no userspace consent, so this mode keeps
+    `DisplayYesNo`; a remote `DisplayYesNo` peer (typical iPhone) may negotiate
+    SSP Numeric Comparison (`confirm_hint=0`), which JW mode correctly rejects.
+    Operators should use the default numeric mode for `DisplayYesNo` remotes;
+    JW completion requires a remote-negotiated Just Works confirmation
+    (`confirm_hint=1` observed).
 - Use the CarPlay accessory/receiver mode and the configured HCI adapter.
   The direct backend is not yet supported for the phone-emulation role.
 - The deployment must stop and inhibit bluetoothd and any other radio
@@ -42,7 +53,13 @@ window and explicit per-request local authorization/consent without numeric
 code confirmation. The controller does not auto-accept arbitrary peers and does
 not repurpose the numeric comparison code UI. Linux MGMT `confirm_hint=1`
 requests are accepted only in this mode and still require explicit local
-accept/reject. A mismatched or wrong key type is rejected and not persisted.
+accept/reject. Because the mode uses `DisplayYesNo` for consent preservation
+(not `NoInputNoOutput`, which would allow kernel auto-accept without userspace
+consent), a remote `DisplayYesNo` peer (typical iPhone) may negotiate SSP
+Numeric Comparison (`confirm_hint=0`) and be correctly rejected; operators
+should use the default numeric mode for such remotes, and JW completion
+requires remote-negotiated Just Works (`confirm_hint=1`). A mismatched or wrong
+key type is rejected and not persisted.
 
 ### Headless pairing helper coordination (#447)
 
