@@ -41,6 +41,7 @@ pub struct RtpRecorder<T: AudioEncoder> {
     /// to avoid flooding remote's UDP receive buffer.
     empty_buffers: VecDeque<Box<RtpChaChaBuffer>>,
     pending_transmit: VecDeque<EncodedPacket>,
+    pause_discard_up_to: Option<usize>,
 }
 
 struct EncodedPacket {
@@ -105,6 +106,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 pacer,
                 empty_buffers,
                 pending_transmit: VecDeque::new(),
+                pause_discard_up_to: None,
             },
             producer,
         )
@@ -125,19 +127,45 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         self.pacer.delay(duration);
     }
 
-    /// Discard queued PCM and already-encoded packets so pause/resume cannot
-    /// transmit stale pre-pause audio. Advances the RTP timestamp over dropped
-    /// frames to keep the stream timebase monotonic.
-    pub(crate) fn discard_queued_audio(&mut self) {
-        while let Some(packet) = self.pending_transmit.pop_front() {
-            self.empty_buffers.push_back(packet.buffer);
+    /// Mark/discard pre-pause queued audio. While paused, `extend_boundary`
+    /// advances the discard boundary to include newly queued stale data. On
+    /// resume, keep the boundary fixed so fresh post-resume capture is preserved.
+    /// Returns the number of samples consumed from the ring.
+    pub(crate) fn discard_paused_queued_audio(&mut self, extend_boundary: bool) -> usize {
+        let stat = self.ring.stat();
+        let boundary = stat.consumed.saturating_add(stat.readable);
+        match self.pause_discard_up_to {
+            None => {
+                self.pause_discard_up_to = Some(boundary);
+                while let Some(packet) = self.pending_transmit.pop_front() {
+                    self.empty_buffers.push_back(packet.buffer);
+                }
+            }
+            Some(limit) if extend_boundary => {
+                self.pause_discard_up_to = Some(limit.max(boundary));
+            }
+            Some(_) => {}
         }
-        let readable = self.ring.stat().readable;
-        if readable > 0 {
-            let frames = (readable / self.frame_size_in_samples.get()) as u64;
-            self.ring.read_commit(readable);
-            self.ts += frames;
+        let Some(limit) = self.pause_discard_up_to else { return 0; };
+        let discard = limit.saturating_sub(stat.consumed).min(stat.readable);
+        if discard == 0 {
+            return 0;
         }
+        let frames = (discard / self.frame_size_in_samples.get()) as u64;
+        self.ring.read_commit(discard);
+        self.ts += frames;
+        discard
+    }
+
+    /// Discard any remaining pre-pause audio up to the pause boundary, then
+    /// clear the boundary so post-resume capture flows normally.
+    pub(crate) fn finish_pause_discard(&mut self) -> usize {
+        if self.pause_discard_up_to.is_none() {
+            return 0;
+        }
+        let discarded = self.discard_paused_queued_audio(false);
+        self.pause_discard_up_to = None;
+        discarded
     }
 
     pub fn latency_ms(&self) -> u64 {

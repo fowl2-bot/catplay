@@ -27,6 +27,7 @@ struct RecorderState {
     failed: bool,
     paused_at: Option<Instant>,
     paused_total: Duration,
+    discard_queued_on_pause: bool,
 }
 
 /// Controls encoding/transmission independently of writing to the PCM ring.
@@ -69,6 +70,17 @@ impl AudioRecorderControl {
         state.running = false;
         drop(state);
         self.notify.notify();
+    }
+
+    /// Opt into discarding queued PCM/pending packets when paused. Intended for
+    /// live capture sources where pre-pause audio is stale; default false
+    /// preserves generic recorder prefill/pause semantics.
+    pub fn set_discard_queued_on_pause(&self, discard: bool) {
+        self.state.lock().unwrap().discard_queued_on_pause = discard;
+    }
+
+    pub fn discard_queued_on_pause(&self) -> bool {
+        self.state.lock().unwrap().discard_queued_on_pause
     }
 
     pub fn is_failed(&self) -> bool {

@@ -79,9 +79,9 @@ enum GatePhase { Paused, Starting, Running, Closed }
 /// driver play/pause/drop calls.
 ///
 /// Startup/resume uses an explicit reservation so revocation during a driver
-/// call cannot let the physical device start or transmit after the lease is
-/// revoked. `Starting` blocks PCM commits like `Paused`, but records that a
-/// driver call is in progress and must be cleaned up before the gate is reused.
+/// call cannot commit or transmit PCM after the lease is revoked. `Starting`
+/// blocks PCM commits like `Paused`, but records that a driver call is in
+/// progress and must be cleaned up before the gate is reused.
 #[derive(Clone)]
 pub struct CaptureGate {
     phase: Arc<Mutex<GatePhase>>,
@@ -459,6 +459,7 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         self.active_generation = self.active_generation.wrapping_add(1);
         self.gate = Some(gate);
         self.failed = false;
+        control.set_discard_queued_on_pause(true);
         if let Some(conv) = self._config.converter.as_ref() {
             let mut conv = conv.lock().map_err(|_| RtspError::DisconnectNow)?;
             conv.reset();
