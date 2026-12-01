@@ -1,8 +1,8 @@
 #![cfg(feature = "cpal-capture")]
 
 use crate::microphone::{
-    CaptureError, CaptureGate, MicrophoneConfig, MicrophoneDevice, MicrophoneSource, PcmFormat,
-    PcmSampleConverter, write_samples_to_ring,
+    CaptureError, CaptureGate, CaptureHandoff, MicrophoneConfig, MicrophoneDevice, MicrophoneSource, PcmFormat,
+    PcmSampleConverter,
 };
 use catplay_carplay::audio::{AudioRecorderControl, AudioStreamBasicDescription, RingProducer};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -111,7 +111,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
         }
 
         let err_gate = gate.clone();
-        let err_cb = move |_err: cpal::StreamError| err_gate.fail();
+        let err_cb = move |_err: cpal::StreamError| err_gate.fail_from_callback();
         let in_channels = actual_source.channels as usize;
         let out_channels = negotiated.channels as usize;
         let stream = match supported.sample_format() {
@@ -254,6 +254,7 @@ fn build_stream<T: cpal::SizedSample>(
     let mut input = vec![0i16; (4096 / in_channels * in_channels).max(in_channels)];
     let mut scratch = vec![0i16; (8192 / out_channels * out_channels).max(out_channels)];
     let boundary_handle = gate.committed_boundary_handle();
+    let mut handoff = CaptureHandoff::default();
     device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -282,7 +283,9 @@ fn build_stream<T: cpal::SizedSample>(
                             return Err(());
                         }
                         remaining = &remaining[consumed..];
-                        if write_samples_to_ring(&mut ring, &scratch[..produced], out_channels) > 0 {
+                        let before = ring.stat().written;
+                        handoff.push(&mut ring, &scratch[..produced], out_channels);
+                        if ring.stat().written != before {
                             control.added_data_to_ring();
                         }
                     }
@@ -294,8 +297,8 @@ fn build_stream<T: cpal::SizedSample>(
                 stat.written,
                 Ordering::Release,
             );
+            if result.is_err() { gate.fail_from_callback(); }
             drop(guard);
-            if result.is_err() { gate.fail(); }
         },
         err_cb,
         None,

@@ -119,18 +119,22 @@ impl CaptureGate {
     /// Hold this guard for every PCM commit. Drop before calling fail().
     pub fn try_running(&self) -> Option<CaptureGuard<'_>> {
         let phase = self.phase.try_lock().ok()?;
-        (*phase == GatePhase::Running).then_some(CaptureGuard { _phase: phase })
+        (*phase == GatePhase::Running && !self.control.is_failed()).then_some(CaptureGuard { _phase: phase })
     }
 
     /// Reserve the gate before a driver start/resume call. While reserved,
     /// callbacks cannot commit PCM and revocation can cancel the startup.
     fn reserve_start(&self) -> bool {
         let mut phase = self.lock();
-        if matches!(*phase, GatePhase::Closed | GatePhase::Starting) || self.control.is_failed() {
+        if *phase != GatePhase::Paused || self.control.is_failed() {
             return false;
         }
         *phase = GatePhase::Starting;
         true
+    }
+
+    fn is_running(&self) -> bool {
+        *self.lock() == GatePhase::Running && !self.control.is_failed()
     }
 
     /// Complete a previously reserved startup. Returns false if the startup was
@@ -178,7 +182,7 @@ impl CaptureGate {
     fn close(&self) {
         let mut phase = self.lock();
         *phase = GatePhase::Closed;
-        self.control.pause();
+        self.control.fail();
     }
 
     /// Terminal failure wakes the transport immediately, even with an empty ring.
@@ -189,6 +193,11 @@ impl CaptureGate {
             self.control.fail();
         }
     }
+
+    /// Driver callbacks cannot wait for the phase/control lock. The terminal
+    /// flag fences new commits immediately; transport wake performs cleanup.
+    #[cfg_attr(not(feature = "cpal-capture"), allow(dead_code))]
+    pub(crate) fn fail_from_callback(&self) { self.control.fail_from_callback(); }
 
     pub(crate) fn failed(&self) -> bool { self.control.is_failed() }
 }
@@ -308,6 +317,7 @@ struct SyntheticStarted {
     control: AudioRecorderControl,
     gate: CaptureGate,
     channels: usize,
+    handoff: CaptureHandoff,
 }
 
 impl SyntheticMicrophoneSource {
@@ -330,13 +340,14 @@ impl SyntheticMicrophoneSource {
             return 0;
         };
         let Some(_guard) = state.gate.try_running() else { return 0; };
-        let n = write_samples_to_ring(&mut state.ring, samples, state.channels);
+        let before = state.ring.stat().written;
+        let n = state.handoff.push(&mut state.ring, samples, state.channels);
         let stat = state.ring.stat();
         state
             .gate
             .committed_boundary_handle()
             .store(stat.written, Ordering::Release);
-        if n > 0 {
+        if stat.written != before {
             state.control.added_data_to_ring();
         }
         n
@@ -349,13 +360,14 @@ impl SyntheticMicrophoneSource {
         };
         let Some(_guard) = state.gate.try_running() else { return 0; };
         let samples = frames.saturating_mul(state.channels);
-        let n = write_silence_to_ring(&mut state.ring, samples, state.channels);
+        let before = state.ring.stat().written;
+        let n = state.handoff.push_silence(&mut state.ring, samples, state.channels);
         let stat = state.ring.stat();
         state
             .gate
             .committed_boundary_handle()
             .store(stat.written, Ordering::Release);
-        if n > 0 {
+        if stat.written != before {
             state.control.added_data_to_ring();
         }
         n
@@ -382,6 +394,7 @@ impl MicrophoneSource for SyntheticMicrophoneSource {
             control,
             gate,
             channels,
+            handoff: CaptureHandoff::default(),
         });
         Ok(())
     }
@@ -505,6 +518,7 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                 if self.failed { return; }
                 let Some(gate) = self.gate.clone() else { return; };
                 if self.started {
+                    if gate.is_running() { return; }
                     if !gate.reserve_start() {
                         self.failed = true;
                         self.invalidate();
@@ -613,6 +627,48 @@ pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize, chann
     aligned
 }
 
+/// Producer-owned deferred loss accounting. Do not overwrite unread PCM or
+/// publish gap bitmap changes into occupied ring slots. If the ring is full,
+/// carry missing destination samples as debt and publish bounded gaps before
+/// accepting any later PCM. Debt survives pause (it represents missing active
+/// capture time, not stale audio). A new stream gets a new handoff.
+#[derive(Default)]
+pub(crate) struct CaptureHandoff {
+    pending_gap: usize,
+}
+
+impl CaptureHandoff {
+    pub(crate) fn push(&mut self, ring: &mut RingProducer<i16>, samples: &[i16], channels: usize) -> usize {
+        self.push_inner(ring, samples.len(), channels, |ring| write_samples_to_ring(ring, samples, channels))
+    }
+
+    fn push_silence(&mut self, ring: &mut RingProducer<i16>, samples: usize, channels: usize) -> usize {
+        self.push_inner(ring, samples, channels, |ring| write_silence_to_ring(ring, samples, channels))
+    }
+
+    fn push_inner(
+        &mut self,
+        ring: &mut RingProducer<i16>,
+        samples: usize,
+        channels: usize,
+        write: impl FnOnce(&mut RingProducer<i16>) -> usize,
+    ) -> usize {
+        if channels == 0 { return 0; }
+        let samples = samples / channels * channels;
+        let stat = ring.stat();
+        let available = stat.capacity.saturating_sub(stat.readable);
+        let gap = self.pending_gap.min(available) / channels * channels;
+        if gap != 0 {
+            ring.advance_timeline(gap);
+            self.pending_gap -= gap;
+        }
+        let written = if self.pending_gap == 0 { write(ring) } else { 0 };
+        // Saturate on theoretical usize exhaustion without losing frame alignment.
+        self.pending_gap = self.pending_gap.saturating_add(samples - written) / channels * channels;
+        written
+    }
+}
+
 /// Type alias for backend convenience.
 pub type MicrophoneBackend = Box<dyn MicrophoneSource>;
 
@@ -623,6 +679,26 @@ mod tests {
 
     fn format(channels: u8, rate: u32) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false)
+    }
+
+    #[test]
+    fn overflow_debt_preserves_pcm_and_lost_sample_timeline() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(64);
+        let cap = producer.capacity();
+        let mut handoff = CaptureHandoff::default();
+        assert_eq!(handoff.push(&mut producer, &vec![5; cap], 2), cap);
+        assert_eq!(handoff.push(&mut producer, &[1, 2, 3, 4], 2), 0);
+        assert_eq!(producer.stat().written, cap);
+        let mut original = vec![0; cap];
+        consumer.read(&mut original).unwrap();
+        assert!(original.iter().all(|&x| x == 5));
+        assert_eq!(handoff.push(&mut producer, &[7, 8], 2), 2);
+        assert_eq!(producer.stat().written, cap + 6);
+        let mut result = [0; 6];
+        let report = consumer.read(&mut result).unwrap_err();
+        assert_eq!(report.gaps, 4);
+        assert_eq!(result, [0, 0, 0, 0, 7, 8]);
+        assert_eq!(handoff.pending_gap, 0);
     }
 
     #[test]

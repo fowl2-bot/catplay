@@ -53,6 +53,11 @@ impl AudioEncoder for OpusEncoder {
         self.input
     }
 
+    fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+        *self = Self::new(self.input, self.output)?;
+        Ok(true)
+    }
+
     fn encode(&mut self, samples: &[Self::Sample], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
         let samples_per_packet = self.samples_per_packet;
         let mut consumed = 0;

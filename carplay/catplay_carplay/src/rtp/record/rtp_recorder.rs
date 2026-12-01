@@ -29,6 +29,11 @@ pub struct RtpRecorder<T: AudioEncoder> {
     ts: u64,
     seq: ModSeq<u16>,
     encoder: T,
+    // Preallocated reservation: never retain a borrowed ring slice across a
+    // control transition or invoke an arbitrary codec under the control lock.
+    pcm_scratch: Vec<T::Sample>,
+    encoder_used: bool,
+    needs_codec_reset: bool,
 
     samples_per_packet: NonZeroUsize,
     frame_size_in_samples: NonZeroUsize,
@@ -42,6 +47,12 @@ pub struct RtpRecorder<T: AudioEncoder> {
     empty_buffers: VecDeque<Box<RtpChaChaBuffer>>,
     pending_transmit: VecDeque<EncodedPacket>,
     pause_discard_up_to: Option<usize>,
+}
+
+enum EncodeStep {
+    Empty,
+    Skipped(usize),
+    Packet,
 }
 
 struct EncodedPacket {
@@ -59,6 +70,8 @@ pub enum RtpRecorderError<T: Error> {
     Rtsp(#[from] RtspError),
     #[error("Overflow")]
     Overflow,
+    #[error("Encoder cannot reset at a live capture discontinuity")]
+    DiscontinuityUnsupported,
 }
 
 impl<T: AudioEncoder> RtpRecorder<T> {
@@ -101,11 +114,14 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 ts: 0,
                 seq: ModSeq(0),
                 encoder,
+                pcm_scratch: vec![T::Sample::default(); samples_per_packet.get()],
+                encoder_used: false,
+                needs_codec_reset: false,
                 samples_per_packet,
                 frame_size_in_samples,
                 pacer,
                 empty_buffers,
-                pending_transmit: VecDeque::new(),
+                pending_transmit: VecDeque::with_capacity(Self::UDP_QUEUE_SIZE),
                 pause_discard_up_to: None,
             },
             producer,
@@ -133,10 +149,11 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     /// Returns the number of samples consumed from the ring.
     pub(crate) fn discard_paused_queued_audio(&mut self, extend_boundary: bool) -> usize {
         let stat = self.ring.stat();
-        let boundary = stat.consumed.saturating_add(stat.readable);
+        let boundary = stat.written;
         match self.pause_discard_up_to {
             None => {
                 self.pause_discard_up_to = Some(boundary);
+                self.needs_codec_reset |= self.encoder_used;
                 while let Some(packet) = self.pending_transmit.pop_front() {
                     self.empty_buffers.push_back(packet.buffer);
                 }
@@ -163,6 +180,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     pub(crate) fn mark_pause_discard_boundary(&mut self, boundary: usize) {
         let stat = self.ring.stat();
         let boundary = boundary.max(stat.consumed);
+        self.needs_codec_reset |= self.encoder_used;
         match self.pause_discard_up_to {
             None => {
                 self.pause_discard_up_to = Some(boundary);
@@ -285,66 +303,104 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         Ok(())
     }
 
-    /// One packet or one gap/overflow step. Bounded so capture transitions
-    /// need not wait for an entire recorder flush.
-    fn encode_one(&mut self) -> Result<bool, RtpRecorderError<T::Error>> {
+    /// Reserve one PCM packet under the generation lock. Copy and advance the
+    /// ring atomically with respect to pause/start, but do not run codec, cipher,
+    /// logging or sink callbacks under that lock.
+    fn reserve_one(&mut self, live_capture: bool) -> EncodeStep {
         if self.empty_buffers.is_empty() {
-            return Ok(false);
+            return EncodeStep::Empty;
         }
         let packet_samples = self.samples_per_packet.get();
-        let ts_jump = (packet_samples / self.frame_size_in_samples.get()) as u64;
-        // One transaction per packet: incomplete input stays unread, while
-        // a failed encode consumes the packet and advances its timestamp.
         let mut segments = self.ring.iter_segments(packet_samples, false);
         let mut samples_to_skip = packet_samples;
         let frames = match segments.next() {
             Some(RingSegment::Data(frames)) if frames.len() == packet_samples => Some(frames),
-            // A short Data segment followed by a gap skips this packet.
             Some(RingSegment::Data(_)) if matches!(segments.next(), Some(RingSegment::Gap(_))) => None,
             Some(RingSegment::Gap(n)) | Some(RingSegment::Overflow(n)) => {
-                warn!("Missing audio during recording; skipping at least {n} samples");
                 samples_to_skip = n;
                 None
             }
             Some(RingSegment::Data(_)) | None => {
                 segments.drop_without_commit();
-                return Ok(false);
+                return EncodeStep::Empty;
             }
             Some(RingSegment::Underflow(_)) => unreachable!("underflow emission is disabled"),
         };
-        let Some(frames) = frames else {
+        if let Some(frames) = frames {
+            self.pcm_scratch.copy_from_slice(frames);
+            drop(segments);
+            EncodeStep::Packet
+        } else {
             segments.drop_without_commit();
-            self.rewind_rounding(samples_to_skip);
-            return Ok(true);
-        };
+            if live_capture {
+                // Do not round a live gap beyond the current producer head:
+                // doing so would consume subsequently captured fresh PCM.
+                let frame = self.frame_size_in_samples.get();
+                let readable = self.ring.stat().readable;
+                let skip = samples_to_skip.div_ceil(packet_samples).saturating_mul(packet_samples)
+                    .min(readable) / frame * frame;
+                if skip == 0 { return EncodeStep::Empty; }
+                self.ring.read_commit(skip);
+                self.ts += (skip / frame) as u64;
+                self.needs_codec_reset |= self.encoder_used;
+                EncodeStep::Skipped(skip)
+            } else {
+                self.rewind_rounding(samples_to_skip);
+                EncodeStep::Skipped(samples_to_skip)
+            }
+        }
+    }
 
+    fn reset_codec_if_needed(&mut self) -> Result<(), RtpRecorderError<T::Error>> {
+        if self.needs_codec_reset {
+            if !self.encoder.reset_after_discontinuity().map_err(RtpRecorderError::Codec)? {
+                return Err(RtpRecorderError::DiscontinuityUnsupported);
+            }
+            self.needs_codec_reset = false;
+            self.encoder_used = false;
+        }
+        Ok(())
+    }
+
+    /// Called outside the control lock. The reserved PCM belongs to the old
+    /// epoch even if a pause/resume occurs here. The next reconciliation purges
+    /// its encoded output for live capture; generic recorders retain it.
+    fn complete_step(&mut self, step: EncodeStep) -> Result<bool, RtpRecorderError<T::Error>> {
+        match step {
+            EncodeStep::Empty => return Ok(false),
+            EncodeStep::Skipped(n) => {
+                warn!("Missing audio during recording; skipping at least {n} samples");
+                return Ok(true);
+            }
+            EncodeStep::Packet => {}
+        }
+        let ts_jump = (self.samples_per_packet.get() / self.frame_size_in_samples.get()) as u64;
         let buffer = self.empty_buffers.front_mut().unwrap();
-        if let Err(err) = Self::prepare_packet(
+        self.encoder_used = true;
+        let result = Self::prepare_packet(
             &mut self.cipher,
             &mut self.encoder,
-            frames,
+            &self.pcm_scratch,
             buffer,
             self.stream_type as _,
             ModSeq(self.ts as u32),
             self.seq,
-        ) {
-            drop(segments);
-            self.ts += ts_jump;
-            return Err(err);
-        }
-        drop(segments);
-
-        let meta = RtpPacketMeta {
-            first_ts: self.ts,
-            end_ts: self.ts + ts_jump,
-        };
+        );
+        let meta = RtpPacketMeta { first_ts: self.ts, end_ts: self.ts + ts_jump };
         self.ts += ts_jump;
+        result?;
         self.seq = self.seq + 1;
         self.pending_transmit.push_back(EncodedPacket {
             buffer: self.empty_buffers.pop_front().unwrap(),
             meta,
         });
         Ok(true)
+    }
+
+    fn encode_one(&mut self) -> Result<bool, RtpRecorderError<T::Error>> {
+        self.reset_codec_if_needed()?;
+        let step = self.reserve_one(false);
+        self.complete_step(step)
     }
 
     /// Encode and transmit until input is exhausted or pacing requires a wakeup.
@@ -362,9 +418,16 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         &mut self,
         control: &AudioRecorderControl,
         generation: u64,
+        live_capture: bool,
         callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>,
     ) -> Result<Option<Instant>, RtpRecorderError<T::Error>> {
-        self.flush_guarded(callback, |recorder| control.when_running(generation, || recorder.encode_one()))
+        self.flush_guarded(callback, |recorder| {
+            if let Err(err) = recorder.reset_codec_if_needed() {
+                return Some(Err(err));
+            }
+            let step = control.when_running(generation, || recorder.reserve_one(live_capture))?;
+            Some(recorder.complete_step(step))
+        })
     }
 
     fn flush_guarded(
@@ -461,6 +524,10 @@ pub(super) mod tests {
 
         fn output_type(&self) -> AudioStreamBasicDescription {
             self.input_type()
+        }
+
+        fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+            Ok(true)
         }
 
         fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Infallible> {

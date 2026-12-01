@@ -172,6 +172,11 @@ impl AudioEncoder for AacEncoder {
         self.output
     }
 
+    fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> {
+        *self = Self::new(self.input, self.output)?;
+        Ok(true)
+    }
+
     fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
         let mut consumed = 0;
         let mut written = 0;
