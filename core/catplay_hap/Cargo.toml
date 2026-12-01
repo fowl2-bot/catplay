@@ -37,8 +37,13 @@ uuid = { version = "1.16.0", default-features = false, features = [
     "v4",
     "rng-rand",
 ] }
-openssl = { version = "0.10.75", optional = true }
 libc = "0.2.186"
+
+# OpenSSL is only available/vendored on non-Windows hosts. On Windows targets
+# (including MSVC cross-builds from Linux) the Ring-based fallback is used;
+# this avoids openssl-src's VC-WIN64A Configure, which requires a Windows Perl.
+[target.'cfg(not(windows))'.dependencies]
+openssl = { version = "0.10.75", optional = true }
 
 [features]
 std = [
