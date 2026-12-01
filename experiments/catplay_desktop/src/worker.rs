@@ -43,7 +43,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Bounded wait for actual worker termination after shutdown is requested,
@@ -110,9 +109,10 @@ impl Drop for ShutdownOnDrop {
 
 /// A spawned, supervised worker.
 pub struct SupervisedWorker {
-    /// Kept so the thread is joinable on the bounded-success path; dropped
-    /// (detached) without blocking on timeout. Never `join()` unbounded.
-    handle: Option<JoinHandle<()>>,
+    /// Completion channel; the **only** way termination is observed. The
+    /// `JoinHandle` returned by `spawn` is discarded (thread runs detached
+    /// and self-terminates after sending); `JoinHandle::join` is **never**
+    /// called, so termination waiting is always bounded by `recv_timeout`.
     done: Receiver<WorkerOutcome>,
     shutdown: Arc<AtomicBool>,
 }
@@ -147,11 +147,9 @@ where
         });
 
     match spawn_result {
-        Ok(handle) => Ok(SupervisedWorker {
-            handle: Some(handle),
-            done: done_rx,
-            shutdown,
-        }),
+        // Discard JoinHandle: worker is detached; completion is observed
+        // via `done`; termination is awaited only with `recv_timeout`.
+        Ok(_handle) => Ok(SupervisedWorker { done: done_rx, shutdown }),
         Err(e) => {
             // No worker will ever run; still request orderly shutdown.
             shutdown.store(true, Ordering::Release);
@@ -182,31 +180,23 @@ impl SupervisedWorker {
     /// * `recv_timeout(timeout)` on the completion channel,
     /// * on [`WorkerOutcome::TimedOut`]: worker not killed, not joined, no
     ///   unbounded block; shutdown already requested; error surfaced,
-    /// * `std::thread::JoinHandle::join` is only used on the
-    ///   already-terminated success path (non-blocking in practice) and is
-    ///   never used to wait without a deadline.
-    pub fn join_bounded(mut self, timeout: Duration) -> WorkerOutcome {
+    /// * `std::thread::JoinHandle::join` is **never called**; the
+    ///   `JoinHandle` is discarded at spawn; termination waiting is always
+    ///   bounded by `timeout`. `std` cannot cancel a running thread; on
+    ///   timeout a still-running worker is left detached with shutdown
+    ///   already requested (it can no longer block the caller).
+    pub fn join_bounded(self, timeout: Duration) -> WorkerOutcome {
         self.shutdown.store(true, Ordering::Release);
 
-        let outcome = match self.done.recv_timeout(timeout) {
+        match self.done.recv_timeout(timeout) {
             Ok(outcome) => outcome,
-            Err(RecvTimeoutError::Timeout) => {
-                // Leave thread running; drop handle -> detach. Never join unbounded.
-                return WorkerOutcome::TimedOut(timeout);
-            }
+            Err(RecvTimeoutError::Timeout) => WorkerOutcome::TimedOut(timeout),
             Err(RecvTimeoutError::Disconnected) => {
                 // Sender dropped without sending; defensive (catch_unwind
                 // normally converts panic to WorkerOutcome::Panicked).
-                return WorkerOutcome::Panicked("worker channel disconnected before reporting outcome".to_string());
+                WorkerOutcome::Panicked("worker channel disconnected before reporting outcome".to_string())
             }
-        };
-
-        // Outcome received => worker is finishing; reclaim without blocking on
-        // unprocessed work. (Worker sends its terminal message last.)
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
         }
-        outcome
     }
 
     /// Bounded join using [`DEFAULT_WORKER_JOIN_TIMEOUT`].
