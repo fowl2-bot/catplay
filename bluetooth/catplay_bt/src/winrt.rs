@@ -312,13 +312,19 @@ impl WindowsRfcommStream {
             if status != BluetoothError::Success {
                 return Err(WindowsBluetoothError::Discovery(status));
             }
-            let services = result.Services().at("list matching RFCOMM services")?;
-            if services.Size().at("count matching RFCOMM services")? == 0 {
-                return Err(WindowsBluetoothError::ServiceMissing);
-            }
-            let service = services.GetAt(0).at("open matching RFCOMM service")?;
-            let host = service.ConnectionHostName().at("read remote RFCOMM host")?;
-            let name = service.ConnectionServiceName().at("read remote RFCOMM service name")?;
+            // The WinRT collection interface is not Send. Extract the agile
+            // endpoint values before awaiting the socket connection.
+            let (host, name) = {
+                let services = result.Services().at("list matching RFCOMM services")?;
+                if services.Size().at("count matching RFCOMM services")? == 0 {
+                    return Err(WindowsBluetoothError::ServiceMissing);
+                }
+                let service = services.GetAt(0).at("open matching RFCOMM service")?;
+                (
+                    service.ConnectionHostName().at("read remote RFCOMM host")?,
+                    service.ConnectionServiceName().at("read remote RFCOMM service name")?,
+                )
+            };
             let socket = Self(StreamSocket::new().at("create RFCOMM client socket")?);
             let connect = socket
                 .0
