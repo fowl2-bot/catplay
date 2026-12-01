@@ -737,6 +737,7 @@ pub fn fill_output_i16(
     }
     let Some(conv) = converter.as_mut() else {
         if !source.read_pcm_epoch(fmt.id, epoch, out) || source.audio_epoch(fmt.id) != epoch || !source.audio_valid(fmt.id) { out.fill(0); }
+        else { apply_output_gain(out, source.playback_volume()); }
         return;
     };
     let dst_frames = out.len() / dst_channels;
@@ -796,7 +797,26 @@ pub fn fill_output_i16(
     // Recheck atomic epoch + validity immediately before emitting output.
     if source.audio_epoch(id) != epoch || !source.audio_valid(id) {
         invalidate_output(source, id, converter, out, epoch);
+    } else {
+        apply_output_gain(out, source.playback_volume());
     }
+}
+
+fn apply_output_gain(out: &mut [i16], volume: u8) {
+    let gain = i32::from(volume.min(100));
+    if gain == 100 { return; }
+    for sample in out {
+        *sample = ((i32::from(*sample) * gain) / 100) as i16;
+    }
+}
+
+#[test]
+fn output_gain_mute_and_scale() {
+    let mut samples = [-32768, -1000, 1000, 32767];
+    apply_output_gain(&mut samples, 50);
+    assert_eq!(samples, [-16384, -500, 500, 16383]);
+    apply_output_gain(&mut samples, 0);
+    assert_eq!(samples, [0; 4]);
 }
 
 /// Zero output and reset resampler carry on invalidity / ownership change.

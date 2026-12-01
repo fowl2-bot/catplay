@@ -12,10 +12,32 @@ use std::{
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
+
+struct VolumeSource {
+    inner: Arc<dyn PresentationSource>,
+    volume: Arc<AtomicU8>,
+}
+impl PresentationSource for VolumeSource {
+    fn pop_video(&self) -> Option<(Instant, crate::Frame)> { self.inner.pop_video() }
+    fn is_current(&self, generation: u64) -> bool { self.inner.is_current(generation) }
+    fn can_retain(&self, epoch: u64) -> bool { self.inner.can_retain(epoch) }
+    fn is_projection_active(&self) -> bool { self.inner.is_projection_active() }
+    fn decoder_failed(&self, generation: u64) { self.inner.decoder_failed(generation); }
+    fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool { self.inner.send_touch(generation, report) }
+    fn audio_format(&self) -> Option<PcmFormat> { self.inner.audio_format() }
+    fn read_pcm(&self, id: u64, out: &mut [i16]) { self.inner.read_pcm(id, out); }
+    fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool { self.inner.read_pcm_epoch(id, epoch, out) }
+    fn audio_validity_epoch(&self, id: u64) -> Option<u64> { self.inner.audio_validity_epoch(id) }
+    fn audio_epoch(&self, id: u64) -> u64 { self.inner.audio_epoch(id) }
+    fn audio_valid(&self, id: u64) -> bool { self.inner.audio_valid(id) }
+    fn display_size(&self) -> (u16, u16) { self.inner.display_size() }
+    fn active_display(&self) -> Option<(u16, u16, u32)> { self.inner.active_display() }
+    fn playback_volume(&self) -> u8 { self.volume.load(Ordering::Relaxed) }
+}
 
 enum Output {
     /// Dormant CPAL stream built but NOT playing; no source reads until `activate`.
@@ -251,7 +273,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
 }
 
 fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
-    open_audio_cancellable(source, fmt, session_epoch, None)
+    open_audio_cancellable(source, fmt, session_epoch, None, crate::audio_session::requested_backend())
 }
 
 /// As [`open_audio`], with a cancellation token threaded into the session-helper
@@ -259,7 +281,7 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch
 /// readiness; any produced helper is killed/flushed on cancel; CPAL result is
 /// dropped on cancel. Returns Err on cancel. Caller (AudioController) only
 /// adopts a result whose (format,epoch) still matches.
-fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, cancel: Option<&AtomicBool>) -> Result<Output, Box<dyn Error>> {
+fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, cancel: Option<&AtomicBool>, requested: crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("audio open cancelled".into());
     }
@@ -267,7 +289,6 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, s
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
     }
-    let requested = crate::audio_session::requested_backend();
     let elevated = crate::audio_session::is_elevated();
     let decision = crate::audio_session::decide_backend(requested, elevated);
     eprintln!(
@@ -381,6 +402,7 @@ struct PendingAudio {
 }
 
 struct AudioController {
+    requested_backend: crate::audio_session::AudioBackend,
     output: Option<Output>,
     pending: Option<PendingAudio>,
     audio_format: Option<PcmFormat>,
@@ -393,6 +415,7 @@ struct AudioController {
 impl AudioController {
     fn new() -> Self {
         Self {
+            requested_backend: crate::audio_session::requested_backend(),
             output: None,
             pending: None,
             audio_format: None,
@@ -404,6 +427,16 @@ impl AudioController {
     }
     /// Request cancellation; do NOT drop the in-flight slot — retain until ack
     /// so no second worker is started before the first has drained.
+    fn set_requested_backend(&mut self, requested: crate::audio_session::AudioBackend) {
+        if self.requested_backend != requested {
+            self.requested_backend = requested;
+            self.cancel_pending();
+            self.stop_flush_output();
+            self.audio_format = None;
+            self.retry_count = 0;
+            self.next_retry_at = None;
+        }
+    }
     fn cancel_pending(&mut self) {
         if let Some(p) = self.pending.as_mut() {
             p.cancel.store(true, Ordering::Release);
@@ -548,6 +581,7 @@ impl AudioController {
         let cancel_worker = cancel.clone();
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
+        let requested = self.requested_backend;
         let spawned = std::thread::Builder::new()
             .name("catplay-audio-open".to_string())
             .spawn(move || {
@@ -556,7 +590,7 @@ impl AudioController {
                     let _ = tx.send(AudioOpenMsg::Cancelled);
                     return;
                 }
-                let result = open_audio_cancellable(src, fmt, tag_epoch, Some(&cancel_worker)).map_err(|e| e.to_string());
+                let result = open_audio_cancellable(src, fmt, tag_epoch, Some(&cancel_worker), requested).map_err(|e| e.to_string());
                 if cancel_worker.load(Ordering::Acquire) {
                     if let Ok(o) = result {
                         drop(o); // flush produced helper on cancellation
@@ -717,6 +751,9 @@ fn run_source_combined(
     let mut overlay_buf: Vec<u32> = Vec::new();
     let mut touch = Touch::default();
     let mut audio = AudioController::new();
+    let gain = Arc::new(AtomicU8::new(100));
+    let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
+    let initial_backend = crate::audio_session::requested_backend();
     let inhibitor = inhibitor.map(DisplayInhibitor::new);
     let start = Instant::now();
     let mut stats = PresentationStats::default();
@@ -855,12 +892,19 @@ fn run_source_combined(
                     stats.frames += 1;
                 }
             }
-            if play_audio {
-                let fmt = source.audio_format();
-                audio.poll(&source, fmt, true, Instant::now());
+            let settings = ui.as_deref().map(|panel| panel.settings());
+            let audio_policy = settings.map(|s| s.audio_backend).unwrap_or(crate::settings::AudioBackend::Auto);
+            gain.store(settings.map(|s| s.volume_percent).unwrap_or(100).min(100), Ordering::Relaxed);
+            let requested = match audio_policy {
+                crate::settings::AudioBackend::SystemDefault => crate::audio_session::AudioBackend::Cpal,
+                _ => initial_backend,
+            };
+            audio.set_requested_backend(requested);
+            if play_audio && audio_policy != crate::settings::AudioBackend::Disabled {
+                audio.poll(&audio_source, audio_source.audio_format(), true, Instant::now());
                 audio.failed_flush(Instant::now());
             } else {
-                audio.poll(&source, None, false, Instant::now());
+                audio.poll(&audio_source, None, false, Instant::now());
             }
             // Inhibition is driven by projection ownership (session active or a
             // current frame shown), independent of touch-input focus gating.

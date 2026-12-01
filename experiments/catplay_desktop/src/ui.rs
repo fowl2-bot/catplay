@@ -32,15 +32,11 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 11] = [
+    const ALL: [Field; 7] = [
         Field::Resolution,
         Field::Fps,
-        Field::Aspect,
-        Field::WindowMode,
         Field::AudioBackend,
         Field::Volume,
-        Field::Trace,
-        Field::AutoReconnect,
         Field::Save,
         Field::Reconnect,
         Field::Close,
