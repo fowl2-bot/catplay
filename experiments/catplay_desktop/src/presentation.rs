@@ -17,8 +17,13 @@ use std::{
 };
 
 enum Output {
-    Cpal { _stream: cpal::Stream, failed: Arc<AtomicBool> },
+    Cpal {
+        _stream: cpal::Stream,
+        failed: Arc<AtomicBool>,
+    },
     Session(crate::audio_session::SessionOutput),
+    #[cfg(target_os = "linux")]
+    Pulse(crate::audio_session::PulseOutput),
 }
 
 impl Output {
@@ -26,6 +31,8 @@ impl Output {
         match self {
             Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
             Self::Session(s) => s.failed().load(Ordering::Acquire),
+            #[cfg(target_os = "linux")]
+            Self::Pulse(p) => p.failed().load(Ordering::Acquire),
         }
     }
 }
@@ -181,38 +188,64 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
 
     match decision.effective {
         crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse => {
-            let Some(target) = decision.target else {
-                if decision.effective == crate::audio_session::AudioBackend::Pulse && !elevated {
-                    eprintln!("pulse backend requested but in-process pulse unavailable; falling back to cpal");
-                    return open_cpal_output(source, fmt);
-                }
-                return Err(format!("session backend selected but unavailable: {}", decision.reason).into());
-            };
-            // Prefer stable 48k for session helper compatibility; pump converts as needed.
-            let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
-            let dst = AudioSpec::new(48_000, dst_channels);
-            match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target, decision.effective) {
-                Ok(out) => {
-                    eprintln!(
-                        "audio session helper active: uid={} runtime_dir={} api={}",
-                        target.uid,
-                        target.runtime_dir.display(),
-                        decision.effective.as_str()
-                    );
-                    Ok(Output::Session(out))
-                }
-                Err(e) => {
-                    if matches!(
-                        requested,
-                        crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse
-                    ) {
-                        Err(format!("session audio backend failed: {e}").into())
-                    } else {
+            if let Some(target) = decision.target {
+                // Prefer stable 48k for session helper compatibility; pump converts as needed.
+                let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
+                let dst = AudioSpec::new(48_000, dst_channels);
+                match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target, decision.effective) {
+                    Ok(out) => {
+                        eprintln!(
+                            "audio session helper active: uid={} runtime_dir={} api={}",
+                            target.uid,
+                            target.runtime_dir.display(),
+                            decision.effective.as_str()
+                        );
+                        return Ok(Output::Session(out));
+                    }
+                    Err(e) => {
+                        if matches!(
+                            requested,
+                            crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse
+                        ) {
+                            return Err(format!("session audio backend failed: {e}").into());
+                        }
                         eprintln!("audio session helper unavailable ({e}); falling back to cpal");
-                        open_cpal_output(source, fmt)
+                        return open_cpal_output(source, fmt);
                     }
                 }
             }
+
+            if decision.effective == crate::audio_session::AudioBackend::Pulse && !elevated {
+                #[cfg(target_os = "linux")]
+                {
+                    let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
+                    let dst = AudioSpec::new(48_000, dst_channels);
+                    match crate::audio_session::spawn_pulse_output(source.clone(), fmt, dst) {
+                        Ok(out) => {
+                            eprintln!("audio native pulse backend active (in-process libpulse-simple)");
+                            return Ok(Output::Pulse(out));
+                        }
+                        Err(e) => {
+                            if requested == crate::audio_session::AudioBackend::Pulse {
+                                return Err(format!("native pulse backend failed: {e}").into());
+                            }
+                            eprintln!("native pulse backend unavailable ({e}); falling back to cpal");
+                            return open_cpal_output(source, fmt);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err("native pulse backend is only supported on Linux".into());
+                }
+            }
+
+            Err(format!(
+                "{} backend selected but session target unavailable: {}",
+                decision.effective.as_str(),
+                decision.reason
+            )
+            .into())
         }
         crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt),
     }

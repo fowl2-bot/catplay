@@ -104,6 +104,44 @@ impl Drop for SessionOutput {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub struct PulseOutput {
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    pump: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PulseOutput {
+    pub fn failed(&self) -> Arc<AtomicBool> {
+        self.failed.clone()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PulseOutput {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.failed.store(true, Ordering::Release);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct PulseOutput {
+    _private: (),
+}
+
+#[cfg(not(target_os = "linux"))]
+impl PulseOutput {
+    pub fn failed(&self) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(true))
+    }
+}
+
 pub fn requested_backend() -> AudioBackend {
     match std::env::var(BACKEND_ENV) {
         Ok(v) if !v.trim().is_empty() => AudioBackend::parse(&v).unwrap_or(AudioBackend::Auto),
@@ -113,6 +151,31 @@ pub fn requested_backend() -> AudioBackend {
 
 pub fn is_helper_mode() -> bool {
     std::env::var_os(HELPER_MODE_ENV).is_some()
+}
+
+/// Dispatch the audio session helper if requested by CLI args.
+/// Real receiver binaries must call this before normal radio/auth/bootstrap startup.
+/// Returns `Some(exit_code)` if helper mode was requested and ran, `None` otherwise.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn dispatch_audio_helper_from_args<I, S>(args: I) -> Option<i32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if args
+        .into_iter()
+        .any(|s| s.as_ref() == "--audio-helper-session")
+    {
+        Some(run_audio_helper_session_from_env())
+    } else {
+        None
+    }
+}
+
+/// Convenience: inspect process args and dispatch helper if requested.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn maybe_dispatch_audio_helper_from_env() -> Option<i32> {
+    dispatch_audio_helper_from_args(std::env::args())
 }
 
 /// Discover a safe desktop-user session target. No secrets are read; only
@@ -394,6 +457,55 @@ pub fn spawn_session_output(
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn spawn_pulse_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, dst: AudioSpec) -> Result<PulseOutput, String> {
+    let mut pulse = crate::audio_pulse::PulseSimple::open(dst.rate, dst.channels, "catplay-desktop", "CatPlay audio")?;
+    let failed = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let pump_failed = failed.clone();
+    let pump_stop = stop.clone();
+    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
+
+    let pump = std::thread::Builder::new()
+        .name("catplay-audio-pulse-pump".to_string())
+        .spawn(move || {
+            let mut converter = if src_spec == dst {
+                None
+            } else {
+                match AudioConverter::new(src_spec, dst) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("audio pulse pump: converter init failed: {e}");
+                        pump_failed.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            };
+            let mut dst_buf = vec![0i16; 1024 * dst.channels as usize];
+            while !pump_stop.load(Ordering::Acquire) && !pump_failed.load(Ordering::Acquire) {
+                fill_output_i16(source.as_ref(), fmt, &mut converter, &mut dst_buf);
+                if let Err(e) = pulse.write_i16(&dst_buf) {
+                    eprintln!("audio pulse pump: write failed: {e}");
+                    pump_failed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            let _ = pulse.drain();
+        })
+        .map_err(|e| format!("spawn pulse pump thread: {e}"))?;
+
+    Ok(PulseOutput {
+        stop,
+        failed,
+        pump: Some(pump),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_pulse_output(_source: Arc<dyn PresentationSource>, _fmt: PcmFormat, _dst: AudioSpec) -> Result<PulseOutput, String> {
+    Err("native pulse backend is only supported on Linux".to_string())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn spawn_session_output(
     _source: Arc<dyn PresentationSource>,
@@ -502,7 +614,8 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
 fn run_pulse_helper(rate: u32, channels: u16) -> Result<i32, String> {
     use std::io::Read;
     let mut pulse = crate::audio_pulse::PulseSimple::open(rate, channels, "catplay-desktop", "CatPlay audio")?;
-    // Signal readiness after native PulseAudio stream is opened.
+    // Signal readiness after native PulseAudio stream is opened. After this point
+    // we must not fall back to CPAL: stdout/stdin contract is committed.
     std::io::Write::write_all(&mut std::io::stdout(), READY_MARKER)
         .and_then(|_| std::io::Write::flush(&mut std::io::stdout()))
         .map_err(|e| format!("write readiness marker: {e}"))?;
@@ -532,11 +645,17 @@ fn run_pulse_helper(rate: u32, channels: u16) -> Result<i32, String> {
                     has_pending = true;
                 }
                 if !samples.is_empty() {
-                    pulse.write_i16(&samples)?;
+                    if let Err(e) = pulse.write_i16(&samples) {
+                        eprintln!("audio helper: pulse write failed after readiness: {e}");
+                        return Ok(12);
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("stdin read: {e}")),
+            Err(e) => {
+                eprintln!("audio helper: pulse stdin read failed after readiness: {e}");
+                return Ok(12);
+            }
         }
     }
     let _ = pulse.drain();

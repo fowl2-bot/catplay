@@ -35,12 +35,13 @@ audio output separation and explicit backend selection:
   - `pulse`: native PulseAudio simple API backend (`libpulse-simple`, dlopen,
     no compile-time libpulse-dev dependency). Compatible with PipeWire-Pulse;
     this is a maintained Linux audio API, not ALSA routing and not a pw-play
-    subprocess. When elevated, runs in a desktop-user session helper.
+    subprocess. When not elevated, it plays in-process via libpulse-simple.
+    When elevated, it uses a desktop-user session helper for session access.
   - `session`: session helper with auto API selection (prefers pulse, falls
-    back to CPAL in helper).
+    back to CPAL in helper before readiness is signaled).
   - `cpal`: in-process CPAL.
   - `auto`: elevated + safe target -> session helper (pulse preferred, CPAL
-    fallback); otherwise in-process CPAL.
+    fallback before readiness); otherwise in-process CPAL.
 - Session target discovery uses only non-secret metadata: `CATPLAY_DESKTOP_UID`,
   `SUDO_UID`, `PKEXEC_UID`, and `CATPLAY_XDG_RUNTIME_DIR` or `/run/user/<uid>`.
   The runtime dir must exist and be owned by the target uid, which must have
