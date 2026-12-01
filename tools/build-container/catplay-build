@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+mode=${1:-}
+case "$mode" in linux|xwin|msvc|init-msvc|shell) ;; *) echo 'usage: catplay-build {linux|xwin|msvc|init-msvc|shell} [arguments]' >&2; exit 2;; esac
+shift
+root="${XDG_DATA_HOME:-$HOME/.local/share}/catplay-build"
+src="$(pwd -P)"
+key="$(printf '%s' "$src" | sha256sum | cut -c1-16)"
+cache="$root/cache"
+target="$root/targets/$key/$mode"
+mkdir -p "$cache"/{cargo,xwin,home,msvc} "$target"
+chmod 700 "$cache" "$target"
+if [[ "$mode" == msvc || "$mode" == init-msvc || "$mode" == shell ]]; then
+  exec 9>"$root/msvc.lock"
+  flock 9
+fi
+mounts=(-v "$cache:/cache" -v "$cache/msvc:/msvc" -v "$target:/target")
+work=/work
+if [[ "$mode" != init-msvc ]]; then
+  if [[ ! -f "$src/Cargo.toml" ]]; then echo 'Run from a Rust project root containing Cargo.toml.' >&2; exit 2; fi
+  mounts+=(-v "$src:/work")
+else work=/; fi
+exec podman run --rm --userns=keep-id --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt=no-new-privileges --workdir "$work" --env HOME=/cache/home --env CARGO_TARGET_DIR=/target --env "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" "${mounts[@]}" localhost/catplay-build:1 "$mode" "$@"

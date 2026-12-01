@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+mode=${1:-}
+[[ $# -gt 0 ]] && shift
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+export CARGO_HOME=/cache/cargo XWIN_CACHE_DIR=/cache/xwin WINEPREFIX=/cache/wine WINEDEBUG=-all
+export PATH=/opt/cargo/bin:$PATH
+export XDG_CACHE_HOME=/cache/xwin-cache
+export XWIN_ARCH=${XWIN_ARCH:-x86_64}
+export XDG_RUNTIME_DIR=/tmp/catplay-runtime-$(id -u)
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+mkdir -p "$CARGO_HOME" "$XWIN_CACHE_DIR" "$HOME"
+case "$mode" in
+  linux) exec cargo "$@";;
+  xwin)
+    [[ -f /cache/license-accepted ]] || { echo 'Run catplay-build init-msvc --accept-license after reviewing Microsoft terms.' >&2; exit 2; }
+    exec cargo xwin "$@" --target x86_64-pc-windows-msvc;;
+  msvc)
+    [[ -f /cache/msvc-ready && -x /msvc/bin/x64/cl ]] || { echo 'MSVC not initialized.' >&2; exit 2; }
+    # Wine may lose TEMP/TMP on entering a fresh container.
+    wineboot -u
+    export PATH="/msvc/bin/x64:$PATH"
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=/msvc/bin/x64/link
+    export CC_x86_64_pc_windows_msvc=/msvc/bin/x64/cl CXX_x86_64_pc_windows_msvc=/msvc/bin/x64/cl AR_x86_64_pc_windows_msvc=/msvc/bin/x64/lib
+    exec cargo "$@" --target x86_64-pc-windows-msvc;;
+  init-msvc)
+    [[ "${1:-}" == --accept-license ]] || { echo 'Review https://go.microsoft.com/fwlink/?LinkId=2086102 and explicitly pass --accept-license.' >&2; exit 2; }
+    touch /cache/license-accepted
+    if [[ ! -f /cache/msvc-ready ]]; then
+      cd /msvc
+      python3 /opt/msvc-wine/vsdownload.py --accept-license --major 17 --sdk-version 10.0.26100 --dest /msvc
+      /opt/msvc-wine/install.sh /msvc
+      test -x /msvc/bin/x64/cl
+      touch /cache/msvc-ready
+    fi;;
+  shell) if [[ $# -eq 0 ]]; then exec bash; else exec "$@"; fi;;
+  *) echo 'usage: catplay-build {linux|xwin|msvc|init-msvc|shell} [arguments]' >&2; exit 2;;
+esac
