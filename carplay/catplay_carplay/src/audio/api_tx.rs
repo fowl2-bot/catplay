@@ -24,6 +24,7 @@ pub enum AudioRecorderEvent {
 #[derive(Default)]
 struct RecorderState {
     running: bool,
+    failed: bool,
     paused_at: Option<Instant>,
     paused_total: Duration,
 }
@@ -39,6 +40,9 @@ pub struct AudioRecorderControl {
 impl AudioRecorderControl {
     pub fn start(&self) {
         let mut state = self.state.lock().unwrap();
+        if state.failed {
+            return;
+        }
         if let Some(paused_at) = state.paused_at.take() {
             state.paused_total += paused_at.elapsed();
         }
@@ -57,6 +61,20 @@ impl AudioRecorderControl {
         self.notify.notify();
     }
 
+    /// Terminal backend failure for this recorder session. Wake the transport
+    /// even when no samples are queued; subsequent start cannot revive it.
+    pub fn fail(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.failed = true;
+        state.running = false;
+        drop(state);
+        self.notify.notify();
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.state.lock().unwrap().failed
+    }
+
     pub fn is_running(&self) -> bool {
         self.state.lock().unwrap().running
     }
@@ -64,6 +82,13 @@ impl AudioRecorderControl {
     /// Call after committing data or gaps directly to the producer ring.
     pub fn added_data_to_ring(&self) {
         self.notify.notify();
+    }
+
+    /// Serialize a nonblocking send with failure/pause, so no further
+    /// packets are sent once a terminal failure returns to the caller.
+    pub(crate) fn when_running<R>(&self, send: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.lock().unwrap();
+        state.running.then(send)
     }
 
     pub(crate) fn playback_state(&self) -> (bool, Duration) {

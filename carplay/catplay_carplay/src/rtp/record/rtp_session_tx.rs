@@ -101,6 +101,10 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
 
     fn flush_recorder(&mut self, peer: Option<&dyn UdpSocketPeer<Self>>) -> RtspResult<()> {
         self.transmit_deadline = Deadline::Never;
+        if self.control.is_failed() && !self.stopped {
+            self.stop();
+            return Err(RtspError::DisconnectNow);
+        }
         let (running, paused_total) = self.control.playback_state();
         if self.stopped || !self.ready || !running {
             return Ok(());
@@ -109,11 +113,21 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             recorder.delay_pacing(paused_total - self.applied_pause);
             self.applied_pause = paused_total;
             let consumed = recorder.total_consumed();
-            let result = recorder.flush(&mut |batch| peer.send_multiple(batch));
+            let result = recorder.flush(&mut |batch| {
+                match self.control.when_running(|| peer.send_multiple(batch)) {
+                    Some(result) => result,
+                    None if self.control.is_failed() => Err(RtspError::DisconnectNow),
+                    None => Ok(0),
+                }
+            });
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
                     sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
                 }
+            }
+            if self.control.is_failed() {
+                self.stop();
+                return Err(RtspError::DisconnectNow);
             }
             match result {
                 Ok(wake_at) => {
@@ -361,6 +375,24 @@ mod tests {
             capture.lock().unwrap().events,
             [AudioRecorderEvent::Start, AudioRecorderEvent::DrainedDataFromRing]
         );
+    }
+
+    #[tokio::test]
+    async fn idle_backend_failure_wakes_and_terminates_transport() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.start();
+        session.sleep().await;
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+        control.fail();
+        control.start(); // A late start cannot resurrect a failed recorder.
+        assert!(!control.is_running());
+        assert!(tokio::time::timeout(Duration::from_secs(1), session.sleep()).await.unwrap().is_some());
+        assert!(session.reconcile(Some(&peer)).is_err());
+        assert!(session.stopped);
+        assert_eq!(capture.lock().unwrap().events, [AudioRecorderEvent::Start, AudioRecorderEvent::Stop]);
     }
 
     struct FailedEncoder;

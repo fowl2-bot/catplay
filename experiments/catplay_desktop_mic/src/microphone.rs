@@ -2,12 +2,7 @@ use catplay_carplay::{
     audio::{AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingProducer},
     rtsp_frame::{RtspError, RtspResult},
 };
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Explicit opt-in token. Microphone capture must never start without one.
 /// This type is intentionally not constructible from arbitrary external code
@@ -75,6 +70,103 @@ pub trait PcmSampleConverter: Send {
     fn reset(&mut self);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatePhase { Paused, Running, Closed }
+
+/// One gate per negotiated recorder. Data callbacks hold a nonblocking guard
+/// across conversion and commit; lifecycle transitions wait for that guard
+/// before resetting the converter or dropping the device. Never hold it across
+/// driver play/pause/drop calls.
+#[derive(Clone)]
+pub struct CaptureGate {
+    phase: Arc<Mutex<GatePhase>>,
+    control: AudioRecorderControl,
+}
+
+pub struct CaptureGuard<'a> {
+    _phase: MutexGuard<'a, GatePhase>,
+}
+
+impl CaptureGate {
+    fn new(control: AudioRecorderControl) -> Self {
+        Self { phase: Arc::new(Mutex::new(GatePhase::Paused)), control }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GatePhase> {
+        self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold this guard for every PCM commit. Drop before calling fail().
+    pub fn try_running(&self) -> Option<CaptureGuard<'_>> {
+        let phase = self.phase.try_lock().ok()?;
+        (*phase == GatePhase::Running).then_some(CaptureGuard { _phase: phase })
+    }
+
+    fn start(&self) -> bool {
+        let mut phase = self.lock();
+        if *phase == GatePhase::Closed || self.control.is_failed() {
+            return false;
+        }
+        *phase = GatePhase::Running;
+        self.control.start();
+        true
+    }
+
+    fn pause(&self) {
+        let mut phase = self.lock();
+        if *phase != GatePhase::Closed {
+            *phase = GatePhase::Paused;
+            self.control.pause();
+        }
+    }
+
+    fn close(&self) {
+        let mut phase = self.lock();
+        *phase = GatePhase::Closed;
+        self.control.pause();
+    }
+
+    /// Terminal failure wakes the transport immediately, even with an empty ring.
+    pub fn fail(&self) {
+        let mut phase = self.lock();
+        if *phase != GatePhase::Closed {
+            *phase = GatePhase::Closed;
+            self.control.fail();
+        }
+    }
+
+    fn failed(&self) -> bool { self.control.is_failed() }
+}
+
+/// One-shot receiver-owned revocation handle. Revoking before initialization
+/// prevents device startup; revoking after initialization terminates the RTP
+/// recorder and closes its PCM gate synchronously.
+#[derive(Default)]
+pub struct MicrophoneLease {
+    state: Mutex<LeaseState>,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    revoked: bool,
+    gate: Option<CaptureGate>,
+}
+
+impl MicrophoneLease {
+    fn bind(&self, gate: CaptureGate) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revoked || state.gate.is_some() { return false; }
+        state.gate = Some(gate);
+        true
+    }
+
+    pub fn revoke(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.revoked = true;
+        if let Some(gate) = &state.gate { gate.fail(); }
+    }
+}
+
 /// Capture source abstraction. Real device backends and synthetic tests implement
 /// this. `start` is called only after a negotiated stream Start event.
 pub trait MicrophoneSource: Send + 'static {
@@ -83,18 +175,11 @@ pub trait MicrophoneSource: Send + 'static {
         ring: RingProducer<i16>,
         format: AudioStreamBasicDescription,
         control: AudioRecorderControl,
-        running: Arc<AtomicBool>,
-        generation: Arc<AtomicU64>,
-        active_generation: u64,
+        gate: CaptureGate,
     ) -> Result<(), CaptureError>;
     fn pause(&mut self);
     fn resume(&mut self);
     fn stop(&mut self);
-    /// Non-blocking check for async backend failure. When true, capture should
-    /// be invalidated and control paused by the owner.
-    fn poll_error(&mut self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,21 +246,18 @@ impl Default for MicrophoneConfig {
 /// and can be asked to push frames deterministically.
 pub struct SyntheticMicrophoneSource {
     state: Option<SyntheticStarted>,
-    error: bool,
 }
 
 struct SyntheticStarted {
     ring: RingProducer<i16>,
     control: AudioRecorderControl,
-    running: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
-    active_generation: u64,
+    gate: CaptureGate,
     channels: usize,
 }
 
 impl SyntheticMicrophoneSource {
     pub fn new() -> Self {
-        Self { state: None, error: false }
+        Self { state: None }
     }
 
     pub fn is_started(&self) -> bool {
@@ -183,7 +265,7 @@ impl SyntheticMicrophoneSource {
     }
 
     pub fn set_error(&mut self) {
-        self.error = true;
+        if let Some(state) = &self.state { state.gate.fail(); }
     }
 
     /// Push interleaved i16 samples. Writes only when running and generation matches.
@@ -192,11 +274,7 @@ impl SyntheticMicrophoneSource {
         let Some(state) = self.state.as_mut() else {
             return 0;
         };
-        if !state.running.load(Ordering::Acquire)
-            || state.generation.load(Ordering::Acquire) != state.active_generation
-        {
-            return 0;
-        }
+        let Some(_guard) = state.gate.try_running() else { return 0; };
         let n = write_samples_to_ring(&mut state.ring, samples, state.channels);
         if n > 0 {
             state.control.added_data_to_ring();
@@ -209,11 +287,7 @@ impl SyntheticMicrophoneSource {
         let Some(state) = self.state.as_mut() else {
             return 0;
         };
-        if !state.running.load(Ordering::Acquire)
-            || state.generation.load(Ordering::Acquire) != state.active_generation
-        {
-            return 0;
-        }
+        let Some(_guard) = state.gate.try_running() else { return 0; };
         let samples = frames.saturating_mul(state.channels);
         let n = write_silence_to_ring(&mut state.ring, samples, state.channels);
         if n > 0 {
@@ -235,17 +309,13 @@ impl MicrophoneSource for SyntheticMicrophoneSource {
         ring: RingProducer<i16>,
         format: AudioStreamBasicDescription,
         control: AudioRecorderControl,
-        running: Arc<AtomicBool>,
-        generation: Arc<AtomicU64>,
-        active_generation: u64,
+        gate: CaptureGate,
     ) -> Result<(), CaptureError> {
         let channels = format.channels_per_frame.max(1) as usize;
         self.state = Some(SyntheticStarted {
             ring,
             control,
-            running,
-            generation,
-            active_generation,
+            gate,
             channels,
         });
         Ok(())
@@ -258,10 +328,6 @@ impl MicrophoneSource for SyntheticMicrophoneSource {
     fn stop(&mut self) {
         self.state = None;
     }
-
-    fn poll_error(&mut self) -> bool {
-        self.error
-    }
 }
 
 /// Backend-neutral microphone capture implementing `AudioRecorder<i16>`.
@@ -269,12 +335,11 @@ impl MicrophoneSource for SyntheticMicrophoneSource {
 /// and avoids live device access in tests.
 pub struct MicrophoneCapture<S: MicrophoneSource> {
     _permission: MicrophonePermission,
+    lease: Option<Arc<MicrophoneLease>>,
     _config: MicrophoneConfig,
     source: S,
     init: Option<InitState>,
-    control: Option<AudioRecorderControl>,
-    running: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
+    gate: Option<CaptureGate>,
     active_generation: u64,
     started: bool,
     failed: bool,
@@ -297,19 +362,23 @@ impl<S: MicrophoneSource> std::fmt::Debug for MicrophoneCapture<S> {
 
 impl<S: MicrophoneSource> MicrophoneCapture<S> {
     pub fn new(permission: MicrophonePermission, config: MicrophoneConfig, source: S) -> Self {
-        let _ = permission;
         Self {
-            _permission: MicrophonePermission { _private: () },
+            _permission: permission,
+            lease: None,
             _config: config,
             source,
             init: None,
-            control: None,
-            running: Arc::new(AtomicBool::new(false)),
-            generation: Arc::new(AtomicU64::new(0)),
+            gate: None,
             active_generation: 0,
             started: false,
             failed: false,
         }
+    }
+
+    /// Tie this recorder to a single receiver ownership period.
+    pub fn with_lease(mut self, lease: Arc<MicrophoneLease>) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     pub fn source(&self) -> &S {
@@ -320,20 +389,13 @@ impl<S: MicrophoneSource> MicrophoneCapture<S> {
         &mut self.source
     }
 
-    fn pause_control(&self) {
-        if let Some(control) = self.control.as_ref() {
-            control.pause();
-        }
-    }
-
     fn invalidate(&mut self) {
-        self.running.store(false, Ordering::Release);
+        if let Some(gate) = self.gate.take() { gate.close(); }
         self.started = false;
-        self.pause_control();
         self.source.stop();
         self.init = None;
-        self.control = None;
     }
+
 }
 
 impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
@@ -351,104 +413,67 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         if format.channels_per_frame == 0 || format.sample_rate == 0 {
             return Err(RtspError::DisconnectNow);
         }
+        let gate = CaptureGate::new(control.clone());
+        if self.lease.as_ref().is_some_and(|lease| !lease.bind(gate.clone())) {
+            return Err(RtspError::Closed);
+        }
         self.active_generation = self.active_generation.wrapping_add(1);
-        self.generation.store(self.active_generation, Ordering::Release);
-        self.running.store(false, Ordering::Release);
+        self.gate = Some(gate);
         self.failed = false;
         if let Some(conv) = self._config.converter.as_ref() {
-            if let Ok(mut conv) = conv.lock() {
-                conv.reset();
-            }
+            let mut conv = conv.lock().map_err(|_| RtspError::DisconnectNow)?;
+            conv.reset();
         }
-        self.control = Some(control.clone());
         self.init = Some(InitState { ring, format, control });
         Ok(())
     }
 
     fn on_event(&mut self, event: AudioRecorderEvent) {
-        if self.started && self.source.poll_error() {
+        if self.gate.as_ref().is_some_and(CaptureGate::failed) {
             self.failed = true;
-            self.running.store(false, Ordering::Release);
-            self.generation.fetch_add(1, Ordering::AcqRel);
             self.invalidate();
+            return;
         }
         match event {
             AudioRecorderEvent::Start => {
-                if self.failed {
-                    self.pause_control();
-                    return;
-                }
+                if self.failed { return; }
+                let Some(gate) = self.gate.clone() else { return; };
                 if self.started {
-                    self.running.store(true, Ordering::Release);
                     self.source.resume();
-                    if let Some(control) = self.control.as_ref() {
-                        control.start();
-                    }
+                    if !gate.start() { self.failed = true; self.invalidate(); }
                     return;
                 }
-                let Some(init) = self.init.take() else {
-                    self.pause_control();
-                    return;
-                };
-                self.running.store(true, Ordering::Release);
-                let control = init.control.clone();
-                match self.source.start(
-                    init.ring,
-                    init.format,
-                    init.control,
-                    self.running.clone(),
-                    self.generation.clone(),
-                    self.active_generation,
-                ) {
-                    Ok(()) => {
-                        if self.source.poll_error() {
-                            self.running.store(false, Ordering::Release);
-                            self.generation.fetch_add(1, Ordering::AcqRel);
-                            self.started = false;
-                            self.failed = true;
-                            self.source.stop();
-                            self.init = None;
-                            self.control = None;
-                            control.pause();
-                        } else {
-                            self.started = true;
-                            self.failed = false;
-                            control.start();
-                        }
-                    }
-                    Err(_) => {
-                        self.running.store(false, Ordering::Release);
-                        self.started = false;
+                let Some(init) = self.init.take() else { return; };
+                match self.source.start(init.ring, init.format, init.control, gate.clone()) {
+                    Ok(()) if gate.start() => self.started = true,
+                    _ => {
+                        gate.fail();
                         self.failed = true;
-                        control.pause();
+                        self.invalidate();
                     }
                 }
             }
             AudioRecorderEvent::Pause => {
-                self.running.store(false, Ordering::Release);
+                let Some(gate) = &self.gate else { return; };
+                gate.pause();
                 self.source.pause();
-                self.pause_control();
                 if let Some(conv) = self._config.converter.as_ref() {
-                    if let Ok(mut conv) = conv.lock() {
-                        conv.reset();
+                    match conv.lock() {
+                        Ok(mut conv) => conv.reset(),
+                        Err(_) => gate.fail(),
                     }
                 }
             }
-            AudioRecorderEvent::Stop => {
-                self.running.store(false, Ordering::Release);
-                self.generation.fetch_add(1, Ordering::AcqRel);
-                self.invalidate();
-            }
+            AudioRecorderEvent::Stop => self.invalidate(),
             AudioRecorderEvent::DrainedDataFromRing => {}
         }
     }
+
 }
 
 impl<S: MicrophoneSource> Drop for MicrophoneCapture<S> {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.source.stop();
+        self.invalidate();
     }
 }
 
@@ -509,12 +534,6 @@ mod tests {
         AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false)
     }
 
-    fn read_all(consumer: &mut catplay_carplay::audio::RingConsumer<i16>, n: usize) -> Vec<i16> {
-        let mut out = vec![0i16; n];
-        let _ = consumer.read(&mut out);
-        out
-    }
-
     #[test]
     fn permission_is_explicit_opt_in() {
         let _p = MicrophonePermission::grant_user_consent();
@@ -522,7 +541,7 @@ mod tests {
 
     #[test]
     fn no_capture_before_negotiated_start() {
-        let (mut producer, mut consumer) = RingBuffer::spsc(256);
+        let (producer, mut consumer) = RingBuffer::spsc(256);
         let mut rec = MicrophoneCapture::new(
             MicrophonePermission::grant_user_consent(),
             MicrophoneConfig::default(),
@@ -583,16 +602,15 @@ mod tests {
     fn stale_generation_push_is_ignored() {
         let (producer, mut consumer) = RingBuffer::spsc(128);
         let mut src = SyntheticMicrophoneSource::new();
-        let running = Arc::new(AtomicBool::new(true));
-        let generation = Arc::new(AtomicU64::new(1));
         let control = AudioRecorderControl::default();
-        src.start(producer, format(1, 48_000), control, running.clone(), generation.clone(), 1)
-            .unwrap();
+        let gate = CaptureGate::new(control.clone());
+        src.start(producer, format(1, 48_000), control, gate.clone()).unwrap();
+        assert!(gate.start());
         assert_eq!(src.push(&[1, 2]), 2);
-        generation.store(2, Ordering::Release);
+        gate.pause();
         assert_eq!(src.push(&[3, 4]), 0);
-        running.store(false, Ordering::Release);
-        generation.store(1, Ordering::Release);
+        gate.close();
+        assert!(!gate.start());
         assert_eq!(src.push(&[5, 6]), 0);
         let mut got = [0i16; 4];
         let _ = consumer.read(&mut got);
@@ -701,6 +719,57 @@ mod tests {
     }
 
     #[test]
+    fn late_old_failure_cannot_pause_replacement() {
+        let old_control = AudioRecorderControl::default();
+        let old_gate = CaptureGate::new(old_control.clone());
+        assert!(old_gate.start());
+        old_gate.close();
+        let new_control = AudioRecorderControl::default();
+        let new_gate = CaptureGate::new(new_control.clone());
+        assert!(new_gate.start());
+        old_gate.fail();
+        assert!(new_control.is_running());
+        assert!(new_gate.try_running().is_some());
+    }
+
+    #[test]
+    fn failure_before_start_cannot_revive_capture() {
+        let control = AudioRecorderControl::default();
+        let gate = CaptureGate::new(control.clone());
+        gate.fail();
+        assert!(!gate.start());
+        assert!(!control.is_running());
+        assert!(gate.try_running().is_none());
+    }
+
+    #[test]
+    fn lease_revocation_before_and_after_init() {
+        for before in [true, false] {
+            let lease = Arc::new(MicrophoneLease::default());
+            let (producer, _) = RingBuffer::spsc(32);
+            let control = AudioRecorderControl::default();
+            let mut rec = MicrophoneCapture::new(
+                MicrophonePermission::grant_user_consent(),
+                MicrophoneConfig::default(),
+                SyntheticMicrophoneSource::new(),
+            ).with_lease(lease.clone());
+            if before { lease.revoke(); }
+            let result = rec.init(producer, format(1, 16000), control.clone());
+            if before { assert!(result.is_err()); } else {
+                result.unwrap();
+                rec.on_event(AudioRecorderEvent::Start);
+                assert!(control.is_running());
+                lease.revoke();
+                assert!(control.is_failed());
+                assert_eq!(rec.source_mut().push(&[9]), 0);
+            }
+            rec.on_event(AudioRecorderEvent::Start);
+            assert!(!control.is_running());
+            assert!(!rec.source().is_started());
+        }
+    }
+
+    #[test]
     fn async_backend_error_invalidates_capture_and_pauses_control() {
         let (producer, mut consumer) = RingBuffer::spsc(128);
         let mut rec = MicrophoneCapture::new(
@@ -713,7 +782,9 @@ mod tests {
         rec.on_event(AudioRecorderEvent::Start);
         assert!(control.is_running());
         rec.source_mut().set_error();
-        // Next event observes poll_error and invalidates.
+        assert!(!control.is_running());
+        assert!(control.is_failed());
+        // The awakened transport stops the recorder; this event also observes failure.
         rec.on_event(AudioRecorderEvent::DrainedDataFromRing);
         assert!(!control.is_running());
         assert!(!rec.source().is_started());

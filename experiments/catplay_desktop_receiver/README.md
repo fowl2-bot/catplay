@@ -30,7 +30,15 @@ Application integration once portability is ready:
   validates geometry/config, uses monotonic presentation deadlines, requests
   a fresh keyframe after resets. Unsupported framing/HEVC rejected.
 - Only one screen and one mono/stereo 16-bit main/general audio stream.
-  Reject duplex and alternative streams; no microphone or alt display.
+  Alternative streams and alt display remain unsupported. Duplex is disabled
+  by default. An application that has obtained explicit user consent may
+  enable the `cpal-capture` feature and use
+  `Desktop::with_cpal_microphone(permission, MicrophoneConfig::default)`.
+  The factory creates a fresh source per negotiated stream. The device opens
+  only on negotiated Start; ownership loss, disconnect or playback teardown
+  revokes the microphone lease and terminates the recording transport.
+  The default config requires an exact device PCM rate/channel match; supply
+  a fresh converter in the factory for other formats. No recording to disk.
   PCM callback is nonblocking; contention yields silence without consuming
   the ring. Audio device/resampling/mixing/drift policy needs further work.
   Touch gated on current generation and authoritative screen ownership;

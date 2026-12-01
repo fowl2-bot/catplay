@@ -10,7 +10,7 @@ mod microphone;
 mod cpal_backend;
 
 pub use microphone::{
-    CaptureError, MicrophoneBackend, MicrophoneCapture, MicrophoneConfig, MicrophoneDevice,
+    CaptureError, CaptureGate, CaptureGuard, MicrophoneBackend, MicrophoneCapture, MicrophoneConfig, MicrophoneDevice, MicrophoneLease,
     MicrophonePermission, MicrophoneSource, PcmFormat, PcmSampleConverter, SyntheticMicrophoneSource,
     write_samples_to_ring, write_silence_to_ring,
 };
