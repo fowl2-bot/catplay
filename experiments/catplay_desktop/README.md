@@ -30,10 +30,17 @@ No input is sent to a phone.
 The desktop presentation loop can hold an app-owned idle/screen blanking
 inhibitor while active projection is being presented. Inhibition is released on
 disconnect, window close, errors, and shutdown; no persistent system settings
-are changed. Linux uses a desktop-session D-Bus ScreenSaver inhibit held on a
-persistent connection and best-effort X11 `xdg-screensaver` suspend/resume when
-a window id is available. Windows uses `SetThreadExecutionState`. Tests inject a
-mock backend; no live desktop session is required.
+are changed. Linux uses a desktop-session D-Bus ScreenSaver inhibit via the
+maintained `zbus` client (the inhibit cookie is tied to the session connection,
+which is held by the backend until release; dropping the connection ends the
+inhibition even if the daemon never replies), with bounded acquire/release
+timeouts and best-effort X11 `xdg-screensaver` suspend/resume (helper processes
+are killed and reaped after a bounded deadline) when a window id is available.
+Windows dispatches `SetThreadExecutionState` calls to a dedicated owner thread
+(the API is thread-affine) and restores the previous state on drop. Tests inject
+a mock backend and, for the Linux D-Bus path, an in-process fake ScreenSaver
+service over a private peer-to-peer D-Bus connection (including error replies
+and unresponsive-service timeouts); no live desktop session is required.
 
 ## Architecture and tradeoffs
 
