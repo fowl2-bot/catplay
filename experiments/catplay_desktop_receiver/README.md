@@ -1,4 +1,4 @@
-# CatPlay desktop receiver adapter (ISSUE-373)
+# CatPlay desktop receiver adapter
 
 Reuses AirPlayReceiverSink, ScreenReceiverSink, AudioPlayer,
 AirPlayReceiverHandle and RingConsumer from CatPlay. No protocol rewrite,
@@ -6,38 +6,65 @@ server, radio, auth backend or real device action. This crate is separate
 from the presentation workspace to allow its native Windows build while
 CatPlay's protocol dependency graph is still being ported.
 
-Linux offline verification from this directory:
-```sh
-cargo test --offline --locked
-```
-DawnHA: use the existing native-host-env.sh toolchain/sysroot. The lockfile
-was derived from the parent CatPlay lock to retain pinned dependencies,
-including yanked spin 0.9.8; fresh lock generation is not supported offline
-until the upstream dependency resolves. The root lockfile is untouched.
+## Multi-stream audio mixing (ISSUE-465)
 
-Application integration once portability is ready:
-- Construct Desktop, use desktop.sink() as the receiver sink factory.
-- Enable catplay_desktop's desktop feature in the application's manifest.
+- Examines actual `StreamType`/`AudioType`/mode ownership and `RingConsumer`
+  contracts from `catplay_carplay`.
+- Supports concurrent **main/general** (`GeneralAudio`, `MainAudio`,
+  `MainHighAudio`) and **navigation/alternate** (`AltAudio`) playback when
+  negotiated. One active stream per role slot; same-role conflict returns
+  `StreamConflict`.
+- Preserves per-stream generation/ownership and stop/stale-drop isolation:
+  each `AudioPlayer` instance owns its stream id; stale stop/drop/events do not
+  affect a replacement stream.
+- Explicitly unsupported: duplex/mic (`open_audio` duplex=true returns
+  `NotSupported`; `open_microphone` remains unsupported by default).
+- Bounded nonblocking callback: `read_pcm` uses `try_lock`, no heap
+  allocations, fixed stack scratch, and fills silence on contention.
+- Per-role mode gating: main follows `AirPlayModeState.main_audio`; alt/nav
+  follows turn_by_turn/speech mode policy, independent of main ownership.
+- Saturating i16 mix with explicit headroom/ducking policy: when
+  navigation/alternate prompt is active alongside main/general, main is ducked
+  (-6 dB) and alt remains full scale; alt alone is not permanently attenuated.
+  Prompt activity uses hold/release based on real ring/timeline input, not only
+  Start/Pause events.
+- Normalizes rates/channels to stable desktop output (48 kHz, stereo, i16) via
+  the shared #463 `AudioConverter` seam (`catplay_desktop::audio`) on the exact
+  stacked candidate, with bounded rate validation, carry-aware new-input
+  accounting, and no callback allocations. Substantial DSP remains in the shared
+  converter; receiver adapter owns role/generation isolation and mixing policy.
+- Preserves `PresentationSource` API: `audio_format()` returns the stable mixed
+  output format/id; `read_pcm(id, out)` renders the mixed output.
+
+## Verification
+
+Linux offline verification from this directory (requires existing Cargo deps
+and system OpenSSL headers for the transitive catplay_carplay graph):
+
+```sh
+CARGO_NET_OFFLINE=true cargo test --offline
+```
+
+DawnHA: use the existing native-host-env.sh toolchain/sysroot when available.
+The lockfile was derived from the parent CatPlay lock to retain pinned
+dependencies, including yanked spin 0.9.8; fresh lock generation is not
+supported offline until the upstream dependency resolves.
+
+## Application integration
+
+- Construct `Desktop`, use `desktop.sink()` as the receiver sink factory.
+- Enable `catplay_desktop`'s `desktop` feature in the application's manifest.
 - On the main window thread call
-  catplay_desktop::presentation::run_source(Arc::new(desktop.clone()),
-  "CatPlay", true, None). Receiver runtime stays on its own worker.
+  `catplay_desktop::presentation::run_source(Arc::new(desktop.clone()),
+  "CatPlay", true, None)`. Receiver runtime stays on its own worker.
 - Existing authorized receiver bootstrap remains responsible for radio,
   authentication, network and shutdown. It must stop its session when the
   window exits. No executable live bootstrap included here.
-- The common PresentationSource trait carries generation-scoped video,
-  decoded PCM stream identity, HID reports, ownership and decoder errors.
-  Receiver forwards Annex B H.264, prepends negotiated SPS/PPS at IDR,
-  validates geometry/config, uses monotonic presentation deadlines, requests
-  a fresh keyframe after resets. Unsupported framing/HEVC rejected.
-- Only one screen and one mono/stereo 16-bit main/general audio stream.
-  Reject duplex and alternative streams; no microphone or alt display.
-  PCM callback is nonblocking; contention yields silence without consuming
-  the ring. Audio device/resampling/mixing/drift policy needs further work.
-  Touch gated on current generation and authoritative screen ownership;
-  invalidation releases the last touch. Stale drops cannot clear new streams.
 
-Acceptance boundary: synthetic presentation and receiver trait adapter tested
-offline. Actual Windows receiver link depends on follow-up portability
-beyond ISSUE-338's approved initial patch. Real wireless interoperability
-remains separately gated by ISSUE-336. No claim of production-grade
-rendering, audio device validation or real CarPlay pairing.
+## Acceptance boundary
+
+Synthetic presentation and receiver trait adapter tested offline in this crate.
+Actual Windows receiver link depends on follow-up portability beyond the
+approved initial patch. Real wireless interoperability remains separately
+gated. No claim of production-grade rendering, audio device validation or real
+CarPlay pairing. No live audio/radio/device changes performed.

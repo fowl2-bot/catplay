@@ -19,6 +19,8 @@ pub struct PcmFormat {
     pub channels: u16,
 }
 
+pub mod audio;
+
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
@@ -28,6 +30,14 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
+    /// Nonblocking callback-side audio validity epoch.
+    /// `None` means unsupported (fallback to format check). `Some(0)` means
+    /// inactive/muted/ownership-lost for `id`; callback must reset converter and
+    /// emit silence. `Some(n)` means active; callback resets converter when `n`
+    /// changes.
+    fn audio_validity_epoch(&self, _id: u64) -> Option<u64> {
+        None
+    }
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
 }

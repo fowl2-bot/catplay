@@ -13,6 +13,7 @@ use catplay_carplay::{
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
 };
 use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, VideoQueue};
+use catplay_desktop::audio::{AudioConverter, AudioSpec};
 use catplay_hid::TouchScreenSingleReport;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 use std::{
@@ -23,13 +24,103 @@ use std::{
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const DISPLAY_UUID: &str = "eaa2a2f5-3d46-4e51-9d87-c78bf2d86a67";
 const HID_UUID: &str = "7a6b0001-10ee-44d7-bd34-6c2b3dd89d4b";
+/// Stable desktop mixed-output format. Streams are normalized here.
+const OUTPUT_RATE: u32 = 48_000;
+const OUTPUT_CHANNELS: u16 = 2;
+/// Bounded callback scratch. No allocations in read_pcm.
+const MIX_FRAMES: usize = 512;
+/// Bounded supported input rates for desktop normalization seam.
+const MIN_RATE: u32 = 8_000;
+const MAX_RATE: u32 = 96_000;
+/// Ducking policy: when alt/navigation prompt is active alongside main/general,
+/// attenuate main and keep alt at full scale with headroom. Alt alone is not
+/// permanently attenuated. Activity is based on actual prompt/timeline output,
+/// not only stream playing state (rtp_session emits Start once; no Pause in production).
+const MAIN_DUCKED_GAIN_Q15: i32 = 16384; // -6 dB
+const FULL_GAIN_Q15: i32 = 32768;
+/// ~200ms at 48kHz/512-frame chunks => hold ducking briefly across prompt gaps,
+/// release when alt is truly idle/silent.
+const ALT_PROMPT_HOLD_CHUNKS: u32 = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioRole {
+    Main,
+    Alt,
+}
+
+impl AudioRole {
+    fn from_stream_type(stream: StreamType) -> Option<Self> {
+        match stream {
+            StreamType::GeneralAudio | StreamType::MainAudio | StreamType::MainHighAudio => Some(Self::Main),
+            StreamType::AltAudio => Some(Self::Alt),
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn scale_q15(sample: i16, gain_q15: i32) -> i32 {
+    if gain_q15 == FULL_GAIN_Q15 {
+        return i32::from(sample);
+    }
+    let prod = i32::from(sample) * gain_q15;
+    // Symmetric rounding: review P2 - +16384 bias changes negative unity-adjacent samples.
+    if prod >= 0 {
+        (prod + 16384) / 32768
+    } else {
+        -((-prod + 16384) / 32768)
+    }
+}
+
+#[inline]
+fn saturating_mix_i16(dst: &mut [i16], src: &[i16], gain_q15: i32) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        let v = i32::from(*d) + scale_q15(*s, gain_q15);
+        *d = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+}
+
+fn drain_ring(ring: Option<&mut RingConsumer<i16>>) {
+    let Some(ring) = ring else { return; };
+    let mut remaining = {
+        let st = ring.stat();
+        st.readable.min(st.capacity)
+    };
+    let mut buf = [0i16; 1024];
+    while remaining > 0 {
+        let n = remaining.min(buf.len());
+        let _ = ring.read(&mut buf[..n]);
+        remaining -= n;
+    }
+}
 
 struct Audio {
     id: u64,
+    _role: AudioRole,
+    _stream_type: StreamType,
+    _audio_type: AudioType,
     format: AudioStreamBasicDescription,
     ring: Option<RingConsumer<i16>>,
     playing: bool,
+    converter: AudioConverter,
+    /// Consecutive output chunks where this stream produced no real ring data.
+    /// Used for prompt activity hold/release (review 175 P2).
+    silent_run_chunks: u32,
 }
+
+impl Audio {
+    fn is_ready(&self) -> bool {
+        self.playing
+            && self.ring.is_some()
+            && self.format.channels_per_frame != 0
+            && self.format.sample_rate != 0
+    }
+
+    fn is_prompt_active(&self) -> bool {
+        self.is_ready() && self.silent_run_chunks < ALT_PROMPT_HOLD_CHUNKS
+    }
+}
+
 struct State {
     sequence: u64,
     session: Option<u64>,
@@ -40,11 +131,18 @@ struct State {
     last_touch: Option<[u8; 5]>,
     visible: bool,
     configured: bool,
-    audio_visible: bool,
+    main_audio_visible: bool,
+    alt_audio_visible: bool,
     origin: Instant,
     queue: VideoQueue,
-    audio: Option<Audio>,
+    /// At most one main/general and one alt/navigation stream.
+    main_audio: Option<Audio>,
+    alt_audio: Option<Audio>,
+    /// Stable mixed output id exposed through PresentationSource. Rotated on
+    /// session boundaries so stale callbacks cannot consume replacement-session PCM.
+    output_audio_id: u64,
 }
+
 impl State {
     fn next(&mut self) -> u64 {
         self.sequence = self
@@ -69,14 +167,36 @@ impl State {
         self.queue.close();
         self.video_generation = None;
         self.screen = None;
-        self.audio = None;
+        self.main_audio = None;
+        self.alt_audio = None;
         self.handle = None;
         self.session = None;
         self.visible = false;
         self.configured = false;
-        self.audio_visible = false;
+        self.main_audio_visible = false;
+        self.alt_audio_visible = false;
+        // Session boundary: rotate output id so stale callbacks cannot consume
+        // replacement-session PCM and presentation sees boundary.
+        self.output_audio_id = self.next();
+    }
+    fn audio_slot(&self, role: AudioRole) -> &Option<Audio> {
+        match role {
+            AudioRole::Main => &self.main_audio,
+            AudioRole::Alt => &self.alt_audio,
+        }
+    }
+    fn audio_slot_mut(&mut self, role: AudioRole) -> &mut Option<Audio> {
+        match role {
+            AudioRole::Main => &mut self.main_audio,
+            AudioRole::Alt => &mut self.alt_audio,
+        }
+    }
+    fn has_any_audio(&self) -> bool {
+        self.main_audio.as_ref().is_some_and(|a| a.ring.is_some())
+            || self.alt_audio.as_ref().is_some_and(|a| a.ring.is_some())
     }
 }
+
 #[derive(Clone)]
 pub struct Desktop(Arc<Mutex<State>>);
 impl Default for Desktop {
@@ -102,10 +222,13 @@ impl Desktop {
             last_touch: None,
             visible: false,
             configured: false,
-            audio_visible: false,
+            main_audio_visible: false,
+            alt_audio_visible: false,
             origin: Instant::now(),
             queue: VideoQueue::new(4, MAX_BYTES),
-            audio: None,
+            main_audio: None,
+            alt_audio: None,
+            output_audio_id: 1,
         })))
     }
     pub fn sink(&self) -> Receiver {
@@ -161,36 +284,150 @@ impl Desktop {
         s.last_touch = (report[0] == 1).then_some(report);
         true
     }
-    /// Caller must configure its output to the announced PCM format and audio
-    /// stream ID. A stale callback must not drain a replacement stream.
+    /// Stable mixed output format. A single active or negotiated main/alt stream
+    /// is normalized to this output; multiple streams are mixed into it.
     pub fn audio_format(&self) -> Option<(u64, AudioStreamBasicDescription)> {
         let s = self.0.lock().unwrap();
-        let a = s.audio.as_ref()?;
-        a.ring.as_ref()?;
-        Some((a.id, a.format))
+        if !s.has_any_audio() {
+            return None;
+        }
+        Some((s.output_audio_id, AudioStreamBasicDescription::fill_pcm(OUTPUT_RATE, 16, 16, OUTPUT_CHANNELS as u8, false)))
     }
-    /// Nonblocking callback. The ring preserves the source timeline and
-    /// supplies silence on gaps/underflow; contention or stop gives silence
-    /// without consuming a different stream. No allocations or network I/O.
+    /// Nonblocking callback. Mixes active main/general and alt/navigation
+    /// streams into a stable output format. Ring timelines preserve source
+    /// timing; contention or stop gives silence without consuming a different
+    /// stream. No allocations or network I/O.
     pub fn read_pcm(&self, id: u64, out: &mut [i16]) {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
             return;
         };
-        if !s.audio_visible {
+        if s.output_audio_id != id {
             return;
         }
-        let Some(a) = s.audio.as_mut() else {
-            return;
-        };
-        if a.id != id || !a.playing || a.format.channels_per_frame == 0 || out.len() % (a.format.channels_per_frame as usize) != 0 {
+        let dc = OUTPUT_CHANNELS as usize;
+        if dc == 0 || out.len() % dc != 0 {
             return;
         }
-        if let Some(ring) = a.ring.as_mut() {
-            let _ = ring.read(out);
+        let total_frames = out.len() / dc;
+        let mut offset_frames = 0usize;
+        while offset_frames < total_frames {
+            let chunk_frames = (total_frames - offset_frames).min(MIX_FRAMES);
+            let out_chunk = &mut out[offset_frames * dc..(offset_frames + chunk_frames) * dc];
+
+            // Process Alt first so prompt activity is known before mixing Main.
+            let mut alt_active = s.alt_audio_visible
+                && s.alt_audio
+                    .as_ref()
+                    .is_some_and(|a| a.is_prompt_active());
+            if s.alt_audio_visible {
+                if let Some(a) = s.alt_audio.as_mut() {
+                    if a.is_ready() {
+                        let sc = a.format.channels_per_frame as usize;
+                        if sc > 0 && sc <= 2 {
+                            let want_src = a
+                                .converter
+                                .needed_new_frames_for(chunk_frames)
+                                .min(a.converter.input_scratch_capacity_frames());
+                            let mut got_ring_samples = 0usize;
+                            let mut src_n = 0usize;
+                            if want_src > 0 {
+                                let scratch = a.converter.input_scratch_mut(want_src);
+                                src_n = scratch.len() / sc;
+                                if let Some(ring) = a.ring.as_mut() {
+                                    let readable = ring.stat().readable;
+                                    if readable == 0 {
+                                        // No data: do not advance ring timeline (avoids stuck-ahead on idle).
+                                        scratch.fill(0);
+                                        got_ring_samples = 0;
+                                    } else {
+                                        got_ring_samples = match ring.read(scratch) {
+                                            Ok(()) => scratch.len(),
+                                            Err(r) => r.copied,
+                                        };
+                                    }
+                                } else {
+                                    scratch.fill(0);
+                                }
+                            }
+                            if want_src == 0 {
+                            } else if got_ring_samples > 0 {
+                                a.silent_run_chunks = 0;
+                            } else {
+                                a.silent_run_chunks = a.silent_run_chunks.saturating_add(1);
+                            }
+                            alt_active = a.is_prompt_active();
+                            let mut conv = [0i16; MIX_FRAMES * OUTPUT_CHANNELS as usize];
+                            let conv_out = &mut conv[..chunk_frames * dc];
+                            let (_accepted, produced) =
+                                a.converter.convert_from_scratch(src_n, conv_out);
+                            if produced < chunk_frames {
+                                for v in &mut conv_out[produced * dc..chunk_frames * dc] {
+                                    *v = 0;
+                                }
+                            }
+                            saturating_mix_i16(out_chunk, &conv_out[..chunk_frames * dc], FULL_GAIN_Q15);
+                        }
+                    }
+                }
+            }
+
+            let main_gain = if alt_active { MAIN_DUCKED_GAIN_Q15 } else { FULL_GAIN_Q15 };
+            if s.main_audio_visible {
+                if let Some(a) = s.main_audio.as_mut() {
+                    if a.is_ready() {
+                        let sc = a.format.channels_per_frame as usize;
+                        if sc > 0 && sc <= 2 {
+                            let want_src = a
+                                .converter
+                                .needed_new_frames_for(chunk_frames)
+                                .min(a.converter.input_scratch_capacity_frames());
+                            let mut got_ring_samples = 0usize;
+                            let mut src_n = 0usize;
+                            if want_src > 0 {
+                                let scratch = a.converter.input_scratch_mut(want_src);
+                                src_n = scratch.len() / sc;
+                                if let Some(ring) = a.ring.as_mut() {
+                                    let readable = ring.stat().readable;
+                                    if readable == 0 {
+                                        scratch.fill(0);
+                                        got_ring_samples = 0;
+                                    } else {
+                                        got_ring_samples = match ring.read(scratch) {
+                                            Ok(()) => scratch.len(),
+                                            Err(r) => r.copied,
+                                        };
+                                    }
+                                } else {
+                                    scratch.fill(0);
+                                }
+                            }
+                            if want_src == 0 {
+                            } else if got_ring_samples > 0 {
+                                a.silent_run_chunks = 0;
+                            } else {
+                                a.silent_run_chunks = a.silent_run_chunks.saturating_add(1);
+                            }
+                            let mut conv = [0i16; MIX_FRAMES * OUTPUT_CHANNELS as usize];
+                            let conv_out = &mut conv[..chunk_frames * dc];
+                            let (_accepted, produced) =
+                                a.converter.convert_from_scratch(src_n, conv_out);
+                            if produced < chunk_frames {
+                                for v in &mut conv_out[produced * dc..chunk_frames * dc] {
+                                    *v = 0;
+                                }
+                            }
+                            saturating_mix_i16(out_chunk, &conv_out[..chunk_frames * dc], main_gain);
+                        }
+                    }
+                }
+            }
+
+            offset_frames += chunk_frames;
         }
     }
 }
+
 impl PresentationSource for Desktop {
     fn pop_video(&self) -> Option<(Instant, Frame)> {
         Desktop::pop_video(self)
@@ -257,7 +494,9 @@ impl AirPlayReceiverSink for Receiver {
         self.id = Some(id);
         s.handle = Some(session);
         s.visible = true;
-        s.audio_visible = true;
+        // Default until on_modes arrives: controller-owned main; alt follows mode policy.
+        s.main_audio_visible = true;
+        s.alt_audio_visible = false;
         s.origin = Instant::now();
         Ok(())
     }
@@ -281,7 +520,35 @@ impl AirPlayReceiverSink for Receiver {
             return;
         }
         let visible = modes.screen.entity() == EntityEnum::Controller;
-        s.audio_visible = modes.main_audio.entity() == EntityEnum::Controller;
+        let main_audio_visible = modes.main_audio.entity() == EntityEnum::Controller;
+        // Alt/nav/speech prompt eligibility is independent of main audio ownership.
+        // Grounded in AirPlayModeState: turn_by_turn and speech are separate app states.
+        let alt_audio_visible =
+            modes.turn_by_turn == EntityEnum::Controller || modes.speech.entity == EntityEnum::Controller;
+
+        if main_audio_visible != s.main_audio_visible {
+            s.main_audio_visible = main_audio_visible;
+            if !main_audio_visible {
+                if let Some(a) = s.main_audio.as_mut() {
+                    a.converter.reset();
+                    drain_ring(a.ring.as_mut());
+                }
+            } else {
+                // Return to controller-owned main without stale replay.
+                if let Some(a) = s.main_audio.as_mut() {
+                    a.converter.reset();
+                    drain_ring(a.ring.as_mut());
+                }
+            }
+        }
+        if alt_audio_visible != s.alt_audio_visible {
+            s.alt_audio_visible = alt_audio_visible;
+            if let Some(a) = s.alt_audio.as_mut() {
+                a.converter.reset();
+                drain_ring(a.ring.as_mut());
+            }
+        }
+
         if visible != s.visible {
             s.release_touch();
             s.visible = visible;
@@ -315,34 +582,53 @@ impl AirPlayReceiverSink for Receiver {
         &mut self,
         _: Duration,
         stream: StreamType,
-        _: AudioType,
+        _audio_type: AudioType,
         _: AudioFormat,
         format: AudioStreamBasicDescription,
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
-        if duplex
-            || !matches!(stream, StreamType::MainAudio | StreamType::MainHighAudio | StreamType::GeneralAudio)
-            || !format.format.is_pcm()
+        if duplex {
+            // Explicitly unsupported: desktop receiver has no microphone/duplex path.
+            return Err(RtspError::NotSupported);
+        }
+        let Some(role) = AudioRole::from_stream_type(stream) else {
+            return Err(RtspError::NotSupported);
+        };
+        if !format.format.is_pcm()
             || format.bits_per_channel != 16
             || !matches!(format.channels_per_frame, 1 | 2)
-            || format.sample_rate == 0
+            || !(MIN_RATE..=MAX_RATE).contains(&format.sample_rate)
         {
             return Err(RtspError::NotSupported);
         }
+        let src = AudioSpec::new(format.sample_rate, format.channels_per_frame as u16);
+        let dst = AudioSpec::new(OUTPUT_RATE, OUTPUT_CHANNELS);
+        let converter = AudioConverter::new(src, dst).map_err(|_| RtspError::NotSupported)?;
         let mut s = self.desktop.0.lock().unwrap();
         if s.session != self.id || self.id.is_none() {
             return Err(RtspError::Closed);
         }
-        if s.audio.is_some() {
+        if s.audio_slot(role).is_some() {
             return Err(RtspError::StreamConflict(stream));
         }
+        if !s.has_any_audio() {
+            // Last-stream replacement/session boundary: rotate output id.
+            s.output_audio_id = s.next();
+        }
         let id = s.next();
-        s.audio = Some(Audio {
+        let output_audio_id = s.output_audio_id;
+        *s.audio_slot_mut(role) = Some(Audio {
             id,
+            _role: role,
+            _stream_type: stream,
+            _audio_type: _audio_type,
             format,
             ring: None,
             playing: false,
+            converter,
+            silent_run_chunks: 0,
         });
+        let _ = output_audio_id;
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
             id,
@@ -474,8 +760,12 @@ struct Player {
 impl Player {
     fn stop(&self) {
         let mut s = self.desktop.0.lock().unwrap();
-        if s.audio.as_ref().is_some_and(|a| a.id == self.id) {
-            s.audio = None;
+        let is_main = s.main_audio.as_ref().is_some_and(|a| a.id == self.id);
+        let is_alt = s.alt_audio.as_ref().is_some_and(|a| a.id == self.id);
+        if is_main {
+            s.main_audio = None;
+        } else if is_alt {
+            s.alt_audio = None;
         }
     }
 }
@@ -488,11 +778,14 @@ impl AudioPlayer for Player {
     type Sample = i16;
     fn init(&mut self, ring: RingConsumer<i16>, format: AudioStreamBasicDescription) -> RtspResult<()> {
         let mut s = self.desktop.0.lock().unwrap();
-        let a = s
-            .audio
-            .as_mut()
-            .filter(|a| a.id == self.id)
-            .ok_or(RtspError::Closed)?;
+        let a = if s.main_audio.as_ref().is_some_and(|a| a.id == self.id) {
+            s.main_audio.as_mut()
+        } else if s.alt_audio.as_ref().is_some_and(|a| a.id == self.id) {
+            s.alt_audio.as_mut()
+        } else {
+            None
+        }
+        .ok_or(RtspError::Closed)?;
         if a.ring.is_some()
             || format.sample_rate != a.format.sample_rate
             || format.channels_per_frame != a.format.channels_per_frame
@@ -502,6 +795,7 @@ impl AudioPlayer for Player {
             return Err(RtspError::NotSupported);
         }
         a.ring = Some(ring);
+        a.converter.reset();
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
@@ -510,7 +804,14 @@ impl AudioPlayer for Player {
             return;
         }
         let mut s = self.desktop.0.lock().unwrap();
-        if let Some(a) = s.audio.as_mut().filter(|a| a.id == self.id) {
+        let a = if s.main_audio.as_ref().is_some_and(|a| a.id == self.id) {
+            s.main_audio.as_mut()
+        } else if s.alt_audio.as_ref().is_some_and(|a| a.id == self.id) {
+            s.alt_audio.as_mut()
+        } else {
+            None
+        };
+        if let Some(a) = a {
             match event {
                 AudioPlayerEvent::Start => a.playing = true,
                 AudioPlayerEvent::Pause => a.playing = false,
@@ -519,9 +820,52 @@ impl AudioPlayer for Player {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catplay_carplay::audio::RingBuffer;
+    fn pcm(rate: u32, channels: u16) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels as u8, false)
+    }
+
+    fn setup_session(d: &Desktop) -> u64 {
+        let mut s = d.0.lock().unwrap();
+        s.visible = true;
+        s.main_audio_visible = true;
+        s.alt_audio_visible = true;
+        let id = s.next();
+        s.session = Some(id);
+        s.output_audio_id = s.next();
+        id
+    }
+
+    fn open_player(d: &Desktop, role: AudioRole, stream: StreamType, format: AudioStreamBasicDescription, ring_samples: usize) -> (u64, u64, Player, catplay_carplay::audio::RingProducer<i16>) {
+        let (producer, ring) = RingBuffer::<i16>::spsc(ring_samples);
+        let mut s = d.0.lock().unwrap();
+        let id = s.next();
+        let output_id = s.output_audio_id;
+        let converter = AudioConverter::new(
+            AudioSpec::new(format.sample_rate, format.channels_per_frame as u16),
+            AudioSpec::new(OUTPUT_RATE, OUTPUT_CHANNELS),
+        ).unwrap();
+        *s.audio_slot_mut(role) = Some(Audio {
+            id,
+            _role: role,
+            _stream_type: stream,
+            _audio_type: AudioType::Default,
+            format,
+            ring: None,
+            playing: false,
+            converter,
+            silent_run_chunks: 0,
+        });
+        drop(s);
+        let mut player = Player { desktop: d.clone(), id };
+        player.init(ring, format).unwrap();
+        (id, output_id, player, producer)
+    }
+
     #[test]
     fn closed_session_never_presents_or_sends_input() {
         let d = Desktop::new();
@@ -532,6 +876,7 @@ mod tests {
         d.read_pcm(0, &mut audio);
         assert_eq!(audio, [0; 8]);
     }
+
     #[test]
     fn decoder_failure_invalidates_old_generation() {
         let d = Desktop::new();
@@ -551,6 +896,7 @@ mod tests {
         d.decoder_failed(old);
         assert!(d.is_current(new));
     }
+
     #[test]
     fn stale_screen_drop_preserves_replacement() {
         let d = Desktop::new();
@@ -560,11 +906,7 @@ mod tests {
             s.screen = Some(id);
             id
         };
-        let a = Screen {
-            desktop: d.clone(),
-            id: old,
-            config: None,
-        };
+        let a = Screen { desktop: d.clone(), id: old, config: None };
         let new = {
             let mut s = d.0.lock().unwrap();
             let id = s.next();
@@ -575,48 +917,373 @@ mod tests {
         drop(a);
         assert_eq!(d.0.lock().unwrap().screen, Some(new));
     }
+
     #[test]
     fn actual_pcm_ring_lifecycle_and_stale_callback() {
-        use catplay_carplay::audio::RingBuffer;
         let d = Desktop::new();
-        let format = AudioStreamBasicDescription::fill_pcm(48000, 16, 16, 2, false);
-        let (mut producer, ring) = RingBuffer::<i16>::spsc(16);
-        let id = {
-            let mut s = d.0.lock().unwrap();
-            s.audio_visible = true;
-            let id = s.next();
-            s.audio = Some(Audio {
-                id,
-                format,
-                ring: None,
-                playing: false,
-            });
-            id
-        };
-        let mut player = Player { desktop: d.clone(), id };
-        player.init(ring, format).unwrap();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (stream_id, out_id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 16);
         producer.write(&[1, 2, 3, 4]);
         producer.advance_timeline(2);
         producer.write(&[5, 6]);
         let mut out = [9; 4];
-        d.read_pcm(id, &mut out);
-        assert_eq!(out, [0; 4]);
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [0; 4]); // not playing
         player.on_event(AudioPlayerEvent::Start);
-        d.read_pcm(id + 1, &mut out);
+        d.read_pcm(stream_id, &mut out); // stale/wrong id
         assert_eq!(out, [0; 4]);
-        d.read_pcm(id, &mut out);
+        d.read_pcm(out_id, &mut out);
         assert_eq!(out, [1, 2, 3, 4]);
         player.on_event(AudioPlayerEvent::Pause);
-        d.read_pcm(id, &mut out);
+        d.read_pcm(out_id, &mut out);
         assert_eq!(out, [0; 4]);
         player.on_event(AudioPlayerEvent::Start);
-        d.read_pcm(id, &mut out);
+        d.read_pcm(out_id, &mut out);
         assert_eq!(out, [0, 0, 5, 6]);
         player.on_event(AudioPlayerEvent::Stop);
         assert!(d.audio_format().is_none());
-        d.read_pcm(id, &mut out);
+        d.read_pcm(out_id, &mut out);
         assert_eq!(out, [0; 4]);
     }
+
+    #[test]
+    fn simultaneous_main_and_alt_mix_with_ducking_and_isolation() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (_main_id, out_id, mut main, mut main_prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 256);
+        let (_alt_id, _, mut alt, mut alt_prod) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, format, 256);
+        main.on_event(AudioPlayerEvent::Start);
+        alt.on_event(AudioPlayerEvent::Start);
+        // 4 frames stereo
+        main_prod.write(&[1000, -1000, 2000, -2000, 1000, -1000, 2000, -2000]);
+        alt_prod.write(&[100, -100, 200, -200, 100, -100, 200, -200]);
+        let mut out = [0i16; 8];
+        d.read_pcm(out_id, &mut out);
+        // Ducking policy: alt prompt active => main ducked -6dB, alt full scale.
+        let main0 = (1000i32 * MAIN_DUCKED_GAIN_Q15 + 16384) / 32768;
+        let main0n = (-1000i32 * MAIN_DUCKED_GAIN_Q15 + 16384) / 32768;
+        let alt0 = 100i32;
+        assert_eq!(out[0] as i32, main0 + alt0);
+        // Signed integer rounding toward zero in gain; allow converter exactness.
+        assert!((out[1] as i32 - (main0n - alt0)).abs() <= 1);
+
+        // Alt alone is not permanently attenuated.
+        main.on_event(AudioPlayerEvent::Pause);
+        main_prod.write(&[0; 8]);
+        alt_prod.write(&[500, -500, 500, -500, 500, -500, 500, -500]);
+        let mut out_alt = [0i16; 8];
+        d.read_pcm(out_id, &mut out_alt);
+        assert_eq!(out_alt[0], 500);
+
+        // Stop alt - main continues unaffected at full scale when alone.
+        alt.on_event(AudioPlayerEvent::Stop);
+        main.on_event(AudioPlayerEvent::Start);
+        // Drain zeros queued while paused.
+        let mut drain = [0i16; 8];
+        d.read_pcm(out_id, &mut drain);
+        main_prod.write(&[3000, -3000, 4000, -4000, 3000, -3000, 4000, -4000]);
+        let mut out2 = [0i16; 8];
+        d.read_pcm(out_id, &mut out2);
+        assert_eq!(out2[0], 3000);
+        assert!(d.audio_format().is_some());
+    }
+
+    #[test]
+    fn stale_audio_drop_and_events_do_not_affect_replacement() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (_id1, out_id, mut p1, mut prod1) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 32);
+        p1.on_event(AudioPlayerEvent::Start);
+        prod1.write(&[1, 1, 1, 1]);
+        // Replace main audio with a new stream
+        let (_id2, _, mut p2, mut prod2) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 32);
+        p2.on_event(AudioPlayerEvent::Start);
+        prod2.write(&[9, 9, 9, 9]);
+        // Stale player stop/drop must not clear replacement
+        p1.on_event(AudioPlayerEvent::Stop);
+        drop(p1);
+        let mut out = [0i16; 4];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [9, 9, 9, 9]);
+        p2.on_event(AudioPlayerEvent::Stop);
+    }
+
+    #[test]
+    fn contention_returns_silence_without_consuming() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (_id, out_id, mut p, mut prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 32);
+        p.on_event(AudioPlayerEvent::Start);
+        prod.write(&[7, 7, 7, 7]);
+        let guard = d.0.lock().unwrap();
+        let mut out = [1i16; 4];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [0, 0, 0, 0]);
+        drop(guard);
+        let mut out2 = [0i16; 4];
+        d.read_pcm(out_id, &mut out2);
+        assert_eq!(out2, [7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn saturating_mix_clips() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (_m, out_id, mut main, mut main_prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 16);
+        let (_a, _, mut alt, mut alt_prod) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, format, 16);
+        main.on_event(AudioPlayerEvent::Start);
+        alt.on_event(AudioPlayerEvent::Start);
+        main_prod.write(&[30000, -30000]);
+        alt_prod.write(&[30000, -30000]);
+        let mut out = [0i16; 2];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out[0], i16::MAX);
+        assert_eq!(out[1], i16::MIN);
+    }
+
+    #[test]
+    fn normalizes_rate_and_channels_to_stable_output() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        // 48kHz mono -> 48kHz stereo same-rate channel normalization is deterministic.
+        let format = pcm(48000, 1);
+        let (_id, out_id, mut p, mut prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 256);
+        p.on_event(AudioPlayerEvent::Start);
+        let src: Vec<i16> = (0..64).map(|i| (i * 10) as i16).collect();
+        prod.write(&src);
+        let mut out = [0i16; 128]; // 64 frames stereo
+        d.read_pcm(out_id, &mut out);
+        for f in 0..64 {
+            assert_eq!(out[f * 2], out[f * 2 + 1]);
+            assert_eq!(out[f * 2], (f * 10) as i16);
+        }
+    }
+
+    #[test]
+    fn rate_conversion_smoke_produces_bounded_stereo_output() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        // 24kHz mono -> 48kHz stereo through shared #463 converter seam.
+        let format = pcm(24000, 1);
+        let (_id, out_id, mut p, mut prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 4096);
+        p.on_event(AudioPlayerEvent::Start);
+        let src: Vec<i16> = (0..2048).map(|i| ((i as f32 * 0.1).sin() * 10000.0) as i16).collect();
+        prod.write(&src);
+        let mut out = [0i16; 1024]; // 512 frames stereo
+        d.read_pcm(out_id, &mut out);
+        for f in 0..512 {
+            assert_eq!(out[f * 2], out[f * 2 + 1]);
+        }
+    }
+
+    #[test]
+    fn open_audio_rejects_duplex_and_accepts_main_alt_concurrently() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = {
+            let mut s = d.0.lock().unwrap();
+            let id = s.next();
+            s.session = Some(id);
+            s.visible = true;
+            s.main_audio_visible = true;
+            s.alt_audio_visible = true;
+            s.output_audio_id = s.next();
+            id
+        };
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let fmt = pcm(48000, 2);
+        let err = block_on(r.open_audio(Duration::ZERO, StreamType::MainAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, true));
+        assert!(matches!(err, Err(RtspError::NotSupported)));
+        let _main = block_on(r.open_audio(Duration::ZERO, StreamType::MainAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, false)).unwrap();
+        let _alt = block_on(r.open_audio(Duration::ZERO, StreamType::AltAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, false)).unwrap();
+        let conflict = block_on(r.open_audio(Duration::ZERO, StreamType::MainAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, false));
+        assert!(matches!(conflict, Err(RtspError::StreamConflict(StreamType::MainAudio))));
+    }
+
+    #[test]
+    fn session_lifecycle_rotates_output_id_and_blocks_stale_callback() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let mut r = d.sink();
+        let fmt = pcm(48000, 2);
+
+        // Session 1: real open/init/start lifecycle through Receiver/Desktop.
+        let out1 = {
+            let mut s = d.0.lock().unwrap();
+            s.close();
+            let id = s.next();
+            s.session = Some(id);
+            r.id = Some(id);
+            s.visible = true;
+            s.main_audio_visible = true;
+            s.alt_audio_visible = true;
+            s.origin = Instant::now();
+            s.output_audio_id
+        };
+        let mut p = block_on(r.open_audio(
+            Duration::ZERO,
+            StreamType::MainAudio,
+            AudioType::Default,
+            AudioFormat::PCM_48000_STEREO,
+            fmt,
+            false,
+        ))
+        .unwrap();
+        let (mut prod, ring) = RingBuffer::<i16>::spsc(64);
+        p.init(ring, fmt).unwrap();
+        p.on_event(AudioPlayerEvent::Start);
+        prod.write(&[100, -100, 100, -100]);
+        let (fmt_id, _) = d.audio_format().unwrap();
+        assert_ne!(fmt_id, out1, "first audio open should rotate last-stream-replacement id");
+        let mut out = [0i16; 4];
+        d.read_pcm(fmt_id, &mut out);
+        assert_ne!(out, [0; 4]);
+
+        // Close/reopen session boundary: output id must rotate; stale callback silent.
+        {
+            let mut s = d.0.lock().unwrap();
+            s.close();
+            let id = s.next();
+            s.session = Some(id);
+            r.id = Some(id);
+            s.visible = true;
+            s.main_audio_visible = true;
+            s.alt_audio_visible = true;
+            s.origin = Instant::now();
+        }
+        assert_eq!(d.audio_format().map(|(id, _)| id), None);
+        let mut stale = [7i16; 8];
+        d.read_pcm(out1, &mut stale);
+        assert_eq!(stale, [0; 8]);
+
+        let mut p2 = block_on(r.open_audio(
+            Duration::ZERO,
+            StreamType::MainAudio,
+            AudioType::Default,
+            AudioFormat::PCM_48000_STEREO,
+            fmt,
+            false,
+        ))
+        .unwrap();
+        let (_prod2, ring2) = RingBuffer::<i16>::spsc(64);
+        p2.init(ring2, fmt).unwrap();
+        let (fmt_id2, _) = d.audio_format().unwrap();
+        assert_ne!(fmt_id2, out1);
+    }
+
+    #[test]
+    fn alt_independent_of_main_ownership_and_no_stale_replay() {
+        use catplay_carplay::modes::{ResourceState, SpeechMode, SpeechState};
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let mut r = d.sink();
+        {
+            let mut s = d.0.lock().unwrap();
+            s.close();
+            let id = s.next();
+            s.session = Some(id);
+            r.id = Some(id);
+            s.visible = true;
+            s.main_audio_visible = true;
+            s.alt_audio_visible = false;
+            s.origin = Instant::now();
+        }
+        let fmt = pcm(48000, 2);
+        let mut main = block_on(r.open_audio(Duration::ZERO, StreamType::MainAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, false)).unwrap();
+        let mut alt = block_on(r.open_audio(Duration::ZERO, StreamType::AltAudio, AudioType::Default, AudioFormat::PCM_48000_STEREO, fmt, false)).unwrap();
+        let (mut main_prod, main_ring) = RingBuffer::<i16>::spsc(256);
+        let (mut alt_prod, alt_ring) = RingBuffer::<i16>::spsc(256);
+        main.init(main_ring, fmt).unwrap();
+        alt.init(alt_ring, fmt).unwrap();
+        main.on_event(AudioPlayerEvent::Start);
+        alt.on_event(AudioPlayerEvent::Start);
+        let out_id = d.audio_format().unwrap().0;
+
+        // Accessory owns main audio, controller owns turn_by_turn/nav prompt: alt must play.
+        let mut modes = AirPlayModeState::default();
+        modes.main_audio = ResourceState::AccessoryHas;
+        modes.turn_by_turn = EntityEnum::Controller;
+        block_on(r.on_modes(&modes));
+        main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        let mut out = [0i16; 8];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out[0], 200, "main accessory-owned should be gated; alt should play");
+
+        // Return to controller-owned main without stale replay of old main samples.
+        modes.main_audio = ResourceState::ControllerHas;
+        modes.turn_by_turn = EntityEnum::None;
+        modes.speech = SpeechState { entity: EntityEnum::None, mode: SpeechMode::None };
+        // Queue stale main data while main was hidden.
+        main_prod.write(&[3000, -3000, 3000, -3000]);
+        block_on(r.on_modes(&modes));
+        let mut out2 = [0i16; 4];
+        d.read_pcm(out_id, &mut out2);
+        // Stale replay should be drained/reset; no 3000 leak.
+        assert_ne!(out2[0], 3000);
+    }
+
+    #[test]
+    fn idle_alt_stream_does_not_duck_main_then_prompt_restarts() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        let format = pcm(48000, 2);
+        let (_main_id, out_id, mut main, mut main_prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 4096);
+        let (_alt_id, _, mut alt, mut alt_prod) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, format, 4096);
+        main.on_event(AudioPlayerEvent::Start);
+        alt.on_event(AudioPlayerEvent::Start);
+        // Long idle alt stream: playing but no ring data.
+        for _ in 0..40 {
+            main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+            let mut out = [0i16; 8];
+            d.read_pcm(out_id, &mut out);
+            if out[0] == 1000 {
+                // reached unducked state
+                break;
+            }
+        }
+        main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        let mut unducked = [0i16; 8];
+        d.read_pcm(out_id, &mut unducked);
+        assert_eq!(unducked[0], 1000, "idle alt stream should not permanently duck main");
+
+        // Prompt restart: alt gets data and should duck main again.
+        alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        let mut ducked = [0i16; 8];
+        d.read_pcm(out_id, &mut ducked);
+        let expected_main = (1000i32 * MAIN_DUCKED_GAIN_Q15 + 16384) / 32768;
+        assert_eq!(ducked[0] as i32, expected_main + 200);
+    }
+
+    #[test]
+    fn carry_accounting_does_not_overread_ring() {
+        let d = Desktop::new();
+        let _session = setup_session(&d);
+        // 24kHz mono -> 48kHz stereo with 512 dst frames: ~256 new src frames/call.
+        // Without carry accounting, first calls over-read by taps+2, draining early.
+        let format = pcm(24000, 1);
+        let (_id, out_id, mut p, mut prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 16384);
+        p.on_event(AudioPlayerEvent::Start);
+        let src: Vec<i16> = (0..4096).map(|i| ((i % 200) as i16 - 100) * 100).collect();
+        prod.write(&src);
+        let mut nonzero_chunks = 0usize;
+        for _ in 0..10 {
+            let mut out = [0i16; 1024]; // 512 dst frames stereo
+            d.read_pcm(out_id, &mut out);
+            if out.iter().any(|&v| v != 0) {
+                nonzero_chunks += 1;
+            }
+        }
+        // Correct carry accounting should keep producing through most of these reads.
+        assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
+    }
+
     #[test]
     fn receiver_screen_traits_admit_idr_and_invalidate_on_config_change() {
         use bytes::BytesMut;
@@ -630,34 +1297,18 @@ mod tests {
             s.session = Some(id);
             id
         };
-        let mut r = Receiver {
-            desktop: d.clone(),
-            id: Some(id),
-        };
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
         let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
         block_on(screen.init()).unwrap();
         let cfg = AvccConfigExtended {
-            hevc: false,
-            width: 800,
-            height: 480,
-            video_latency: Duration::ZERO,
-            respect_timestamps: true,
-            avcc: AvccConfig {
-                nal_size_len: 4,
-                sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
-            },
+            hevc: false, width: 800, height: 480, video_latency: Duration::ZERO, respect_timestamps: true,
+            avcc: AvccConfig { nal_size_len: 4, sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce] },
         };
         block_on(screen.set_avcc_config(cfg.clone())).unwrap();
         let make_frame = |nal| EncodedVideoFrame {
-            pts: Pts(Instant::now()),
-            width: 800,
-            height: 480,
-            data: BytesMut::from(&[0, 0, 0, 1, nal, 0x80][..]),
-            config: None,
-            nal_offsets: None,
-            is_keyframe: None,
-            header_buf: BytesMut::new(),
-            chacha_tag_buf: BytesMut::new(),
+            pts: Pts(Instant::now()), width: 800, height: 480,
+            data: BytesMut::from(&[0, 0, 0, 1, nal, 0x80][..]), config: None, nal_offsets: None, is_keyframe: None,
+            header_buf: BytesMut::new(), chacha_tag_buf: BytesMut::new(),
         };
         block_on(screen.process_frame(make_frame(0x41))).unwrap();
         assert!(d.pop_video().is_none());
