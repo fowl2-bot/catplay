@@ -63,6 +63,27 @@ impl Adapter {
         Ok(())
     }
 
+    /// Explicit source and destination for the IPv6 multicast readiness probe.
+    /// Port 5354 matches Linux's probe without sending malformed DNS-SD on 5353.
+    pub fn multicast_probe_addresses(&self) -> io::Result<(SocketAddrV6, SocketAddrV6)> {
+        self.require_ipv6_multicast()?;
+        let source = self
+            .ipv6_addresses(0)
+            .into_iter()
+            .find_map(|addr| match addr {
+                SocketAddr::V6(addr) => Some(addr),
+                _ => None,
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no scoped multicast source"))?;
+        let destination = SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb),
+            5354,
+            0,
+            self.ipv6_index,
+        );
+        Ok((source, destination))
+    }
+
     pub fn local_addresses(&self, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.require_ipv6_multicast()?;
         let v4: BTreeSet<_> = self
@@ -120,6 +141,27 @@ mod tests {
         adapter.up = true;
         adapter.multicast = false;
         assert!(adapter.require_ipv6_multicast().is_err());
+    }
+
+    #[test]
+    fn probe_is_scoped_to_ready_link_local_address_without_requiring_ipv4() {
+        let mut adapter = adapter("id-a");
+        adapter.addresses = vec![("fe80::2".parse().unwrap(), 12), ("fe80::1".parse().unwrap(), 0)];
+        let (source, destination) = adapter.multicast_probe_addresses().unwrap();
+        assert_eq!(source, "[fe80::1%12]:0".parse().unwrap());
+        assert_eq!(destination, "[ff02::fb%12]:5354".parse().unwrap());
+        adapter.addresses[0].1 = 13;
+        adapter.addresses[1].1 = 13;
+        assert!(adapter.multicast_probe_addresses().is_err());
+        adapter.addresses[0].1 = 12;
+        adapter.up = false;
+        assert!(adapter.multicast_probe_addresses().is_err());
+        adapter.up = true;
+        adapter.multicast = false;
+        assert!(adapter.multicast_probe_addresses().is_err());
+        adapter.multicast = true;
+        adapter.ipv6_index = 0;
+        assert!(adapter.multicast_probe_addresses().is_err());
     }
 
     #[test]
