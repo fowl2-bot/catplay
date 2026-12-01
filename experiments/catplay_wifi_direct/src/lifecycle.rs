@@ -159,11 +159,17 @@ pub struct ObservedChannel {
     pub source: Option<String>,
     /// Observation error/details when not supported.
     pub note: Option<String>,
+    /// True only when observation is correlated to the actual Wi-Fi Direct AP interface.
+    pub correlated: bool,
 }
 
 impl ObservedChannel {
     pub fn is_observed(&self) -> bool {
-        self.channel.is_some() || self.frequency_mhz.is_some()
+        self.correlated && (self.channel.is_some() || self.frequency_mhz.is_some())
+    }
+
+    pub fn is_uncorrelated_candidate(&self) -> bool {
+        !self.correlated && self.channel.is_some()
     }
 }
 
@@ -237,6 +243,8 @@ pub struct LifecycleEvent {
     pub adapter: AdapterIdentity,
     pub observed_channel: ObservedChannel,
     pub effective_ssid: Option<String>,
+    pub ap_interface_ready: bool,
+    pub ap_readiness_note: Option<String>,
     pub error: Option<LifecycleError>,
     pub detail: Option<String>,
 }
@@ -256,6 +264,9 @@ pub struct LifecycleSnapshot {
     effective_passphrase: Option<String>,
     pub last_error: Option<LifecycleError>,
     pub started: bool,
+    /// Fail-closed: true only when the actual AP interface has been explicitly correlated.
+    pub ap_interface_ready: bool,
+    pub ap_readiness_note: Option<String>,
 }
 
 impl fmt::Debug for LifecycleSnapshot {
@@ -273,6 +284,8 @@ impl fmt::Debug for LifecycleSnapshot {
             )
             .field("last_error", &self.last_error)
             .field("started", &self.started)
+            .field("ap_interface_ready", &self.ap_interface_ready)
+            .field("ap_readiness_note", &self.ap_readiness_note)
             .finish()
     }
 }
@@ -313,6 +326,8 @@ fn make_event(snapshot: &LifecycleSnapshot, detail: Option<String>) -> Lifecycle
         adapter: snapshot.adapter.clone(),
         observed_channel: snapshot.observed_channel.clone(),
         effective_ssid: snapshot.effective_ssid.clone(),
+        ap_interface_ready: snapshot.ap_interface_ready,
+        ap_readiness_note: snapshot.ap_readiness_note.clone(),
         error: snapshot.last_error.clone(),
         detail,
     }
@@ -425,6 +440,10 @@ impl LifecycleStateMachine {
             inner.snapshot.observed_channel = ObservedChannel::default();
             inner.snapshot.last_error = None;
             inner.snapshot.started = false;
+            inner.snapshot.ap_interface_ready = false;
+            inner.snapshot.ap_readiness_note = Some(
+                "AP interface not correlated; readiness fail-closed until explicitly proven".to_string(),
+            );
             let event = make_event(&inner.snapshot, Some("start requested".to_string()));
             let generation = inner.snapshot.generation;
             (inner.callbacks.clone(), event, generation)
@@ -438,12 +457,12 @@ impl LifecycleStateMachine {
             let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
             let generation = inner.snapshot.generation;
             match inner.snapshot.state {
-                LifecycleState::Started | LifecycleState::Starting => {
+                LifecycleState::Started | LifecycleState::Starting | LifecycleState::Failed => {
                     inner.snapshot.state = LifecycleState::Stopping;
                     let event = make_event(&inner.snapshot, Some("stop requested".to_string()));
                     (inner.callbacks.clone(), event, generation)
                 }
-                LifecycleState::Idle | LifecycleState::Stopped | LifecycleState::Failed => {
+                LifecycleState::Idle | LifecycleState::Stopped => {
                     inner.snapshot.started = false;
                     inner.snapshot.state = LifecycleState::Stopped;
                     let event = make_event(&inner.snapshot, Some("stop no-op".to_string()));
@@ -680,6 +699,7 @@ mod windows_impl {
                         note: Some(format!(
                             "uncorrelated WLAN interface {iface} reported channel {channel}; not proven to be the Wi-Fi Direct GO; frequency/band omitted because channel number alone is ambiguous across bands"
                         )),
+                        correlated: false,
                     }
                 }
                 _ => ObservedChannel {
@@ -777,6 +797,7 @@ mod windows_impl {
         state: LifecycleStateMachine,
         publisher: WiFiDirectAdvertisementPublisher,
         status_token: Option<i64>,
+        cleaned_up: bool,
     }
 
     impl fmt::Debug for WindowsLegacyApLifecycle {
@@ -820,19 +841,23 @@ mod windows_impl {
             let effective_passphrase = legacy.Passphrase().ok().and_then(|c| c.Password().ok()).map(|s| s.to_string());
             state.set_effective_credentials(effective_ssid, effective_passphrase);
 
-            let mut lifecycle = Self { state, publisher, status_token: None };
-            lifecycle.register_status_handler()?;
-            Ok(lifecycle)
+            Ok(Self { state, publisher, status_token: None, cleaned_up: false })
         }
 
-        fn register_status_handler(&mut self) -> Result<(), LifecycleError> {
+        fn register_status_handler_for_generation(&mut self, generation: u64) -> Result<(), LifecycleError> {
+            // Remove previous handler if present (best-effort; keep token on failure).
+            if let Some(token) = self.status_token.take() {
+                if let Err(e) = self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
+                    self.status_token = Some(token);
+                    return Err(winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e));
+                }
+            }
             let state = self.state.clone();
             let handler = TypedEventHandler::<
                 WiFiDirectAdvertisementPublisher,
                 WiFiDirectAdvertisementPublisherStatusChangedEventArgs,
             >::new(move |_sender, args| {
                 if let Some(args) = args.as_ref() {
-                    let generation = state.snapshot().generation;
                     if let Ok(status) = args.Status() {
                         let mapped = map_status(status);
                         let applied = state.apply_publisher_status_for_generation(generation, mapped);
@@ -875,8 +900,16 @@ mod windows_impl {
 
         /// Starts advertisement. This performs a live radio action on Windows.
         /// Callers must not invoke this in synthetic tests.
-        pub fn start(&self) -> Result<(), LifecycleError> {
+        pub fn start(&mut self) -> Result<(), LifecycleError> {
+            if self.cleaned_up {
+                return Err(LifecycleError::new(
+                    LifecycleErrorKind::Cleanup,
+                    "start",
+                    "lifecycle was cleaned up; recreate WindowsLegacyApLifecycle before restarting",
+                ));
+            }
             let generation = self.state.begin_start()?;
+            self.register_status_handler_for_generation(generation)?;
             if let Err(e) = self.publisher.Start() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "start", e);
                 let _ = self.state.fail_for_generation(Some(generation), err.clone());
@@ -886,7 +919,7 @@ mod windows_impl {
         }
 
         /// Stops advertisement. Safe to call even if not started.
-        pub fn stop(&self) -> Result<(), LifecycleError> {
+        pub fn stop(&mut self) -> Result<(), LifecycleError> {
             let generation = self.state.begin_stop()?;
             if let Err(e) = self.publisher.Stop() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "stop", e);
@@ -904,12 +937,17 @@ mod windows_impl {
         }
 
         /// Explicit cleanup. Stop is attempted and the StatusChanged token removed.
-        /// If stop cannot be confirmed, returns StopUncertain and retains the handler token
-        /// for retry.
+        /// If terminal confirmation is not observed, returns StopUncertain and retains
+        /// the handler token for retry. Restart after cleanup is prohibited; recreate
+        /// the lifecycle instead.
         pub fn cleanup(&mut self) -> Result<(), LifecycleError> {
             let snap = self.state.snapshot();
-            if matches!(snap.state, LifecycleState::Started | LifecycleState::Starting | LifecycleState::Stopping | LifecycleState::Failed) {
+            if matches!(
+                snap.state,
+                LifecycleState::Started | LifecycleState::Starting | LifecycleState::Stopping | LifecycleState::Failed
+            ) {
                 if let Err(e) = self.stop() {
+                    self.cleaned_up = true;
                     let _ = self.state.fail_for_generation(
                         Some(snap.generation),
                         LifecycleError::new(
@@ -925,12 +963,25 @@ mod windows_impl {
                     ));
                 }
             }
+
+            let snap = self.state.snapshot();
+            if !matches!(snap.state, LifecycleState::Idle | LifecycleState::Stopped) {
+                self.cleaned_up = true;
+                return Err(LifecycleError::new(
+                    LifecycleErrorKind::StopUncertain,
+                    "cleanup",
+                    "stop requested but terminal publisher status not confirmed; handler retained",
+                ));
+            }
+
             if let Some(token) = self.status_token.take() {
                 if let Err(e) = self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
                     self.status_token = Some(token);
+                    self.cleaned_up = true;
                     return Err(winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e));
                 }
             }
+            self.cleaned_up = true;
             Ok(())
         }
     }
@@ -991,6 +1042,7 @@ mod tests {
             band: Some("2.4GHz".to_string()),
             source: Some("test".to_string()),
             note: None,
+            correlated: true,
         });
         let snap = sm.snapshot();
         assert_eq!(snap.state, LifecycleState::Started);
@@ -1031,8 +1083,17 @@ mod tests {
             band: Some("2.4GHz".to_string()),
             source: Some("WlanQueryInterface".to_string()),
             note: Some("best-effort".to_string()),
+            correlated: true,
         };
         assert!(channel.is_observed());
+        let uncorrelated = ObservedChannel {
+            channel: Some(11),
+            source: Some("WlanQueryInterface".to_string()),
+            note: Some("uncorrelated".to_string()),
+            ..Default::default()
+        };
+        assert!(!uncorrelated.is_observed());
+        assert!(uncorrelated.is_uncorrelated_candidate());
         // No config field for channel pinning exists; this is intentional.
         let cfg = LegacyApConfig::default();
         assert_eq!(cfg.adapter_id, None);
