@@ -1,20 +1,18 @@
-//! Actual receiver executable entrypoint.
+//! TRUSTED DISTINCT AUDIO-HELPER executable (helper-only artifact).
 //!
-//! NOT a stub. Two modes:
-//!   * `--audio-helper-session`: trusted distinct audio-helper. Dispatched
-//!     FIRST, before any normal initialization / radio / auth / bootstrap, so a
-//!     parent can exec THIS binary as the trusted helper (`CATPLAY_AUDIO_HELPER_EXE`)
-//!     or re-exec it. No radio/socket/auth/session secrets are read or forwarded.
-//!   * normal mode: drive LIVE presentation on the receiver adapter
-//!     (`Desktop` + `run_source`). This binary creates NO radio/auth; an
-//!     authorized receiver bootstrap feeds `desktop.sink()`. It does NOT exit 2
-//!     as a helper-only stub.
-//!
-//! On non-Linux this binary builds but helper mode is unavailable; live
-//! presentation keeps Windows CPAL inside `catplay_desktop`.
+//! NOT live receiver integration. NOT a stub-exit-2. This binary exists so an
+//! actual live launcher can exec it as a trusted distinct helper
+//! (`CATPLAY_AUDIO_HELPER_EXE`) or re-exec it. It dispatches
+//! `--audio-helper-session` BEFORE any initialization, reads only minimal
+//! non-secret env + bounded PCM on stdin, forwards no radio/socket/auth/session
+//! secrets, and exposes NO radio/auth/transport here. Live composition
+//! (actual receiver -> `Desktop::sink()` -> `catplay_desktop::presentation::run_source`
+//! + authorized bootstrap + `spawn_session_output`) is a separate DEPENDENT
+//! integration (issue/PR) with the responsible receiver/build owner; it is NOT
+//! claimed in this artifact. See `catplay_desktop_receiver` lib `Desktop`.
 fn main() {
     // Dispatch helper BEFORE any other initialization. Real live launchers
-    // (e.g. wireless_headunit on jLap) either call
+    // (e.g. `wireless_headunit` on jLap, issue433) either call
     // `catplay_desktop::audio_session::maybe_dispatch_audio_helper_from_env()`
     // before their own auth/radio init, or exec this trusted distinct helper.
     let args: Vec<String> = std::env::args().collect();
@@ -31,42 +29,12 @@ fn main() {
         }
     }
 
-    let code = run_live_presentation();
-    std::process::exit(code);
-}
-
-fn run_live_presentation() -> i32 {
-    #[cfg(feature = "live-presentation")]
-    {
-        use std::sync::Arc;
-        let desktop = catplay_desktop_receiver::Desktop::new();
-        // The authorized receiver bootstrap uses `desktop.sink()`; here we run
-        // live presentation on the (transport-independent) adapter.
-        let sink = desktop.sink();
-        drop(sink); // no radio created here; live feeding is owner-coordinated
-        match catplay_desktop::presentation::run_source(
-            Arc::new(desktop.clone()),
-            "CatPlay",
-            true,
-            None,
-        ) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("live presentation error: {e}");
-                1
-            }
-        }
-    }
-    #[cfg(not(feature = "live-presentation"))]
-    {
-        // No silent helper-only stub. Live presentation is available with the
-        // `live-presentation` feature; an authorized receiver bootstrap can also
-        // use `Desktop::sink()` + `catplay_desktop::presentation::run_source`.
-        eprintln!(
-            "not a helper request; build with `live-presentation` to drive live presentation, \
-             or call from an authorized receiver bootstrap. (no exit-2 stub)"
-        );
-        // Not a helper-only stub; distinct exit code, not exit 2, no fake success.
-        3
-    }
+    // Helper-only artifact; no transport composed, no live presentation here.
+    // NOT a silent helper-only exit-2 stub; explicit, distinct, no fake success.
+    eprintln!(
+        "catplay_desktop_receiver: helper-only trusted audio artifact. \
+         `--audio-helper-session` for helper mode; live transport composition \
+         is a separate dependent integration (owner-coordinated), not in this binary."
+    );
+    std::process::exit(3);
 }

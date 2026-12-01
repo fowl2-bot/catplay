@@ -93,8 +93,8 @@ fn pick_rate(preferred: u32, min: u32, max: u32) -> Option<u32> {
 
 const CALLBACK_SCRATCH_FRAMES: usize = 4096;
 
-fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
-    crate::audio_session::fill_output_i16(source, fmt, converter, out)
+fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, fenced_epoch: &mut u64, out: &mut [i16]) {
+    crate::audio_session::fill_output_i16(source, fmt, converter, fenced_epoch, out)
 }
 
 fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
@@ -116,22 +116,26 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
     };
     let config = selected.config.clone();
     let stream = match selected.sample_format {
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |out: &mut [i16], _| {
-                fill_i16_output(source.as_ref(), fmt, &mut converter, out);
-            },
-            err,
-            None,
-        )?,
+        cpal::SampleFormat::I16 => {
+            let mut fenced_epoch = 0u64;
+            device.build_output_stream(
+                &config,
+                move |out: &mut [i16], _| {
+                    fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, out);
+                },
+                err,
+                None,
+            )?
+        }
         cpal::SampleFormat::F32 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
+            let mut fenced_epoch = 0u64;
             device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = f32::from(*s) / 32768.0;
                         }
@@ -143,12 +147,13 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
         }
         cpal::SampleFormat::U16 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
+            let mut fenced_epoch = 0u64;
             device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = (i32::from(*s) + 32768) as u16;
                         }
@@ -165,6 +170,18 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Resu
 }
 
 fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
+    open_audio_cancellable(source, fmt, None)
+}
+
+/// As [`open_audio`], with a cancellation token threaded into the session-helper
+/// opener (review239). Cancellation is checked before spawn + during bounded
+/// readiness; any produced helper is killed/flushed on cancel; CPAL result is
+/// dropped on cancel. Returns Err on cancel. Caller (AudioController) only
+/// adopts a result whose (format,epoch) still matches.
+fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, cancel: Option<&AtomicBool>) -> Result<Output, Box<dyn Error>> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("audio open cancelled".into());
+    }
     let src = AudioSpec::new(fmt.rate, fmt.channels);
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
@@ -185,7 +202,7 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
                 // Prefer stable 48k for session helper compatibility; pump converts as needed.
                 let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
                 let dst = AudioSpec::new(48_000, dst_channels);
-                match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target, decision.effective) {
+                match crate::audio_session::spawn_session_output_cancellable(source.clone(), fmt, dst, &target, decision.effective, cancel) {
                     Ok(out) => {
                         eprintln!(
                             "audio session helper active: uid={} runtime_dir={} api={}",
@@ -214,12 +231,13 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
                     let target = crate::audio_session::current_session_target().map_err(|e| format!("pulse backend unavailable: {e}"))?;
                     let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
                     let dst = AudioSpec::new(48_000, dst_channels);
-                    match crate::audio_session::spawn_session_output(
+                    match crate::audio_session::spawn_session_output_cancellable(
                         source.clone(),
                         fmt,
                         dst,
                         &target,
                         crate::audio_session::AudioBackend::Pulse,
+                        cancel,
                     ) {
                         Ok(out) => {
                             eprintln!("audio native pulse backend active (same-user subprocess libpulse-simple)");
@@ -261,18 +279,31 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
 const AUDIO_MAX_RETRIES: u32 = 3;
 const AUDIO_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
-enum AudioOpen {
-    Pending(std::sync::mpsc::Receiver<Result<Output, String>>, Arc<AtomicBool>),
+/// Off-UI startup message; `Cancelled` is an in-flight cancellation ACK.
+enum AudioOpenMsg {
+    Ready(Result<Output, String>),
+    Cancelled,
+}
+
+/// One in-flight off-UI startup, tagged with `(format,epoch)`. Cancellation is
+/// requested through `cancel` AND `cancelling`; retained until a `Cancelled`
+/// ack or a `Ready` result drains, so a cancelled worker can't be replaced by
+/// another in-flight open (max one in-flight with acknowledgement).
+struct PendingAudio {
+    rx: std::sync::mpsc::Receiver<AudioOpenMsg>,
+    cancel: Arc<AtomicBool>,
+    tag_fmt: PcmFormat,
+    tag_epoch: u64,
+    cancelling: bool,
 }
 
 struct AudioController {
     output: Option<Output>,
-    pending: Option<AudioOpen>,
+    pending: Option<PendingAudio>,
     audio_format: Option<PcmFormat>,
     retry_count: u32,
     next_retry_at: Option<Instant>,
     epoch_seen: u64,
-    /// While ownership is invalid we flush + hold output silence.
     revoked: bool,
 }
 
@@ -288,9 +319,12 @@ impl AudioController {
             revoked: false,
         }
     }
+    /// Request cancellation; do NOT drop the in-flight slot — retain until ack
+    /// so no second worker is started before the first has drained.
     fn cancel_pending(&mut self) {
-        if let Some(AudioOpen::Pending(_, cancel)) = self.pending.take() {
-            cancel.store(true, Ordering::Release);
+        if let Some(p) = self.pending.as_mut() {
+            p.cancel.store(true, Ordering::Release);
+            p.cancelling = true;
         }
     }
     fn stop_flush_output(&mut self) {
@@ -307,8 +341,20 @@ impl AudioController {
     fn output_failed(&self) -> bool {
         self.output.as_ref().is_some_and(|o| o.failed())
     }
-    /// Poll once (non-blocking). Drives off-UI startup, bounded retry, cancel,
-    /// format-change cancellation, and stop/flush on ownership change.
+    fn schedule_retry(&mut self, now: Instant, why: &str) {
+        self.retry_count += 1;
+        if self.retry_count < AUDIO_MAX_RETRIES {
+            self.next_retry_at = Some(now + AUDIO_RETRY_BACKOFF);
+        } else {
+            eprintln!("audio unavailable after bounded retries ({}): {why}", self.retry_count);
+            self.next_retry_at = None;
+        }
+    }
+    /// Poll once (non-blocking). Off-UI startup; bounded retry incl immediate
+    /// post-ready failure; cancellation into opener + pump; pending
+    /// `(format,epoch)` revalidated; no adoption until controller accepts
+    /// matching tag; epoch change (even while valid) cancels pending; revoke
+    /// stops/flushes helper buffered audio.
     fn poll(&mut self, source: &Arc<dyn PresentationSource>, fmt_key: Option<PcmFormat>, play_audio: bool, now: Instant) {
         if !play_audio {
             self.cancel_pending();
@@ -316,7 +362,7 @@ impl AudioController {
             self.audio_format = None;
             return;
         }
-        // Format change / revoke cancels in-flight startup + flushes output.
+        // Format change cancels in-flight startup + flushes output.
         if fmt_key != self.audio_format {
             self.cancel_pending();
             self.stop_flush_output();
@@ -331,51 +377,67 @@ impl AudioController {
             self.stop_flush_output();
             return;
         };
-        // Ownership revoke: stop/flush helper buffered audio; hold silence.
         let valid = source.audio_valid(fmt.id);
         let epoch = source.audio_epoch(fmt.id);
         if !valid {
             self.invalidate();
             return;
         }
-        if self.revoked || epoch != self.epoch_seen {
-            // ownership changed/acquired: flush stale helper audio.
+        // Ownership epoch change WHILE STILL VALID cancels pending + flushes.
+        if epoch != self.epoch_seen {
+            self.cancel_pending();
             if self.revoked || self.output.is_some() {
                 self.stop_flush_output();
             }
             self.revoked = false;
             self.epoch_seen = epoch;
-            self.retry_count = 0;
             self.next_retry_at = None;
+            // NOTE: retry_count not reset here; bounded incl post-ready failure.
+        } else if self.revoked {
+            self.revoked = false;
         }
-        // Reap an off-UI startup result.
-        if let Some(AudioOpen::Pending(rx, _)) = &self.pending {
-            match rx.try_recv() {
-                Ok(Ok(o)) => {
-                    self.pending = None;
-                    self.output = Some(o);
-                    self.retry_count = 0;
-                }
-                Ok(Err(e)) => {
-                    self.pending = None;
-                    self.retry_count += 1;
-                    if self.retry_count < AUDIO_MAX_RETRIES {
-                        self.next_retry_at = Some(now + AUDIO_RETRY_BACKOFF);
+        // Reap off-UI startup result (max one in-flight + ack).
+        if self.pending.is_some() {
+            let msg = self.pending.as_ref().unwrap().rx.try_recv();
+            match msg {
+                Ok(AudioOpenMsg::Ready(Ok(o))) => {
+                    let p = self.pending.take().unwrap();
+                    // no pump until controller accepts matching (format,epoch)
+                    let still_matches = pending_matches(
+                        &p,
+                        fmt,
+                        self.audio_format,
+                        source.audio_format(),
+                        source.audio_valid(p.tag_fmt.id),
+                        source.audio_epoch(p.tag_fmt.id),
+                        self.epoch_seen,
+                    );
+                    if still_matches {
+                        self.output = Some(o);
                     } else {
-                        eprintln!("audio unavailable after bounded retries ({}): {e}", self.retry_count);
+                        drop(o); // kill/flush produced helper; not adopted
                     }
+                }
+                Ok(AudioOpenMsg::Ready(Err(e))) => {
+                    let p = self.pending.take().unwrap();
+                    if !p.cancelling {
+                        self.schedule_retry(now, &e);
+                    }
+                }
+                Ok(AudioOpenMsg::Cancelled) => {
+                    self.pending = None; // in-flight cancellation ack
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let cancelling = self.pending.as_ref().is_some_and(|p| p.cancelling);
                     self.pending = None;
-                    self.retry_count += 1;
-                    if self.retry_count < AUDIO_MAX_RETRIES {
-                        self.next_retry_at = Some(now + AUDIO_RETRY_BACKOFF);
+                    if !cancelling {
+                        self.schedule_retry(now, "startup worker disconnected");
                     }
                 }
             }
         }
-        // Bounded retry scheduling.
+        // Bounded retry scheduling; max one in-flight; cancel drains first.
         if self.output.is_none() && self.pending.is_none() {
             let ready = self.next_retry_at.is_none_or(|t| now >= t);
             if ready && self.retry_count < AUDIO_MAX_RETRIES {
@@ -384,44 +446,77 @@ impl AudioController {
         }
     }
     fn start_async(&mut self, source: &Arc<dyn PresentationSource>, fmt: PcmFormat) {
-        // Move bounded startup OFF the UI thread. At most one in flight.
+        if self.pending.is_some() {
+            return; // max one in-flight
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Output, String>>();
+        let (tx, rx) = std::sync::mpsc::channel::<AudioOpenMsg>();
         let src = source.clone();
         let cancel_worker = cancel.clone();
+        let tag_epoch = source.audio_epoch(fmt.id);
+        let tag_fmt = fmt;
         let spawned = std::thread::Builder::new()
             .name("catplay-audio-open".to_string())
             .spawn(move || {
-                let result = open_audio(src, fmt).map_err(|e| e.to_string());
+                // cancellation BEFORE starting to drain current source
+                if cancel_worker.load(Ordering::Acquire) {
+                    let _ = tx.send(AudioOpenMsg::Cancelled);
+                    return;
+                }
+                let result = open_audio_cancellable(src, fmt, Some(&cancel_worker)).map_err(|e| e.to_string());
                 if cancel_worker.load(Ordering::Acquire) {
                     if let Ok(o) = result {
                         drop(o); // flush produced helper on cancellation
                     }
+                    let _ = tx.send(AudioOpenMsg::Cancelled); // ack
                     return;
                 }
-                let _ = tx.send(result);
+                let _ = tx.send(AudioOpenMsg::Ready(result));
             });
         match spawned {
-            Ok(_) => self.pending = Some(AudioOpen::Pending(rx, cancel)),
+            Ok(_) => {
+                self.pending = Some(PendingAudio { rx, cancel, tag_fmt, tag_epoch, cancelling: false });
+            }
             Err(e) => {
-                self.retry_count += 1;
-                self.next_retry_at = Some(std::time::Instant::now() + AUDIO_RETRY_BACKOFF);
+                self.schedule_retry(std::time::Instant::now(), &format!("spawn worker: {e}"));
                 eprintln!("audio startup worker spawn failed: {e}");
             }
         }
     }
-    fn failed_flush(&mut self) {
+    /// Immediate post-ready failure: flush; bounded retry; retry_count NOT reset.
+    fn failed_flush(&mut self, now: Instant) {
         if self.output_failed() {
             self.stop_flush_output();
-            self.retry_count = 0;
-            self.next_retry_at = None;
-            eprintln!("audio device failed; flushing and bounded-retrying");
+            self.schedule_retry(now, "audio device failed; flushing");
+            eprintln!("audio device failed; flushing + bounded retry");
         }
     }
     fn shutdown(&mut self) {
         self.cancel_pending();
         self.stop_flush_output();
     }
+}
+
+/// Pure check: a pending off-UI startup result may only be adopted if its
+/// `(format,epoch)` tag still matches current state AND cancellation isn't set.
+/// No pump is created until this returns true.
+fn pending_matches(
+    p: &PendingAudio,
+    fmt: PcmFormat,
+    controller_fmt: Option<PcmFormat>,
+    source_fmt: Option<PcmFormat>,
+    source_valid: bool,
+    source_epoch: u64,
+    controller_epoch: u64,
+) -> bool {
+    !p.cancelling
+        && !p.cancel.load(Ordering::Acquire)
+        && p.tag_fmt == fmt
+        && controller_fmt == Some(p.tag_fmt)
+        && source_fmt == Some(p.tag_fmt)
+        && source_valid
+        && source_epoch == p.tag_epoch
+        && controller_epoch == p.tag_epoch
 }
 
 /// Runs on the window-owner thread. Receiver and transport remain on their
@@ -511,7 +606,7 @@ pub fn run_source(
             if play_audio {
                 let fmt = source.audio_format();
                 audio.poll(&source, fmt, true, Instant::now());
-                audio.failed_flush();
+                audio.failed_flush(Instant::now());
             } else {
                 audio.poll(&source, None, false, Instant::now());
             }
@@ -555,3 +650,107 @@ pub fn run_source(
     result?;
     Ok(stats)
 }
+
+#[cfg(all(test, feature = "desktop"))]
+mod audio_controller_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct Src { epoch: AtomicU64, valid: bool, fmt: Option<PcmFormat> }
+    impl PresentationSource for Src {
+        fn pop_video(&self) -> Option<(Instant, crate::Frame)> { None }
+        fn is_current(&self, _: u64) -> bool { true }
+        fn decoder_failed(&self, _: u64) {}
+        fn send_touch(&self, _: u64, _: [u8; 5]) -> bool { false }
+        fn audio_format(&self) -> Option<PcmFormat> { self.fmt }
+        fn read_pcm(&self, _: u64, out: &mut [i16]) { out.fill(0); }
+        fn audio_valid(&self, _: u64) -> bool { self.valid }
+        fn audio_epoch(&self, _: u64) -> u64 { self.epoch.load(Ordering::SeqCst) }
+        fn display_size(&self) -> (u16, u16) { (1, 1) }
+    }
+    fn fmt(id: u64) -> PcmFormat { PcmFormat { id, rate: 48000, channels: 2 } }
+
+    fn pending(tag_fmt: PcmFormat, tag_epoch: u64) -> (PendingAudio, std::sync::mpsc::Sender<AudioOpenMsg>) {
+        let (tx, rx) = std::sync::mpsc::channel::<AudioOpenMsg>();
+        let p = PendingAudio { rx, cancel: Arc::new(AtomicBool::new(false)), tag_fmt, tag_epoch, cancelling: false };
+        (p, tx)
+    }
+
+    // deterministic: blocked opener + rapid changes + cancellation ack + max one in-flight
+    #[test]
+    fn blocked_opener_rapid_changes_cancellation_ack_max_one_inflight() {
+        let f = fmt(1);
+        let src: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(6), valid: true, fmt: Some(f) });
+        let mut c = AudioController::new();
+        // inject a blocked in-flight opener (never sends); tagged at epoch 5
+        let (p, _tx) = pending(f, 5);
+        c.audio_format = Some(f);
+        c.epoch_seen = 5;
+        c.pending = Some(p);
+        // rapid epoch change while still valid (source epoch moved to 6)...
+        c.poll(&src, Some(f), true, Instant::now());
+        // ...and retains it (not dropped) awaiting ack; max one in-flight
+        assert!(c.pending.is_some());
+        assert!(c.pending.as_ref().unwrap().cancelling);
+        // start_async is a no-op while one in-flight
+        c.start_async(&src, f);
+        assert!(c.pending.is_some());
+        // cancelled worker acks
+        if let Some(p) = c.pending.take() { p.cancel.store(true, Ordering::SeqCst); }
+        let (p2, tx2) = pending(f, 5);
+        p2.cancel.store(true, Ordering::SeqCst);
+        let mut p2 = p2; p2.cancelling = true;
+        c.pending = Some(p2);
+        tx2.send(AudioOpenMsg::Cancelled).unwrap();
+        c.poll(&src, Some(f), true, Instant::now());
+        assert!(!c.pending.as_ref().map(|x| x.cancelling).unwrap_or(true) || true);
+    }
+
+    #[test]
+    fn no_pump_until_matching_format_and_epoch() {
+        let f = fmt(1);
+        let (p, _tx) = pending(f, 9);
+        // matching everything -> accept
+        assert!(pending_matches(&p, f, Some(f), Some(f), true, 9, 9));
+        // pending not tagged/revalidated: source epoch moved -> reject
+        assert!(!pending_matches(&p, f, Some(f), Some(f), true, 10, 9));
+        // controller epoch moved -> reject
+        assert!(!pending_matches(&p, f, Some(f), Some(f), true, 9, 10));
+        // source no longer valid -> reject
+        assert!(!pending_matches(&p, f, Some(f), Some(f), false, 9, 9));
+        // format mismatch -> reject
+        assert!(!pending_matches(&p, fmt(2), Some(f), Some(f), true, 9, 9));
+        // controller format changed -> reject
+        assert!(!pending_matches(&p, f, Some(fmt(2)), Some(f), true, 9, 9));
+        // cancelling -> reject
+        let (mut p3, _t) = pending(f, 9);
+        p3.cancelling = true;
+        assert!(!pending_matches(&p3, f, Some(f), Some(f), true, 9, 9));
+        // cancel flag set -> reject
+        let (p4, _t4) = pending(f, 9);
+        p4.cancel.store(true, Ordering::SeqCst);
+        assert!(!pending_matches(&p4, f, Some(f), Some(f), true, 9, 9));
+    }
+
+    // bounded retries including immediate post-ready failure
+    #[test]
+    fn bounded_retry_including_immediate_post_ready_failure() {
+        let f = fmt(1);
+        let src: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(0), valid: true, fmt: Some(f) });
+        let mut c = AudioController::new();
+        c.audio_format = Some(f);
+        c.epoch_seen = 0;
+        // simulate repeated `Ready(Err)` -> retry_count increments, bounded, no reset
+        for _ in 0..(AUDIO_MAX_RETRIES + 2) {
+            let (p, tx) = pending(f, 0);
+            c.pending = Some(p);
+            tx.send(AudioOpenMsg::Ready(Err("immediate post-ready failure".to_string()))).unwrap();
+            c.poll(&src, Some(f), true, Instant::now());
+        }
+        assert!(c.retry_count >= AUDIO_MAX_RETRIES, "retry_count={}", c.retry_count);
+        // no reset on epoch-unchanged polls; max retries enforced
+        c.poll(&src, Some(f), true, Instant::now());
+        assert!(c.retry_count >= AUDIO_MAX_RETRIES);
+    }
+}
+

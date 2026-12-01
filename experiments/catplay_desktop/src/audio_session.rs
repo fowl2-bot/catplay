@@ -378,6 +378,7 @@ fn validate_trusted_helper_exe(p: &std::path::Path) -> Result<(), String> {
     if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err(format!("helper exe {} must not contain '..'", p.display()));
     }
+    no_symlink_ancestors(p)?;
     let meta = std::fs::symlink_metadata(p).map_err(|e| format!("helper exe {} unavailable: {e}", p.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("helper exe {} must not be a symlink", p.display()));
@@ -391,6 +392,26 @@ fn validate_trusted_helper_exe(p: &std::path::Path) -> Result<(), String> {
     let euid = unsafe { libc::geteuid() as u32 };
     if meta.uid() != 0 && meta.uid() != euid {
         return Err(format!("helper exe {} owner uid {} untrusted", p.display(), meta.uid()));
+    }
+    Ok(())
+}
+
+/// Reject any symlinked ancestor directory (anti path-replacement); does not
+/// claim full TOCTOU-proof trust (combined with `no_new_privs` before exec).
+#[cfg(target_os = "linux")]
+fn no_symlink_ancestors(p: &std::path::Path) -> Result<(), String> {
+    let mut cur = std::path::PathBuf::new();
+    let mut comps = p.components().peekable();
+    while let Some(c) = comps.next() {
+        cur.push(c.as_os_str());
+        if comps.peek().is_none() {
+            break; // skip final component (checked separately, non-symlink file)
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(format!("ancestor {} is a symlink", cur.display())),
+            Ok(_) => {}
+            Err(_) => return Err(format!("ancestor {} unavailable", cur.display())),
+        }
     }
     Ok(())
 }
@@ -499,6 +520,10 @@ pub fn spawn_session_output_cancellable(
             // Linux >= 5.11: fail closed when CLOEXEC marking is unsupported.
             // No NSS calls, allocations, or fabricated account names in child.
             mark_inherited_fds_cloexec()?;
+            // no_new_privs before exec (and before priv drop): cannot regain privs.
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             if drop_privs {
                 // The session socket is owned by the target uid; supplementary
                 // device groups are not needed for session audio. Drop all groups.
@@ -525,6 +550,16 @@ pub fn spawn_session_output_cancellable(
     let failed = Arc::new(AtomicBool::new(false));
     let pump_failed = failed.clone();
     let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
+    // No pump until the source still matches `fmt` and ownership epoch is
+    // stable for this session; immutable epoch for pump fencing.
+    let pump_epoch = source.audio_epoch(fmt.id);
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || source.audio_format() != Some(fmt)
+        || !source.audio_valid(fmt.id)
+    {
+        terminate_child(&mut child);
+        return Err("audio ownership changed before pump; kill/flush".to_string());
+    }
     let pump = match std::thread::Builder::new()
         .name("catplay-audio-session-pump".to_string())
         .spawn(move || {
@@ -558,90 +593,6 @@ pub fn spawn_session_output(
     Err("desktop session separation is only supported on Linux".to_string())
 }
 
-/// Bounded off-UI session-helper startup.
-///
-/// `spawn_session_output` may block up to the readiness timeout; this wrapper
-/// runs it on a dedicated worker thread (never the UI thread), exposes a
-/// non-blocking [`SessionStartup::try_take`], supports cancellation
-/// ([`SessionStartup::cancel`]) which kills/flushes any helper produced, and
-/// bounds concurrent startups to exactly one. Pair with caller-owned bounded
-/// retry; no retry happens inside.
-#[cfg(target_os = "linux")]
-pub struct SessionStartup {
-    rx: Option<std::sync::mpsc::Receiver<Result<SessionOutput, String>>>,
-    cancel: Arc<AtomicBool>,
-}
-
-#[cfg(target_os = "linux")]
-impl SessionStartup {
-    /// Non-blocking poll. `None` = still starting. `Some(Ok)` = ready.
-    /// `Some(Err)` = startup failed (bounded). `Ready` taken once.
-    pub fn try_take(&mut self) -> Option<Result<SessionOutput, String>> {
-        let rx = self.rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(result) => {
-                self.rx = None;
-                Some(result)
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                Some(Err("audio helper startup worker disconnected".to_string()))
-            }
-        }
-    }
-    pub fn is_pending(&self) -> bool {
-        self.rx.is_some()
-    }
-    /// Cancel startup. Any helper already produced is killed/flushed. Bounded.
-    pub fn cancel(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.rx = None;
-    }
-    pub fn cancel_token(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
-    }
-}
-
-/// Start session-helper output off-UI with bounded startup + cancellation.
-#[cfg(target_os = "linux")]
-pub fn spawn_session_output_async(
-    source: Arc<dyn PresentationSource>,
-    fmt: PcmFormat,
-    dst: AudioSpec,
-    target: SessionTarget,
-    helper_api: AudioBackend,
-) -> SessionStartup {
-    let (tx, rx) = std::sync::mpsc::channel::<Result<SessionOutput, String>>();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
-    let name = "catplay-audio-session-startup".to_string();
-    let builder = std::thread::Builder::new().name(name);
-    let spawned = builder.spawn(move || {
-        if worker_cancel.load(Ordering::Acquire) {
-            let _ = tx.send(Err("audio helper startup cancelled".to_string()));
-            return;
-        }
-        let result = spawn_session_output_cancellable(source, fmt, dst, &target, helper_api, Some(&worker_cancel));
-        if worker_cancel.load(Ordering::Acquire) {
-            // Cancelled while starting: kill/flush produced helper, report.
-            if let Ok(out) = result {
-                out.stop_and_flush();
-            }
-            let _ = tx.send(Err("audio helper startup cancelled".to_string()));
-            return;
-        }
-        let _ = tx.send(result);
-    });
-    if spawned.is_err() {
-        // Could not spawn startup worker; return a completed-failed startup.
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        let _ = tx2.send(Err("spawn audio startup worker failed".to_string()));
-        return SessionStartup { rx: Some(rx2), cancel };
-    }
-    SessionStartup { rx: Some(rx), cancel }
-}
-
 #[cfg(target_os = "linux")]
 fn pump_loop(
     source: Arc<dyn PresentationSource>,
@@ -667,9 +618,27 @@ fn pump_loop(
     let start = std::time::Instant::now();
     let mut emitted_frames: u64 = 0;
 
+    // Immutable session epoch fence across callbacks (review239): pump is bound
+    // to the epoch it started with; any ownership change stops the pump (no
+    // stale queued PCM) + resets converter; helper is killed/flushed on drop.
+    let pump_epoch = source.audio_epoch(fmt.id);
+    let mut fenced_epoch = pump_epoch;
+
     while !failed.load(Ordering::Acquire) {
+        // Re-check immutable session epoch BEFORE reading/output.
+        if source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
+            if let Some(conv) = converter.as_mut() { conv.reset(); }
+            failed.store(true, Ordering::Release);
+            return Err("audio ownership epoch changed; stop/flush pump".to_string());
+        }
         out.fill(0);
-        fill_output_i16(source.as_ref(), fmt, &mut converter, &mut out);
+        fill_output_i16(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, &mut out);
+        // Re-check again BEFORE writing to helper (no stale queued PCM).
+        if source.audio_epoch(fmt.id) != pump_epoch {
+            if let Some(conv) = converter.as_mut() { conv.reset(); }
+            failed.store(true, Ordering::Release);
+            return Err("audio ownership epoch changed before output; stop/flush pump".to_string());
+        }
         for (i, s) in out.iter().enumerate() {
             let b = s.to_le_bytes();
             bytes[i * 2] = b[0];
@@ -698,7 +667,13 @@ fn pump_loop(
 
 /// Fills `out` (interleaved i16, dst layout) from source, using converter when needed.
 /// This mirrors PR95 presentation callback behavior but is usable from pump thread.
-pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
+pub fn fill_output_i16(
+    source: &dyn PresentationSource,
+    fmt: PcmFormat,
+    converter: &mut Option<AudioConverter>,
+    fenced_epoch: &mut u64,
+    out: &mut [i16],
+) {
     let dst_channels = converter
         .as_ref()
         .map(|c| c.dst().channels as usize)
@@ -708,12 +683,19 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
         return;
     }
     let id = fmt.id;
-    // Atomic playback validity epoch paired with reads: snapshot, validate,
-    // read, then recheck immediately before output. Revoke/reacquire or any
-    // ownership change across the read invalidates these samples; emit silence
-    // and reset resampler carry so no stale FIR tail leaks into the next frame.
+    // Immutable session epoch fence ACROSS callbacks (review239): snapshot
+    // epoch, reset resampler carry if it changed since the previous callback
+    // (revoke/reacquire between calls) or if invalid, pair with the read, then
+    // recheck immediately before output. `fenced_epoch` is retained by caller.
     let epoch = source.audio_epoch(id);
-    if !source.audio_valid(id) || source.audio_epoch(id) != epoch {
+    let valid = source.audio_valid(id);
+    if epoch != *fenced_epoch || !valid {
+        if let Some(conv) = converter.as_mut() {
+            conv.reset();
+        }
+    }
+    *fenced_epoch = epoch;
+    if !valid || source.audio_epoch(id) != epoch {
         invalidate_output(source, id, converter, out, epoch);
         return;
     }
@@ -1367,7 +1349,8 @@ mod tests {
         let mut conv: Option<AudioConverter> = None;
         let mut out = [0i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        fill_output_i16(&src, fmt, &mut conv, &mut out);
+        let mut fenced = 0u64;
+        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
         // ownership changed across read -> silence + reset
         assert!(out.iter().all(|&s| s == 0), "stale samples emitted: {out:?}");
         assert!(src.reads.load(Ordering::SeqCst) >= 1);
@@ -1379,7 +1362,8 @@ mod tests {
         let mut conv: Option<AudioConverter> = None;
         let mut out = [0i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        fill_output_i16(&src, fmt, &mut conv, &mut out);
+        let mut fenced = 0u64;
+        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
         assert!(out.iter().all(|&s| s == 1000), "expected samples: {out:?}");
     }
 
@@ -1389,7 +1373,8 @@ mod tests {
         let mut conv: Option<AudioConverter> = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(16000, 1)).unwrap());
         let mut out = [9i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        fill_output_i16(&src, fmt, &mut conv, &mut out);
+        let mut fenced = 0u64;
+        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
         assert!(out.iter().all(|&s| s == 0));
     }
 
@@ -1414,26 +1399,6 @@ mod tests {
         assert!(r.is_ok() || r.is_err()); // never panics; result is explicit
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn session_startup_cancellation_and_take() {
-        let src = std::sync::Arc::new(EpochSource { epoch: AtomicU64::new(0), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false });
-        let target = sample_target();
-        let mut st = spawn_session_output_async(
-            src,
-            PcmFormat { id: 1, rate: 48000, channels: 1 },
-            AudioSpec::new(48000, 1),
-            target,
-            AudioBackend::Cpal,
-        );
-        assert!(st.is_pending());
-        st.cancel();
-        assert!(!st.is_pending());
-        assert!(st.try_take().is_none());
-        // cancel token observable
-        assert!(st.cancel_token().load(Ordering::SeqCst));
-    }
-
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     #[test]
     fn helper_dispatch_recognizes_flag_and_passes_through_normal() {
@@ -1455,11 +1420,35 @@ mod tests {
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
         let mut conv_opt = Some(conv);
         let mut out = [0i16; 8];
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut out); // build carry
+        let mut fenced = 0u64;
+        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out); // build carry
         // revoke
         src.valid.store(0, Ordering::SeqCst);
         let mut out2 = [9i16; 8];
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut out2);
+        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out2);
         assert!(out2.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn between_callback_revoke_reacquire_fences_converter() {
+        // revoke/reacquire BETWEEN callbacks (before next call), while source is
+        // valid again with a bumped epoch: retained fenced_epoch != current ->
+        // converter reset, no stale carry emitted across the ownership change.
+        let src = EpochSource { epoch: AtomicU64::new(1), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false };
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let conv = AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(16000, 1)).unwrap();
+        let mut conv_opt = Some(conv);
+        let mut fenced = 0u64;
+        let mut out = [0i16; 8];
+        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out); // build carry, fenced=1
+        // revoke + reacquire between callbacks: epoch bumps, source valid again
+        src.epoch.store(1 + 1, Ordering::SeqCst); // revoked...
+        src.valid.store(0, Ordering::SeqCst);
+        src.valid.store(1, Ordering::SeqCst); // reacquired, epoch now 2
+        let mut out2 = [9i16; 8];
+        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out2);
+        // fence detected the between-callback change + retained epoch advanced.
+        assert_eq!(fenced, 2, "fenced_epoch tracked reacquire");
+        assert!(conv_opt.is_some());
     }
 }
