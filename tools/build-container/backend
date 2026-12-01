@@ -66,6 +66,21 @@ case "$mode" in
     export PATH="$MSVC_ROOT/bin/x64:$PATH"
     export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$MSVC_ROOT/bin/x64/link"
     export CC_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" CXX_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" AR_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/lib"
+    # Linux-hosted MSVC cannot use a Visual Studio CMake generator.
+    # Target-specific CMake configuration leaves host builds untouched.
+    toolchain="$CACHE_ROOT/msvc-wine-toolchain.cmake"
+    cat > "$toolchain" <<EOF
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(CMAKE_C_COMPILER "$MSVC_ROOT/bin/x64/cl")
+set(CMAKE_CXX_COMPILER "$MSVC_ROOT/bin/x64/cl")
+set(CMAKE_RC_COMPILER "$MSVC_ROOT/bin/x64/rc")
+set(CMAKE_LINKER "$MSVC_ROOT/bin/x64/link")
+set(CMAKE_AR "$MSVC_ROOT/bin/x64/lib")
+set(CMAKE_MT "$MSVC_ROOT/bin/x64/mt")
+EOF
+    export CMAKE_GENERATOR_x86_64_pc_windows_msvc=Ninja
+    export CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc="$toolchain"
     exec cargo "$@" --target x86_64-pc-windows-msvc;;
   init-msvc)
     lock_msvc

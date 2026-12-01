@@ -173,6 +173,21 @@ class BuildContainerTests(unittest.TestCase):
         self.assertIn("/v TMP", entries[1])
         self.assertIn(r"/v TMP /t REG_SZ /d C:\windows\temp /f", entries[2])
 
+    def test_msvc_sets_target_specific_cmake_toolchain(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        self.fake_cargo(textwrap.dedent(r"""
+            [[ "${CMAKE_GENERATOR_x86_64_pc_windows_msvc:-}" == Ninja ]]
+            [[ -z "${CMAKE_GENERATOR:-}" ]]
+            cat "$CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc"
+        """))
+        result = self.run_backend("msvc", "build", env={"CMAKE_GENERATOR": ""})
+        self.assertIn("set(CMAKE_SYSTEM_NAME Windows)", result.stdout)
+        self.assertIn("set(CMAKE_SYSTEM_PROCESSOR AMD64)", result.stdout)
+        for variable, executable in [("C_COMPILER", "cl"), ("CXX_COMPILER", "cl"), ("RC_COMPILER", "rc"), ("LINKER", "link"), ("AR", "lib"), ("MT", "mt")]:
+            self.assertIn(f'set(CMAKE_{variable} "{self.cache / "msvc/bin/x64" / executable}")', result.stdout)
+        self.fake_cargo('[[ -z "${CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc:-}" ]]\n')
+        self.run_backend("linux", "build", env={"CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": ""})
+
     def test_msvc_and_xwin_overlap_independent_locks(self):
         # Real overlap proves independent lock files.
         xwin_started = self.tmpdir / "xwin-started"
