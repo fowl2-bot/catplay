@@ -36,6 +36,11 @@ pub trait PresentationSource: Send + Sync + 'static {
     /// so a last-good decoded frame may be retained during decoder resync.
     /// False on ownership revocation or session close.
     fn can_retain(&self, _ownership_epoch: u64) -> bool { false }
+    /// True while the source owns an active projection/session that should keep
+    /// the display awake, even before the first frame is presented.
+    fn is_projection_active(&self) -> bool {
+        false
+    }
     fn decoder_failed(&self, generation: u64);
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn audio_format(&self) -> Option<PcmFormat>;
@@ -81,6 +86,7 @@ pub trait PresentationSource: Send + Sync + 'static {
 
 pub mod bootstrap;
 pub mod worker;
+pub mod inhibit;
 
 #[cfg(feature = "desktop")]
 pub mod presentation;

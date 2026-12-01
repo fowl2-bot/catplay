@@ -3,6 +3,7 @@
 use crate::{
     PcmFormat, PresentationSource, Touch, Viewport,
     audio::{AudioConverter, AudioSpec},
+    inhibit::{DisplayInhibitor, IdleInhibitorBackend, default_backend},
     software::{DecodedFrame, H264Decoder},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -668,6 +669,24 @@ pub fn run_source_with_ui_shutdown(
     shutdown: Option<Arc<AtomicBool>>,
     mut on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_combined(source, title, play_audio, limit, ui, config_path, shutdown, on_action, default_backend("CatPlay", "Active CarPlay projection"))
+}
+
+pub fn run_source_with_options(source: Arc<dyn PresentationSource>, title: &str, play_audio: bool, limit: Option<Duration>, shutdown: Option<Arc<AtomicBool>>, inhibitor: Option<Arc<dyn IdleInhibitorBackend>>) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_combined(source, title, play_audio, limit, None, None, shutdown, None, inhibitor)
+}
+
+fn run_source_combined(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    mut ui: Option<&mut crate::ui::SettingsPanel>,
+    config_path: Option<&std::path::Path>,
+    shutdown: Option<Arc<AtomicBool>>,
+    mut on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>,
+    inhibitor: Option<Arc<dyn IdleInhibitorBackend>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
     if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
         return Err("unsupported display geometry".into());
@@ -686,6 +705,9 @@ pub fn run_source_with_ui_shutdown(
     window.set_target_fps(120);
     #[cfg(target_os = "windows")]
     let win_capture = unsafe { crate::win_pointer::Capture::install(window.get_window_handle() as isize) };
+    if let Some(inhibitor) = inhibitor.as_ref() {
+        inhibitor.set_window_hint(title, None);
+    }
     let mut decoder = H264Decoder::new()?;
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
@@ -693,6 +715,7 @@ pub fn run_source_with_ui_shutdown(
     let mut overlay_buf: Vec<u32> = Vec::new();
     let mut touch = Touch::default();
     let mut audio = AudioController::new();
+    let inhibitor = inhibitor.map(DisplayInhibitor::new);
     let start = Instant::now();
     let mut stats = PresentationStats::default();
     #[cfg(target_os = "windows")]
@@ -805,6 +828,17 @@ pub fn run_source_with_ui_shutdown(
                 audio.failed_flush(Instant::now());
             } else {
                 audio.poll(&source, None, false, Instant::now());
+            }
+            // Inhibition is driven by projection ownership (session active or a
+            // current frame shown), independent of touch-input focus gating.
+            let active_projection = source.is_projection_active()
+                || shown
+                    .as_ref()
+                    .is_some_and(|f| source.is_current(f.generation));
+            if let Some(inhibitor) = inhibitor.as_ref() {
+                if let Err(err) = inhibitor.sync(active_projection) {
+                    eprintln!("display inhibitor sync failed: {err}");
+                }
             }
             let (ww, wh) = window.get_size();
             let viewport = Viewport {
@@ -965,6 +999,9 @@ pub fn run_source_with_ui_shutdown(
         }
         Ok(())
     })();
+    if let Some(inhibitor) = inhibitor.as_ref() {
+        inhibitor.release_if_active();
+    }
     if let (Some(f), Some(report)) = (shown, touch.cancel()) {
         source.send_touch(f.generation, report);
     }
