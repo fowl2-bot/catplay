@@ -123,8 +123,11 @@ impl Drop for PulseOutput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.failed.store(true, Ordering::Release);
-        if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
+        // pa_simple_write/drain have no cancellation; joining can deadlock if
+        // the pump is blocked in libpulse. Detach on drop: the thread observes
+        // stop/failed on the next loop iteration and owns all resources.
+        if let Some(_pump) = self.pump.take() {
+            // Dropping JoinHandle detaches the thread.
         }
     }
 }
@@ -207,7 +210,10 @@ pub fn discover_session_target() -> Result<SessionTarget, String> {
         PathBuf::from(format!("/run/user/{uid}"))
     };
 
-    let meta = std::fs::metadata(&runtime_dir).map_err(|e| format!("runtime dir {} unavailable: {e}", runtime_dir.display()))?;
+    let meta = std::fs::symlink_metadata(&runtime_dir).map_err(|e| format!("runtime dir {} unavailable: {e}", runtime_dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("runtime dir {} must not be a symlink", runtime_dir.display()));
+    }
     if !meta.is_dir() {
         return Err(format!("runtime dir {} is not a directory", runtime_dir.display()));
     }
