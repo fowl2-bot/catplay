@@ -4,7 +4,7 @@
 //! every request generates keystream synchronously at its exact byte position.
 //! The cache is an optimization and never changes the CTR stream.
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(windows)))]
 use super::Aes128CtrOpenSsl;
 use super::Aes128CtrSoft;
 #[cfg(target_os = "linux")]
@@ -40,7 +40,7 @@ pub trait Aes128CtrEngine: Send + 'static {
 pub enum Aes128CtrBackend {
     #[cfg(all(target_os = "linux", feature = "prefers_af_alg"))]
     Kernel(Aes128CtrKernelStream),
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     OpenSsl(Aes128CtrOpenSsl),
     Soft(Aes128CtrSoft),
 }
@@ -62,11 +62,11 @@ impl Aes128CtrEngine for Aes128CtrBackend {
                 .map_err(Aes128CtrBackendError::Kernel);
         }
 
-        #[cfg(feature = "openssl")]
+        #[cfg(all(feature = "openssl", not(windows)))]
         {
             Ok(Self::OpenSsl(Aes128CtrOpenSsl::new(key, iv)))
         }
-        #[cfg(not(feature = "openssl"))]
+        #[cfg(not(all(feature = "openssl", not(windows))))]
         {
             Ok(Self::Soft(Aes128CtrSoft::new(key, iv)))
         }
@@ -78,7 +78,7 @@ impl Aes128CtrEngine for Aes128CtrBackend {
             Self::Kernel(engine) => engine
                 .generate_keystream(out)
                 .map_err(Aes128CtrBackendError::Kernel),
-            #[cfg(feature = "openssl")]
+            #[cfg(all(feature = "openssl", not(windows)))]
             Self::OpenSsl(engine) => {
                 out.fill(0);
                 engine.apply_keystream(out);
@@ -98,7 +98,7 @@ impl Aes128CtrEngine for Aes128CtrBackend {
             Self::Kernel(engine) => engine
                 .apply_keystream(data)
                 .map_err(Aes128CtrBackendError::Kernel),
-            #[cfg(feature = "openssl")]
+            #[cfg(all(feature = "openssl", not(windows)))]
             Self::OpenSsl(engine) => {
                 engine.apply_keystream(data);
                 Ok(())
@@ -147,7 +147,7 @@ impl Aes128CtrEngine for Aes128CtrSoft {
     }
 }
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(windows)))]
 impl Aes128CtrEngine for Aes128CtrOpenSsl {
     type Error = Infallible;
 

@@ -24,28 +24,28 @@ use crate::{
     tlv::TlvContainer,
 };
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(windows)))]
 use super::srp_openssl::{Client as SrpClient, Server as SrpServer};
 use super::tlv::{self, Encodable, Type, Value};
-#[cfg(not(feature = "openssl"))]
+#[cfg(not(all(feature = "openssl", not(windows))))]
 use crate::RingSha512;
-#[cfg(not(feature = "openssl"))]
+#[cfg(not(all(feature = "openssl", not(windows))))]
 type SrpClient = srp::Client<srp::groups::G3072, RingSha512>;
-#[cfg(not(feature = "openssl"))]
+#[cfg(not(all(feature = "openssl", not(windows))))]
 type SrpServer = srp::Server<srp::groups::G3072, RingSha512>;
 
 pub const CARPLAY_MAGIC_PIN: &str = "3939";
 
 #[allow(clippy::needless_return)]
 fn srp_compute_verifier(pin: &str, salt: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     {
         return SrpClient::new()
             .compute_verifier(b"Pair-Setup", pin.as_bytes(), salt)
             .expect("OpenSSL SRP verifier computation failed");
     }
 
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     {
         SrpClient::new().compute_verifier(b"Pair-Setup", pin.as_bytes(), salt)
     }
@@ -53,14 +53,14 @@ fn srp_compute_verifier(pin: &str, salt: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::needless_return)]
 fn srp_compute_server_public_ephemeral(b: &[u8], verifier: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     {
         return SrpServer::new()
             .compute_public_ephemeral(b, verifier)
             .expect("OpenSSL SRP server public ephemeral computation failed");
     }
 
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     {
         SrpServer::new().compute_public_ephemeral(b, verifier)
     }
@@ -68,14 +68,14 @@ fn srp_compute_server_public_ephemeral(b: &[u8], verifier: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::needless_return)]
 fn srp_compute_client_public_ephemeral(a: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     {
         return SrpClient::new()
             .compute_public_ephemeral(a)
             .expect("OpenSSL SRP client public ephemeral computation failed");
     }
 
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     {
         SrpClient::new().compute_public_ephemeral(a)
     }
@@ -83,7 +83,7 @@ fn srp_compute_client_public_ephemeral(a: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::needless_return)]
 fn srp_process_server_reply_legacy(b: &[u8], verifier: &[u8], a_pub: &[u8], b_pub: Option<&[u8]>) -> core::result::Result<Vec<u8>, ()> {
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     {
         let server = SrpServer::new();
         return match b_pub {
@@ -98,7 +98,7 @@ fn srp_process_server_reply_legacy(b: &[u8], verifier: &[u8], a_pub: &[u8], b_pu
         };
     }
 
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     {
         #[allow(deprecated)]
         SrpServer::new()
@@ -110,7 +110,7 @@ fn srp_process_server_reply_legacy(b: &[u8], verifier: &[u8], a_pub: &[u8], b_pu
 
 #[allow(clippy::needless_return)]
 fn srp_process_client_reply(a: &[u8], pin: &str, salt: &[u8], b_pub: &[u8]) -> core::result::Result<Vec<u8>, ()> {
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     {
         return SrpClient::new()
             .process_reply(a, b"Pair-Setup", pin.as_bytes(), salt, b_pub)
@@ -118,7 +118,7 @@ fn srp_process_client_reply(a: &[u8], pin: &str, salt: &[u8], b_pub: &[u8]) -> c
             .map_err(|_| ());
     }
 
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     {
         SrpClient::new()
             .process_reply(a, b"Pair-Setup", pin.as_bytes(), salt, b_pub)

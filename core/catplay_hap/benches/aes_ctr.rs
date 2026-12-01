@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use catplay_hap::aes::Aes128CtrKernelStream;
-use catplay_hap::aes::{Aes128CtrOpenSsl, Aes128CtrSoft};
+#[cfg(all(feature = "openssl", not(windows)))]
+use catplay_hap::aes::Aes128CtrOpenSsl;
+use catplay_hap::aes::Aes128CtrSoft;
 
 use std::hint::black_box;
 use std::sync::{
@@ -209,10 +211,13 @@ fn run_kernel_ctr_stress() {
 }
 
 fn verify_test_vectors() {
-    let mut output = TEST_PLAINTEXT;
-    let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
-    cipher.apply_keystream(&mut output);
-    print_vector_result("openssl", &output);
+    #[cfg(all(feature = "openssl", not(windows)))]
+    {
+        let mut output = TEST_PLAINTEXT;
+        let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
+        cipher.apply_keystream(&mut output);
+        print_vector_result("openssl", &output);
+    }
 
     let mut output = TEST_PLAINTEXT;
     let mut cipher = Aes128CtrSoft::new(&TEST_KEY, &TEST_IV);
@@ -245,20 +250,23 @@ fn verify_test_vectors() {
 fn verify_test_vectors_ext() {
     let expected = vec![0x11u8; EXT_BUFFER_LEN];
 
-    let mut output = expected.clone();
-    let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
-    cipher.apply_keystream(&mut output);
-    warn_if_fake_encryption("openssl", &expected, &output);
-    let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
-    cipher.apply_keystream(&mut output);
-    if output == expected {
-        eprintln!("aes_ctr/openssl ext-round-trip: OK");
-    } else {
-        eprintln!(
-            "aes_ctr/openssl ext-round-trip: err expected={} output={}",
-            hex(&expected),
-            hex(&output)
-        );
+    #[cfg(all(feature = "openssl", not(windows)))]
+    {
+        let mut output = expected.clone();
+        let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
+        cipher.apply_keystream(&mut output);
+        warn_if_fake_encryption("openssl", &expected, &output);
+        let mut cipher = Aes128CtrOpenSsl::new(&TEST_KEY, &TEST_IV);
+        cipher.apply_keystream(&mut output);
+        if output == expected {
+            eprintln!("aes_ctr/openssl ext-round-trip: OK");
+        } else {
+            eprintln!(
+                "aes_ctr/openssl ext-round-trip: err expected={} output={}",
+                hex(&expected),
+                hex(&output)
+            );
+        }
     }
 
     let mut output = expected.clone();
@@ -312,6 +320,7 @@ fn aes_ctr_throughput(c: &mut Criterion) {
     let mut group = c.benchmark_group("aes_ctr");
     group.throughput(Throughput::Bytes(BUFFER_LEN as u64));
 
+    #[cfg(all(feature = "openssl", not(windows)))]
     group.bench_function("openssl", |b| {
         let mut cipher = Aes128CtrOpenSsl::new(&KEY, &IV);
         let mut data = vec![0x11u8; BUFFER_LEN];

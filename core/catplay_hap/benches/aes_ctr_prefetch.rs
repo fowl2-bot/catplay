@@ -5,7 +5,7 @@
 //! Frame/capacity/count can be overridden with CATPLAY_AES_CTR_FRAME_BYTES,
 //! CATPLAY_AES_CTR_CACHE_BYTES and CATPLAY_AES_CTR_FRAMES.
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(windows)))]
 use catplay_hap::aes::Aes128CtrOpenSsl;
 use catplay_hap::aes::{Aes128CtrEngine, Aes128CtrKernelStream, Aes128CtrPrefetch, Aes128CtrSoft, DEFAULT_PREFETCH_CAPACITY};
 use std::fmt::Debug;
@@ -184,15 +184,15 @@ fn main() {
     let frame_bytes = env_usize("CATPLAY_AES_CTR_FRAME_BYTES", DEFAULT_FRAME_BYTES);
     let capacity = env_usize("CATPLAY_AES_CTR_CACHE_BYTES", DEFAULT_PREFETCH_CAPACITY);
     let frames = env_usize("CATPLAY_AES_CTR_FRAMES", DEFAULT_FRAMES);
-    #[cfg(feature = "openssl")]
+    #[cfg(all(feature = "openssl", not(windows)))]
     let default_backend = "openssl";
-    #[cfg(not(feature = "openssl"))]
+    #[cfg(not(all(feature = "openssl", not(windows))))]
     let default_backend = "soft";
     let backend = std::env::var("CATPLAY_AES_CTR_PREFETCH_BACKEND").unwrap_or_else(|_| default_backend.into());
 
     match backend.as_str() {
         "soft" => benchmark::<Aes128CtrSoft>("soft", frame_bytes, capacity, frames, ignore_preference),
-        #[cfg(feature = "openssl")]
+        #[cfg(all(feature = "openssl", not(windows)))]
         "openssl" => benchmark::<Aes128CtrOpenSsl>("openssl", frame_bytes, capacity, frames, ignore_preference),
         "kernel" => benchmark::<Aes128CtrKernelStream>(
             "kernel",

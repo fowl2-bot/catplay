@@ -4,7 +4,7 @@ pub mod pair_verify;
 
 mod hkdf;
 pub use hkdf::*;
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(windows)))]
 mod srp_openssl;
 
 mod error;
