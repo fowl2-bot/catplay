@@ -72,6 +72,18 @@ impl AudioConverter {
         Self::with_quality(src, dst, DEFAULT_TAPS, DEFAULT_PHASES)
     }
 
+    pub fn conversion_supported(src: AudioSpec, dst: AudioSpec) -> bool {
+        if !src.is_valid() || !dst.is_valid() {
+            return false;
+        }
+        if src.rate > MAX_RATE || dst.rate > MAX_RATE {
+            return false;
+        }
+        let ratio_up = dst.rate / src.rate.max(1);
+        let ratio_down = src.rate / dst.rate.max(1);
+        ratio_up <= MAX_RATE_RATIO && ratio_down <= MAX_RATE_RATIO
+    }
+
     pub fn with_quality(src: AudioSpec, dst: AudioSpec, taps: usize, phases: usize) -> Result<Self, ConvertError> {
         if !src.is_valid() || !dst.is_valid() || taps == 0 || phases == 0 {
             return Err(ConvertError::InvalidSpec);
@@ -130,11 +142,39 @@ impl AudioConverter {
     }
 
     /// Maximum source frames that may be read to produce `dst_frames` output frames.
+    /// Upper bound ignoring carry; prefer `needed_new_frames_for` in callbacks.
     pub fn max_src_frames_for(&self, dst_frames: usize) -> usize {
         if self.src.rate == self.dst.rate {
             return dst_frames;
         }
         ((dst_frames as f64 * self.step).ceil() as usize).saturating_add(self.taps + 2)
+    }
+
+    /// New source frames needed, beyond already-buffered carry, to produce up to
+    /// `dst_frames`. Accounts for resampler phase/history/carry so callbacks do not
+    /// over-read and accumulate latency.
+    pub fn needed_new_frames_for(&self, dst_frames: usize) -> usize {
+        if dst_frames == 0 {
+            return 0;
+        }
+        if self.src.rate == self.dst.rate {
+            return dst_frames.saturating_sub(self.carry_frames);
+        }
+        // Need total_frames (history+carry+new) such that last output frame's
+        // center = floor(phase + (dst_frames-1)*step) <= total_frames.
+        let last_center = (self.phase + (dst_frames.saturating_sub(1)) as f64 * self.step).floor();
+        let needed_total = if last_center.is_sign_negative() {
+            0usize
+        } else {
+            (last_center as usize).saturating_add(1)
+        };
+        let have = self.history_frames.saturating_add(self.carry_frames);
+        needed_total.saturating_sub(have)
+    }
+
+    /// Source frames currently buffered as carry (accepted but not yet consumed).
+    pub fn carry_frames(&self) -> usize {
+        self.carry_frames
     }
 
     /// Maximum source frames that fit in the preallocated input scratch, excluding carry.
@@ -453,7 +493,9 @@ mod tests {
                 let mut drain = vec![0i16; max_out_frames * dst_ch];
                 let (_, p) = conv.convert(&[], &mut drain);
                 out.extend_from_slice(&drain[..p * dst_ch]);
-                if p == 0 { break; }
+                if p == 0 {
+                    break;
+                }
             }
         }
         // Flush with silence to drain filter tail.
@@ -736,5 +778,118 @@ mod tests {
         let tail = &all[all.len().saturating_sub(256)..];
         let max_tail = tail.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(max_tail < 50, "stale tail after reset: {max_tail}");
+    }
+
+    fn callback_pump_counting(src: AudioSpec, dst: AudioSpec, dst_frames_per_cb: &[usize], callbacks: usize) -> (usize, usize, usize) {
+        let mut conv = AudioConverter::new(src, dst).unwrap();
+        let src_ch = src.channels as usize;
+        let dst_ch = dst.channels as usize;
+        let mut total_read = 0usize;
+        let mut total_produced = 0usize;
+        let mut max_carry = 0usize;
+        let mut src_counter = 0usize;
+        for i in 0..callbacks {
+            let dst_frames = dst_frames_per_cb[i % dst_frames_per_cb.len()].max(1);
+            let mut out = vec![0i16; dst_frames * dst_ch];
+            let mut produced = 0usize;
+            while produced < dst_frames {
+                let remaining = dst_frames - produced;
+                let out_off = produced * dst_ch;
+                if conv.carry_frames() > 0 {
+                    let (_, got) = conv.convert_from_scratch(0, &mut out[out_off..]);
+                    if got > 0 {
+                        produced += got;
+                        continue;
+                    }
+                }
+                let needed = conv.needed_new_frames_for(remaining);
+                if needed == 0 {
+                    let (_, got) = conv.convert_from_scratch(0, &mut out[out_off..]);
+                    if got == 0 {
+                        break;
+                    }
+                    produced += got;
+                    continue;
+                }
+                let cap = conv.input_scratch_capacity_frames();
+                let take = needed.min(cap).max(1);
+                let in_buf = conv.input_scratch_mut(take);
+                let actual = in_buf.len() / src_ch;
+                for f in 0..actual {
+                    // deterministic non-silent signal
+                    let v = ((src_counter + f) % 1000) as i16 * 10;
+                    for c in 0..src_ch {
+                        in_buf[f * src_ch + c] = v;
+                    }
+                }
+                src_counter += actual;
+                total_read += actual;
+                let (accepted, got) = conv.convert_from_scratch(actual, &mut out[out_off..]);
+                assert_eq!(accepted, actual, "counting mock should accept all read frames");
+                if got > 0 {
+                    produced += got;
+                    continue;
+                }
+                if conv.carry_frames() == 0 {
+                    break;
+                }
+            }
+            total_produced += produced;
+            max_carry = max_carry.max(conv.carry_frames());
+        }
+        (total_read, total_produced, max_carry)
+    }
+
+    #[test]
+    fn callback_pump_bounded_carry_48k_to_44100() {
+        // Repro from reviews: 100 callbacks * 441 frames at 48k->44.1k should not
+        // accumulate ~40ms carry or read ~49900 source frames.
+        let src = AudioSpec::new(48000, 2);
+        let dst = AudioSpec::new(44100, 2);
+        let (read, produced, max_carry) = callback_pump_counting(src, dst, &[441], 100);
+        let expected_read = (produced as f64 * 48000.0 / 44100.0).ceil() as usize;
+        let excess = read.saturating_sub(expected_read);
+        assert!(
+            excess <= 512,
+            "excess source read: read={read} produced={produced} expected~{expected_read} excess={excess} max_carry={max_carry}"
+        );
+        assert!(
+            max_carry <= 512,
+            "carry grew too large: max_carry={max_carry} read={read} produced={produced}"
+        );
+    }
+
+    #[test]
+    fn callback_pump_bounded_carry_44100_to_48k_varied_sizes() {
+        let src = AudioSpec::new(44100, 2);
+        let dst = AudioSpec::new(48000, 2);
+        let (read, produced, max_carry) = callback_pump_counting(src, dst, &[480, 256, 512, 1, 960, 127], 500);
+        let expected_read = (produced as f64 * 44100.0 / 48000.0).ceil() as usize;
+        let excess = read.saturating_sub(expected_read);
+        assert!(
+            excess <= 1024,
+            "excess source read: read={read} produced={produced} expected~{expected_read} excess={excess} max_carry={max_carry}"
+        );
+        assert!(max_carry <= 1024, "carry grew too large: max_carry={max_carry}");
+        assert!(produced > 480 * 400, "too little produced: {produced}");
+    }
+
+    #[test]
+    fn needed_new_frames_for_accounts_for_carry() {
+        let mut conv = AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(44100, 1)).unwrap();
+        let input = vec![1i16; 480];
+        let mut tiny = [0i16; 1];
+        let (accepted, produced) = conv.convert(&input, &mut tiny);
+        assert_eq!(produced, 1);
+        assert!(accepted > 0);
+        if conv.carry_frames() > 0 {
+            let needed = conv.needed_new_frames_for(441);
+            let raw = conv.max_src_frames_for(441);
+            assert!(
+                needed <= raw,
+                "needed should account for carry: needed={needed} raw={raw} carry={}",
+                conv.carry_frames()
+            );
+        }
     }
 }
