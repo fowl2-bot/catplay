@@ -16,6 +16,7 @@ use catplay_carplay::carplay_rx::sink::AirPlayServerShared;
 use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetState, WirelessIdentityPaths};
 use catplay_desktop::bootstrap;
 use catplay_desktop::presentation::run_source_with_shutdown;
+use catplay_desktop::worker::{DEFAULT_WORKER_JOIN_TIMEOUT, spawn_supervised_worker};
 use catplay_desktop_receiver::Desktop;
 use catplay_hap::HomekitStorageFile;
 use catplay_mfi::{MfiDevice, server::MfiDeviceRemoteClient};
@@ -30,9 +31,7 @@ fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
     Ok(addr)
 }
 
-fn parse_args(
-    args: &[String],
-) -> Result<(String, String, String, String, Option<PathBuf>), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
             "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR]\n\
@@ -56,13 +55,7 @@ fn parse_args(
         }
         i += 1;
     }
-    Ok((
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        args[4].clone(),
-        state_dir,
-    ))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -79,9 +72,7 @@ fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error
     Ok(WirelessIdentityPaths::new(dir).load_or_create_wifi_passphrase()?)
 }
 
-fn phase(
-    state: &Result<CarPlayWirelessGadgetState, catplay_carplay_rx_gadget::CarPlayWirelessGadgetError>,
-) -> &'static str {
+fn phase(state: &Result<CarPlayWirelessGadgetState, catplay_carplay_rx_gadget::CarPlayWirelessGadgetError>) -> &'static str {
     use CarPlayWirelessGadgetState::*;
     match state {
         Ok(Initial) => "initial",
@@ -110,9 +101,7 @@ fn report_error(err: &dyn Error) {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    bootstrap::install_shutdown_handlers().map_err(|e| -> Box<dyn Error> {
-        format!("install shutdown handlers: {e}").into()
-    })?;
+    bootstrap::install_shutdown_handlers().map_err(|e| -> Box<dyn Error> { format!("install shutdown handlers: {e}").into() })?;
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -141,46 +130,61 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let desktop = Arc::new(Desktop::new());
     let sink_desktop = desktop.clone();
+    // Shared flag (same underlying Arc as `shutdown`): used by the worker
+    // loop and set by supervision on every worker exit.
     let worker_shutdown = shutdown.clone();
-    let worker = std::thread::Builder::new()
-        .name("catplay-receiver-worker".into())
-        .spawn(move || -> Result<(), String> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let mut receiver = CarPlayWirelessGadget::new(
-                    homekit,
-                    Some(mfi),
-                    AirPlayServerShared::new(),
-                    "CatPlay Windows Lab",
-                    &bt_adapter,
-                    &iface,
-                    &ssid,
-                    Some(&password),
-                    true,
-                    None,
-                    bt_cache.as_deref(),
-                    move || sink_desktop.sink(),
-                );
-                let mut previous = None;
-                while !worker_shutdown.load(Ordering::Acquire) {
-                    let _ = receiver.reconcile().await;
-                    if previous.as_ref() != Some(receiver.state()) {
-                        eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
-                        previous = Some(receiver.state().clone());
-                    }
-                    tokio::select! {
-                        _ = receiver.sleep() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    }
+
+    // Supervised worker: orderly shutdown is signaled on ALL exits (startup
+    // error incl. runtime construction, error, panic unwind, normal); the
+    // shared `shutdown` flag drives `run_source_with_shutdown`, so the UI
+    // exits promptly rather than waiting for operator window close. Worker
+    // error is propagated, not just observed after UI returns.
+    let worker = match spawn_supervised_worker("catplay-receiver-worker", shutdown.clone(), move || -> Result<(), String> {
+        // Worker runtime construction can fail; if it does, supervision
+        // still signals shutdown on this early exit.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let mut receiver = CarPlayWirelessGadget::new(
+                homekit,
+                Some(mfi),
+                AirPlayServerShared::new(),
+                "CatPlay Windows Lab",
+                &bt_adapter,
+                &iface,
+                &ssid,
+                Some(&password),
+                true,
+                None,
+                bt_cache.as_deref(),
+                move || sink_desktop.sink(),
+            );
+            let mut previous = None;
+            while !worker_shutdown.load(Ordering::Acquire) {
+                let _ = receiver.reconcile().await;
+                if previous.as_ref() != Some(receiver.state()) {
+                    eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
+                    previous = Some(receiver.state().clone());
                 }
-                receiver.shutdown().await;
-                Ok::<(), String>(())
-            })
+                tokio::select! {
+                    _ = receiver.sleep() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            receiver.shutdown().await;
+            Ok::<(), String>(())
         })
-        .map_err(|e| -> Box<dyn Error> { format!("spawn receiver worker: {e}").into() })?;
+    }) {
+        Ok(worker) => worker,
+        Err(e) => {
+            // No worker will run; still request orderly shutdown.
+            shutdown.store(true, Ordering::Release);
+            bootstrap::mark_shutdown_complete();
+            return Err(format!("spawn receiver worker: {e}").into());
+        }
+    };
 
     let present_result = run_source_with_shutdown(
         desktop.clone(),
@@ -190,29 +194,44 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(shutdown.clone()),
     );
 
+    // Request shutdown and wait BOUNDED for actual worker termination.
+    // Never an unbounded `join()`. On timeout the worker is not killed and
+    // shutdown remains requested; the timeout is surfaced as an error.
+    //
+    // This bound is on actual worker termination and is distinct from the
+    // five-second OS shutdown-handler wait
+    // (`bootstrap::wait_for_shutdown_complete(5s)`, Windows
+    // CTRL_CLOSE/LOGOFF/SHUTDOWN), which only bounds waiting for
+    // `bootstrap::mark_shutdown_complete`, not worker reconcile/shutdown.
+    let worker_result = worker
+        .join_bounded(DEFAULT_WORKER_JOIN_TIMEOUT)
+        .into_result();
     shutdown.store(true, Ordering::Release);
-
-    let worker_result = match worker.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("receiver worker: {e}")),
-        Err(_) => Err("receiver worker panicked".to_string()),
-    };
 
     bootstrap::mark_shutdown_complete();
 
-    let stats = present_result.map_err(|e| -> Box<dyn Error> { e })?;
-    println!(
-        "Presentation exited: {} frames, {} native buffer submissions",
-        stats.frames, stats.submissions
-    );
-    eprintln!(
-        "{}",
-        bootstrap::shutdown_message(shutdown.load(Ordering::Acquire))
-    );
-    if let Err(e) = worker_result {
-        return Err(e.into());
+    match present_result {
+        Ok(stats) => {
+            println!(
+                "Presentation exited: {} frames, {} native buffer submissions",
+                stats.frames, stats.submissions
+            );
+            eprintln!("{}", bootstrap::shutdown_message(shutdown.load(Ordering::Acquire)));
+            // Propagate worker failure first (orderly worker supervision).
+            if let Err(e) = worker_result {
+                return Err(e.into());
+            }
+            Ok(())
+        }
+        Err(present_err) => {
+            eprintln!("{}", bootstrap::shutdown_message(shutdown.load(Ordering::Acquire)));
+            // Propagate worker failure first; then presentation error.
+            if let Err(e) = worker_result {
+                return Err(e.into());
+            }
+            Err(present_err)
+        }
     }
-    Ok(())
 }
 
 fn main() {

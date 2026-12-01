@@ -33,6 +33,7 @@ pub trait PresentationSource: Send + Sync + 'static {
 }
 
 pub mod bootstrap;
+pub mod worker;
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
