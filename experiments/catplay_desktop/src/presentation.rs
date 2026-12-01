@@ -410,7 +410,12 @@ struct AudioController {
     next_retry_at: Option<Instant>,
     epoch_seen: u64,
     revoked: bool,
+    /// Off-UI opener. Production uses `open_audio_cancellable`; tests inject an
+    /// offline fake so no audio device is opened.
+    open: AudioOpener,
 }
+
+type AudioOpener = fn(Arc<dyn PresentationSource>, PcmFormat, u64, Option<&AtomicBool>, crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>>;
 
 impl AudioController {
     fn new() -> Self {
@@ -423,6 +428,7 @@ impl AudioController {
             next_retry_at: None,
             epoch_seen: 0,
             revoked: false,
+            open: open_audio_cancellable,
         }
     }
     /// Request cancellation; do NOT drop the in-flight slot — retain until ack
@@ -445,7 +451,9 @@ impl AudioController {
     }
     fn stop_flush_output(&mut self) {
         if let Some(o) = self.output.take() {
-            drop(o); // SessionOutput drop kills+reaps child + joins pump (flush).
+            // Non-blocking on the UI thread: SessionOutput drop kills the helper
+            // and hands its reap and pump join to a background reaper (review 277).
+            drop(o);
         }
     }
     fn invalidate(&mut self) {
@@ -582,6 +590,7 @@ impl AudioController {
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
         let requested = self.requested_backend;
+        let open = self.open;
         let spawned = std::thread::Builder::new()
             .name("catplay-audio-open".to_string())
             .spawn(move || {
@@ -590,7 +599,7 @@ impl AudioController {
                     let _ = tx.send(AudioOpenMsg::Cancelled);
                     return;
                 }
-                let result = open_audio_cancellable(src, fmt, tag_epoch, Some(&cancel_worker), requested).map_err(|e| e.to_string());
+                let result = open(src, fmt, tag_epoch, Some(&cancel_worker), requested).map_err(|e| e.to_string());
                 if cancel_worker.load(Ordering::Acquire) {
                     if let Ok(o) = result {
                         drop(o); // flush produced helper on cancellation
@@ -1558,12 +1567,18 @@ mod audio_controller_tests {
         (p, tx)
     }
 
+    /// Offline fake opener: reports a failed open without touching any audio device.
+    fn offline_fake_open(_: Arc<dyn PresentationSource>, _: PcmFormat, _: u64, _: Option<&AtomicBool>, _: crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>> {
+        Err("offline fake opener: no audio device".into())
+    }
+
     // deterministic: blocked opener + rapid changes + cancellation ack + max one in-flight
     #[test]
     fn blocked_opener_rapid_changes_cancellation_ack_max_one_inflight() {
         let f = fmt(1);
         let src: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(6), valid: true, fmt: Some(f) });
         let mut c = AudioController::new();
+        c.open = offline_fake_open;
         // inject a blocked in-flight opener (never sends); tagged at epoch 5
         let (p, _tx) = pending(f, 5);
         c.audio_format = Some(f);
@@ -1620,6 +1635,7 @@ mod audio_controller_tests {
         let f = fmt(1);
         let src: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(0), valid: true, fmt: Some(f) });
         let mut c = AudioController::new();
+        c.open = offline_fake_open;
         c.audio_format = Some(f);
         c.epoch_seen = 0;
         // simulate repeated `Ready(Err)` -> retry_count increments, bounded, no reset

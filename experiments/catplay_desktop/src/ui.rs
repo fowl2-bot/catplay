@@ -435,8 +435,8 @@ mod tests {
     fn save_and_reconnect_actions() {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         p.toggle();
-        // navigate to Save (index 8)
-        for _ in 0..8 { p.handle_key(Key::Down); }
+        // navigate to Save (index 4)
+        for _ in 0..4 { p.handle_key(Key::Down); }
         let a = p.handle_key(Key::Enter);
         assert_eq!(a, UiAction::SaveRequested);
         p.handle_key(Key::Down);
@@ -456,7 +456,7 @@ mod tests {
     fn panel_on_save_field() -> SettingsPanel {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         p.toggle();
-        for _ in 0..8 { p.handle_key(Key::Down); } // Save is index 8
+        for _ in 0..4 { p.handle_key(Key::Down); } // Save is index 4
         p
     }
 
@@ -467,7 +467,7 @@ mod tests {
         p.selected = 0;
         p.handle_key(Key::Right);
         assert!(p.dirty());
-        p.selected = 8;
+        p.selected = 4;
         assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
         // dirty survives until caller confirms a durable save
         assert!(p.dirty(), "Save must not clear dirty before I/O success");
@@ -480,7 +480,7 @@ mod tests {
         let mut p = panel_on_save_field();
         p.selected = 0;
         p.handle_key(Key::Right);
-        p.selected = 8;
+        p.selected = 4;
         assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
         // caller reports save failure
         p.mark_save_failed("disk full");
