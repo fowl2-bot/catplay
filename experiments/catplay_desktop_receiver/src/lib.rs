@@ -110,7 +110,9 @@ impl State {
     fn telemetry_snapshot(&self) -> DesktopTelemetry {
         let mut t = self.telemetry;
         t.queue = self.queue.stats();
-        t.invalid_timestamps = t.queue.invalid_timestamps;
+        t.invalid_timestamps = t
+            .invalid_timestamps
+            .saturating_add(t.queue.invalid_timestamps);
         t
     }
 }
