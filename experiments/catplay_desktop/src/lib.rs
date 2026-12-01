@@ -42,6 +42,9 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn display_size(&self) -> (u16, u16);
 }
 
+pub mod bootstrap;
+pub mod worker;
+
 #[cfg(feature = "desktop")]
 pub mod presentation;
 

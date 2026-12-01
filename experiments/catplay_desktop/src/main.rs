@@ -1,7 +1,7 @@
 //! Synthetic-only native desktop smoke. No radio or receiver connection.
 use catplay_desktop::{
-    Frame, PcmFormat, PresentationSource,
-    presentation::run_source,
+    Frame, PcmFormat, PresentationSource, bootstrap,
+    presentation::run_source_with_shutdown,
     software::{HEIGHT, SyntheticEncoder, SyntheticVideo, WIDTH},
 };
 use std::{
@@ -93,7 +93,20 @@ impl PresentationSource for Synthetic {
         (WIDTH as u16, HEIGHT as u16)
     }
 }
-fn main() -> Result<(), Box<dyn Error>> {
+
+fn report_error(err: &dyn Error) {
+    eprintln!("catplay-desktop: {err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        eprintln!("  caused by: {cause}");
+        source = cause.source();
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    bootstrap::install_shutdown_handlers().map_err(|e| -> Box<dyn Error> { format!("install shutdown handlers: {e}").into() })?;
+    let shutdown = bootstrap::shutdown_flag();
+
     let args: Vec<_> = std::env::args().skip(1).collect();
     let headless = args.iter().any(|s| s == "--headless");
     let play_audio = args.iter().any(|s| s == "--audio");
@@ -108,9 +121,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("headless mode never opens audio devices".into());
     }
     if headless {
-        let mut video = SyntheticVideo::new()?;
+        let mut video = bootstrap::startup_step("create synthetic encoder", SyntheticVideo::new)?;
         let mut frames = 0;
         for _ in 0..30 {
+            if bootstrap::shutdown_requested() {
+                break;
+            }
             if video.next_rgb()?.is_some() {
                 frames += 1;
             }
@@ -121,15 +137,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("synthetic H.264 decoded {frames}/30 frames; no window/audio/radio");
         return Ok(());
     }
-    let stats = run_source(
-        Arc::new(Synthetic::new()?),
-        "CatPlay synthetic desktop (Esc exits)",
-        play_audio,
-        Some(Duration::from_secs(if window_smoke { 3 } else { 60 })),
-    )?;
+
+    let source = Arc::new(bootstrap::startup_step("create synthetic source", Synthetic::new)?);
+    let limit = Some(Duration::from_secs(if window_smoke { 3 } else { 60 }));
+    let stats = bootstrap::startup_step("run presentation", || {
+        run_source_with_shutdown(
+            source,
+            "CatPlay synthetic desktop (Esc exits)",
+            play_audio,
+            limit,
+            Some(shutdown.clone()),
+        )
+    })?;
     println!("Presented {} frames, {} native buffer submissions", stats.frames, stats.submissions);
+    eprintln!("{}", bootstrap::shutdown_message(bootstrap::shutdown_requested()));
+    bootstrap::mark_shutdown_complete();
     if window_smoke && (stats.frames == 0 || stats.submissions == 0) {
         return Err("window smoke presented no video".into());
     }
     Ok(())
+}
+
+fn main() {
+    let result = run();
+    bootstrap::mark_shutdown_complete();
+    if let Err(err) = result {
+        report_error(err.as_ref());
+        std::process::exit(1);
+    }
 }

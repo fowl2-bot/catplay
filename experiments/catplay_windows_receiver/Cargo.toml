@@ -1,0 +1,32 @@
+[package]
+name = "catplay_windows_receiver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["desktop"]
+desktop = ["catplay_desktop/desktop"]
+
+[dependencies]
+catplay_carplay_rx_gadget = { path = "../../catplay_carplay_rx_gadget" }
+catplay_desktop_receiver = { path = "../catplay_desktop_receiver" }
+catplay_desktop = { path = "../catplay_desktop" }
+catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }
+catplay_hap = { path = "../../core/catplay_hap" }
+catplay_mfi = { path = "../../core/catplay_mfi" }
+catplay_util = { path = "../../core/catplay_util" }
+
+async-trait = "0.1.89"
+tokio = { version = "1.48.0", features = ["rt", "signal", "time", "macros"] }
+
+[patch.crates-io]
+fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }
+libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
+
+[[bin]]
+name = "catplay-windows-receiver"
+path = "src/main.rs"
+required-features = ["desktop"]

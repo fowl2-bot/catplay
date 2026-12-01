@@ -331,6 +331,19 @@ pub fn run_source(
     play_audio: bool,
     limit: Option<Duration>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_shutdown(source, title, play_audio, limit, None)
+}
+
+/// Like [`run_source`], but also exits when `shutdown` is set to `true`.
+/// This allows signal/bootstrap handlers to request orderly teardown without
+/// touching window internals from another thread.
+pub fn run_source_with_shutdown(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
     if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
         return Err("unsupported display geometry".into());
@@ -363,7 +376,13 @@ pub fn run_source(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
-        while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
+        while window.is_open()
+            && !window.is_key_down(Key::Escape)
+            && limit.is_none_or(|d| start.elapsed() < d)
+            && !shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
             if pending
                 .as_ref()
                 .is_some_and(|(_, f)| !source.is_current(f.generation))
