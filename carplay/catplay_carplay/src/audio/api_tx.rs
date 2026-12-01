@@ -32,12 +32,14 @@ struct RecorderState {
     generation: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Coherent control snapshot. A reconciliation must not consume or send audio
+/// after another pause/start transition has invalidated this generation.
+#[derive(Clone, Copy)]
 pub(crate) struct RecorderSnapshot {
     pub running: bool,
     pub paused_total: Duration,
-    pub discard_queued_on_pause: bool,
-    pub pause_discard_boundary: Option<usize>,
+    pub discard_on_pause: bool,
+    pub pause_boundary: Option<usize>,
     pub generation: u64,
 }
 
@@ -59,36 +61,39 @@ impl AudioRecorderControl {
             state.paused_total += paused_at.elapsed();
         }
         if !state.running {
-            state.running = true;
             state.generation = state.generation.wrapping_add(1);
         }
+        state.running = true;
         drop(state);
         self.notify.notify();
     }
 
     pub fn pause(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.running {
-            state.paused_at = Some(Instant::now());
-            state.running = false;
-            state.generation = state.generation.wrapping_add(1);
-        }
-        drop(state);
-        self.notify.notify();
+        self.pause_inner(None);
     }
 
-    /// Atomically pause and publish a discard boundary for the same epoch.
-    pub fn pause_with_discard_boundary(&self, boundary: usize) {
+    /// Live capture publishes the committed producer boundary and pauses in
+    /// one transaction, while holding its producer gate.
+    pub fn pause_at_boundary(&self, boundary: usize) {
+        self.pause_inner(Some(boundary));
+    }
+
+    fn pause_inner(&self, boundary: Option<usize>) {
         let mut state = self.state.lock().unwrap();
+        let mut changed = state.running;
         if state.running {
             state.paused_at = Some(Instant::now());
             state.running = false;
-            state.generation = state.generation.wrapping_add(1);
         }
         if state.discard_queued_on_pause {
-            state.pause_discard_boundary = Some(
-                state.pause_discard_boundary.unwrap_or(boundary).max(boundary),
-            );
+            if let Some(boundary) = boundary {
+                let boundary = Some(state.pause_discard_boundary.unwrap_or(boundary).max(boundary));
+                changed |= boundary != state.pause_discard_boundary;
+                state.pause_discard_boundary = boundary;
+            }
+        }
+        if changed {
+            state.generation = state.generation.wrapping_add(1);
         }
         drop(state);
         self.notify.notify();
@@ -109,32 +114,33 @@ impl AudioRecorderControl {
     /// live capture sources where pre-pause audio is stale; default false
     /// preserves generic recorder prefill/pause semantics.
     pub fn set_discard_queued_on_pause(&self, discard: bool) {
-        self.state.lock().unwrap().discard_queued_on_pause = discard;
+        let mut state = self.state.lock().unwrap();
+        if state.discard_queued_on_pause != discard {
+            state.discard_queued_on_pause = discard;
+            state.pause_discard_boundary = None;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        drop(state);
+        self.notify.notify();
     }
 
     pub fn discard_queued_on_pause(&self) -> bool {
         self.state.lock().unwrap().discard_queued_on_pause
     }
 
-    /// Capture the producer/consumer ring boundary at pause time. Only meaningful
-    /// when discard-on-pause is enabled; ignored otherwise to preserve generic
-    /// recorder semantics.
-    pub fn mark_pause_discard_boundary(&self, boundary: usize) {
+    /// Reconcile a bounded ring discard/pacing update and acknowledge its
+    /// boundary under the same lock as start/pause. Never invoke sink callbacks
+    /// inside this closure (they can themselves change recorder state).
+    pub(crate) fn reconcile_snapshot<R>(&self, snapshot: RecorderSnapshot, apply: impl FnOnce() -> R) -> Option<R> {
         let mut state = self.state.lock().unwrap();
-        if state.discard_queued_on_pause {
-            let next = Some(state.pause_discard_boundary.unwrap_or(boundary).max(boundary));
-            if state.pause_discard_boundary != next {
-                state.pause_discard_boundary = next;
-                state.generation = state.generation.wrapping_add(1);
-            }
+        if state.failed || state.generation != snapshot.generation {
+            return None;
         }
-    }
-
-    pub(crate) fn clear_pause_discard_boundary_if_generation(&self, generation: u64) {
-        let mut state = self.state.lock().unwrap();
-        if state.generation == generation {
+        let result = apply();
+        if snapshot.running && snapshot.discard_on_pause {
             state.pause_discard_boundary = None;
         }
+        Some(result)
     }
 
     pub fn is_failed(&self) -> bool {
@@ -150,24 +156,20 @@ impl AudioRecorderControl {
         self.notify.notify();
     }
 
-    /// Serialize a nonblocking send with failure/pause/epoch change, so stale
-    /// packets cannot be sent once a newer recorder epoch is observed.
-    pub(crate) fn when_running_in_generation<R>(
-        &self,
-        generation: u64,
-        send: impl FnOnce() -> R,
-    ) -> Option<R> {
+    /// Serialize one bounded encoding step or nonblocking send with transitions.
+    /// An old reconciliation cannot send or consume a newer capture generation.
+    pub(crate) fn when_running<R>(&self, generation: u64, apply: impl FnOnce() -> R) -> Option<R> {
         let state = self.state.lock().unwrap();
-        (state.running && state.generation == generation).then(send)
+        (state.running && !state.failed && state.generation == generation).then(apply)
     }
 
-    pub(crate) fn snapshot(&self) -> RecorderSnapshot {
+    pub(crate) fn playback_state(&self) -> RecorderSnapshot {
         let state = self.state.lock().unwrap();
         RecorderSnapshot {
             running: state.running,
             paused_total: state.paused_total,
-            discard_queued_on_pause: state.discard_queued_on_pause,
-            pause_discard_boundary: state.pause_discard_boundary,
+            discard_on_pause: state.discard_queued_on_pause,
+            pause_boundary: state.pause_discard_boundary,
             generation: state.generation,
         }
     }
