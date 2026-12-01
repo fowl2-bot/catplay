@@ -335,7 +335,7 @@ two uncalibrated acoustic measurements.
 
 The receive-side `carplay/catplay_carplay/src/rtp/play/rtp_player.rs` commits
 decoded PCM to its output ring (`write_commit(decoded_samples)` in the
-normal and alternate decode paths). A marker detector scoped to the
+normal decode and separate concealment paths; only normal decode may establish marker lineage). A marker detector scoped to the
 negotiated phone Media generation at that commit can give a decode-to-ring
 boundary r, including phone render/encode, network and receive jitter/decode.
 Alternatively detect only inside the C2A proxy worker as it consumes the
@@ -560,3 +560,10 @@ marker, and only then physical absolute calibration. This yields a useful
 software-only upstream diagnostic and downstream change detector earlier.
 Separate review and authorization still required for implementation and
 for any live activity; #281 remains a distinct exclusive-audio clock issue.
+
+## 9. End-to-end optimisation programme
+
+See [LATENCY-LAB-E2E-CHARACTERISATION-2026-12-01.md](LATENCY-LAB-E2E-CHARACTERISATION-2026-12-01.md)
+for the detailed stage-by-stage source audit, low-perturbation profiling,
+USB/RF/HU/codec/buffer optimisation hypotheses, interaction/A-V extensions
+and controlled experiment design. This is still research only.
