@@ -180,24 +180,32 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
     );
 
     match decision.effective {
-        crate::audio_session::AudioBackend::Session => {
-            let target = decision
-                .target
-                .ok_or_else(|| format!("session backend selected but unavailable: {}", decision.reason))?;
+        crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse => {
+            let Some(target) = decision.target else {
+                if decision.effective == crate::audio_session::AudioBackend::Pulse && !elevated {
+                    eprintln!("pulse backend requested but in-process pulse unavailable; falling back to cpal");
+                    return open_cpal_output(source, fmt);
+                }
+                return Err(format!("session backend selected but unavailable: {}", decision.reason).into());
+            };
             // Prefer stable 48k for session helper compatibility; pump converts as needed.
             let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
             let dst = AudioSpec::new(48_000, dst_channels);
-            match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target) {
+            match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target, decision.effective) {
                 Ok(out) => {
                     eprintln!(
-                        "audio session helper active: uid={} runtime_dir={}",
+                        "audio session helper active: uid={} runtime_dir={} api={}",
                         target.uid,
-                        target.runtime_dir.display()
+                        target.runtime_dir.display(),
+                        decision.effective.as_str()
                     );
                     Ok(Output::Session(out))
                 }
                 Err(e) => {
-                    if requested == crate::audio_session::AudioBackend::Session {
+                    if matches!(
+                        requested,
+                        crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse
+                    ) {
                         Err(format!("session audio backend failed: {e}").into())
                     } else {
                         eprintln!("audio session helper unavailable ({e}); falling back to cpal");

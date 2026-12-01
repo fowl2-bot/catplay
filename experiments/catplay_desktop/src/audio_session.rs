@@ -32,11 +32,13 @@ pub const XDG_RUNTIME_DIR_ENV: &str = "CATPLAY_XDG_RUNTIME_DIR";
 pub const HELPER_MODE_ENV: &str = "CATPLAY_AUDIO_HELPER";
 pub const HELPER_RATE_ENV: &str = "CATPLAY_AUDIO_HELPER_RATE";
 pub const HELPER_CHANNELS_ENV: &str = "CATPLAY_AUDIO_HELPER_CHANNELS";
+pub const HELPER_API_ENV: &str = "CATPLAY_AUDIO_HELPER_API";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioBackend {
     Auto,
     Cpal,
+    Pulse,
     Session,
 }
 
@@ -45,6 +47,7 @@ impl AudioBackend {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "cpal" | "in-process" | "inprocess" => Some(Self::Cpal),
+            "pulse" | "pulseaudio" | "pipewire-pulse" | "libpulse-simple" => Some(Self::Pulse),
             "session" | "session-helper" | "desktop-session" => Some(Self::Session),
             _ => None,
         }
@@ -54,6 +57,7 @@ impl AudioBackend {
         match self {
             Self::Auto => "auto",
             Self::Cpal => "cpal",
+            Self::Pulse => "pulse",
             Self::Session => "session",
         }
     }
@@ -181,10 +185,7 @@ fn resolve_account(uid: u32) -> Result<(u32, String), String> {
         let mut buffer = vec![0u8; capacity];
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
-                buffer.len(), &mut result)
-        };
+        let rc = unsafe { libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result) };
         if rc == libc::ERANGE && capacity < 1024 * 1024 {
             capacity *= 2;
             continue;
@@ -197,7 +198,9 @@ fn resolve_account(uid: u32) -> Result<(u32, String), String> {
             return Err("desktop account has no name".into());
         }
         let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
-            .to_str().map_err(|_| "desktop account name is not UTF-8")?.to_owned();
+            .to_str()
+            .map_err(|_| "desktop account name is not UTF-8")?
+            .to_owned();
         return Ok((entry.pw_gid, name));
     }
 }
@@ -218,7 +221,10 @@ const READY_MARKER: &[u8] = b"CATPLAY-AUDIO-READY\n";
 fn wait_helper_ready(child: &mut Child, timeout: Duration) -> Result<(), String> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    let mut stdout = child.stdout.take().ok_or("audio helper stdout unavailable")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("audio helper stdout unavailable")?;
     let deadline = std::time::Instant::now() + timeout;
     let mut marker = [0u8; READY_MARKER.len()];
     let mut received = 0;
@@ -227,15 +233,23 @@ fn wait_helper_ready(child: &mut Child, timeout: Duration) -> Result<(), String>
         if remaining.is_zero() {
             return Err("audio helper readiness timeout".into());
         }
-        let mut fd = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut fd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         let rc = unsafe { libc::poll(&mut fd, 1, millis) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             return Err(format!("audio helper readiness poll: {err}"));
         }
-        if rc == 0 { continue; }
+        if rc == 0 {
+            continue;
+        }
         match stdout.read(&mut marker[received..]) {
             Ok(0) => return Err("audio helper exited before readiness".into()),
             Ok(n) => {
@@ -243,7 +257,9 @@ fn wait_helper_ready(child: &mut Child, timeout: Duration) -> Result<(), String>
                 if marker[..received] != READY_MARKER[..received] {
                     return Err("audio helper invalid readiness marker".into());
                 }
-                if received == READY_MARKER.len() { return Ok(()); }
+                if received == READY_MARKER.len() {
+                    return Ok(());
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(format!("audio helper readiness read: {err}")),
@@ -284,6 +300,7 @@ pub fn spawn_session_output(
     fmt: PcmFormat,
     dst: AudioSpec,
     target: &SessionTarget,
+    helper_api: AudioBackend,
 ) -> Result<SessionOutput, String> {
     use std::os::unix::process::CommandExt;
 
@@ -306,6 +323,7 @@ pub fn spawn_session_output(
     cmd.env(HELPER_MODE_ENV, "1")
         .env(HELPER_RATE_ENV, dst.rate.to_string())
         .env(HELPER_CHANNELS_ENV, dst.channels.to_string())
+        .env(HELPER_API_ENV, helper_api.as_str())
         .env("XDG_RUNTIME_DIR", &target.runtime_dir)
         .env("PATH", "/usr/bin:/bin");
 
@@ -332,10 +350,7 @@ pub fn spawn_session_output(
             mark_inherited_fds_cloexec()?;
             // The session socket is owned by the target uid; supplementary
             // device groups are not needed for session audio. Drop all groups.
-            if libc::setgroups(0, std::ptr::null()) != 0
-                || libc::setgid(gid) != 0
-                || libc::setuid(uid) != 0
-            {
+            if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -385,6 +400,7 @@ pub fn spawn_session_output(
     _fmt: PcmFormat,
     _dst: AudioSpec,
     _target: &SessionTarget,
+    _helper_api: AudioBackend,
 ) -> Result<SessionOutput, String> {
     Err("desktop session separation is only supported on Linux".to_string())
 }
@@ -482,6 +498,51 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+fn run_pulse_helper(rate: u32, channels: u16) -> Result<i32, String> {
+    use std::io::Read;
+    let mut pulse = crate::audio_pulse::PulseSimple::open(rate, channels, "catplay-desktop", "CatPlay audio")?;
+    // Signal readiness after native PulseAudio stream is opened.
+    std::io::Write::write_all(&mut std::io::stdout(), READY_MARKER)
+        .and_then(|_| std::io::Write::flush(&mut std::io::stdout()))
+        .map_err(|e| format!("write readiness marker: {e}"))?;
+
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = [0u8; 8192];
+    let mut pending: u8 = 0;
+    let mut has_pending = false;
+    let mut samples: Vec<i16> = Vec::with_capacity(4096);
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                samples.clear();
+                let mut i = 0usize;
+                if has_pending && n > 0 {
+                    samples.push(i16::from_le_bytes([pending, buf[0]]));
+                    has_pending = false;
+                    i = 1;
+                }
+                while i + 1 < n {
+                    samples.push(i16::from_le_bytes([buf[i], buf[i + 1]]));
+                    i += 2;
+                }
+                if i < n {
+                    pending = buf[i];
+                    has_pending = true;
+                }
+                if !samples.is_empty() {
+                    pulse.write_i16(&samples)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("stdin read: {e}")),
+        }
+    }
+    let _ = pulse.drain();
+    Ok(0)
+}
+
 /// Entry point for the session helper subprocess. Reads raw little-endian i16
 /// PCM from stdin and plays it through CPAL on the desktop user's session.
 /// Returns process exit code.
@@ -503,6 +564,22 @@ pub fn run_audio_helper_session_from_env() -> i32 {
         eprintln!("audio helper: missing/invalid rate/channels");
         return 2;
     };
+
+    let helper_api = std::env::var(HELPER_API_ENV).unwrap_or_else(|_| "auto".to_string());
+    let prefer_pulse = !matches!(helper_api.as_str(), "cpal");
+    let pulse_explicit = matches!(helper_api.as_str(), "pulse");
+    if prefer_pulse {
+        match run_pulse_helper(rate, channels) {
+            Ok(code) => return code,
+            Err(e) => {
+                if pulse_explicit {
+                    eprintln!("audio helper: native pulse backend unavailable: {e}");
+                    return 11;
+                }
+                eprintln!("audio helper: native pulse backend unavailable ({e}); falling back to cpal");
+            }
+        }
+    }
 
     let host = cpal::default_host();
     let device = match host.default_output_device() {
@@ -633,9 +710,7 @@ pub fn run_audio_helper_session_from_env() -> i32 {
     }
 
     // Parent must not drain source PCM until the device has actually started.
-    if failed.load(Ordering::Acquire) || std::io::stdout().write_all(READY_MARKER).is_err()
-        || std::io::stdout().flush().is_err()
-    {
+    if failed.load(Ordering::Acquire) || std::io::stdout().write_all(READY_MARKER).is_err() || std::io::stdout().flush().is_err() {
         return 9;
     }
 
@@ -712,12 +787,37 @@ pub fn decide_backend_with(requested: AudioBackend, elevated: bool, target: Resu
             target: None,
             reason: "explicit cpal backend".to_string(),
         },
+        AudioBackend::Pulse => {
+            if elevated {
+                match target {
+                    Ok(target) => AudioSessionDecision {
+                        requested,
+                        effective: AudioBackend::Pulse,
+                        target: Some(target),
+                        reason: "explicit pulse backend; elevated process uses desktop-user session helper".to_string(),
+                    },
+                    Err(e) => AudioSessionDecision {
+                        requested,
+                        effective: AudioBackend::Pulse,
+                        target: None,
+                        reason: format!("pulse backend requested but session target unavailable: {e}"),
+                    },
+                }
+            } else {
+                AudioSessionDecision {
+                    requested,
+                    effective: AudioBackend::Pulse,
+                    target: None,
+                    reason: "explicit pulse backend (native libpulse-simple / PipeWire-Pulse compatible)".to_string(),
+                }
+            }
+        }
         AudioBackend::Session => match target {
             Ok(target) => AudioSessionDecision {
                 requested,
                 effective: AudioBackend::Session,
                 target: Some(target),
-                reason: "explicit session backend".to_string(),
+                reason: "explicit session backend (auto-selects pulse then cpal in helper)".to_string(),
             },
             Err(e) => AudioSessionDecision {
                 requested,
@@ -733,7 +833,7 @@ pub fn decide_backend_with(requested: AudioBackend, elevated: bool, target: Resu
                         requested,
                         effective: AudioBackend::Session,
                         target: Some(target),
-                        reason: "elevated process; using desktop-user session helper".to_string(),
+                        reason: "elevated process; using desktop-user session helper (pulse preferred)".to_string(),
                     },
                     Err(e) => AudioSessionDecision {
                         requested,
@@ -772,7 +872,9 @@ mod tests {
     fn cloexec_preserves_exec_error_pipe() {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new("/nonexistent-catplay-audio-helper");
-        unsafe { cmd.pre_exec(mark_inherited_fds_cloexec); }
+        unsafe {
+            cmd.pre_exec(mark_inherited_fds_cloexec);
+        }
         let err = cmd.spawn().expect_err("exec failure must reach parent");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
@@ -803,8 +905,11 @@ mod tests {
             ("printf X", false, Duration::from_secs(1)),
             ("exec sleep 2", false, Duration::from_millis(25)),
         ] {
-            let mut child = Command::new("/bin/sh").args(["-c", script])
-                .stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let result = wait_helper_ready(&mut child, timeout);
             terminate_child(&mut child);
             assert_eq!(result.is_ok(), expect_ok, "{script}: {result:?}");
@@ -817,7 +922,24 @@ mod tests {
         assert_eq!(AudioBackend::parse("CPAL"), Some(AudioBackend::Cpal));
         assert_eq!(AudioBackend::parse("session"), Some(AudioBackend::Session));
         assert_eq!(AudioBackend::parse("session-helper"), Some(AudioBackend::Session));
+        assert_eq!(AudioBackend::parse("pulse"), Some(AudioBackend::Pulse));
+        assert_eq!(AudioBackend::parse("pipewire-pulse"), Some(AudioBackend::Pulse));
+        assert_eq!(AudioBackend::parse("libpulse-simple"), Some(AudioBackend::Pulse));
         assert_eq!(AudioBackend::parse("nope"), None);
+    }
+
+    #[test]
+    fn explicit_pulse_elevated_uses_session_target() {
+        let d = decide_backend_with(AudioBackend::Pulse, true, Ok(sample_target()));
+        assert_eq!(d.effective, AudioBackend::Pulse);
+        assert!(d.target.is_some());
+    }
+
+    #[test]
+    fn explicit_pulse_not_elevated_has_no_target() {
+        let d = decide_backend_with(AudioBackend::Pulse, false, Err("not elevated".into()));
+        assert_eq!(d.effective, AudioBackend::Pulse);
+        assert!(d.target.is_none());
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+#[cfg(target_os = "linux")]
+pub mod audio_pulse;
 pub mod audio_session;
 
 /// Common presentation interface. Implemented by both synthetic media and the

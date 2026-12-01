@@ -29,11 +29,18 @@ No input is sent to a phone.
 
 Elevated receiver processes (needed for radio access) may not reach the desktop
 user's PipeWire/ALSA session. `catplay-desktop` supports safe desktop-user
-audio output separation:
+audio output separation and explicit backend selection:
 
-- `CATPLAY_AUDIO_BACKEND=auto|cpal|session` (default `auto`). `auto` uses a
-  session helper when running as root/euid 0 and a safe desktop session target
-  is discoverable; otherwise in-process CPAL.
+- `CATPLAY_AUDIO_BACKEND=auto|cpal|pulse|session` (default `auto`).
+  - `pulse`: native PulseAudio simple API backend (`libpulse-simple`, dlopen,
+    no compile-time libpulse-dev dependency). Compatible with PipeWire-Pulse;
+    this is a maintained Linux audio API, not ALSA routing and not a pw-play
+    subprocess. When elevated, runs in a desktop-user session helper.
+  - `session`: session helper with auto API selection (prefers pulse, falls
+    back to CPAL in helper).
+  - `cpal`: in-process CPAL.
+  - `auto`: elevated + safe target -> session helper (pulse preferred, CPAL
+    fallback); otherwise in-process CPAL.
 - Session target discovery uses only non-secret metadata: `CATPLAY_DESKTOP_UID`,
   `SUDO_UID`, `PKEXEC_UID`, and `CATPLAY_XDG_RUNTIME_DIR` or `/run/user/<uid>`.
   The runtime dir must exist and be owned by the target uid, which must have
@@ -45,8 +52,9 @@ audio output separation:
 - The helper process receives only minimal env (`XDG_RUNTIME_DIR`, optional
   PipeWire/Pulse socket paths inside runtime dir, `PATH`, `LANG`) and raw i16
   PCM over stdin. No radio/socket/auth/session secrets are forwarded.
-- PipeWire ALSA plugin can be a diagnostic, not a global workaround; the
-  backend selection and categorical logs report the chosen path and fallback.
+- PipeWire ALSA plugin can be a diagnostic, not a global workaround. Any
+  `pw-play`/subprocess approach, if ever used, must be clearly labeled interim,
+  not native API; the default implementation here uses native libpulse-simple.
 
 ## Architecture and tradeoffs
 

@@ -21,6 +21,9 @@ Application integration once portability is ready:
 - On the main window thread call
   catplay_desktop::presentation::run_source(Arc::new(desktop.clone()),
   "CatPlay", true, None). Receiver runtime stays on its own worker.
+- Any real receiver binary must dispatch `--audio-helper-session` before normal
+  arg handling: `if args.iter().any(|s| s=="--audio-helper-session") { std::process::exit(catplay_desktop::audio_session::run_audio_helper_session_from_env()); }`
+  (Linux desktop feature). This is required for elevated session-helper audio.
 - Existing authorized receiver bootstrap remains responsible for radio,
   authentication, network and shutdown. It must stop its session when the
   window exits. No executable live bootstrap included here.
