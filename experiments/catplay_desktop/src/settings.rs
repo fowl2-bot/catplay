@@ -8,7 +8,9 @@
 use std::{
     fs,
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const SETTINGS_FILE_NAME: &str = "desktop-settings.json";
@@ -376,13 +378,41 @@ fn json_bool(v: &serde_json::Value, name: &str) -> Result<bool, SettingsError> {
     v.as_bool().ok_or_else(|| SettingsError::Invalid(format!("{name} must be boolean")))
 }
 
+/// Platform user configuration directory for this app.
+///
+/// `XDG_CONFIG_HOME` (non-empty) wins on every platform. On Windows the
+/// per-user roaming config directory is used (`%APPDATA%`, i.e.
+/// `%USERPROFILE%\AppData\Roaming`, falling back to `%USERPROFILE%`, then
+/// `HOME`); `HOME` is only a last resort. On Unix, `$HOME/.config` is used.
+///
+/// Ownership is *not* asserted here; [`save_settings`] re-verifies the
+/// directory (no symlink components, owned by the effective user, not
+/// group/world-writable) before writing.
 pub fn default_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("catplay"));
+    config_dir_from_env(cfg!(windows), |key| std::env::var_os(key))
+}
+
+/// Pure core of [`default_config_dir`], parameterized for testability.
+pub fn config_dir_from_env(windows: bool, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    fn non_empty(v: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+        v.filter(|s| !s.is_empty())
+    }
+    if let Some(dir) = non_empty(get("XDG_CONFIG_HOME")) {
+        return Some(PathBuf::from(dir).join("catplay"));
+    }
+    if windows {
+        // Native Windows user config directory; never a bare XDG/HOME guess.
+        if let Some(appdata) = non_empty(get("APPDATA")) {
+            return Some(PathBuf::from(appdata).join("catplay"));
+        }
+        if let Some(profile) = non_empty(get("USERPROFILE")) {
+            return Some(PathBuf::from(profile).join("AppData").join("Roaming").join("catplay"));
         }
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("catplay"))
+    non_empty(get("HOME")).map(|home| {
+        let base = PathBuf::from(home);
+        if windows { base.join("AppData").join("Roaming").join("catplay") } else { base.join(".config").join("catplay") }
+    })
 }
 
 pub fn default_settings_path() -> Option<PathBuf> {
@@ -403,17 +433,223 @@ pub fn load_settings_or_default(path: &Path) -> Result<DesktopSettings, Settings
     }
 }
 
+/// Atomically persist settings.
+///
+/// Safe ownership-aware save, safe against symlink attacks even when this
+/// process is elevated (e.g. a root receiver) and the config directory is
+/// user-controlled:
+///
+/// * the destination directory is created if missing, then **verified**: no
+///   symlink components, a real directory, owned by the effective user, and
+///   not group/world-writable (Unix; on Windows symlink/reparse checks apply);
+/// * a temp file is created **exclusively** (`create_new`, never following a
+///   symlink) with an unpredictable name inside the verified directory, with
+///   `0600` permissions on Unix; a pre-existing predictable `*.tmp` sibling
+///   (the old vulnerable layout) is never opened;
+/// * contents are written, `sync_all`ed, and atomically `rename`d over the
+///   destination — replacing a symlink **at** the destination itself rather
+///   than writing through it to an arbitrary target; the temp is removed on
+///   any failure, so nothing partial is left behind;
+/// * the containing directory is `sync_all`ed on Unix so the rename is
+///   durable.
 pub fn save_settings(path: &Path, settings: &DesktopSettings) -> Result<(), SettingsError> {
     settings.validate()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut json = serde_json::to_vec_pretty(&settings.to_json_value())?;
     json.push(b'\n');
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json)?;
-    fs::rename(&tmp, path)?;
+    atomic_save(path, &json)?;
     Ok(())
+}
+
+fn atomic_save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file_name = match path.file_name() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "settings path has no file name")),
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    verify_no_symlink_components(&parent)?;
+    fs::create_dir_all(&parent)?;
+    let parent = canonical_verified_dir(&parent)?;
+    let tmp = create_exclusive_temp(&parent, &file_name, bytes)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    sync_dir(&parent);
+    Ok(())
+}
+
+/// Fail if any existing component of `dir` is a symlink.
+fn verify_no_symlink_components(dir: &Path) -> io::Result<()> {
+    let mut acc = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+            Component::RootDir => acc.push(comp.as_os_str()),
+            Component::CurDir => {}
+            // `..` inside a verified tree can escape it; resolve lexically then
+            // re-check the resolved target below instead of trusting components.
+            Component::ParentDir => acc.push(".."),
+            Component::Normal(part) => acc.push(part),
+        }
+        match fs::symlink_metadata(&acc) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlinked config path component: {}", acc.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize `dir`, re-check component symlinks on the resolved path, and
+/// verify ownership; returns the verified directory to create the temp in.
+fn canonical_verified_dir(dir: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(dir)?;
+    verify_no_symlink_components(&canonical)?;
+    let md = fs::symlink_metadata(&canonical)?;
+    let facts = DirFacts::from_metadata(&md);
+    if !dir_facts_secure(&facts, effective_uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to write in unverified config directory: {}", canonical.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Facts extracted from directory metadata, separated for pure testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirFacts {
+    pub is_symlink: bool,
+    pub is_dir: bool,
+    /// Unix owner uid; `None` on platforms without uid ownership (e.g. Windows).
+    pub uid: Option<u32>,
+    /// Unix permission bits; `None` where not applicable.
+    pub mode: Option<u32>,
+}
+
+impl DirFacts {
+    fn from_metadata(md: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                is_symlink: md.file_type().is_symlink(),
+                is_dir: md.is_dir(),
+                uid: Some(md.uid()),
+                mode: Some(md.mode() & 0o777),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { is_symlink: md.file_type().is_symlink(), is_dir: md.is_dir(), uid: None, mode: None }
+        }
+    }
+}
+
+/// Secure-directory policy: never a symlink, really a directory, owned by the
+/// effective user, and not writable by group or other.
+pub(crate) fn dir_facts_secure(f: &DirFacts, euid: u32) -> bool {
+    if f.is_symlink || !f.is_dir {
+        return false;
+    }
+    if let Some(uid) = f.uid {
+        if uid != euid {
+            return false;
+        }
+    }
+    if let Some(mode) = f.mode {
+        // Reject group/world-writable dirs: others could swap in symlinks.
+        if mode & 0o022 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Effective uid on Unix; `0` elsewhere (no uid ownership check).
+fn effective_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is a POSIX libc call with no preconditions.
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create a fresh, unpredictable temp sibling exclusively and write `bytes`.
+///
+/// `create_new` (O_EXCL) never follows a symlink and never truncates an
+/// existing file; the temp is created inside the already-verified directory.
+/// On any error the partial temp is removed.
+fn create_exclusive_temp(dir: &Path, file_name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let stem = file_name.to_string_lossy();
+    for _ in 0..128u32 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{stem}.{pid}.{nanos}.{seq}.tmp"));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut file = match open.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = (|| -> io::Result<()> {
+            io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        match result {
+            Ok(()) => return Ok(tmp),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create exclusive temp file"))
+}
+
+/// fsync a directory so a completed rename is durable (best effort).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 pub fn settings_summary(settings: &DesktopSettings) -> String {
@@ -437,8 +673,13 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(name: &str) -> PathBuf {
+        // Settings are only persisted into verified private directories:
+        // create a per-test owned subdir rather than a file directly in the
+        // shared, world-writable system temp dir.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("catplay-desktop-{name}-{nanos}.json"))
+        let dir = std::env::temp_dir().join(format!("catplay-desktop-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.json")
     }
 
     #[test]
@@ -544,5 +785,196 @@ mod tests {
         assert_eq!(s.window_width, 1);
         assert_eq!(s.window_height, 1);
         assert_eq!(s.audio_device, None);
+    }
+
+    #[test]
+    fn config_dir_xdg_override_wins_on_all_platforms() {
+        let get = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(std::ffi::OsString::from("/xdg")),
+            "APPDATA" => Some(std::ffi::OsString::from("C:/Users/me/AppData/Roaming")),
+            "HOME" => Some(std::ffi::OsString::from("/home/me")),
+            _ => None,
+        };
+        assert_eq!(config_dir_from_env(true, get).unwrap(), PathBuf::from("/xdg/catplay"));
+        assert_eq!(config_dir_from_env(false, get).unwrap(), PathBuf::from("/xdg/catplay"));
+    }
+
+    #[test]
+    fn config_dir_windows_uses_native_user_config_directory() {
+        // No XDG / HOME-only guess on Windows: %APPDATA% (Roaming) is used.
+        let get = |k: &str| match k {
+            "APPDATA" => Some(std::ffi::OsString::from("C:\\Users\\me\\AppData\\Roaming")),
+            "USERPROFILE" => Some(std::ffi::OsString::from("C:\\Users\\me")),
+            _ => None,
+        };
+        let dir = config_dir_from_env(true, get).unwrap();
+        assert_eq!(dir, PathBuf::from("C:\\Users\\me\\AppData\\Roaming").join("catplay"));
+    }
+
+    #[test]
+    fn config_dir_windows_falls_back_to_userprofile_then_home() {
+        let no_appdata = |k: &str| match k {
+            "USERPROFILE" => Some(std::ffi::OsString::from("C:\\Users\\me")),
+            _ => None,
+        };
+        assert_eq!(
+            config_dir_from_env(true, no_appdata).unwrap(),
+            PathBuf::from("C:\\Users\\me").join("AppData").join("Roaming").join("catplay")
+        );
+        let only_home = |k: &str| match k {
+            "HOME" => Some(std::ffi::OsString::from("C:\\Users\\me")),
+            _ => None,
+        };
+        assert_eq!(
+            config_dir_from_env(true, only_home).unwrap(),
+            PathBuf::from("C:\\Users\\me").join("AppData").join("Roaming").join("catplay")
+        );
+    }
+
+    #[test]
+    fn config_dir_windows_empty_values_are_skipped() {
+        let get = |k: &str| match k {
+            "XDG_CONFIG_HOME" | "APPDATA" | "USERPROFILE" | "HOME" => Some(std::ffi::OsString::new()),
+            _ => None,
+        };
+        assert!(config_dir_from_env(true, get).is_none());
+        assert!(config_dir_from_env(false, get).is_none());
+    }
+
+    #[test]
+    fn config_dir_unix_uses_home_dot_config() {
+        let get = |k: &str| match k {
+            "HOME" => Some(std::ffi::OsString::from("/home/me")),
+            _ => None,
+        };
+        assert_eq!(config_dir_from_env(false, get).unwrap(), PathBuf::from("/home/me/.config/catplay"));
+    }
+
+    #[test]
+    fn dir_facts_secure_policy() {
+        let ok = DirFacts { is_symlink: false, is_dir: true, uid: Some(1000), mode: Some(0o755) };
+        assert!(dir_facts_secure(&ok, 1000));
+        // symlink or non-directory rejected
+        assert!(!dir_facts_secure(&DirFacts { is_symlink: true, ..ok }, 1000));
+        assert!(!dir_facts_secure(&DirFacts { is_dir: false, ..ok }, 1000));
+        // owned by someone else (e.g. elevated root receiver + user dir) rejected
+        assert!(!dir_facts_secure(&ok, 0));
+        assert!(!dir_facts_secure(&DirFacts { uid: Some(0), ..ok }, 1000));
+        // group/world-writable rejected
+        assert!(!dir_facts_secure(&DirFacts { mode: Some(0o777), ..ok }, 1000));
+        assert!(!dir_facts_secure(&DirFacts { mode: Some(0o757), ..ok }, 1000));
+        assert!(!dir_facts_secure(&DirFacts { mode: Some(0o775), ..ok }, 1000));
+        // no uid/mode info (Windows) still requires real non-symlink dir
+        let win = DirFacts { is_symlink: false, is_dir: true, uid: None, mode: None };
+        assert!(dir_facts_secure(&win, 0));
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("catplay-atomic-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_creates_missing_parent_dirs_and_roundtrips() {
+        let root = test_dir("parents");
+        let dir = root.join("nested").join("catplay");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let mut s = DesktopSettings::default();
+        s.display_width = 1280;
+        s.display_height = 720;
+        save_settings(&path, &s).unwrap();
+        assert_eq!(load_settings(&path).unwrap(), s);
+        // no temp siblings left behind
+        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_replaces_invalid_prior_content_atomically() {
+        let dir = test_dir("replace");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        fs::write(&path, b"not json at all").unwrap();
+        let s = DesktopSettings::default();
+        save_settings(&path, &s).unwrap();
+        assert_eq!(load_settings(&path).unwrap(), s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    mod symlink_safety {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn predictable_legacy_tmp_symlink_cannot_redirect_writes() {
+            let dir = test_dir("legacy-tmp");
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"original").unwrap();
+            let path = dir.join(SETTINGS_FILE_NAME);
+            // Attacker pre-places a symlink at the OLD predictable tmp name.
+            let legacy_tmp = path.with_extension("json.tmp");
+            symlink(&victim, &legacy_tmp).unwrap();
+            save_settings(&path, &DesktopSettings::default()).unwrap();
+            assert_eq!(fs::read(&victim).unwrap(), b"original", "arbitrary symlink target must not be overwritten");
+            assert!(fs::symlink_metadata(&legacy_tmp).unwrap().file_type().is_symlink(), "pre-existing tmp symlink untouched");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn destination_symlink_is_replaced_not_followed() {
+            let dir = test_dir("dest-symlink");
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"original").unwrap();
+            let path = dir.join(SETTINGS_FILE_NAME);
+            symlink(&victim, &path).unwrap(); // settings file itself is a symlink to victim
+            save_settings(&path, &DesktopSettings::default()).unwrap();
+            assert_eq!(fs::read(&victim).unwrap(), b"original", "symlink target must not be written through");
+            let md = fs::symlink_metadata(&path).unwrap();
+            assert!(!md.file_type().is_symlink(), "symlink replaced by a regular file");
+            assert!(load_settings(&path).is_ok());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn symlinked_parent_directory_is_refused() {
+            let base = test_dir("parent-symlink");
+            let real = base.join("real");
+            fs::create_dir_all(&real).unwrap();
+            let link = base.join("link");
+            symlink(&real, &link).unwrap();
+            let path = link.join(SETTINGS_FILE_NAME);
+            let err = save_settings(&path, &DesktopSettings::default()).unwrap_err();
+            // nothing written through the symlinked directory
+            assert!(fs::read_dir(&real).unwrap().next().is_none(), "no writes through symlinked parent");
+            match err {
+                SettingsError::Io(_) => {}
+                other => panic!("expected I/O error, got {other:?}"),
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn temp_creation_is_exclusive_never_follows_symlinks() {
+            let dir = test_dir("exclusive");
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"original").unwrap();
+            // Saturate plausible temp names with symlinks to a victim; saving
+            // must still never write through any of them.
+            for seq in 0..8u64 {
+                let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+                let pid = std::process::id();
+                let tmp = dir.join(format!(".{SETTINGS_FILE_NAME}.{pid}.{nanos}.{seq}.tmp"));
+                symlink(&victim, &tmp).unwrap();
+            }
+            save_settings(&dir.join(SETTINGS_FILE_NAME), &DesktopSettings::default()).unwrap();
+            assert_eq!(fs::read(&victim).unwrap(), b"original");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

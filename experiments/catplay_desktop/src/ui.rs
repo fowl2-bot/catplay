@@ -187,7 +187,10 @@ impl SettingsPanel {
     fn activate(&mut self) -> UiAction {
         match Field::ALL[self.selected] {
             Field::Save => {
-                self.dirty = false;
+                // Do NOT clear `dirty` here: the caller must confirm persistence
+                // succeeded via `mark_saved`. On save failure `dirty` stays set
+                // (`mark_save_failed` / `set_status`) so retry and any
+                // exit-time save are not suppressed.
                 self.status = "Settings save requested".into();
                 UiAction::SaveRequested
             }
@@ -203,9 +206,18 @@ impl SettingsPanel {
         }
     }
 
+    /// Persistence confirmed: clear `dirty`. Only call after a successful
+    /// durable save; never on save failure.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.status = "Settings saved".into();
+    }
+
+    /// Save failed: `dirty` remains set so retry and exit-time save are not
+    /// suppressed; `message` explains the failure to the user.
+    pub fn mark_save_failed<S: Into<String>>(&mut self, message: S) {
+        self.dirty = true;
+        self.status = format!("Save failed: {}", message.into());
     }
 
     /// Render a simple overlay into an ARGB/XRGB 0x00RRGGBB buffer.
@@ -443,5 +455,91 @@ mod tests {
         let mut buf = vec![0u32; 320 * 240];
         p.render(&mut buf, 320, 240);
         assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    fn panel_on_save_field() -> SettingsPanel {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        for _ in 0..8 { p.handle_key(Key::Down); } // Save is index 8
+        p
+    }
+
+    #[test]
+    fn save_request_does_not_clear_dirty_before_io_success() {
+        let mut p = panel_on_save_field();
+        // Make a real change so dirty is set.
+        p.selected = 0;
+        p.handle_key(Key::Right);
+        assert!(p.dirty());
+        p.selected = 8;
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        // dirty survives until caller confirms a durable save
+        assert!(p.dirty(), "Save must not clear dirty before I/O success");
+        p.mark_saved();
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn failed_save_keeps_dirty_and_allows_retry() {
+        let mut p = panel_on_save_field();
+        p.selected = 0;
+        p.handle_key(Key::Right);
+        p.selected = 8;
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        // caller reports save failure
+        p.mark_save_failed("disk full");
+        assert!(p.dirty(), "failed save must keep dirty");
+        // retry is not suppressed: Save can be activated again
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        assert!(p.dirty());
+        // and a later confirmed save clears dirty
+        p.mark_saved();
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn save_without_changes_still_requests_save_and_stays_clean() {
+        let mut p = panel_on_save_field();
+        assert!(!p.dirty());
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn escape_closes_panel_without_clearing_dirty_or_emitting_action() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        p.handle_key(Key::Right); // dirty
+        assert!(p.visible() && p.dirty());
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert!(!p.visible(), "Escape closes panel");
+        assert!(p.dirty(), "closing must not discard unsaved changes");
+    }
+
+    #[test]
+    fn hidden_panel_ignores_input_except_f1_toggle() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert_eq!(p.handle_key(Key::Enter), UiAction::None);
+        assert_eq!(p.handle_key(Key::Left), UiAction::None);
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert!(!p.visible());
+        assert!(!p.dirty());
+        p.handle_key(Key::F1);
+        assert!(p.visible());
+    }
+
+    #[test]
+    fn navigation_is_bounded() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        for _ in 0..50 { p.handle_key(Key::Down); }
+        // bottom-most field is Close; no panic, no out-of-range selection
+        assert_eq!(p.handle_key(Key::Enter), UiAction::CloseRequested);
+        assert!(!p.visible());
+        // re-open and bound the top
+        p.toggle();
+        for _ in 0..50 { p.handle_key(Key::Up); }
+        p.handle_key(Key::Right); // adjust top field (Resolution)
+        assert!(p.dirty());
     }
 }
