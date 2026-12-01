@@ -95,12 +95,23 @@ impl PresentationSource for Synthetic {
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|s| s == "--audio-helper-session") {
+        #[cfg(all(unix, feature = "desktop"))]
+        {
+            let code = catplay_desktop::audio_session::run_audio_helper_session_from_env();
+            std::process::exit(code);
+        }
+        #[cfg(not(all(unix, feature = "desktop")))]
+        {
+            return Err("audio helper session is only supported on Linux desktop builds".into());
+        }
+    }
     let headless = args.iter().any(|s| s == "--headless");
     let play_audio = args.iter().any(|s| s == "--audio");
     let window_smoke = args.iter().any(|s| s == "--window-smoke");
     if args
         .iter()
-        .any(|s| s != "--headless" && s != "--audio" && s != "--window-smoke")
+        .any(|s| s != "--headless" && s != "--audio" && s != "--window-smoke" && s != "--audio-helper-session")
     {
         return Err("usage: catplay-desktop [--headless | --window-smoke] [--audio]".into());
     }

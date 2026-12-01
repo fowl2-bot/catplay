@@ -25,6 +25,24 @@ the normal window runs for 60 seconds or until Escape. Optional --audio opens
 CPAL output for a quiet generated tone; headless mode cannot open audio/window.
 No input is sent to a phone.
 
+## Linux audio session integration (ISSUE-478)
+
+Elevated receiver processes (needed for radio access) may not reach the desktop
+user's PipeWire/ALSA session. `catplay-desktop` supports safe desktop-user
+audio output separation:
+
+- `CATPLAY_AUDIO_BACKEND=auto|cpal|session` (default `auto`). `auto` uses a
+  session helper when running as root/euid 0 and a safe desktop session target
+  is discoverable; otherwise in-process CPAL.
+- Session target discovery uses only non-secret metadata: `CATPLAY_DESKTOP_UID`,
+  `SUDO_UID`, `PKEXEC_UID`, and `CATPLAY_XDG_RUNTIME_DIR` or `/run/user/<uid>`.
+  The runtime dir must exist and be owned by the target uid.
+- The helper process receives only minimal env (`XDG_RUNTIME_DIR`, optional
+  PipeWire/Pulse socket paths inside runtime dir, `PATH`, `LANG`) and raw i16
+  PCM over stdin. No radio/socket/auth/session secrets are forwarded.
+- PipeWire ALSA plugin can be a diagnostic, not a global workaround; the
+  backend selection and categorical logs report the chosen path and fallback.
+
 ## Architecture and tradeoffs
 
 OpenH264/minifb is the small software-decode lab fallback instead of requiring

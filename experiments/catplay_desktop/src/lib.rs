@@ -20,6 +20,7 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+pub mod audio_session;
 
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.

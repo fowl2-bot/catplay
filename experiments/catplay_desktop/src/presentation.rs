@@ -16,12 +16,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Output {
-    _stream: cpal::Stream,
-    failed: Arc<AtomicBool>,
+enum Output {
+    Cpal { _stream: cpal::Stream, failed: Arc<AtomicBool> },
+    Session(crate::audio_session::SessionOutput),
 }
 
-#[derive(Clone, Copy, Debug)]
+impl Output {
+    fn failed(&self) -> bool {
+        match self {
+            Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
+            Self::Session(s) => s.failed().load(Ordering::Acquire),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct SelectedOutput {
     sample_format: cpal::SampleFormat,
     config: cpal::StreamConfig,
@@ -85,55 +94,10 @@ fn pick_rate(preferred: u32, min: u32, max: u32) -> Option<u32> {
 const CALLBACK_SCRATCH_FRAMES: usize = 4096;
 
 fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
-    let dst_channels = converter
-        .as_ref()
-        .map(|c| c.dst().channels as usize)
-        .unwrap_or(fmt.channels as usize);
-    if dst_channels == 0 || out.len() % dst_channels != 0 {
-        out.fill(0);
-        return;
-    }
-    let Some(conv) = converter.as_mut() else {
-        source.read_pcm(fmt.id, out);
-        return;
-    };
-    let dst_frames = out.len() / dst_channels;
-    let mut produced = 0usize;
-    while produced < dst_frames {
-        let remaining = dst_frames - produced;
-        let want_src = conv.max_src_frames_for(remaining).max(1);
-        let src_channels = conv.src().channels as usize;
-        let max_scratch_frames = conv.input_scratch_capacity_frames();
-        let src_frames = want_src.min(max_scratch_frames).max(1);
-        let in_buf = conv.input_scratch_mut(src_frames);
-        let actual_src_frames = in_buf.len() / src_channels.max(1);
-        if actual_src_frames == 0 {
-            for s in &mut out[produced * dst_channels..] {
-                *s = 0;
-            }
-            break;
-        }
-        in_buf.fill(0);
-        source.read_pcm(fmt.id, in_buf);
-        let out_off = produced * dst_channels;
-        let (consumed, got) = conv.convert_from_scratch(actual_src_frames, &mut out[out_off..]);
-        if got == 0 {
-            for s in &mut out[out_off..] {
-                *s = 0;
-            }
-            break;
-        }
-        produced += got;
-        if consumed == 0 && conv.input_scratch_capacity_frames() == 0 {
-            for s in &mut out[produced * dst_channels..] {
-                *s = 0;
-            }
-            break;
-        }
-    }
+    crate::audio_session::fill_output_i16(source, fmt, converter, out)
 }
 
-fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
+fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
     let src = AudioSpec::new(fmt.rate, fmt.channels);
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
@@ -197,7 +161,59 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
         _ => return Err("unsupported output format".into()),
     };
     stream.play()?;
-    Ok(Output { _stream: stream, failed })
+    Ok(Output::Cpal { _stream: stream, failed })
+}
+
+fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Output, Box<dyn Error>> {
+    let src = AudioSpec::new(fmt.rate, fmt.channels);
+    if !src.is_valid() {
+        return Err("unsupported PCM geometry".into());
+    }
+    let requested = crate::audio_session::requested_backend();
+    let elevated = crate::audio_session::is_elevated();
+    let decision = crate::audio_session::decide_backend(requested, elevated);
+    eprintln!(
+        "audio backend: requested={} effective={} reason={}",
+        decision.requested.as_str(),
+        decision.effective.as_str(),
+        decision.reason
+    );
+
+    match decision.effective {
+        crate::audio_session::AudioBackend::Session => {
+            let target = decision
+                .target
+                .ok_or_else(|| format!("session backend selected but unavailable: {}", decision.reason))?;
+            // Keep output rate/channels simple and stable for helper; 48k/stereo or src.
+            let dst = if src.rate == 48_000 && matches!(src.channels, 1 | 2) {
+                src
+            } else if src.rate > 0 && matches!(src.channels, 1 | 2) {
+                // Preserve source rate/channels for simplicity; helper opens matching CPAL config.
+                src
+            } else {
+                AudioSpec::new(48_000, 2)
+            };
+            match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target) {
+                Ok(out) => {
+                    eprintln!(
+                        "audio session helper active: uid={} runtime_dir={}",
+                        target.uid,
+                        target.runtime_dir.display()
+                    );
+                    Ok(Output::Session(out))
+                }
+                Err(e) => {
+                    if requested == crate::audio_session::AudioBackend::Session {
+                        Err(format!("session audio backend failed: {e}").into())
+                    } else {
+                        eprintln!("audio session helper unavailable ({e}); falling back to cpal");
+                        open_cpal_output(source, fmt)
+                    }
+                }
+            }
+        }
+        crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt),
+    }
 }
 
 /// Runs on the window-owner thread. Receiver and transport remain on their
@@ -297,10 +313,7 @@ pub fn run_source(
                         }
                     }
                 }
-                if output
-                    .as_ref()
-                    .is_some_and(|o| o.failed.load(Ordering::Acquire))
-                {
+                if output.as_ref().is_some_and(|o| o.failed()) {
                     output = None;
                     eprintln!("audio device failed; waiting for stream change");
                 }

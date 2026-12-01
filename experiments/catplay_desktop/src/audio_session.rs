@@ -1,0 +1,747 @@
+//! Safe desktop-user audio session integration.
+//!
+//! When the receiver runs elevated for radio access, CPAL/ALSA/PipeWire device
+//! discovery in the elevated process can fail to reach the desktop user's
+//! session. This module provides an optional process-separated output path:
+//! the parent process converts/reads PCM and writes bounded i16 frames to a
+//! helper child that drops to the desktop user and plays through CPAL in that
+//! session. No session secrets are forwarded; only minimal runtime env needed
+//! for normal audio session discovery is set.
+#![allow(clippy::cast_possible_truncation)]
+
+use crate::{
+    PcmFormat, PresentationSource,
+    audio::{AudioConverter, AudioSpec},
+};
+use std::{
+    io::Write,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+pub const BACKEND_ENV: &str = "CATPLAY_AUDIO_BACKEND";
+pub const DESKTOP_UID_ENV: &str = "CATPLAY_DESKTOP_UID";
+pub const DESKTOP_USER_ENV: &str = "CATPLAY_DESKTOP_USER";
+pub const XDG_RUNTIME_DIR_ENV: &str = "CATPLAY_XDG_RUNTIME_DIR";
+pub const HELPER_MODE_ENV: &str = "CATPLAY_AUDIO_HELPER";
+pub const HELPER_RATE_ENV: &str = "CATPLAY_AUDIO_HELPER_RATE";
+pub const HELPER_CHANNELS_ENV: &str = "CATPLAY_AUDIO_HELPER_CHANNELS";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBackend {
+    Auto,
+    Cpal,
+    Session,
+}
+
+impl AudioBackend {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cpal" | "in-process" | "inprocess" => Some(Self::Cpal),
+            "session" | "session-helper" | "desktop-session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpal => "cpal",
+            Self::Session => "session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTarget {
+    pub uid: u32,
+    pub gid: u32,
+    pub runtime_dir: PathBuf,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSessionDecision {
+    pub requested: AudioBackend,
+    pub effective: AudioBackend,
+    pub target: Option<SessionTarget>,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct SessionOutput {
+    child: Child,
+    pump: Option<JoinHandle<()>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl SessionOutput {
+    pub fn failed(&self) -> Arc<AtomicBool> {
+        self.failed.clone()
+    }
+}
+
+impl Drop for SessionOutput {
+    fn drop(&mut self) {
+        self.failed.store(true, Ordering::Release);
+        // Closing stdin (pipe writer end in pump thread) signals EOF to helper.
+        // Join pump first so it drops writer, then reap child.
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn requested_backend() -> AudioBackend {
+    match std::env::var(BACKEND_ENV) {
+        Ok(v) if !v.trim().is_empty() => AudioBackend::parse(&v).unwrap_or(AudioBackend::Auto),
+        _ => AudioBackend::Auto,
+    }
+}
+
+pub fn is_helper_mode() -> bool {
+    std::env::var_os(HELPER_MODE_ENV).is_some()
+}
+
+/// Discover a safe desktop-user session target. No secrets are read; only
+/// uid/runtime dir metadata from env/filesystem is used.
+#[cfg(unix)]
+pub fn discover_session_target() -> Result<SessionTarget, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = if let Ok(v) = std::env::var(DESKTOP_UID_ENV) {
+        parse_uid(&v).ok_or_else(|| format!("{DESKTOP_UID_ENV} is not a valid uid"))?
+    } else if let Ok(v) = std::env::var("SUDO_UID") {
+        parse_uid(&v).ok_or_else(|| "SUDO_UID is not a valid uid".to_string())?
+    } else if let Ok(v) = std::env::var("PKEXEC_UID") {
+        parse_uid(&v).ok_or_else(|| "PKEXEC_UID is not a valid uid".to_string())?
+    } else {
+        return Err("no desktop session target uid (set CATPLAY_DESKTOP_UID or run via sudo/pkexec)".to_string());
+    };
+
+    let runtime_dir = if let Ok(v) = std::env::var(XDG_RUNTIME_DIR_ENV) {
+        let p = PathBuf::from(v);
+        if p.as_os_str().is_empty() {
+            return Err(format!("{XDG_RUNTIME_DIR_ENV} is empty"));
+        }
+        p
+    } else {
+        PathBuf::from(format!("/run/user/{uid}"))
+    };
+
+    let meta = std::fs::metadata(&runtime_dir).map_err(|e| format!("runtime dir {} unavailable: {e}", runtime_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("runtime dir {} is not a directory", runtime_dir.display()));
+    }
+    // Basic safety: runtime dir should be owned by target uid (or root-created but user-owned).
+    if meta.uid() != uid {
+        return Err(format!(
+            "runtime dir {} owned by uid {}, expected uid {}",
+            runtime_dir.display(),
+            meta.uid(),
+            uid
+        ));
+    }
+
+    let gid = resolve_gid(uid)?;
+    let username = resolve_username(uid);
+    Ok(SessionTarget {
+        uid,
+        gid,
+        runtime_dir,
+        username,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn discover_session_target() -> Result<SessionTarget, String> {
+    Err("desktop session separation is only supported on Linux/Unix".to_string())
+}
+
+#[cfg(unix)]
+fn parse_uid(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn resolve_gid(uid: u32) -> Result<u32, String> {
+    // Best-effort via passwd entry; fall back to uid as gid only if lookup unavailable.
+    unsafe {
+        let pwd = libc::getpwuid(uid);
+        if !pwd.is_null() {
+            return Ok((*pwd).pw_gid as u32);
+        }
+    }
+    // If passwd lookup fails, use uid as gid - conservative fallback.
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn resolve_username(uid: u32) -> Option<String> {
+    unsafe {
+        let pwd = libc::getpwuid(uid);
+        if pwd.is_null() {
+            return None;
+        }
+        let name = (*pwd).pw_name;
+        if name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(name)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string())
+    }
+}
+
+pub fn decide_backend(requested: AudioBackend, elevated: bool) -> AudioSessionDecision {
+    let target = if matches!(requested, AudioBackend::Auto) && !elevated {
+        Err("not elevated".to_string())
+    } else {
+        discover_session_target()
+    };
+    decide_backend_with(requested, elevated, target)
+}
+
+#[cfg(unix)]
+pub fn is_elevated() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// Spawns a session-helper child process that drops to the desktop user and
+/// plays PCM read from its stdin. Returns a handle whose pump thread feeds
+/// converted PCM from `source`.
+#[cfg(unix)]
+pub fn spawn_session_output(
+    source: Arc<dyn PresentationSource>,
+    fmt: PcmFormat,
+    dst: AudioSpec,
+    target: &SessionTarget,
+) -> Result<SessionOutput, String> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--audio-helper-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .env_clear();
+
+    // Minimal safe env for normal desktop audio session discovery. No secrets.
+    cmd.env(HELPER_MODE_ENV, "1")
+        .env(HELPER_RATE_ENV, dst.rate.to_string())
+        .env(HELPER_CHANNELS_ENV, dst.channels.to_string())
+        .env("XDG_RUNTIME_DIR", &target.runtime_dir)
+        .env("PATH", "/usr/bin:/bin");
+
+    if let Ok(lang) = std::env::var("LANG") {
+        if !lang.is_empty() {
+            cmd.env("LANG", lang);
+        }
+    }
+    // Allow PipeWire/ALSA to find the normal user session sockets.
+    let pw_sock = target.runtime_dir.join("pipewire-0");
+    if pw_sock.exists() {
+        cmd.env("PIPEWIRE_REMOTE", pw_sock);
+    }
+    let pulse_sock = target.runtime_dir.join("pulse/native");
+    if pulse_sock.exists() {
+        cmd.env("PULSE_SERVER", format!("unix:{}", pulse_sock.display()));
+    }
+
+    let uid = target.uid;
+    let gid = target.gid;
+    let username = target.username.clone();
+    unsafe {
+        cmd.pre_exec(move || {
+            // Drop supplementary groups, then gid, then uid. No-op-ish failures
+            // are surfaced as process spawn failure.
+            let c_user = std::ffi::CString::new(username.as_deref().unwrap_or("user"))
+                .unwrap_or_else(|_| std::ffi::CString::new("user").expect("static"));
+            if libc::initgroups(c_user.as_ptr(), gid) != 0 {
+                // Fallback: clear supplementary groups.
+                let empty: [libc::gid_t; 0] = [];
+                let _ = libc::setgroups(0, empty.as_ptr());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.uid(uid).gid(gid);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn audio helper: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "audio helper stdin unavailable".to_string())?;
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let pump_failed = failed.clone();
+    let pump_child_failed = failed.clone();
+    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
+    let pump = std::thread::Builder::new()
+        .name("catplay-audio-session-pump".to_string())
+        .spawn(move || {
+            if let Err(e) = pump_loop(source, fmt, src_spec, dst, stdin, pump_failed.clone()) {
+                eprintln!("audio session helper pump stopped: {e}");
+                pump_failed.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|e| format!("spawn audio pump thread: {e}"))?;
+
+    // Watch child in a detached reaper style? We do simple poll in pump/drop.
+    let _ = pump_child_failed;
+    Ok(SessionOutput {
+        child,
+        pump: Some(pump),
+        failed,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn spawn_session_output(
+    _source: Arc<dyn PresentationSource>,
+    _fmt: PcmFormat,
+    _dst: AudioSpec,
+    _target: &SessionTarget,
+) -> Result<SessionOutput, String> {
+    Err("desktop session separation is only supported on Linux/Unix".to_string())
+}
+
+#[cfg(unix)]
+fn pump_loop(
+    source: Arc<dyn PresentationSource>,
+    fmt: PcmFormat,
+    src_spec: AudioSpec,
+    dst: AudioSpec,
+    mut writer: std::process::ChildStdin,
+    failed: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut converter = if src_spec == dst {
+        None
+    } else {
+        Some(AudioConverter::new(src_spec, dst).map_err(|e| e.to_string())?)
+    };
+
+    let dst_channels = dst.channels as usize;
+    let chunk_frames: usize = 512; // ~10.7ms at 48k
+    let mut out = vec![0i16; chunk_frames * dst_channels];
+    let mut bytes = vec![0u8; out.len() * 2];
+
+    while !failed.load(Ordering::Acquire) {
+        out.fill(0);
+        fill_output_i16(source.as_ref(), fmt, &mut converter, &mut out);
+        for (i, s) in out.iter().enumerate() {
+            let b = s.to_le_bytes();
+            bytes[i * 2] = b[0];
+            bytes[i * 2 + 1] = b[1];
+        }
+        match writer.write_all(&bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Err("audio helper closed pipe".to_string());
+            }
+            Err(e) => return Err(format!("write pcm to helper: {e}")),
+        }
+        // Pace writes roughly to real time to keep bounded latency/queue.
+        let sleep_us = (chunk_frames as u64 * 1_000_000) / dst.rate.max(1) as u64;
+        std::thread::sleep(Duration::from_micros(sleep_us.saturating_sub(500).max(500)));
+    }
+    Ok(())
+}
+
+/// Fills `out` (interleaved i16, dst layout) from source, using converter when needed.
+/// This mirrors PR95 presentation callback behavior but is usable from pump thread.
+pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
+    let dst_channels = converter
+        .as_ref()
+        .map(|c| c.dst().channels as usize)
+        .unwrap_or(fmt.channels as usize);
+    if dst_channels == 0 || out.len() % dst_channels != 0 {
+        out.fill(0);
+        return;
+    }
+    let Some(conv) = converter.as_mut() else {
+        source.read_pcm(fmt.id, out);
+        return;
+    };
+    let dst_frames = out.len() / dst_channels;
+    let mut produced = 0usize;
+    while produced < dst_frames {
+        let remaining = dst_frames - produced;
+        let want_src = conv.max_src_frames_for(remaining).max(1);
+        let src_channels = conv.src().channels as usize;
+        let max_scratch_frames = conv.input_scratch_capacity_frames();
+        let src_frames = want_src.min(max_scratch_frames).max(1);
+        let in_buf = conv.input_scratch_mut(src_frames);
+        let actual_src_frames = in_buf.len() / src_channels.max(1);
+        if actual_src_frames == 0 {
+            for s in &mut out[produced * dst_channels..] {
+                *s = 0;
+            }
+            break;
+        }
+        in_buf.fill(0);
+        source.read_pcm(fmt.id, in_buf);
+        let out_off = produced * dst_channels;
+        let (consumed, got) = conv.convert_from_scratch(actual_src_frames, &mut out[out_off..]);
+        if got == 0 {
+            for s in &mut out[out_off..] {
+                *s = 0;
+            }
+            break;
+        }
+        produced += got;
+        if consumed == 0 && conv.input_scratch_capacity_frames() == 0 {
+            for s in &mut out[produced * dst_channels..] {
+                *s = 0;
+            }
+            break;
+        }
+    }
+}
+
+/// Entry point for the session helper subprocess. Reads raw little-endian i16
+/// PCM from stdin and plays it through CPAL on the desktop user's session.
+/// Returns process exit code.
+#[cfg(all(unix, feature = "desktop"))]
+pub fn run_audio_helper_session_from_env() -> i32 {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::collections::VecDeque;
+    use std::io::Read;
+
+    let rate = std::env::var(HELPER_RATE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|r| *r > 0);
+    let channels = std::env::var(HELPER_CHANNELS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|c| *c == 1 || *c == 2);
+    let (Some(rate), Some(channels)) = (rate, channels) else {
+        eprintln!("audio helper: missing/invalid rate/channels");
+        return 2;
+    };
+
+    let host = cpal::default_host();
+    let device = match host.default_output_device() {
+        Some(d) => d,
+        None => {
+            eprintln!("audio helper: no default output device in desktop session");
+            return 3;
+        }
+    };
+    let supported = match device.supported_output_configs() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("audio helper: supported_output_configs: {e}");
+            return 4;
+        }
+    };
+    let wanted_rate = cpal::SampleRate(rate);
+    let mut best: Option<(i32, cpal::SupportedStreamConfig)> = None;
+    for cfg in supported {
+        if cfg.channels() != channels {
+            continue;
+        }
+        if cfg.min_sample_rate() > wanted_rate || wanted_rate > cfg.max_sample_rate() {
+            continue;
+        }
+        let score = match cfg.sample_format() {
+            cpal::SampleFormat::I16 => 0,
+            cpal::SampleFormat::F32 => 1,
+            cpal::SampleFormat::U16 => 2,
+            _ => continue,
+        };
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, cfg.with_sample_rate(wanted_rate)));
+        }
+    }
+    let selected = match best {
+        Some((_, c)) => c,
+        None => {
+            eprintln!("audio helper: no matching output config for {rate}Hz/{channels}ch");
+            return 5;
+        }
+    };
+
+    let config = selected.config();
+    let format = selected.sample_format();
+    let ring_capacity = (rate as usize / 10).max(480) * channels as usize; // ~100ms
+    let ring = Arc::new(std::sync::Mutex::new(VecDeque::<i16>::with_capacity(ring_capacity)));
+    let failed = Arc::new(AtomicBool::new(false));
+    let cb_failed = failed.clone();
+
+    let stream = match format {
+        cpal::SampleFormat::I16 => {
+            let ring_reader = ring.clone();
+            let err_failed = failed.clone();
+            device.build_output_stream(
+                &config,
+                move |out: &mut [i16], _| {
+                    fill_from_ring_i16(&ring_reader, out);
+                },
+                move |e: cpal::StreamError| {
+                    eprintln!("audio helper: stream error: {e}");
+                    err_failed.store(true, Ordering::Release);
+                },
+                None,
+            )
+        }
+        cpal::SampleFormat::F32 => {
+            let ring_reader = ring.clone();
+            let err_failed = failed.clone();
+            let mut tmp = vec![0i16; 8192];
+            device.build_output_stream(
+                &config,
+                move |out: &mut [f32], _| {
+                    if tmp.len() < out.len() {
+                        tmp.resize(out.len(), 0);
+                    }
+                    let buf = &mut tmp[..out.len()];
+                    fill_from_ring_i16(&ring_reader, buf);
+                    for (o, s) in out.iter_mut().zip(buf.iter()) {
+                        *o = f32::from(*s) / 32768.0;
+                    }
+                },
+                move |e: cpal::StreamError| {
+                    eprintln!("audio helper: stream error: {e}");
+                    err_failed.store(true, Ordering::Release);
+                },
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let ring_reader = ring.clone();
+            let err_failed = failed.clone();
+            let mut tmp = vec![0i16; 8192];
+            device.build_output_stream(
+                &config,
+                move |out: &mut [u16], _| {
+                    if tmp.len() < out.len() {
+                        tmp.resize(out.len(), 0);
+                    }
+                    let buf = &mut tmp[..out.len()];
+                    fill_from_ring_i16(&ring_reader, buf);
+                    for (o, s) in out.iter_mut().zip(buf.iter()) {
+                        *o = (i32::from(*s) + 32768) as u16;
+                    }
+                },
+                move |e: cpal::StreamError| {
+                    eprintln!("audio helper: stream error: {e}");
+                    err_failed.store(true, Ordering::Release);
+                },
+                None,
+            )
+        }
+        _ => {
+            eprintln!("audio helper: unsupported sample format");
+            return 6;
+        }
+    };
+    let stream = match stream {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("audio helper: build_output_stream: {e}");
+            return 7;
+        }
+    };
+    if let Err(e) = stream.play() {
+        eprintln!("audio helper: play: {e}");
+        return 8;
+    }
+
+    // Read stdin into bounded ring. Stdin is raw PCM from parent pump.
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = [0u8; 4096];
+    let mut pending: u8 = 0;
+    let mut has_pending = false;
+    loop {
+        if failed.load(Ordering::Acquire) || cb_failed.load(Ordering::Acquire) {
+            return 9;
+        }
+        match stdin.read(&mut buf) {
+            Ok(0) => break, // EOF - parent closed
+            Ok(n) => {
+                let mut i = 0usize;
+                if has_pending && n > 0 {
+                    let sample = i16::from_le_bytes([pending, buf[0]]);
+                    push_ring(&ring, ring_capacity, sample);
+                    has_pending = false;
+                    i = 1;
+                }
+                while i + 1 < n {
+                    let sample = i16::from_le_bytes([buf[i], buf[i + 1]]);
+                    push_ring(&ring, ring_capacity, sample);
+                    i += 2;
+                }
+                if i < n {
+                    pending = buf[i];
+                    has_pending = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("audio helper: stdin read: {e}");
+                return 10;
+            }
+        }
+    }
+    // Drain: give stream a moment to play remaining buffered samples.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(stream);
+    0
+}
+
+#[cfg(all(unix, feature = "desktop"))]
+fn fill_from_ring_i16(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, out: &mut [i16]) {
+    let mut r = match ring.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for s in out.iter_mut() {
+        *s = r.pop_front().unwrap_or(0);
+    }
+}
+
+#[cfg(all(unix, feature = "desktop"))]
+fn push_ring(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, capacity: usize, sample: i16) {
+    let mut r = match ring.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if r.len() >= capacity {
+        let _ = r.pop_front();
+    }
+    r.push_back(sample);
+}
+
+pub fn decide_backend_with(requested: AudioBackend, elevated: bool, target: Result<SessionTarget, String>) -> AudioSessionDecision {
+    match requested {
+        AudioBackend::Cpal => AudioSessionDecision {
+            requested,
+            effective: AudioBackend::Cpal,
+            target: None,
+            reason: "explicit cpal backend".to_string(),
+        },
+        AudioBackend::Session => match target {
+            Ok(target) => AudioSessionDecision {
+                requested,
+                effective: AudioBackend::Session,
+                target: Some(target),
+                reason: "explicit session backend".to_string(),
+            },
+            Err(e) => AudioSessionDecision {
+                requested,
+                effective: AudioBackend::Session,
+                target: None,
+                reason: format!("session backend requested but target unavailable: {e}"),
+            },
+        },
+        AudioBackend::Auto => {
+            if elevated {
+                match target {
+                    Ok(target) => AudioSessionDecision {
+                        requested,
+                        effective: AudioBackend::Session,
+                        target: Some(target),
+                        reason: "elevated process; using desktop-user session helper".to_string(),
+                    },
+                    Err(e) => AudioSessionDecision {
+                        requested,
+                        effective: AudioBackend::Cpal,
+                        target: None,
+                        reason: format!("elevated process but no safe session target ({e}); falling back to cpal"),
+                    },
+                }
+            } else {
+                AudioSessionDecision {
+                    requested,
+                    effective: AudioBackend::Cpal,
+                    target: None,
+                    reason: "in-process cpal backend".to_string(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_target() -> SessionTarget {
+        SessionTarget {
+            uid: 1000,
+            gid: 1000,
+            runtime_dir: PathBuf::from("/run/user/1000"),
+            username: Some("alice".to_string()),
+        }
+    }
+
+    #[test]
+    fn parse_backend_names() {
+        assert_eq!(AudioBackend::parse("auto"), Some(AudioBackend::Auto));
+        assert_eq!(AudioBackend::parse("CPAL"), Some(AudioBackend::Cpal));
+        assert_eq!(AudioBackend::parse("session"), Some(AudioBackend::Session));
+        assert_eq!(AudioBackend::parse("session-helper"), Some(AudioBackend::Session));
+        assert_eq!(AudioBackend::parse("nope"), None);
+    }
+
+    #[test]
+    fn auto_elevated_uses_session_when_target_available() {
+        let d = decide_backend_with(AudioBackend::Auto, true, Ok(sample_target()));
+        assert_eq!(d.effective, AudioBackend::Session);
+        assert_eq!(d.target.as_ref().unwrap().uid, 1000);
+    }
+
+    #[test]
+    fn auto_elevated_falls_back_to_cpal_without_target() {
+        let d = decide_backend_with(AudioBackend::Auto, true, Err("no uid".to_string()));
+        assert_eq!(d.effective, AudioBackend::Cpal);
+        assert!(d.reason.contains("falling back to cpal"));
+    }
+
+    #[test]
+    fn explicit_session_reports_unavailable_target() {
+        let d = decide_backend_with(AudioBackend::Session, false, Err("missing".to_string()));
+        assert_eq!(d.effective, AudioBackend::Session);
+        assert!(d.target.is_none());
+        assert!(d.reason.contains("unavailable"));
+    }
+
+    #[test]
+    fn explicit_cpal_wins() {
+        let d = decide_backend_with(AudioBackend::Cpal, true, Ok(sample_target()));
+        assert_eq!(d.effective, AudioBackend::Cpal);
+        assert!(d.target.is_none());
+    }
+
+    #[test]
+    fn auto_non_elevated_uses_cpal() {
+        let d = decide_backend_with(AudioBackend::Auto, false, Ok(sample_target()));
+        assert_eq!(d.effective, AudioBackend::Cpal);
+    }
+}

@@ -453,7 +453,9 @@ mod tests {
                 let mut drain = vec![0i16; max_out_frames * dst_ch];
                 let (_, p) = conv.convert(&[], &mut drain);
                 out.extend_from_slice(&drain[..p * dst_ch]);
-                if p == 0 { break; }
+                if p == 0 {
+                    break;
+                }
             }
         }
         // Flush with silence to drain filter tail.
