@@ -400,7 +400,7 @@ impl LifecycleStateMachine {
         let mut applied = false;
         let (callbacks, event) = {
             let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-            if inner.snapshot.generation != generation {
+            if inner.snapshot.generation != generation || inner.snapshot.state != LifecycleState::Started {
                 return false;
             }
             inner.snapshot.observed_channel = channel;
@@ -459,6 +459,8 @@ impl LifecycleStateMachine {
             match inner.snapshot.state {
                 LifecycleState::Started | LifecycleState::Starting | LifecycleState::Failed => {
                     inner.snapshot.state = LifecycleState::Stopping;
+                    inner.snapshot.started = false;
+                    inner.snapshot.ap_interface_ready = false;
                     let event = make_event(&inner.snapshot, Some("stop requested".to_string()));
                     (inner.callbacks.clone(), event, generation)
                 }
@@ -484,19 +486,15 @@ impl LifecycleStateMachine {
             if inner.snapshot.generation != generation {
                 return false;
             }
-            // Do not let late Started override an explicit stop request.
-            if inner.snapshot.state == LifecycleState::Stopping && status == PublisherStatus::Started {
-                inner.snapshot.status = Some(status);
-                let event = make_event(
-                    &inner.snapshot,
-                    Some("ignored late Started while stopping".to_string()),
-                );
-                return {
-                    let callbacks = inner.callbacks.clone();
-                    drop(inner);
-                    invoke_callbacks(callbacks, event);
-                    true
-                };
+            // Delayed events cannot revive a stopped or failed generation.
+            if status == PublisherStatus::Started
+                && !matches!(inner.snapshot.state, LifecycleState::Starting | LifecycleState::Started)
+            {
+                return false;
+            }
+            // Created is not authoritative stop confirmation.
+            if status == PublisherStatus::Created {
+                return false;
             }
             inner.snapshot.status = Some(status);
             match status {
@@ -909,7 +907,10 @@ mod windows_impl {
                 ));
             }
             let generation = self.state.begin_start()?;
-            self.register_status_handler_for_generation(generation)?;
+            if let Err(err) = self.register_status_handler_for_generation(generation) {
+                let _ = self.state.fail_for_generation(Some(generation), err.clone());
+                return Err(err);
+            }
             if let Err(e) = self.publisher.Start() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "start", e);
                 let _ = self.state.fail_for_generation(Some(generation), err.clone());
@@ -1142,6 +1143,44 @@ mod tests {
         // terminal stopped should be honored
         sm.apply_publisher_status_for_generation(g, PublisherStatus::Stopped);
         assert_eq!(sm.snapshot().state, LifecycleState::Stopped);
+    }
+
+    #[test]
+    fn terminal_generation_cannot_be_resurrected_by_late_started() {
+        let sm = LifecycleStateMachine::new();
+        let g = sm.begin_start().unwrap();
+        assert!(sm.apply_publisher_status_for_generation(g, PublisherStatus::Started));
+        sm.begin_stop().unwrap();
+        assert!(!sm.snapshot().started);
+        assert!(sm.apply_publisher_status_for_generation(g, PublisherStatus::Stopped));
+        assert!(!sm.apply_publisher_status_for_generation(g, PublisherStatus::Started));
+        assert_eq!(sm.snapshot().state, LifecycleState::Stopped);
+        assert!(!sm.snapshot().started);
+        assert!(!sm.set_observed_channel_for_generation(g, ObservedChannel {
+            channel: Some(6), correlated: true, ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn created_is_not_terminal_stop_confirmation() {
+        let sm = LifecycleStateMachine::new();
+        let g = sm.begin_start().unwrap();
+        assert!(!sm.apply_publisher_status_for_generation(g, PublisherStatus::Created));
+        assert_eq!(sm.snapshot().state, LifecycleState::Starting);
+        sm.begin_stop().unwrap();
+        assert!(!sm.apply_publisher_status_for_generation(g, PublisherStatus::Created));
+        assert_eq!(sm.snapshot().state, LifecycleState::Stopping);
+    }
+
+    #[test]
+    fn failed_generation_cannot_be_resurrected() {
+        let sm = LifecycleStateMachine::new();
+        let g = sm.begin_start().unwrap();
+        sm.fail_for_generation(Some(g), LifecycleError::new(
+            LifecycleErrorKind::WinRt, "register_status_changed", "registration failed"
+        ));
+        assert!(!sm.apply_publisher_status_for_generation(g, PublisherStatus::Started));
+        assert_eq!(sm.snapshot().state, LifecycleState::Failed);
     }
 
     #[test]
