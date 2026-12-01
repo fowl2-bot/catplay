@@ -26,6 +26,7 @@ pub fn pattern(t: usize) -> Vec<u8> {
 /// Decoded RGB frame tagged with its decoding generation. A presentation
 /// consumer must discard old generations before submitting to the display.
 pub struct DecodedFrame {
+    pub ownership_epoch: u64,
     pub generation: u64,
     pub pts_us: u64,
     pub width: usize,
@@ -77,6 +78,7 @@ impl H264Decoder {
         let mut rgb = vec![0; w * h * 3];
         frame.write_rgb8(&mut rgb);
         Ok(Some(DecodedFrame {
+            ownership_epoch: packet.ownership_epoch,
             generation: packet.generation,
             pts_us: packet.pts_us,
             width: w,
@@ -103,7 +105,7 @@ impl SyntheticEncoder {
     pub fn request_keyframe(&mut self) {
         self.encoder.force_intra_frame();
     }
-    pub fn next_packet(&mut self, generation: u64) -> Result<Option<Frame>, openh264::Error> {
+    pub fn next_packet(&mut self, ownership_epoch: u64, generation: u64) -> Result<Option<Frame>, openh264::Error> {
         let rgb = pattern(self.frame);
         self.frame = self.frame.wrapping_add(3);
         let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (WIDTH, HEIGHT)));
@@ -112,6 +114,7 @@ impl SyntheticEncoder {
             return Ok(None);
         }
         Ok(Some(Frame {
+            ownership_epoch,
             generation,
             pts_us: (self.frame as u64).saturating_mul(33333) / 3,
             keyframe: encoded.frame_type() == FrameType::IDR,
@@ -138,7 +141,7 @@ impl SyntheticVideo {
         })
     }
     pub fn next_rgb(&mut self) -> Result<Option<Vec<u32>>, openh264::Error> {
-        let Some(frame) = self.encoder.next_packet(self.generation)? else {
+        let Some(frame) = self.encoder.next_packet(1, self.generation)? else {
             return Ok(None);
         };
         match self.queue.push(frame) {

@@ -12,6 +12,7 @@ use std::{
 
 struct Video {
     encoder: SyntheticEncoder,
+    ownership_epoch: u64,
     generation: u64,
     next: Instant,
 }
@@ -24,6 +25,7 @@ impl Synthetic {
         Ok(Self {
             video: Mutex::new(Video {
                 encoder: SyntheticEncoder::new()?,
+                ownership_epoch: 1,
                 generation: 1,
                 next: Instant::now(),
             }),
@@ -39,8 +41,9 @@ impl PresentationSource for Synthetic {
             return None;
         }
         let generation = v.generation;
+        let ownership_epoch = v.ownership_epoch;
         v.next = now + Duration::from_micros(33333);
-        match v.encoder.next_packet(generation) {
+        match v.encoder.next_packet(ownership_epoch, generation) {
             Ok(Some(packet)) => Some((now, packet)),
             Ok(None) => None,
             Err(e) => {
@@ -53,6 +56,9 @@ impl PresentationSource for Synthetic {
     }
     fn is_current(&self, generation: u64) -> bool {
         self.video.lock().unwrap().generation == generation
+    }
+    fn can_retain(&self, ownership_epoch: u64) -> bool {
+        self.video.lock().unwrap().ownership_epoch == ownership_epoch
     }
     fn decoder_failed(&self, generation: u64) {
         let mut v = self.video.lock().unwrap();
