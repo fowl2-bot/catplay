@@ -83,15 +83,37 @@ pub struct AudioSessionDecision {
     pub reason: String,
 }
 
-/// Upper bound on how long the background reaper waits for the pump thread to
-/// exit after the helper child is killed. A pump still running after this is
-/// detached and logged, so a stalled source cannot hold the reaper forever.
-const PUMP_JOIN_DEADLINE: Duration = Duration::from_secs(2);
+/// Only one session helper may be live or retiring. A stuck child/pump keeps
+/// this slot rather than allowing unbounded replacement helpers or threads.
+static HELPER_SLOT: AtomicBool = AtomicBool::new(false);
+struct HelperSlot;
+impl HelperSlot {
+    fn acquire() -> Result<Self, String> {
+        HELPER_SLOT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self).map_err(|_| "previous audio helper still active or retiring".into())
+    }
+}
+impl Drop for HelperSlot {
+    fn drop(&mut self) { HELPER_SLOT.store(false, Ordering::Release); }
+}
+
+type Teardown = (Option<Child>, Option<JoinHandle<()>>);
+/// Start the reaper BEFORE spawning the helper, so thread allocation failure
+/// cannot lose ownership of an already running child.
+fn prepare_reaper(slot: Option<HelperSlot>) -> Result<std::sync::mpsc::Sender<Teardown>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Teardown>();
+    std::thread::Builder::new().name("catplay-audio-reaper".into()).spawn(move || {
+        let _slot = slot;
+        if let Ok((child, pump)) = rx.recv() { reap_session_output(child, pump); }
+    }).map_err(|e| format!("start audio reaper: {e}"))?;
+    Ok(tx)
+}
 
 #[derive(Debug)]
 pub struct SessionOutput {
     /// `None` only after teardown has been handed to the background reaper.
     child: Option<Child>,
+    reaper: Option<std::sync::mpsc::Sender<Teardown>>,
     pump: Option<JoinHandle<()>>,
     failed: Arc<AtomicBool>,
     src_spec: AudioSpec,
@@ -182,11 +204,12 @@ impl SessionOutput {
         if let Some(child) = child.as_mut() {
             let _ = child.kill();
         }
-        let spawned = std::thread::Builder::new()
-            .name("catplay-audio-reaper".to_string())
-            .spawn(move || reap_session_output(child, pump));
-        if let Err(e) = spawned {
-            eprintln!("audio session reaper spawn failed: {e}");
+        if let Some(reaper) = self.reaper.take() {
+            if reaper.send((child, pump)).is_err() {
+                // The worker only exits after receiving this single job.
+                // This is an invariant violation, not a normal retry path.
+                let _ = writeln!(std::io::stderr(), "audio reaper unexpectedly exited");
+            }
         }
     }
 }
@@ -198,29 +221,28 @@ impl Drop for SessionOutput {
     }
 }
 
-/// Runs on the background reaper thread. Waits for the killed child to exit,
-/// then joins the pump within [`PUMP_JOIN_DEADLINE`].
-fn reap_session_output(child: Option<Child>, pump: Option<JoinHandle<()>>) {
-    if let Some(mut child) = child {
-        let _ = child.wait();
-    }
-    if let Some(pump) = pump {
-        join_pump_bounded(pump, PUMP_JOIN_DEADLINE);
-    }
-}
-
-/// Joins `pump` once it finishes. If it is still running at `deadline`, the
-/// handle is dropped (which detaches the thread) and the stall is logged.
-fn join_pump_bounded(pump: JoinHandle<()>, deadline: Duration) {
+/// Own both resources until actually retired. Poll rather than blocking the
+/// caller, and retain the single helper slot if the OS/source is wedged.
+fn reap_session_output(mut child: Option<Child>, mut pump: Option<JoinHandle<()>>) {
     let started = std::time::Instant::now();
-    while !pump.is_finished() {
-        if started.elapsed() >= deadline {
-            eprintln!("audio session pump still running after {deadline:?}; detaching");
-            return;
+    let mut warned = false;
+    while child.is_some() || pump.is_some() {
+        if let Some(c) = child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(_)) => { child = None; }
+                _ => { let _ = c.kill(); }
+            }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if pump.as_ref().is_some_and(|p| p.is_finished()) {
+            if let Some(p) = pump.take() { let _ = p.join(); }
+        }
+        if child.is_none() && pump.is_none() { break; }
+        if !warned && started.elapsed() >= Duration::from_secs(2) {
+            let _ = writeln!(std::io::stderr(), "audio helper teardown stalled; retaining ownership and refusing replacement helpers");
+            warned = true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = pump.join();
 }
 
 pub fn requested_backend() -> AudioBackend {
@@ -642,29 +664,23 @@ pub fn spawn_session_output_cancellable(
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn audio helper: {e}"))?;
-    if let Err(err) = wait_helper_ready_cancellable(&mut child, Duration::from_secs(2), cancel) {
-        terminate_child(&mut child);
-        return Err(err);
-    }
-    // stdin NOT taken; no pump; no source reads. DORMANT until `activate`.
-    if child.stdin.is_none() {
-        terminate_child(&mut child);
-        return Err("audio helper stdin unavailable".into());
-    }
-    let failed = Arc::new(AtomicBool::new(false));
-    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
-    Ok(SessionOutput {
+    let reaper = prepare_reaper(Some(HelperSlot::acquire()?))?;
+    let child = cmd.spawn().map_err(|e| format!("spawn audio helper: {e}"))?;
+    let mut output = SessionOutput {
         child: Some(child),
+        reaper: Some(reaper),
         pump: None,
-        failed,
-        src_spec,
+        failed: Arc::new(AtomicBool::new(false)),
+        src_spec: AudioSpec::new(fmt.rate, fmt.channels),
         dst,
         session_epoch,
         dormant: true,
-    })
+    };
+    // All failure paths now transfer the child to the prestarted reaper.
+    let child = output.child.as_mut().expect("new helper child");
+    wait_helper_ready_cancellable(child, Duration::from_secs(2), cancel)?;
+    if child.stdin.is_none() { return Err("audio helper stdin unavailable".into()); }
+    Ok(output)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -720,7 +736,7 @@ fn pump_loop(
         out.fill(0);
         fill_output_i16(source.as_ref(), fmt, &mut converter, session_epoch, &mut out);
         // Re-check again BEFORE writing to helper (no stale queued PCM).
-        if source.audio_epoch(fmt.id) != pump_epoch {
+        if failed.load(Ordering::Acquire) || source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
             if let Some(conv) = converter.as_mut() { conv.reset(); }
             failed.store(true, Ordering::Release);
             return Err("audio ownership epoch changed before output; stop/flush pump".to_string());
@@ -1597,6 +1613,7 @@ mod tests {
         let child = Command::new("/bin/true").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         SessionOutput {
             child: Some(child),
+            reaper: Some(prepare_reaper(None).unwrap()),
             pump: None,
             failed: Arc::new(AtomicBool::new(false)),
             src_spec: AudioSpec::new(fmt.rate, fmt.channels),
@@ -1694,6 +1711,7 @@ mod tests {
         });
         let out = SessionOutput {
             child: Some(child),
+            reaper: Some(prepare_reaper(None).unwrap()),
             pump: Some(pump),
             failed: Arc::new(AtomicBool::new(false)),
             src_spec: AudioSpec::new(fmt.rate, fmt.channels),
@@ -1725,28 +1743,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn stalled_pump_is_detached_at_bounded_deadline() {
+    fn retiring_pump_retains_single_helper_slot_until_finished() {
+        let slot = HelperSlot::acquire().unwrap();
+        let reaper = prepare_reaper(Some(slot)).unwrap();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let pump = std::thread::spawn(move || {
-            let _ = release_rx.recv();
-        });
-        let started = std::time::Instant::now();
-        join_pump_bounded(pump, Duration::from_millis(50));
-        let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(50), "returned before deadline: {waited:?}");
-        assert!(waited < Duration::from_secs(1), "waited past deadline: {waited:?}");
-        let _ = release_tx.send(());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn finished_pump_is_joined_without_waiting_for_deadline() {
-        let pump = std::thread::spawn(|| {});
-        while !pump.is_finished() {
-            std::thread::yield_now();
+        let pump = std::thread::spawn(move || { let _ = release_rx.recv(); });
+        reaper.send((None, Some(pump))).unwrap();
+        assert!(HelperSlot::acquire().is_err());
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(slot) = HelperSlot::acquire() { drop(slot); break; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let started = std::time::Instant::now();
-        join_pump_bounded(pump, Duration::from_secs(60));
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
