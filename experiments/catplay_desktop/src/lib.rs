@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    pub ownership_epoch: u64,
     pub generation: u64,
     pub pts_us: u64,
     pub keyframe: bool,
@@ -20,16 +21,33 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+#[cfg(target_os = "linux")]
+pub mod audio_pulse;
+pub mod audio_session;
 
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;
+    /// True when screen ownership is still held for the same ownership epoch,
+    /// so a last-good decoded frame may be retained during decoder resync.
+    /// False on ownership revocation or session close.
+    fn can_retain(&self, _ownership_epoch: u64) -> bool { false }
     fn decoder_failed(&self, generation: u64);
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
+    /// Read PCM only for the supplied epoch. Epoch-tracked implementations
+    /// must validate under the same lock used to consume source samples.
+    fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+        if epoch != 0 || self.audio_epoch(id) != 0 || !self.audio_valid(id) {
+            out.fill(0);
+            return false;
+        }
+        self.read_pcm(id, out);
+        true
+    }
     /// Nonblocking callback-side audio validity epoch.
     /// `None` means unsupported (fallback to format check). `Some(0)` means
     /// inactive/muted/ownership-lost for `id`; callback must reset converter and
@@ -40,6 +58,23 @@ pub trait PresentationSource: Send + Sync + 'static {
     }
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
+    /// Whether audio id is currently valid for playback (ownership/visibility/playing).
+    /// Default is conservative: valid only when format matches.
+    fn audio_valid(&self, id: u64) -> bool {
+        self.audio_format().is_some_and(|f| f.id == id)
+    }
+    /// Atomic playback validity epoch, paired with [`read_pcm`].
+    ///
+    /// Sources MUST bump this on every ownership change: stream open/close,
+    /// revoke, reacquire, pause, stop, ring replacement, visibility change,
+    /// session reset. It is read atomically (no source lock required) and is
+    /// snapshotted before reading and rechecked before output; any change
+    /// across the read invalidates the samples for this cycle. Default `0`
+    /// means "no epoch tracking" (still rechecks `audio_valid`).
+    fn audio_epoch(&self, id: u64) -> u64 {
+        let _ = id;
+        0
+    }
 }
 
 pub mod bootstrap;
@@ -59,6 +94,16 @@ pub enum Admission {
     ResetAndRequestKeyframe,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoQueueStats {
+    pub accepted: u64,
+    pub stale: u64,
+    pub awaiting_keyframe: u64,
+    pub overflows: u64,
+    pub invalid_timestamps: u64,
+    pub oversized: u64,
+}
+
 /// A bounded encoded access-unit queue. Overflow loses the decoding chain,
 /// not just a frame. The consumer must reset its decoder when reset is returned.
 pub struct VideoQueue {
@@ -69,6 +114,7 @@ pub struct VideoQueue {
     generation: Option<u64>,
     last_pts: Option<u64>,
     awaiting_keyframe: bool,
+    stats: VideoQueueStats,
 }
 
 impl VideoQueue {
@@ -82,7 +128,11 @@ impl VideoQueue {
             generation: None,
             last_pts: None,
             awaiting_keyframe: true,
+            stats: VideoQueueStats::default(),
         }
+    }
+    pub fn stats(&self) -> VideoQueueStats {
+        self.stats
     }
     /// Call before accepting frames for a newly negotiated codec configuration.
     pub fn start(&mut self, generation: u64) {
@@ -101,19 +151,25 @@ impl VideoQueue {
     }
     pub fn push(&mut self, frame: Frame) -> Admission {
         if self.generation != Some(frame.generation) {
+            self.stats.stale += 1;
             return Admission::Stale;
         }
         if frame.annex_b.is_empty() || frame.annex_b.len() > self.max_bytes {
+            self.stats.oversized += 1;
             self.reset();
             return Admission::ResetAndRequestKeyframe;
         }
         if self.awaiting_keyframe && !frame.keyframe {
+            self.stats.awaiting_keyframe += 1;
             return Admission::AwaitingKeyframe;
         }
-        if self.frames.len() == self.max_frames
-            || frame.annex_b.len() > self.max_bytes - self.bytes
-            || self.last_pts.is_some_and(|p| frame.pts_us < p)
-        {
+        if self.last_pts.is_some_and(|p| frame.pts_us < p) {
+            self.stats.invalid_timestamps += 1;
+            self.reset();
+            return Admission::ResetAndRequestKeyframe;
+        }
+        if self.frames.len() == self.max_frames || frame.annex_b.len() > self.max_bytes - self.bytes {
+            self.stats.overflows += 1;
             self.reset();
             return Admission::ResetAndRequestKeyframe;
         }
@@ -121,6 +177,7 @@ impl VideoQueue {
         self.last_pts = Some(frame.pts_us);
         self.bytes += frame.annex_b.len();
         self.frames.push_back(frame);
+        self.stats.accepted += 1;
         Admission::Accepted
     }
     pub fn pop(&mut self) -> Option<Frame> {
@@ -255,6 +312,7 @@ mod tests {
     use super::*;
     fn f(g: u64, pts: u64, key: bool) -> Frame {
         Frame {
+            ownership_epoch: 1,
             generation: g,
             pts_us: pts,
             keyframe: key,
@@ -293,6 +351,32 @@ mod tests {
         let mut frame = f(1, 10, true);
         frame.annex_b = vec![0; 5];
         assert_eq!(q.push(frame), Admission::ResetAndRequestKeyframe);
+        let stats = q.stats();
+        assert_eq!(stats.invalid_timestamps, 1);
+        assert_eq!(stats.oversized, 1);
+    }
+
+    #[test]
+    fn burst_overflow_recovery_counts_categories() {
+        let mut q = VideoQueue::new(4, 64);
+        q.start(7);
+        for pts in 0..4 {
+            let mut frame = f(7, pts, pts == 0);
+            frame.annex_b = vec![pts as u8; 8];
+            assert_eq!(q.push(frame), Admission::Accepted);
+        }
+        let mut burst = f(7, 4, false);
+        burst.annex_b = vec![9; 8];
+        assert_eq!(q.push(burst), Admission::ResetAndRequestKeyframe);
+        let stats = q.stats();
+        assert_eq!(stats.accepted, 4);
+        assert_eq!(stats.overflows, 1);
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.push(f(7, 5, false)), Admission::AwaitingKeyframe);
+        let mut recovery = f(7, 5, true);
+        recovery.annex_b = vec![1; 8];
+        assert_eq!(q.push(recovery), Admission::Accepted);
+        assert_eq!(q.pop().unwrap().pts_us, 5);
     }
     #[test]
     fn touch_letterbox_and_release() {

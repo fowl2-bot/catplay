@@ -101,19 +101,65 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
 
     fn flush_recorder(&mut self, peer: Option<&dyn UdpSocketPeer<Self>>) -> RtspResult<()> {
         self.transmit_deadline = Deadline::Never;
-        let (running, paused_total) = self.control.playback_state();
-        if self.stopped || !self.ready || !running {
+        if self.control.is_failed() && !self.stopped {
+            self.stop();
+            return Err(RtspError::DisconnectNow);
+        }
+        if self.stopped || !self.ready {
             return Ok(());
         }
-        if let (Some(recorder), Some(peer)) = (self.recorder.as_mut(), peer) {
-            recorder.delay_pacing(paused_total - self.applied_pause);
-            self.applied_pause = paused_total;
+        let snapshot = self.control.playback_state();
+        if let Some(recorder) = self.recorder.as_mut() {
+            // Apply/acknowledge only the exact snapshot under the control lock.
+            // Sink events happen after unlock and can trigger a new generation.
             let consumed = recorder.total_consumed();
-            let result = recorder.flush(&mut |batch| peer.send_multiple(batch));
+            let applied = self.control.reconcile_snapshot(snapshot, || {
+                if snapshot.running || snapshot.discard_on_pause {
+                    let delta = snapshot.paused_total.saturating_sub(self.applied_pause);
+                    if !delta.is_zero() {
+                        recorder.delay_pacing(delta);
+                        self.applied_pause = snapshot.paused_total;
+                    }
+                }
+                if snapshot.discard_on_pause {
+                    if let Some(boundary) = snapshot.pause_boundary {
+                        recorder.mark_pause_discard_boundary(boundary);
+                    } else if !snapshot.running {
+                        recorder.discard_paused_queued_audio(true);
+                    }
+                    if snapshot.running {
+                        recorder.finish_pause_discard();
+                    }
+                }
+            });
+            if applied.is_none() {
+                return Ok(());
+            }
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
                     sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
                 }
+            }
+            if !snapshot.running {
+                return Ok(());
+            }
+            let Some(peer) = peer else { return Ok(()); };
+            let consumed = recorder.total_consumed();
+            let result = recorder.flush_for_epoch(&self.control, snapshot.generation, &mut |batch| {
+                match self.control.when_running(snapshot.generation, || peer.send_multiple(batch)) {
+                    Some(result) => result,
+                    None if self.control.is_failed() => Err(RtspError::DisconnectNow),
+                    None => Ok(0),
+                }
+            });
+            if recorder.total_consumed() != consumed {
+                if let Some(sink) = self.recorder_sink.as_mut() {
+                    sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
+                }
+            }
+            if self.control.is_failed() {
+                self.stop();
+                return Err(RtspError::DisconnectNow);
             }
             match result {
                 Ok(wake_at) => {
@@ -233,6 +279,7 @@ mod tests {
         ring: Option<RingProducer<i16>>,
         control: Option<AudioRecorderControl>,
         events: Vec<AudioRecorderEvent>,
+        on_drain: Option<Box<dyn FnOnce(&mut Capture) + Send>>,
     }
 
     struct Sink(Arc<Mutex<Capture>>);
@@ -248,7 +295,11 @@ mod tests {
         }
 
         fn on_event(&mut self, event: AudioRecorderEvent) {
-            self.0.lock().unwrap().events.push(event);
+            let mut capture = self.0.lock().unwrap();
+            capture.events.push(event);
+            if event == AudioRecorderEvent::DrainedDataFromRing {
+                if let Some(hook) = capture.on_drain.take() { hook(&mut capture); }
+            }
         }
     }
 
@@ -331,6 +382,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_purges_queued_pcm_and_resume_has_no_stale_audio() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        // Queue audio, then pause before it is flushed.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+        control.pause();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+
+        // New data arriving while paused must also be discarded, not sent on resume.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[2; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 0);
+
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[3; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 2112);
+        assert_eq!(peer.sent.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_capture_discard_preserves_fresh_post_resume_pcm_before_reconcile() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+        control.pause();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+
+        // Stale data arriving while still paused is also discarded.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[2; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 0);
+
+        // Resume, then commit fresh capture before transport reconciliation.
+        control.start();
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 2112);
+        assert_eq!(peer.sent.get(), 1);
+        assert!(capture
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
+    }
+
+    #[tokio::test]
+    async fn live_capture_fast_pause_resume_without_intervening_reconcile_discards_stale_only() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+
+        // Fast pause/resume with no reconcile in between. Capture boundary at the
+        // actual pause point, as CaptureGate.pause() does under the producer gate.
+        let pause_boundary = {
+            let mut capture = capture.lock().unwrap();
+            let stat = capture.ring.as_mut().unwrap().stat();
+            stat.consumed.saturating_add(stat.readable)
+        };
+        control.pause_at_boundary(pause_boundary);
+        control.start();
+
+        // Fresh post-resume data arrives before transport reconciliation.
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
+        assert!(capture
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
+    }
+
+    #[tokio::test]
+    async fn live_capture_fast_pause_resume_discards_stale_pending_packets() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        // Encode stale packet but keep it pending in the transmit queue.
+        peer.blocked.set(true);
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+
+        // Fast pause/resume with no reconcile in between.
+        let pause_boundary = {
+            let mut capture = capture.lock().unwrap();
+            let stat = capture.ring.as_mut().unwrap().stat();
+            stat.consumed.saturating_add(stat.readable)
+        };
+        control.pause_at_boundary(pause_boundary);
+        control.start();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
+        control.added_data_to_ring();
+        session.reconcile(Some(&peer)).unwrap();
+
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_resume_during_discard_notification_cannot_encode_new_epoch() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        {
+            let mut capture = capture.lock().unwrap();
+            let ring = capture.ring.as_mut().unwrap();
+            ring.write(&[1; 704]);
+            control.pause_at_boundary(ring.stat().written);
+            control.start();
+            ring.write(&[2; 704]);
+            capture.on_drain = Some(Box::new(|capture| {
+                let control = capture.control.as_ref().unwrap();
+                let ring = capture.ring.as_mut().unwrap();
+                // A second pause happens after the first boundary was applied,
+                // before that reconciliation is allowed to encode/send.
+                control.pause_at_boundary(ring.stat().written);
+                control.start();
+                ring.write(&[3; 704]);
+                control.added_data_to_ring();
+            }));
+        }
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 2112);
+        assert_eq!(peer.sent.get(), 1);
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_ack_new_boundary_or_authorize_send() {
+        let control = AudioRecorderControl::default();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        control.pause_at_boundary(100);
+        control.start();
+        let old = control.playback_state();
+        control.pause_at_boundary(200);
+        control.start();
+        assert!(control.reconcile_snapshot(old, || panic!("stale discard")).is_none());
+        assert!(control.when_running(old.generation, || panic!("stale send")).is_none());
+        let current = control.playback_state();
+        assert_eq!(current.pause_boundary, Some(200));
+        assert!(control.reconcile_snapshot(current, || ()).is_some());
+        assert_eq!(control.playback_state().pause_boundary, None);
+    }
+
+    #[tokio::test]
     async fn explicit_write_notification_wakes_encoder_and_gaps_notify_drain() {
         let (mut session, capture, peer) = session(TestEncoder);
         session
@@ -361,6 +615,24 @@ mod tests {
             capture.lock().unwrap().events,
             [AudioRecorderEvent::Start, AudioRecorderEvent::DrainedDataFromRing]
         );
+    }
+
+    #[tokio::test]
+    async fn idle_backend_failure_wakes_and_terminates_transport() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.start();
+        session.sleep().await;
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 0);
+        control.fail();
+        control.start(); // A late start cannot resurrect a failed recorder.
+        assert!(!control.is_running());
+        assert!(tokio::time::timeout(Duration::from_secs(1), session.sleep()).await.unwrap().is_some());
+        assert!(session.reconcile(Some(&peer)).is_err());
+        assert!(session.stopped);
+        assert_eq!(capture.lock().unwrap().events, [AudioRecorderEvent::Start, AudioRecorderEvent::Stop]);
     }
 
     struct FailedEncoder;

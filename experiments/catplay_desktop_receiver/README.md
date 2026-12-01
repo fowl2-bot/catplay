@@ -17,8 +17,10 @@ CatPlay's protocol dependency graph is still being ported.
 - Preserves per-stream generation/ownership and stop/stale-drop isolation:
   each `AudioPlayer` instance owns its stream id; stale stop/drop/events do not
   affect a replacement stream.
-- Explicitly unsupported: duplex/mic (`open_audio` duplex=true returns
-  `NotSupported`; `open_microphone` remains unsupported by default).
+- Duplex microphone is disabled by default. Explicit user consent and a fresh
+  microphone factory are required for a negotiated main/general duplex stream.
+  Main ownership loss, stream teardown or session close revokes its lease.
+  Alternate audio remains playback-only.
 - Bounded nonblocking callback: `read_pcm` uses `try_lock`, no heap
   allocations, fixed stack scratch, and fills silence on contention.
 - Per-role mode gating: main follows `AirPlayModeState.main_audio`; alt/nav
@@ -55,8 +57,13 @@ supported offline until the upstream dependency resolves.
 - Construct `Desktop`, use `desktop.sink()` as the receiver sink factory.
 - Enable `catplay_desktop`'s `desktop` feature in the application's manifest.
 - On the main window thread call
-  `catplay_desktop::presentation::run_source(Arc::new(desktop.clone()),
+  catplay_desktop::presentation::run_source(Arc::new(desktop.clone()),
   "CatPlay", true, None)`. Receiver runtime stays on its own worker.
+- Any real receiver binary must dispatch `--audio-helper-session` before normal
+  arg handling / radio / auth bootstrap. Use the actual dispatch surface:
+  `if let Some(code) = catplay_desktop::audio_session::maybe_dispatch_audio_helper_from_env() { std::process::exit(code); }`
+  (Linux, `catplay_desktop` desktop feature). This is required for elevated
+  session-helper audio and avoids duplicating dispatch logic.
 - Existing authorized receiver bootstrap remains responsible for radio,
   authentication, network and shutdown. It must stop its session when the
   window exits. No executable live bootstrap included here.

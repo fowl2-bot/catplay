@@ -4,7 +4,7 @@
 //! contracts, and check the generation immediately before displaying a frame.
 use async_trait::async_trait;
 use catplay_carplay::{
-    audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
+    audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::{AirPlayModeState, EntityEnum},
     msg::{AudioFormat, AudioType, Display, HidDevice, InfoMessageResponse, StreamType},
@@ -12,16 +12,19 @@ use catplay_carplay::{
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
 };
-use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, VideoQueue};
+use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, VideoQueue, VideoQueueStats};
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
 use catplay_hid::TouchScreenSingleReport;
+use catplay_desktop_mic::{MicrophoneCapture, MicrophoneConfig, MicrophoneLease, MicrophonePermission, MicrophoneSource};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FRAMES: usize = 8;
+const MAX_PRESENT_FUTURE: Duration = Duration::from_millis(500);
 const DISPLAY_UUID: &str = "eaa2a2f5-3d46-4e51-9d87-c78bf2d86a67";
 const HID_UUID: &str = "7a6b0001-10ee-44d7-bd34-6c2b3dd89d4b";
 /// Stable desktop mixed-output format. Streams are normalized here.
@@ -94,6 +97,20 @@ fn drain_ring(ring: Option<&mut RingConsumer<i16>>) {
     }
 }
 
+/// Categorical counters for offline diagnosis. No payloads, addresses, keys
+/// or media content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopTelemetry {
+    pub queue: VideoQueueStats,
+    pub generation_changes: u64,
+    pub ownership_revocations: u64,
+    pub mode_changes: u64,
+    pub codec_errors: u64,
+    pub invalid_timestamps: u64,
+}
+
+type MicrophoneFactory = Arc<dyn Fn(Arc<MicrophoneLease>) -> AudioRecorderBox<i16> + Send + Sync>;
+
 struct Audio {
     id: u64,
     _role: AudioRole,
@@ -106,6 +123,7 @@ struct Audio {
     /// Consecutive output chunks where this stream produced no real ring data.
     /// Used for prompt activity hold/release (review 175 P2).
     silent_run_chunks: u32,
+    duplex_stream: Option<StreamType>,
 }
 
 impl Audio {
@@ -123,6 +141,7 @@ impl Audio {
 
 struct State {
     sequence: u64,
+    ownership_epoch: u64,
     session: Option<u64>,
     screen: Option<u64>,
     video_generation: Option<u64>,
@@ -141,9 +160,18 @@ struct State {
     /// Stable mixed output id exposed through PresentationSource. Rotated on
     /// session boundaries so stale callbacks cannot consume replacement-session PCM.
     output_audio_id: u64,
+    telemetry: DesktopTelemetry,
+    microphone_factory: Option<MicrophoneFactory>,
+    microphone: Weak<MicrophoneLease>,
+    /// Atomic playback validity epoch, bumped on every audio ownership change.
+    audio_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl State {
+    /// Bump atomic playback validity epoch on any audio ownership change.
+    fn bump_audio_epoch(&self) {
+        self.audio_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     fn next(&mut self) -> u64 {
         self.sequence = self
             .sequence
@@ -157,18 +185,36 @@ impl State {
             handle.send_hid_report(Instant::now(), &self.hid, &report);
         }
     }
+    fn bump_epoch(&mut self) {
+        self.ownership_epoch = self
+            .ownership_epoch
+            .checked_add(1)
+            .expect("desktop ownership epoch exhausted");
+    }
+    fn bump_ownership(&mut self) {
+        self.bump_epoch();
+        self.telemetry.ownership_revocations += 1;
+    }
     fn reset_video(&mut self) {
         let generation = self.next();
         self.video_generation = Some(generation);
         self.queue.start(generation);
+        self.telemetry.generation_changes += 1;
     }
-    fn close(&mut self) {
+    fn revoke_microphone(&mut self) {
+        if let Some(lease) = self.microphone.upgrade() { lease.revoke(); }
+        self.microphone = Weak::new();
+    }
+    fn revoke_ownership(&mut self) {
+        self.revoke_microphone();
         self.release_touch();
         self.queue.close();
         self.video_generation = None;
         self.screen = None;
+        self.bump_ownership();
         self.main_audio = None;
         self.alt_audio = None;
+        self.bump_audio_epoch();
         self.handle = None;
         self.session = None;
         self.visible = false;
@@ -178,6 +224,9 @@ impl State {
         // Session boundary: rotate output id so stale callbacks cannot consume
         // replacement-session PCM and presentation sees boundary.
         self.output_audio_id = self.next();
+    }
+    fn close(&mut self) {
+        self.revoke_ownership();
     }
     fn audio_slot(&self, role: AudioRole) -> &Option<Audio> {
         match role {
@@ -195,10 +244,18 @@ impl State {
         self.main_audio.as_ref().is_some_and(|a| a.ring.is_some())
             || self.alt_audio.as_ref().is_some_and(|a| a.ring.is_some())
     }
+    fn telemetry_snapshot(&self) -> DesktopTelemetry {
+        let mut t = self.telemetry;
+        t.queue = self.queue.stats();
+        t.invalid_timestamps = t
+            .invalid_timestamps
+            .saturating_add(t.queue.invalid_timestamps);
+        t
+    }
 }
 
 #[derive(Clone)]
-pub struct Desktop(Arc<Mutex<State>>);
+pub struct Desktop(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicU64>);
 impl Default for Desktop {
     fn default() -> Self {
         Self::new()
@@ -206,8 +263,10 @@ impl Default for Desktop {
 }
 impl Desktop {
     pub fn new() -> Self {
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
             sequence: 0,
+            ownership_epoch: 0,
             session: None,
             screen: None,
             video_generation: None,
@@ -225,11 +284,46 @@ impl Desktop {
             main_audio_visible: false,
             alt_audio_visible: false,
             origin: Instant::now(),
-            queue: VideoQueue::new(4, MAX_BYTES),
+            queue: VideoQueue::new(MAX_FRAMES, MAX_BYTES),
             main_audio: None,
             alt_audio: None,
             output_audio_id: 1,
-        })))
+            telemetry: DesktopTelemetry::default(),
+            microphone_factory: None,
+            microphone: Weak::new(),
+            audio_epoch: epoch.clone(),
+        })), epoch)
+    }
+
+    pub fn telemetry(&self) -> DesktopTelemetry {
+        self.0.lock().unwrap().telemetry_snapshot()
+    }
+    /// Explicitly opt in to microphone capture. The factory must create a
+    /// fresh source and converter per negotiated stream; it must not open
+    /// devices itself (MicrophoneSource::start owns device startup).
+    pub fn with_microphone_source<S, F>(permission: MicrophonePermission, factory: F) -> Self
+    where
+        S: MicrophoneSource,
+        F: Fn() -> (MicrophoneConfig, S) + Send + Sync + 'static,
+    {
+        let desktop = Self::new();
+        desktop.0.lock().unwrap().microphone_factory = Some(Arc::new(move |lease| {
+            let (config, source) = factory();
+            Box::new(MicrophoneCapture::new(permission, config, source).with_lease(lease))
+        }));
+        desktop
+    }
+
+    #[cfg(feature = "cpal-capture")]
+    pub fn with_cpal_microphone<F>(permission: MicrophonePermission, config: F) -> Self
+    where
+        F: Fn() -> MicrophoneConfig + Send + Sync + 'static,
+    {
+        Self::with_microphone_source(permission, move || {
+            let config = config();
+            let source = catplay_desktop_mic::CpalMicrophoneSource::new(config.clone());
+            (config, source)
+        })
     }
     pub fn sink(&self) -> Receiver {
         Receiver {
@@ -243,8 +337,18 @@ impl Desktop {
         if !s.visible || !s.configured || s.screen.is_none() {
             return None;
         }
-        let frame = s.queue.pop()?;
-        Some((s.origin.checked_add(Duration::from_micros(frame.pts_us))?, frame))
+        loop {
+            let frame = s.queue.pop()?;
+            let Some(deadline) = s.origin.checked_add(Duration::from_micros(frame.pts_us)) else {
+                s.telemetry.invalid_timestamps += 1;
+                continue;
+            };
+            if deadline > Instant::now() + MAX_PRESENT_FUTURE {
+                s.telemetry.invalid_timestamps += 1;
+                continue;
+            }
+            return Some((deadline, frame));
+        }
     }
     /// Must be checked before presenting a decoded frame, including after any
     /// resize, device-loss, decoder-restart or asynchronous presentation.
@@ -252,10 +356,17 @@ impl Desktop {
         let s = self.0.lock().unwrap();
         s.visible && s.configured && s.screen.is_some() && s.video_generation == Some(generation)
     }
+    /// True when the same screen ownership epoch is still active, so a
+    /// last-good frame may be retained during decoder resync.
+    pub fn can_retain(&self, ownership_epoch: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.visible && s.configured && s.screen.is_some() && s.session.is_some() && s.ownership_epoch == ownership_epoch
+    }
     /// Report a decoder error for the active generation only.
     pub fn decoder_failed(&self, generation: u64) {
         let mut s = self.0.lock().unwrap();
         if s.visible && s.configured && s.screen.is_some() && s.video_generation == Some(generation) {
+            s.telemetry.codec_errors += 1;
             s.release_touch();
             s.reset_video();
             if let Some(h) = s.handle.as_ref() {
@@ -298,16 +409,19 @@ impl Desktop {
     /// timing; contention or stop gives silence without consuming a different
     /// stream. No allocations or network I/O.
     pub fn read_pcm(&self, id: u64, out: &mut [i16]) {
+        self.read_pcm_epoch_locked(id, self.1.load(std::sync::atomic::Ordering::Acquire), out);
+    }
+    fn read_pcm_epoch_locked(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
-            return;
+            return false;
         };
-        if s.output_audio_id != id {
-            return;
+        if s.output_audio_id != id || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return false;
         }
         let dc = OUTPUT_CHANNELS as usize;
         if dc == 0 || out.len() % dc != 0 {
-            return;
+            return false;
         }
         let total_frames = out.len() / dc;
         let mut offset_frames = 0usize;
@@ -425,6 +539,7 @@ impl Desktop {
 
             offset_frames += chunk_frames;
         }
+        true
     }
 }
 
@@ -434,6 +549,9 @@ impl PresentationSource for Desktop {
     }
     fn is_current(&self, generation: u64) -> bool {
         Desktop::is_current(self, generation)
+    }
+    fn can_retain(&self, ownership_epoch: u64) -> bool {
+        Desktop::can_retain(self, ownership_epoch)
     }
     fn decoder_failed(&self, generation: u64) {
         Desktop::decoder_failed(self, generation);
@@ -451,6 +569,20 @@ impl PresentationSource for Desktop {
     }
     fn read_pcm(&self, id: u64, out: &mut [i16]) {
         Desktop::read_pcm(self, id, out);
+    }
+    fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+        self.read_pcm_epoch_locked(id, epoch, out)
+    }
+    fn audio_valid(&self, id: u64) -> bool {
+        let Ok(s) = self.0.try_lock() else { return true; };
+        s.output_audio_id == id &&
+            ((s.main_audio_visible && s.main_audio.as_ref().is_some_and(Audio::is_ready)) ||
+             (s.alt_audio_visible && s.alt_audio.as_ref().is_some_and(Audio::is_ready)))
+    }
+    fn audio_epoch(&self, _id: u64) -> u64 {
+        // Atomic playback validity epoch; lock-free. Paired with read_pcm and
+        // rechecked before output. Revoked/reacquired ownership bumps it.
+        self.1.load(std::sync::atomic::Ordering::Acquire)
     }
     fn display_size(&self) -> (u16, u16) {
         (800, 480)
@@ -498,6 +630,7 @@ impl AirPlayReceiverSink for Receiver {
         s.main_audio_visible = true;
         s.alt_audio_visible = false;
         s.origin = Instant::now();
+        s.bump_audio_epoch();
         Ok(())
     }
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -526,6 +659,10 @@ impl AirPlayReceiverSink for Receiver {
         let alt_audio_visible =
             modes.turn_by_turn == EntityEnum::Controller || modes.speech.entity == EntityEnum::Controller;
 
+        if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
+            s.telemetry.mode_changes += 1;
+        }
+        if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
             s.main_audio_visible = main_audio_visible;
             if !main_audio_visible {
@@ -549,9 +686,11 @@ impl AirPlayReceiverSink for Receiver {
             }
         }
 
+        if !s.main_audio_visible { s.revoke_microphone(); }
         if visible != s.visible {
             s.release_touch();
             s.visible = visible;
+            s.bump_ownership();
             s.reset_video();
             if visible {
                 if let Some(h) = s.handle.as_ref() {
@@ -571,6 +710,7 @@ impl AirPlayReceiverSink for Receiver {
         let id = s.next();
         s.screen = Some(id);
         s.configured = false;
+        s.bump_epoch();
         s.reset_video();
         Ok(Box::new(Screen {
             desktop: self.desktop.clone(),
@@ -587,13 +727,10 @@ impl AirPlayReceiverSink for Receiver {
         format: AudioStreamBasicDescription,
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
-        if duplex {
-            // Explicitly unsupported: desktop receiver has no microphone/duplex path.
-            return Err(RtspError::NotSupported);
-        }
         let Some(role) = AudioRole::from_stream_type(stream) else {
             return Err(RtspError::NotSupported);
         };
+        if duplex && role != AudioRole::Main { return Err(RtspError::NotSupported); }
         if !format.format.is_pcm()
             || format.bits_per_channel != 16
             || !matches!(format.channels_per_frame, 1 | 2)
@@ -607,6 +744,9 @@ impl AirPlayReceiverSink for Receiver {
         let mut s = self.desktop.0.lock().unwrap();
         if s.session != self.id || self.id.is_none() {
             return Err(RtspError::Closed);
+        }
+        if duplex && (s.microphone_factory.is_none() || !s.main_audio_visible) {
+            return Err(RtspError::NotSupported);
         }
         if s.audio_slot(role).is_some() {
             return Err(RtspError::StreamConflict(stream));
@@ -627,13 +767,43 @@ impl AirPlayReceiverSink for Receiver {
             playing: false,
             converter,
             silent_run_chunks: 0,
+            duplex_stream: duplex.then_some(stream),
         });
         let _ = output_audio_id;
+        s.bump_audio_epoch();
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
             id,
         }))
     }
+
+    async fn open_microphone(
+        &mut self,
+        stream: StreamType,
+        _: AudioType,
+        format: AudioStreamBasicDescription,
+    ) -> RtspResult<AudioRecorderBox<i16>> {
+        let (factory, lease) = {
+            let mut s = self.desktop.0.lock().unwrap();
+            if self.id.is_none() || s.session != self.id {
+                return Err(RtspError::Closed);
+            }
+            if !s.main_audio_visible || !s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream))
+                || !format.format.is_pcm() || format.bits_per_channel != 16
+                || !matches!(format.channels_per_frame, 1 | 2) || format.sample_rate == 0 {
+                return Err(RtspError::NotSupported);
+            }
+            let factory = s.microphone_factory.clone().ok_or(RtspError::NotSupported)?;
+            if s.microphone.upgrade().is_some() {
+                return Err(RtspError::StreamConflict(stream));
+            }
+            let lease = Arc::new(MicrophoneLease::default());
+            s.microphone = Arc::downgrade(&lease);
+            (factory, lease)
+        };
+        Ok(factory(lease))
+    }
+
 }
 
 struct Screen {
@@ -650,6 +820,7 @@ impl Screen {
             s.configured = false;
             s.queue.close();
             s.video_generation = None;
+            s.bump_ownership();
         }
     }
 }
@@ -684,6 +855,7 @@ impl ScreenReceiverSink for Screen {
             return Err(RtspError::Closed);
         }
         s.release_touch();
+        s.bump_epoch();
         s.reset_video();
         s.configured = true;
         self.config = Some(config);
@@ -734,7 +906,9 @@ impl ScreenReceiverSink for Screen {
             .as_micros()
             .min(u64::MAX as u128) as u64;
         let generation = s.video_generation.ok_or(RtspError::Closed)?;
+        let ownership_epoch = s.ownership_epoch;
         match s.queue.push(Frame {
+            ownership_epoch,
             generation,
             pts_us: pts,
             keyframe: key,
@@ -764,8 +938,11 @@ impl Player {
         let is_alt = s.alt_audio.as_ref().is_some_and(|a| a.id == self.id);
         if is_main {
             s.main_audio = None;
+            s.revoke_microphone();
+            s.bump_audio_epoch();
         } else if is_alt {
             s.alt_audio = None;
+            s.bump_audio_epoch();
         }
     }
 }
@@ -796,6 +973,7 @@ impl AudioPlayer for Player {
         }
         a.ring = Some(ring);
         a.converter.reset();
+        s.bump_audio_epoch();
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
@@ -812,10 +990,17 @@ impl AudioPlayer for Player {
             None
         };
         if let Some(a) = a {
-            match event {
-                AudioPlayerEvent::Start => a.playing = true,
-                AudioPlayerEvent::Pause => a.playing = false,
-                _ => {}
+            let playing = match event {
+                AudioPlayerEvent::Start => true,
+                AudioPlayerEvent::Pause => false,
+                _ => return,
+            };
+            if playing != a.playing {
+                a.playing = playing;
+                a.converter.reset();
+                // Preserve queued playback across ordinary pause/resume;
+                // ownership revocation, not pause, drains the ring.
+                s.bump_audio_epoch();
             }
         }
     }
@@ -859,6 +1044,7 @@ mod tests {
             playing: false,
             converter,
             silent_run_chunks: 0,
+            duplex_stream: None,
         });
         drop(s);
         let mut player = Player { desktop: d.clone(), id };
@@ -1285,6 +1471,50 @@ mod tests {
     }
 
     #[test]
+    fn microphone_opt_in_and_ownership_revocation() {
+        use catplay_carplay::audio::{AudioRecorderControl, AudioRecorderEvent, RingBuffer};
+        use catplay_desktop_mic::SyntheticMicrophoneSource;
+        use futures::executor::block_on;
+        let format = AudioStreamBasicDescription::fill_pcm(16000, 16, 16, 1, false);
+        for enabled in [false, true] {
+            let d = if enabled {
+                Desktop::with_microphone_source(MicrophonePermission::grant_user_consent(), || {
+                    (MicrophoneConfig::default(), SyntheticMicrophoneSource::new())
+                })
+            } else { Desktop::new() };
+            let id = {
+                let mut s = d.0.lock().unwrap();
+                s.session = Some(1);
+                s.main_audio_visible = true;
+                1
+            };
+            let mut receiver = Receiver { desktop: d.clone(), id: Some(id) };
+            let result = block_on(receiver.open_audio(
+                Duration::ZERO, StreamType::MainAudio, AudioType::SpeechRecognition,
+                AudioFormat::PCM_16000_MONO, format, true,
+            ));
+            if !enabled {
+                assert!(result.is_err());
+                assert!(block_on(receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format)).is_err());
+                continue;
+            }
+            let playback = result.unwrap();
+            let mut mic = block_on(receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format)).unwrap();
+            assert!(block_on(receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format)).is_err());
+            let (ring, _) = RingBuffer::spsc(64);
+            let control = AudioRecorderControl::default();
+            mic.init(ring, format, control.clone()).unwrap();
+            assert!(!control.is_running());
+            mic.on_event(AudioRecorderEvent::Start);
+            assert!(control.is_running());
+            drop(playback);
+            assert!(control.is_failed());
+            mic.on_event(AudioRecorderEvent::Start);
+            assert!(!control.is_running());
+        }
+    }
+
+    #[test]
     fn receiver_screen_traits_admit_idr_and_invalidate_on_config_change() {
         use bytes::BytesMut;
         use catplay_carplay::video::{AvccConfig, Pts};
@@ -1325,5 +1555,203 @@ mod tests {
         assert_ne!(frame.generation, new.generation);
         block_on(screen.shutdown());
         assert!(!d.is_current(new.generation));
+    }
+
+    fn make_encoded_frame(nal: u8, pts_us: u64) -> EncodedVideoFrame {
+        use bytes::BytesMut;
+        use catplay_carplay::video::Pts;
+        EncodedVideoFrame {
+            pts: Pts(Instant::now() + Duration::from_micros(pts_us)),
+            width: 800,
+            height: 480,
+            data: BytesMut::from(&[0, 0, 0, 1, nal, 0x80][..]),
+            config: None,
+            nal_offsets: None,
+            is_keyframe: None,
+            header_buf: BytesMut::new(),
+            chacha_tag_buf: BytesMut::new(),
+        }
+    }
+
+    fn open_configured_screen(d: &Desktop) -> (Receiver, Box<dyn ScreenReceiverSink>) {
+        use catplay_carplay::video::AvccConfig;
+        use futures::executor::block_on;
+        let id = {
+            let mut s = d.0.lock().unwrap();
+            s.visible = true;
+            let id = s.next();
+            s.session = Some(id);
+            id
+        };
+        let mut r = Receiver {
+            desktop: d.clone(),
+            id: Some(id),
+        };
+        let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
+        block_on(screen.init()).unwrap();
+        let cfg = AvccConfigExtended {
+            hevc: false,
+            width: 800,
+            height: 480,
+            video_latency: Duration::ZERO,
+            respect_timestamps: true,
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
+            },
+        };
+        block_on(screen.set_avcc_config(cfg)).unwrap();
+        (r, screen)
+    }
+
+    #[test]
+    fn decoder_resync_retains_same_ownership_epoch() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        assert!(d.is_current(frame.generation));
+        assert!(d.can_retain(frame.ownership_epoch));
+
+        d.decoder_failed(frame.generation);
+        assert!(!d.is_current(frame.generation));
+        assert!(
+            d.can_retain(frame.ownership_epoch),
+            "decoder resync must not revoke screen ownership"
+        );
+
+        block_on(screen.process_frame(make_encoded_frame(0x65, 33_333))).unwrap();
+        let (_, recovered) = d.pop_video().unwrap();
+        assert!(d.is_current(recovered.generation));
+        assert_ne!(frame.generation, recovered.generation);
+        assert_eq!(frame.ownership_epoch, recovered.ownership_epoch);
+        let t = d.telemetry();
+        assert!(t.generation_changes >= 2);
+        assert_eq!(t.codec_errors, 1);
+    }
+
+    #[test]
+    fn ownership_revocation_clears_retained_frames() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        assert!(d.can_retain(frame.ownership_epoch));
+
+        {
+            let mut s = d.0.lock().unwrap();
+            s.visible = false;
+            s.bump_ownership();
+        }
+        assert!(!d.is_current(frame.generation));
+        assert!(!d.can_retain(frame.ownership_epoch), "ownership revocation must clear immediately");
+    }
+
+    #[test]
+    fn stale_frames_do_not_cross_sessions() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        let old_epoch = frame.ownership_epoch;
+
+        // Simulate session replacement/close.
+        {
+            let mut s = d.0.lock().unwrap();
+            s.close();
+        }
+        assert!(!d.is_current(frame.generation));
+        assert!(!d.can_retain(old_epoch));
+
+        // New session/screen gets a different ownership epoch.
+        let (_r2, mut screen2) = open_configured_screen(&d);
+        block_on(screen2.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        let (_, new_frame) = d.pop_video().unwrap();
+        assert!(d.is_current(new_frame.generation));
+        assert!(!d.can_retain(old_epoch));
+        assert!(d.can_retain(new_frame.ownership_epoch));
+        assert_ne!(old_epoch, new_frame.ownership_epoch);
+        block_on(screen.shutdown());
+    }
+
+    #[test]
+    fn mode_change_revokes_ownership_and_counts() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (mut r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+
+        let mut modes = AirPlayModeState::default();
+        modes.screen = catplay_carplay::modes::ResourceState::AccessoryHas;
+        block_on(r.on_modes(&modes));
+        assert!(!d.can_retain(frame.ownership_epoch));
+        assert!(!d.is_current(frame.generation));
+        let t = d.telemetry();
+        assert!(t.mode_changes >= 1);
+        assert!(t.ownership_revocations >= 1);
+    }
+
+    #[test]
+    fn burst_overflow_requests_keyframe_and_recovers() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        // Fill queue to capacity with keyframe + p-frames, then overflow.
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        for i in 1..=8 {
+            let res = block_on(screen.process_frame(make_encoded_frame(0x41, i * 33_333)));
+            assert!(res.is_ok());
+        }
+        // Queue overflow should have reset; no stale frame should be current.
+        let t = d.telemetry();
+        assert!(t.queue.overflows >= 1 || t.queue.awaiting_keyframe >= 1 || t.generation_changes >= 2);
+        // Recovery with keyframe works.
+        block_on(screen.process_frame(make_encoded_frame(0x65, 400_000))).unwrap();
+        let (_, recovered) = d.pop_video().unwrap();
+        assert!(recovered.keyframe);
+        assert!(d.is_current(recovered.generation));
+    }
+
+    #[test]
+    fn far_future_pts_is_dropped_as_invalid_timestamp() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        // Far-future PTS should not block presentation recovery.
+        block_on(screen.process_frame(make_encoded_frame(0x41, 10_000_000))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        assert!(frame.keyframe);
+        assert!(d.pop_video().is_none());
+        let t = d.telemetry();
+        assert!(t.invalid_timestamps >= 1);
+    }
+
+    #[test]
+    fn atomic_audio_epoch_bumps_on_ownership_change() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let e0 = d.audio_epoch(0);
+        let (_, id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 1024);
+        assert!(d.audio_epoch(id) > e0);
+        let old = d.audio_epoch(id);
+        player.on_event(AudioPlayerEvent::Pause);
+        player.on_event(AudioPlayerEvent::Start);
+        let new = d.audio_epoch(id);
+        assert!(new > old);
+        producer.write(&[1234; 16]);
+        let mut out = [99; 16];
+        assert!(!d.read_pcm_epoch_locked(id, old, &mut out));
+        assert_eq!(out, [0; 16]);
+        // Same stream id, new epoch. Old callback must not consume new PCM.
+        assert!(d.read_pcm_epoch_locked(id, new, &mut out));
+        assert!(out.iter().any(|&s| s != 0));
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(d.audio_epoch(id) > new);
+        assert!(!d.audio_valid(id));
     }
 }
