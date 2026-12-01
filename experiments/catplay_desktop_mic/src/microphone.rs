@@ -171,8 +171,7 @@ impl CaptureGate {
         if *phase != GatePhase::Closed {
             *phase = GatePhase::Paused;
             let boundary = self.committed_boundary.load(Ordering::Acquire);
-            self.control.pause();
-            self.control.mark_pause_discard_boundary(boundary);
+            self.control.pause_with_discard_boundary(boundary);
         }
     }
 

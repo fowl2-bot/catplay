@@ -123,6 +123,16 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         self.ring.stat().consumed
     }
 
+    pub(crate) fn has_pending_transmit(&self) -> bool {
+        !self.pending_transmit.is_empty()
+    }
+
+    pub(crate) fn discard_pending_transmit(&mut self) {
+        while let Some(packet) = self.pending_transmit.pop_front() {
+            self.empty_buffers.push_back(packet.buffer);
+        }
+    }
+
     pub fn delay_pacing(&mut self, duration: Duration) {
         self.pacer.delay(duration);
     }
@@ -360,7 +370,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         }
     }
 
-    fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
+    pub(crate) fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
         self.drain_encoded_with_clock(callback, Instant::now)
     }
 

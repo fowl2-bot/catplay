@@ -24,6 +24,7 @@ pub struct RtpSessionTx<E: AudioEncoder> {
     ready: bool,
     stopped: bool,
     applied_pause: Duration,
+    recorder_generation: u64,
 }
 
 impl<E: AudioEncoder> RtpSessionTx<E> {
@@ -85,6 +86,7 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             ready: false,
             stopped: false,
             applied_pause: Duration::ZERO,
+            recorder_generation: 0,
         })
     }
 
@@ -105,23 +107,26 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             self.stop();
             return Err(RtspError::DisconnectNow);
         }
-        let (running, paused_total) = self.control.playback_state();
+        let snap = self.control.snapshot();
         if self.stopped || !self.ready {
             return Ok(());
         }
-        let discard_on_pause = self.control.discard_queued_on_pause();
-        let pause_boundary = if discard_on_pause {
-            self.control.pause_discard_boundary()
-        } else {
-            None
-        };
-        if !running {
+        let discard_on_pause = snap.discard_queued_on_pause;
+        let pause_boundary = snap.pause_discard_boundary;
+        let generation = snap.generation;
+        if generation != self.recorder_generation {
+            if let Some(recorder) = self.recorder.as_mut() {
+                recorder.discard_pending_transmit();
+            }
+            self.recorder_generation = generation;
+        }
+        if !snap.running {
             if discard_on_pause {
                 if let Some(recorder) = self.recorder.as_mut() {
-                    let delta = paused_total.saturating_sub(self.applied_pause);
+                    let delta = snap.paused_total.saturating_sub(self.applied_pause);
                     if !delta.is_zero() {
                         recorder.delay_pacing(delta);
-                        self.applied_pause = paused_total;
+                        self.applied_pause = snap.paused_total;
                     }
                     let consumed = recorder.total_consumed();
                     if let Some(boundary) = pause_boundary {
@@ -139,10 +144,10 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             return Ok(());
         }
         if let (Some(recorder), Some(peer)) = (self.recorder.as_mut(), peer) {
-            let delta = paused_total.saturating_sub(self.applied_pause);
+            let delta = snap.paused_total.saturating_sub(self.applied_pause);
             if !delta.is_zero() {
                 recorder.delay_pacing(delta);
-                self.applied_pause = paused_total;
+                self.applied_pause = snap.paused_total;
             }
             let mut consumed = recorder.total_consumed();
             if discard_on_pause {
@@ -151,7 +156,7 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                 }
                 recorder.finish_pause_discard();
                 if pause_boundary.is_some() {
-                    self.control.clear_pause_discard_boundary();
+                    self.control.clear_pause_discard_boundary_if_generation(generation);
                 }
             }
             if recorder.total_consumed() != consumed {
@@ -160,13 +165,58 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                 }
                 consumed = recorder.total_consumed();
             }
-            let result = recorder.flush(&mut |batch| {
-                match self.control.when_running(|| peer.send_multiple(batch)) {
-                    Some(result) => result,
-                    None if self.control.is_failed() => Err(RtspError::DisconnectNow),
-                    None => Ok(0),
+            // Encode/drain only while the control snapshot is still current.
+            loop {
+                if self.control.snapshot().generation != generation {
+                    recorder.discard_pending_transmit();
+                    self.transmit_deadline = Deadline::Never;
+                    return Ok(());
                 }
-            });
+                if let Err(err) = recorder.encode_all() {
+                    if recorder.total_consumed() != consumed {
+                        if let Some(sink) = self.recorder_sink.as_mut() {
+                            sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
+                        }
+                    }
+                    warn!("RTP recorder crash: {err:?}");
+                    return Err(RtspError::DisconnectNow);
+                }
+                if !recorder.has_pending_transmit() {
+                    self.transmit_deadline = Deadline::Never;
+                    break;
+                }
+                match recorder.drain_encoded(&mut |batch| {
+                    match self.control.when_running_in_generation(generation, || peer.send_multiple(batch)) {
+                        Some(result) => result,
+                        None if self.control.is_failed() => Err(RtspError::DisconnectNow),
+                        None => Ok(0),
+                    }
+                }) {
+                    Ok(Some(wake_at)) => {
+                        self.transmit_deadline = Deadline::new(wake_at);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if recorder.total_consumed() != consumed {
+                            if let Some(sink) = self.recorder_sink.as_mut() {
+                                sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
+                            }
+                        }
+                        if self.control.is_failed() {
+                            self.stop();
+                            return Err(RtspError::DisconnectNow);
+                        }
+                        if self.control.snapshot().generation != generation {
+                            recorder.discard_pending_transmit();
+                            self.transmit_deadline = Deadline::Never;
+                            return Ok(());
+                        }
+                        warn!("RTP recorder crash: {err:?}");
+                        return Err(RtspError::DisconnectNow);
+                    }
+                }
+            }
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
                     sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
@@ -176,14 +226,9 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                 self.stop();
                 return Err(RtspError::DisconnectNow);
             }
-            match result {
-                Ok(wake_at) => {
-                    self.transmit_deadline = wake_at.map(Deadline::new).unwrap_or(Deadline::Never);
-                }
-                Err(err) => {
-                    warn!("RTP recorder crash: {err:?}");
-                    return Err(RtspError::DisconnectNow);
-                }
+            if self.control.snapshot().generation != generation {
+                recorder.discard_pending_transmit();
+                self.transmit_deadline = Deadline::Never;
             }
         }
         Ok(())
@@ -269,6 +314,7 @@ mod tests {
             ready: true,
             stopped: false,
             applied_pause: Duration::ZERO,
+            recorder_generation: 0,
         };
         let peer = Peer {
             blocked: Cell::new(true),
@@ -506,6 +552,88 @@ mod tests {
             .events
             .iter()
             .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
+    }
+
+    #[test]
+    fn live_capture_fast_pause_resume_during_drain_ack_discards_stale_pending_packets() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        struct BarrierPeer {
+            sent: Cell<usize>,
+            barrier: Arc<std::sync::Barrier>,
+            fired: AtomicBool,
+        }
+
+        impl<E: AudioEncoder> UdpSocketPeer<RtpSessionTx<E>> for BarrierPeer {
+            fn send(&self, _: &[u8]) -> RtspResult<()> {
+                unreachable!()
+            }
+
+            fn send_multiple(&self, batch: &[&[u8]]) -> RtspResult<usize> {
+                if !self.fired.swap(true, AtomicOrdering::SeqCst) {
+                    self.barrier.wait();
+                    return Ok(0);
+                }
+                self.sent.set(self.sent.get() + batch.len());
+                Ok(batch.len())
+            }
+        }
+
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let mut session = RtpSessionTx::new_with_cipher(
+            RtpCipher::None,
+            StreamType::MainAudio,
+            32,
+            TestEncoder,
+            Box::new(Sink(capture.clone())),
+        )
+        .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let peer = BarrierPeer {
+            sent: Cell::new(0),
+            barrier: barrier.clone(),
+            fired: AtomicBool::new(false),
+        };
+        session
+            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
+            .unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        session.reconcile(Some(&peer)).unwrap();
+
+        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
+        control.added_data_to_ring();
+
+        let pauser_capture = capture.clone();
+        let pauser_control = control.clone();
+        let pauser = std::thread::spawn(move || {
+            barrier.wait();
+            let boundary = {
+                let mut cap = pauser_capture.lock().unwrap();
+                let stat = cap.ring.as_mut().unwrap().stat();
+                stat.consumed.saturating_add(stat.readable)
+            };
+            pauser_control.pause_with_discard_boundary(boundary);
+            pauser_control.start();
+            pauser_capture
+                .lock()
+                .unwrap()
+                .ring
+                .as_mut()
+                .unwrap()
+                .write(&[7; 704]);
+            pauser_control.added_data_to_ring();
+        });
+
+        session.reconcile(Some(&peer)).unwrap();
+        pauser.join().unwrap();
+
+        // Either the stale packet was blocked by generation check or dropped as stale epoch.
+        // Fresh post-resume data must remain available for a clean reconcile.
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
+        assert_eq!(peer.sent.get(), 1);
     }
 
     #[tokio::test]

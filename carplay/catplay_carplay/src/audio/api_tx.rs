@@ -29,6 +29,16 @@ struct RecorderState {
     paused_total: Duration,
     discard_queued_on_pause: bool,
     pause_discard_boundary: Option<usize>,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecorderSnapshot {
+    pub running: bool,
+    pub paused_total: Duration,
+    pub discard_queued_on_pause: bool,
+    pub pause_discard_boundary: Option<usize>,
+    pub generation: u64,
 }
 
 /// Controls encoding/transmission independently of writing to the PCM ring.
@@ -48,7 +58,10 @@ impl AudioRecorderControl {
         if let Some(paused_at) = state.paused_at.take() {
             state.paused_total += paused_at.elapsed();
         }
-        state.running = true;
+        if !state.running {
+            state.running = true;
+            state.generation = state.generation.wrapping_add(1);
+        }
         drop(state);
         self.notify.notify();
     }
@@ -58,6 +71,24 @@ impl AudioRecorderControl {
         if state.running {
             state.paused_at = Some(Instant::now());
             state.running = false;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        drop(state);
+        self.notify.notify();
+    }
+
+    /// Atomically pause and publish a discard boundary for the same epoch.
+    pub fn pause_with_discard_boundary(&self, boundary: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.running {
+            state.paused_at = Some(Instant::now());
+            state.running = false;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        if state.discard_queued_on_pause {
+            state.pause_discard_boundary = Some(
+                state.pause_discard_boundary.unwrap_or(boundary).max(boundary),
+            );
         }
         drop(state);
         self.notify.notify();
@@ -69,6 +100,7 @@ impl AudioRecorderControl {
         let mut state = self.state.lock().unwrap();
         state.failed = true;
         state.running = false;
+        state.generation = state.generation.wrapping_add(1);
         drop(state);
         self.notify.notify();
     }
@@ -90,18 +122,19 @@ impl AudioRecorderControl {
     pub fn mark_pause_discard_boundary(&self, boundary: usize) {
         let mut state = self.state.lock().unwrap();
         if state.discard_queued_on_pause {
-            state.pause_discard_boundary = Some(
-                state.pause_discard_boundary.unwrap_or(boundary).max(boundary),
-            );
+            let next = Some(state.pause_discard_boundary.unwrap_or(boundary).max(boundary));
+            if state.pause_discard_boundary != next {
+                state.pause_discard_boundary = next;
+                state.generation = state.generation.wrapping_add(1);
+            }
         }
     }
 
-    pub(crate) fn pause_discard_boundary(&self) -> Option<usize> {
-        self.state.lock().unwrap().pause_discard_boundary
-    }
-
-    pub(crate) fn clear_pause_discard_boundary(&self) {
-        self.state.lock().unwrap().pause_discard_boundary = None;
+    pub(crate) fn clear_pause_discard_boundary_if_generation(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation == generation {
+            state.pause_discard_boundary = None;
+        }
     }
 
     pub fn is_failed(&self) -> bool {
@@ -117,16 +150,26 @@ impl AudioRecorderControl {
         self.notify.notify();
     }
 
-    /// Serialize a nonblocking send with failure/pause, so no further
-    /// packets are sent once a terminal failure returns to the caller.
-    pub(crate) fn when_running<R>(&self, send: impl FnOnce() -> R) -> Option<R> {
+    /// Serialize a nonblocking send with failure/pause/epoch change, so stale
+    /// packets cannot be sent once a newer recorder epoch is observed.
+    pub(crate) fn when_running_in_generation<R>(
+        &self,
+        generation: u64,
+        send: impl FnOnce() -> R,
+    ) -> Option<R> {
         let state = self.state.lock().unwrap();
-        state.running.then(send)
+        (state.running && state.generation == generation).then(send)
     }
 
-    pub(crate) fn playback_state(&self) -> (bool, Duration) {
+    pub(crate) fn snapshot(&self) -> RecorderSnapshot {
         let state = self.state.lock().unwrap();
-        (state.running, state.paused_total)
+        RecorderSnapshot {
+            running: state.running,
+            paused_total: state.paused_total,
+            discard_queued_on_pause: state.discard_queued_on_pause,
+            pause_discard_boundary: state.pause_discard_boundary,
+            generation: state.generation,
+        }
     }
 }
 
