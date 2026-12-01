@@ -31,9 +31,15 @@ lock_xwin() {
 # Preserve existing registry values; repair absent values in this dedicated
 # build prefix only. Do not clear the temp directory or change host settings.
 repair_wine_temp() {
-  local variable repaired=0
+  local variable values repaired=0
+  # A successful enumeration distinguishes missing values from query errors.
+  # Never overwrite a value merely because an individual query failed.
+  if ! values=$(wine reg query 'HKCU\Environment'); then
+    echo 'Cannot read Wine HKCU Environment; refusing to modify registry.' >&2
+    return 1
+  fi
   for variable in TEMP TMP; do
-    if ! wine reg query 'HKCU\Environment' /v "$variable" >/dev/null 2>&1; then
+    if ! printf '%s\n' "$values" | grep -Eiq "^[[:space:]]*$variable[[:space:]]+REG_[A-Z_]+"; then
       if [[ ! -d "$WINEPREFIX/drive_c/windows/temp" || ! -w "$WINEPREFIX/drive_c/windows/temp" ]]; then
         echo 'Wine Windows temp directory is absent or not writable.' >&2
         return 1
@@ -45,6 +51,18 @@ repair_wine_temp() {
   if (( repaired )); then
     wineboot -u
   fi
+  # Check the actual process environment and directory, not just registry
+  # state. Separate checks avoid cmd's trailing-space parsing of SET.
+  for variable in TEMP TMP; do
+    if ! wine cmd /c "if not defined $variable exit /b 1"; then
+      echo "Wine $variable is not defined in the Windows process environment." >&2
+      return 1
+    fi
+    if ! wine cmd /c "if not exist \"%$variable%\\.\" exit /b 1"; then
+      echo "Wine $variable does not point to an existing directory." >&2
+      return 1
+    fi
+  done
 }
 
 case "$mode" in

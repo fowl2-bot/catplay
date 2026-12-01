@@ -41,7 +41,7 @@ class BuildContainerTests(unittest.TestCase):
         self.env["XWIN_ARCH"] = "x86_64"
         self.env["MSVC_ROOT"] = str(self.cache / "msvc")
         # Existing Wine settings by default; tests below exercise missing values.
-        write_exe(self.bin / "wine", "#!/bin/bash\nexit 0\n")
+        write_exe(self.bin / "wine", "#!/bin/bash\nprintf '    TEMP    REG_SZ    C:\\temp\\n    TMP    REG_SZ    C:\\temp\\n'\nexit 0\n")
 
     def fake_cargo(self, body: str) -> None:
         write_exe(self.bin / "cargo", "#!/bin/bash\nset -euo pipefail\n" + body)
@@ -154,24 +154,55 @@ class BuildContainerTests(unittest.TestCase):
     def test_msvc_repairs_only_missing_windows_temp_values(self):
         (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
-        log = self.log
-        self.env["WINE_TEST_LOG"] = str(log)
+        self.env["WINE_TEST_LOG"] = str(self.log)
         write_exe(self.bin / "wine", textwrap.dedent(r"""
             #!/bin/bash
             set -eu
             printf '%s\n' "$*" >> "$WINE_TEST_LOG"
-            if [[ "$2" == query && "$5" == TEMP ]]; then exit 0; fi
-            if [[ "$2" == query && "$5" == TMP ]]; then exit 1; fi
-            if [[ "$2" == add && "$5" == TMP && "$9" == 'C:\windows\temp' ]]; then exit 0; fi
+            if [[ "$1" == reg && "$2" == query && $# == 3 ]]; then
+              printf 'HKEY_CURRENT_USER\\Environment\n    TEMP    REG_SZ    C:\\existing\n'
+              exit 0
+            fi
+            if [[ "$1" == reg && "$2" == add && "$5" == TMP && "$9" == 'C:\windows\temp' ]]; then exit 0; fi
+            if [[ "$1" == cmd ]]; then exit 0; fi
             exit 99
         """).lstrip())
         self.fake_cargo("exit 0\n")
         self.run_backend("msvc", "build")
-        entries = log.read_text().splitlines()
-        self.assertEqual(len(entries), 3)
-        self.assertIn("/v TEMP", entries[0])
-        self.assertIn("/v TMP", entries[1])
-        self.assertIn(r"/v TMP /t REG_SZ /d C:\windows\temp /f", entries[2])
+        entries = self.log.read_text().splitlines()
+        self.assertEqual(sum("reg add " in line for line in entries), 1)
+        self.assertIn(r"/v TMP /t REG_SZ /d C:\windows\temp /f", entries[1])
+        self.assertEqual(sum("if not defined" in line for line in entries), 2)
+        self.assertEqual(sum("if not exist" in line for line in entries), 2)
+
+    def test_msvc_registry_error_never_modifies_values(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        self.env["WINE_TEST_LOG"] = str(self.log)
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            printf '%s\n' "$*" >> "$WINE_TEST_LOG"
+            exit 1
+        """).lstrip())
+        self.fake_cargo("exit 99\n")
+        result = self.run_backend("msvc", "build", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to modify registry", result.stderr)
+        self.assertNotIn("reg add", self.log.read_text())
+
+    def test_msvc_missing_effective_temp_aborts(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            if [[ "$1" == reg && "$2" == query ]]; then
+              printf '    TEMP    REG_SZ    C:\\temp\n    TMP    REG_SZ    C:\\temp\n'
+              exit 0
+            fi
+            exit 1
+        """).lstrip())
+        self.fake_cargo("exit 99\n")
+        result = self.run_backend("msvc", "build", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TEMP is not defined", result.stderr)
 
     def test_msvc_sets_target_specific_cmake_toolchain(self):
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
