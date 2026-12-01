@@ -998,7 +998,8 @@ impl AudioPlayer for Player {
             if playing != a.playing {
                 a.playing = playing;
                 a.converter.reset();
-                if !playing { drain_ring(a.ring.as_mut()); }
+                // Preserve queued playback across ordinary pause/resume;
+                // ownership revocation, not pause, drains the ring.
                 s.bump_audio_epoch();
             }
         }
