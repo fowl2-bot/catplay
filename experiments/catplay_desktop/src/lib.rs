@@ -21,6 +21,9 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+#[cfg(target_os = "linux")]
+pub mod audio_pulse;
+pub mod audio_session;
 
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
@@ -30,11 +33,21 @@ pub trait PresentationSource: Send + Sync + 'static {
     /// True when screen ownership is still held for the same ownership epoch,
     /// so a last-good decoded frame may be retained during decoder resync.
     /// False on ownership revocation or session close.
-    fn can_retain(&self, ownership_epoch: u64) -> bool;
+    fn can_retain(&self, _ownership_epoch: u64) -> bool { false }
     fn decoder_failed(&self, generation: u64);
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
+    /// Read PCM only for the supplied epoch. Epoch-tracked implementations
+    /// must validate under the same lock used to consume source samples.
+    fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+        if epoch != 0 || self.audio_epoch(id) != 0 || !self.audio_valid(id) {
+            out.fill(0);
+            return false;
+        }
+        self.read_pcm(id, out);
+        true
+    }
     /// Nonblocking callback-side audio validity epoch.
     /// `None` means unsupported (fallback to format check). `Some(0)` means
     /// inactive/muted/ownership-lost for `id`; callback must reset converter and
@@ -45,6 +58,23 @@ pub trait PresentationSource: Send + Sync + 'static {
     }
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
+    /// Whether audio id is currently valid for playback (ownership/visibility/playing).
+    /// Default is conservative: valid only when format matches.
+    fn audio_valid(&self, id: u64) -> bool {
+        self.audio_format().is_some_and(|f| f.id == id)
+    }
+    /// Atomic playback validity epoch, paired with [`read_pcm`].
+    ///
+    /// Sources MUST bump this on every ownership change: stream open/close,
+    /// revoke, reacquire, pause, stop, ring replacement, visibility change,
+    /// session reset. It is read atomically (no source lock required) and is
+    /// snapshotted before reading and rechecked before output; any change
+    /// across the read invalidates the samples for this cycle. Default `0`
+    /// means "no epoch tracking" (still rechecks `audio_valid`).
+    fn audio_epoch(&self, id: u64) -> u64 {
+        let _ = id;
+        0
+    }
 }
 
 pub mod bootstrap;

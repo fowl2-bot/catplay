@@ -45,6 +45,38 @@ best-effort and not a guarantee of full cleanup under forced OS termination.
 
 No live radio, device, or audio validation is performed by this bootstrap.
 
+## Linux audio session integration (ISSUE-478)
+
+Elevated receiver processes (needed for radio access) may not reach the desktop
+user's PipeWire/ALSA session. `catplay-desktop` supports safe desktop-user
+audio output separation and explicit backend selection:
+
+- `CATPLAY_AUDIO_BACKEND=auto|cpal|pulse|session` (default `auto`).
+  - `pulse`: native PulseAudio simple API backend (`libpulse-simple`, dlopen,
+    no compile-time libpulse-dev dependency). Compatible with PipeWire-Pulse;
+    this is a maintained Linux audio API, not ALSA routing and not a pw-play
+    subprocess. When not elevated, it plays in-process via libpulse-simple.
+    When elevated, it uses a desktop-user session helper for session access.
+  - `session`: session helper with auto API selection (prefers pulse, falls
+    back to CPAL in helper before readiness is signaled).
+  - `cpal`: in-process CPAL.
+  - `auto`: elevated + safe target -> session helper (pulse preferred, CPAL
+    fallback before readiness); otherwise in-process CPAL.
+- Session target discovery uses only non-secret metadata: `CATPLAY_DESKTOP_UID`,
+  `SUDO_UID`, `PKEXEC_UID`, and `CATPLAY_XDG_RUNTIME_DIR` or `/run/user/<uid>`.
+  The runtime dir must exist and be owned by the target uid, which must have
+  an actual non-root passwd account. Session separation requires Linux 5.11+
+  for atomic close-on-exec marking and an elevated parent. Supplementary
+  groups are cleared; the helper uses the user's session socket, not direct
+  device-group access. A startup error or missing readiness marker after two
+  seconds aborts the helper; auto mode then falls back to in-process CPAL.
+- The helper process receives only minimal env (`XDG_RUNTIME_DIR`, optional
+  PipeWire/Pulse socket paths inside runtime dir, `PATH`, `LANG`) and raw i16
+  PCM over stdin. No radio/socket/auth/session secrets are forwarded.
+- PipeWire ALSA plugin can be a diagnostic, not a global workaround. Any
+  `pw-play`/subprocess approach, if ever used, must be clearly labeled interim,
+  not native API; the default implementation here uses native libpulse-simple.
+
 ## Architecture and tradeoffs
 
 OpenH264/minifb is the small software-decode lab fallback instead of requiring

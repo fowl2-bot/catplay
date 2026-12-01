@@ -163,9 +163,15 @@ struct State {
     telemetry: DesktopTelemetry,
     microphone_factory: Option<MicrophoneFactory>,
     microphone: Weak<MicrophoneLease>,
+    /// Atomic playback validity epoch, bumped on every audio ownership change.
+    audio_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl State {
+    /// Bump atomic playback validity epoch on any audio ownership change.
+    fn bump_audio_epoch(&self) {
+        self.audio_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     fn next(&mut self) -> u64 {
         self.sequence = self
             .sequence
@@ -208,6 +214,7 @@ impl State {
         self.bump_ownership();
         self.main_audio = None;
         self.alt_audio = None;
+        self.bump_audio_epoch();
         self.handle = None;
         self.session = None;
         self.visible = false;
@@ -248,7 +255,7 @@ impl State {
 }
 
 #[derive(Clone)]
-pub struct Desktop(Arc<Mutex<State>>);
+pub struct Desktop(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicU64>);
 impl Default for Desktop {
     fn default() -> Self {
         Self::new()
@@ -256,6 +263,7 @@ impl Default for Desktop {
 }
 impl Desktop {
     pub fn new() -> Self {
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
             sequence: 0,
             ownership_epoch: 0,
@@ -283,7 +291,8 @@ impl Desktop {
             telemetry: DesktopTelemetry::default(),
             microphone_factory: None,
             microphone: Weak::new(),
-        })))
+            audio_epoch: epoch.clone(),
+        })), epoch)
     }
 
     pub fn telemetry(&self) -> DesktopTelemetry {
@@ -400,16 +409,19 @@ impl Desktop {
     /// timing; contention or stop gives silence without consuming a different
     /// stream. No allocations or network I/O.
     pub fn read_pcm(&self, id: u64, out: &mut [i16]) {
+        self.read_pcm_epoch_locked(id, self.1.load(std::sync::atomic::Ordering::Acquire), out);
+    }
+    fn read_pcm_epoch_locked(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
-            return;
+            return false;
         };
-        if s.output_audio_id != id {
-            return;
+        if s.output_audio_id != id || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return false;
         }
         let dc = OUTPUT_CHANNELS as usize;
         if dc == 0 || out.len() % dc != 0 {
-            return;
+            return false;
         }
         let total_frames = out.len() / dc;
         let mut offset_frames = 0usize;
@@ -527,6 +539,7 @@ impl Desktop {
 
             offset_frames += chunk_frames;
         }
+        true
     }
 }
 
@@ -556,6 +569,20 @@ impl PresentationSource for Desktop {
     }
     fn read_pcm(&self, id: u64, out: &mut [i16]) {
         Desktop::read_pcm(self, id, out);
+    }
+    fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+        self.read_pcm_epoch_locked(id, epoch, out)
+    }
+    fn audio_valid(&self, id: u64) -> bool {
+        let Ok(s) = self.0.try_lock() else { return true; };
+        s.output_audio_id == id &&
+            ((s.main_audio_visible && s.main_audio.as_ref().is_some_and(Audio::is_ready)) ||
+             (s.alt_audio_visible && s.alt_audio.as_ref().is_some_and(Audio::is_ready)))
+    }
+    fn audio_epoch(&self, _id: u64) -> u64 {
+        // Atomic playback validity epoch; lock-free. Paired with read_pcm and
+        // rechecked before output. Revoked/reacquired ownership bumps it.
+        self.1.load(std::sync::atomic::Ordering::Acquire)
     }
     fn display_size(&self) -> (u16, u16) {
         (800, 480)
@@ -603,6 +630,7 @@ impl AirPlayReceiverSink for Receiver {
         s.main_audio_visible = true;
         s.alt_audio_visible = false;
         s.origin = Instant::now();
+        s.bump_audio_epoch();
         Ok(())
     }
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -634,6 +662,7 @@ impl AirPlayReceiverSink for Receiver {
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
         }
+        if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
             s.main_audio_visible = main_audio_visible;
             if !main_audio_visible {
@@ -741,6 +770,7 @@ impl AirPlayReceiverSink for Receiver {
             duplex_stream: duplex.then_some(stream),
         });
         let _ = output_audio_id;
+        s.bump_audio_epoch();
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
             id,
@@ -909,8 +939,10 @@ impl Player {
         if is_main {
             s.main_audio = None;
             s.revoke_microphone();
+            s.bump_audio_epoch();
         } else if is_alt {
             s.alt_audio = None;
+            s.bump_audio_epoch();
         }
     }
 }
@@ -941,6 +973,7 @@ impl AudioPlayer for Player {
         }
         a.ring = Some(ring);
         a.converter.reset();
+        s.bump_audio_epoch();
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
@@ -957,10 +990,16 @@ impl AudioPlayer for Player {
             None
         };
         if let Some(a) = a {
-            match event {
-                AudioPlayerEvent::Start => a.playing = true,
-                AudioPlayerEvent::Pause => a.playing = false,
-                _ => {}
+            let playing = match event {
+                AudioPlayerEvent::Start => true,
+                AudioPlayerEvent::Pause => false,
+                _ => return,
+            };
+            if playing != a.playing {
+                a.playing = playing;
+                a.converter.reset();
+                if !playing { drain_ring(a.ring.as_mut()); }
+                s.bump_audio_epoch();
             }
         }
     }
@@ -1689,5 +1728,29 @@ mod tests {
         assert!(d.pop_video().is_none());
         let t = d.telemetry();
         assert!(t.invalid_timestamps >= 1);
+    }
+
+    #[test]
+    fn atomic_audio_epoch_bumps_on_ownership_change() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let e0 = d.audio_epoch(0);
+        let (_, id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 1024);
+        assert!(d.audio_epoch(id) > e0);
+        let old = d.audio_epoch(id);
+        player.on_event(AudioPlayerEvent::Pause);
+        player.on_event(AudioPlayerEvent::Start);
+        let new = d.audio_epoch(id);
+        assert!(new > old);
+        producer.write(&[1234; 16]);
+        let mut out = [99; 16];
+        assert!(!d.read_pcm_epoch_locked(id, old, &mut out));
+        assert_eq!(out, [0; 16]);
+        // Same stream id, new epoch. Old callback must not consume new PCM.
+        assert!(d.read_pcm_epoch_locked(id, new, &mut out));
+        assert!(out.iter().any(|&s| s != 0));
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(d.audio_epoch(id) > new);
+        assert!(!d.audio_valid(id));
     }
 }

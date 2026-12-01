@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "catplay_hid",
  "cpal",
+ "libc",
  "minifb",
  "openh264",
 ]
