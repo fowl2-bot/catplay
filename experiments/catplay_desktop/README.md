@@ -109,3 +109,21 @@ implemented. Dependencies require license/distribution review before shipping.
 - No audible playback verification, real phone, hardware decoder, sustained
   load or latency acceptance. No native Windows build of receiver protocol
   dependency graph yet. See ISSUE-338 and its portability follow-ups.
+
+## Settings and display negotiation
+
+Desktop settings are persisted separately from secrets as JSON (default:
+`$XDG_CONFIG_HOME/catplay/desktop-settings.json` or `~/.config/catplay/desktop-settings.json`).
+The synthetic desktop binary accepts `--config <path>` and `--print-settings`.
+
+Runtime settings cover negotiated resolution/FPS/aspect ratio, window mode,
+audio backend/device/volume, trace toggle, auto-reconnect, and status. The
+in-window settings panel is keyboard-driven (F1 toggle, arrows/Enter) and is an
+isolated UI seam; minifb has no native screen-reader integration, so the JSON
+config file is the accessible/external edit path.
+
+Resolution negotiation updates the actual advertised CarPlay display info and
+HID touch mapping in `catplay_desktop_receiver`. Window resizing alone is not
+sufficient. When a display negotiation change happens during an active session,
+the receiver marks explicit reconnect required and keeps the active display
+stable until reconnect/close.

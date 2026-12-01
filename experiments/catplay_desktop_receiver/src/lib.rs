@@ -142,6 +142,33 @@ impl Audio {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayConfig {
+    width: u16,
+    height: u16,
+    fps: u32,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 480,
+            fps: 30,
+        }
+    }
+}
+
+fn hid_for_display(display: &DisplayConfig) -> HidDevice {
+    HidDevice {
+        uuid: HID_UUID.into(),
+        display_uuid: DISPLAY_UUID.into(),
+        name: "CatPlay desktop touch".into(),
+        hid_descriptor: TouchScreenSingleReport::descriptor(display.width, display.height).into(),
+        ..Default::default()
+    }
+}
+
 struct State {
     sequence: u64,
     ownership_epoch: u64,
@@ -150,6 +177,9 @@ struct State {
     video_generation: Option<u64>,
     handle: Option<AirPlayReceiverHandleRef>,
     hid: HidDevice,
+    display: DisplayConfig,
+    pending_display: Option<DisplayConfig>,
+    reconnect_required: bool,
     last_touch: Option<[u8; 5]>,
     visible: bool,
     configured: bool,
@@ -227,6 +257,11 @@ impl State {
         // Session boundary: rotate output id so stale callbacks cannot consume
         // replacement-session PCM and presentation sees boundary.
         self.output_audio_id = self.next();
+        if let Some(next) = self.pending_display.take() {
+            self.display = next;
+            self.hid = hid_for_display(&self.display);
+        }
+        self.reconnect_required = false;
     }
     fn close(&mut self) {
         self.revoke_ownership();
@@ -266,6 +301,15 @@ impl Default for Desktop {
 }
 impl Desktop {
     pub fn new() -> Self {
+        Self::with_display_config(800, 480, 30)
+    }
+
+    pub fn with_display_config(width: u16, height: u16, fps: u32) -> Self {
+        let display = DisplayConfig {
+            width: width.clamp(320, 1920),
+            height: height.clamp(240, 1080),
+            fps: fps.clamp(1, 120),
+        };
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
             sequence: 0,
@@ -274,13 +318,10 @@ impl Desktop {
             screen: None,
             video_generation: None,
             handle: None,
-            hid: HidDevice {
-                uuid: HID_UUID.into(),
-                display_uuid: DISPLAY_UUID.into(),
-                name: "CatPlay desktop touch".into(),
-                hid_descriptor: TouchScreenSingleReport::descriptor(800, 480).into(),
-                ..Default::default()
-            },
+            hid: hid_for_display(&display),
+            display,
+            pending_display: None,
+            reconnect_required: false,
             last_touch: None,
             visible: false,
             configured: false,
@@ -334,6 +375,51 @@ impl Desktop {
             id: None,
         }
     }
+
+    /// Update negotiated display/HID mapping. If a session is active, the new
+    /// config is staged and an explicit reconnect is required before it is
+    /// advertised to the controller.
+    pub fn set_negotiated_display(&self, width: u16, height: u16, fps: u32) -> bool {
+        let next = DisplayConfig {
+            width: width.clamp(320, 1920),
+            height: height.clamp(240, 1080),
+            fps: fps.clamp(1, 120),
+        };
+        let mut s = self.0.lock().unwrap();
+        if s.display == next && s.pending_display.is_none() {
+            s.reconnect_required = false;
+            return false;
+        }
+        let session_active = s.session.is_some() || s.screen.is_some() || s.handle.is_some();
+        if session_active {
+            s.pending_display = Some(next);
+            s.reconnect_required = true;
+            true
+        } else {
+            s.display = next.clone();
+            s.hid = hid_for_display(&next);
+            s.pending_display = None;
+            s.reconnect_required = false;
+            false
+        }
+    }
+
+    pub fn reconnect_required(&self) -> bool {
+        self.0.lock().unwrap().reconnect_required
+    }
+
+    pub fn negotiated_display(&self) -> (u16, u16, u32) {
+        let s = self.0.lock().unwrap();
+        let d = s.pending_display.as_ref().unwrap_or(&s.display);
+        (d.width, d.height, d.fps)
+    }
+
+    /// Apply desktop settings that affect AirPlay negotiation. Returns true if
+    /// an explicit reconnect is required before the controller sees the change.
+    pub fn apply_desktop_settings(&self, settings: &catplay_desktop::settings::DesktopSettings) -> bool {
+        let d = settings.negotiated_display();
+        self.set_negotiated_display(d.width, d.height, u32::from(d.fps))
+    }
     /// Absolute monotonic presentation deadline, plus generation-tagged packet.
     pub fn pop_video(&self) -> Option<(Instant, Frame)> {
         let mut s = self.0.lock().unwrap();
@@ -381,13 +467,14 @@ impl Desktop {
         let mut s = self.0.lock().unwrap();
         let x = u16::from_le_bytes([report[1], report[2]]);
         let y = u16::from_le_bytes([report[3], report[4]]);
+        let (dw, dh) = (s.display.width, s.display.height);
         if !s.visible
             || !s.configured
             || s.screen.is_none()
             || s.video_generation != Some(generation)
             || report[0] > 1
-            || x > 800
-            || y > 480
+            || x > dw
+            || y > dh
         {
             return false;
         }
@@ -588,7 +675,8 @@ impl PresentationSource for Desktop {
         self.1.load(std::sync::atomic::Ordering::Acquire)
     }
     fn display_size(&self) -> (u16, u16) {
-        (800, 480)
+        let s = self.0.lock().unwrap();
+        (s.display.width, s.display.height)
     }
 }
 
@@ -643,9 +731,9 @@ impl AirPlayReceiverSink for Receiver {
         }
         info.displays.push(Display {
             uuid: DISPLAY_UUID.into(),
-            width_pixels: 800,
-            height_pixels: 480,
-            max_fps: Some(30),
+            width_pixels: u32::from(s.display.width),
+            height_pixels: u32::from(s.display.height),
+            max_fps: Some(s.display.fps),
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
@@ -1105,6 +1193,43 @@ mod tests {
         };
         drop(a);
         assert_eq!(d.0.lock().unwrap().screen, Some(new));
+    }
+
+    #[test]
+    fn configurable_display_updates_info_hid_and_reconnect() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        assert_eq!(d.display_size(), (800, 480));
+        assert!(!d.reconnect_required());
+        let changed = d.set_negotiated_display(1280, 720, 60);
+        assert!(!changed, "no active session means apply immediately");
+        assert_eq!(d.display_size(), (1280, 720));
+        let (w, h, fps) = d.negotiated_display();
+        assert_eq!((w, h, fps), (1280, 720, 60));
+
+        let id = {
+            let mut s = d.0.lock().unwrap();
+            s.visible = true;
+            let id = s.next();
+            s.session = Some(id);
+            id
+        };
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        let disp = info.displays.last().unwrap();
+        assert_eq!(disp.width_pixels, 1280);
+        assert_eq!(disp.height_pixels, 720);
+        assert_eq!(disp.max_fps, Some(60));
+        let hid = info.hid_devices.last().unwrap();
+        assert!(hid.hid_descriptor.windows(2).any(|w| w == 1280u16.to_le_bytes()));
+        assert!(hid.hid_descriptor.windows(2).any(|w| w == 720u16.to_le_bytes()));
+
+        let changed = d.set_negotiated_display(1920, 1080, 60);
+        assert!(changed, "active session requires explicit reconnect");
+        assert!(d.reconnect_required());
+        // Active display remains stable until reconnect/close.
+        assert_eq!(d.display_size(), (1280, 720));
     }
 
     #[test]

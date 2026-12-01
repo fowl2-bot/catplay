@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 cpal-capture = ["catplay_desktop_mic/cpal-capture"]
+wifi-direct = ["dep:catplay_wifi_direct"]
 
 [dependencies]
 catplay_desktop = { path = "../catplay_desktop", features = ["desktop"] }
@@ -19,9 +20,6 @@ catplay_util = { path = "../../core/catplay_util" }
 async-trait = "0.1.89"
 catplay_wifi_direct = { path = "../catplay_wifi_direct", optional = true }
 
-[features]
-default = []
-wifi-direct = ["dep:catplay_wifi_direct"]
 
 [patch.crates-io]
 fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }

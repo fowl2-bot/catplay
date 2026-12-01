@@ -3,6 +3,8 @@
 use catplay_hid::TouchScreenSingleReport;
 use std::collections::VecDeque;
 
+pub mod settings;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub ownership_epoch: u64,
@@ -82,6 +84,8 @@ pub mod worker;
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
+#[cfg(feature = "desktop")]
+pub mod ui;
 
 #[cfg(any(test, all(feature = "desktop", windows)))]
 pub mod win_pointer;

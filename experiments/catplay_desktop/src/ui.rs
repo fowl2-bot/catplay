@@ -1,0 +1,545 @@
+//! Simple keyboard-driven settings overlay for the minifb desktop window.
+//!
+//! This is an isolated UI seam: it renders into a pixel buffer and consumes
+//! keyboard input, but does not own transport, decoding, or receiver state.
+//! Accessibility note: minifb provides no native screen-reader integration;
+//! settings are also persisted to a JSON config file for external editing.
+
+use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, WindowMode, SETTINGS_FILE_NAME};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    None,
+    SettingsChanged,
+    SaveRequested,
+    ReconnectRequested,
+    CloseRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Resolution,
+    Fps,
+    Aspect,
+    WindowMode,
+    AudioBackend,
+    Volume,
+    Trace,
+    AutoReconnect,
+    Save,
+    Reconnect,
+    Close,
+}
+
+impl Field {
+    const ALL: [Field; 11] = [
+        Field::Resolution,
+        Field::Fps,
+        Field::Aspect,
+        Field::WindowMode,
+        Field::AudioBackend,
+        Field::Volume,
+        Field::Trace,
+        Field::AutoReconnect,
+        Field::Save,
+        Field::Reconnect,
+        Field::Close,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Field::Resolution => "Resolution",
+            Field::Fps => "FPS",
+            Field::Aspect => "Aspect ratio",
+            Field::WindowMode => "Window mode",
+            Field::AudioBackend => "Audio backend",
+            Field::Volume => "Volume",
+            Field::Trace => "Trace",
+            Field::AutoReconnect => "Auto reconnect",
+            Field::Save => "Save settings",
+            Field::Reconnect => "Request reconnect",
+            Field::Close => "Close panel",
+        }
+    }
+}
+
+const RESOLUTIONS: [(u16, u16); 5] = [(800, 480), (1024, 600), (1280, 720), (1920, 720), (1920, 1080)];
+const FPS_OPTIONS: [u16; 4] = [30, 60, 45, 24];
+
+pub struct SettingsPanel {
+    visible: bool,
+    selected: usize,
+    settings: DesktopSettings,
+    dirty: bool,
+    reconnect_required: bool,
+    status: String,
+}
+
+impl SettingsPanel {
+    pub fn new(settings: DesktopSettings) -> Self {
+        Self {
+            visible: false,
+            selected: 0,
+            settings,
+            dirty: false,
+            reconnect_required: false,
+            status: String::new(),
+        }
+    }
+
+    pub fn visible(&self) -> bool { self.visible }
+    pub fn settings(&self) -> &DesktopSettings { &self.settings }
+    pub fn dirty(&self) -> bool { self.dirty }
+    pub fn reconnect_required(&self) -> bool { self.reconnect_required }
+
+    pub fn set_reconnect_required(&mut self, value: bool) {
+        self.reconnect_required = value;
+    }
+
+    pub fn set_status<S: Into<String>>(&mut self, status: S) {
+        self.status = status.into();
+    }
+
+    pub fn toggle(&mut self) {
+        self.visible = !self.visible;
+        if self.visible && self.status.is_empty() {
+            self.status = format!("F1 toggle | Up/Down select | Left/Right change | Enter activate | settings persisted to {SETTINGS_FILE_NAME}");
+        }
+    }
+
+    pub fn handle_key(&mut self, key: minifb::Key) -> UiAction {
+        use minifb::Key::*;
+        if key == F1 {
+            self.toggle();
+            return UiAction::None;
+        }
+        if !self.visible {
+            return UiAction::None;
+        }
+        match key {
+            Escape => { self.visible = false; UiAction::None }
+            Up => { self.selected = self.selected.saturating_sub(1); UiAction::None }
+            Down => { if self.selected + 1 < Field::ALL.len() { self.selected += 1; } UiAction::None }
+            Left => self.adjust(-1),
+            Right => self.adjust(1),
+            Enter | Space => self.activate(),
+            _ => UiAction::None,
+        }
+    }
+
+    fn adjust(&mut self, dir: i32) -> UiAction {
+        let field = Field::ALL[self.selected];
+        let prev = self.settings.clone();
+        match field {
+            Field::Resolution => {
+                let cur = (self.settings.display_width, self.settings.display_height);
+                let mut idx = RESOLUTIONS.iter().position(|r| *r == cur).unwrap_or(0) as i32;
+                idx = (idx + dir).rem_euclid(RESOLUTIONS.len() as i32);
+                let (w, h) = RESOLUTIONS[idx as usize];
+                self.settings.display_width = w;
+                self.settings.display_height = h;
+            }
+            Field::Fps => {
+                let mut idx = FPS_OPTIONS.iter().position(|f| *f == self.settings.fps).unwrap_or(0) as i32;
+                idx = (idx + dir).rem_euclid(FPS_OPTIONS.len() as i32);
+                self.settings.fps = FPS_OPTIONS[idx as usize];
+            }
+            Field::Aspect => {
+                let opts = [AspectRatio::Auto, AspectRatio::R16x9, AspectRatio::R16x10, AspectRatio::R4x3, AspectRatio::Native];
+                let mut idx = opts.iter().position(|a| *a == self.settings.aspect_ratio).unwrap_or(0) as i32;
+                idx = (idx + dir).rem_euclid(opts.len() as i32);
+                self.settings.aspect_ratio = opts[idx as usize];
+            }
+            Field::WindowMode => {
+                self.settings.window_mode = match self.settings.window_mode {
+                    WindowMode::Windowed => WindowMode::Fullscreen,
+                    WindowMode::Fullscreen => WindowMode::Windowed,
+                };
+            }
+            Field::AudioBackend => {
+                let opts = [AudioBackend::Auto, AudioBackend::SystemDefault, AudioBackend::Disabled];
+                let mut idx = opts.iter().position(|a| *a == self.settings.audio_backend).unwrap_or(0) as i32;
+                idx = (idx + dir).rem_euclid(opts.len() as i32);
+                self.settings.audio_backend = opts[idx as usize];
+            }
+            Field::Volume => {
+                let v = self.settings.volume_percent as i32 + dir * 5;
+                self.settings.volume_percent = v.clamp(0, 100) as u8;
+            }
+            Field::Trace => { self.settings.trace_enabled = !self.settings.trace_enabled; }
+            Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
+            Field::Save | Field::Reconnect | Field::Close => return UiAction::None,
+        }
+        if self.settings != prev {
+            self.dirty = true;
+            if self.settings.reconnect_required_for(&prev) {
+                self.reconnect_required = true;
+                self.status = "Display negotiation changed: explicit reconnect required".into();
+            } else {
+                self.status = "Settings changed (not saved)".into();
+            }
+            UiAction::SettingsChanged
+        } else {
+            UiAction::None
+        }
+    }
+
+    fn activate(&mut self) -> UiAction {
+        match Field::ALL[self.selected] {
+            Field::Save => {
+                // Do NOT clear `dirty` here: the caller must confirm persistence
+                // succeeded via `mark_saved`. On save failure `dirty` stays set
+                // (`mark_save_failed` / `set_status`) so retry and any
+                // exit-time save are not suppressed.
+                self.status = "Settings save requested".into();
+                UiAction::SaveRequested
+            }
+            Field::Reconnect => {
+                self.status = "Reconnect requested".into();
+                UiAction::ReconnectRequested
+            }
+            Field::Close => {
+                self.visible = false;
+                UiAction::CloseRequested
+            }
+            _ => self.adjust(1),
+        }
+    }
+
+    /// Persistence confirmed: clear `dirty`. Only call after a successful
+    /// durable save; never on save failure.
+    pub fn mark_saved(&mut self) {
+        self.dirty = false;
+        self.status = "Settings saved".into();
+    }
+
+    /// Save failed: `dirty` remains set so retry and exit-time save are not
+    /// suppressed; `message` explains the failure to the user.
+    pub fn mark_save_failed<S: Into<String>>(&mut self, message: S) {
+        self.dirty = true;
+        self.status = format!("Save failed: {}", message.into());
+    }
+
+    /// Render a simple overlay into an ARGB/XRGB 0x00RRGGBB buffer.
+    pub fn render(&self, buf: &mut [u32], width: usize, height: usize) {
+        if !self.visible || width == 0 || height == 0 || buf.len() < width * height {
+            return;
+        }
+        let panel_w = width.min(720).saturating_sub(40).max(280);
+        let panel_h = height.min(520).saturating_sub(40).max(240);
+        let x0 = (width - panel_w) / 2;
+        let y0 = (height - panel_h) / 2;
+        // dim background
+        for y in 0..height {
+            for x in 0..width {
+                let px = &mut buf[y * width + x];
+                *px = dim(*px, 2);
+            }
+        }
+        fill_rect(buf, width, height, x0, y0, panel_w, panel_h, 0x00101820);
+        border_rect(buf, width, height, x0, y0, panel_w, panel_h, 0x00A0C0FF);
+        draw_text(buf, width, height, x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
+        draw_text(buf, width, height, x0 + 12, y0 + 28, "F1 close | Up/Down/Left/Right/Enter", 0x0090A8C0);
+        let mut y = y0 + 52;
+        for (i, field) in Field::ALL.iter().enumerate() {
+            if y + 18 > y0 + panel_h - 44 { break; }
+            let selected = i == self.selected;
+            let fg = if selected { 0x00001018 } else { 0x00E0E8F0 };
+            let bg = if selected { 0x0090C8FF } else { 0x00101820 };
+            if selected {
+                fill_rect(buf, width, height, x0 + 8, y - 2, panel_w - 16, 18, bg);
+            }
+            let value = self.field_value(*field);
+            draw_text(buf, width, height, x0 + 12, y, field.label(), fg);
+            draw_text(buf, width, height, x0 + panel_w / 2, y, &value, fg);
+            y += 20;
+        }
+        let status_y = y0 + panel_h - 36;
+        let status = if self.reconnect_required {
+            format!("RECONNECT REQUIRED | {}", self.status)
+        } else if self.dirty {
+            format!("UNSAVED | {}", self.status)
+        } else {
+            self.status.clone()
+        };
+        draw_text(buf, width, height, x0 + 12, status_y, &truncate(&status, (panel_w.saturating_sub(24)) / 8), 0x00FFD080);
+    }
+
+    fn field_value(&self, field: Field) -> String {
+        match field {
+            Field::Resolution => format!("{}x{}", self.settings.display_width, self.settings.display_height),
+            Field::Fps => format!("{}", self.settings.fps),
+            Field::Aspect => self.settings.aspect_ratio.label().into(),
+            Field::WindowMode => self.settings.window_mode.label().into(),
+            Field::AudioBackend => self.settings.audio_backend.label().into(),
+            Field::Volume => format!("{}%", self.settings.volume_percent),
+            Field::Trace => if self.settings.trace_enabled { "on".into() } else { "off".into() },
+            Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
+            Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
+            Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
+            Field::Close => "[Enter]".into(),
+        }
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars { s.to_string() } else { s.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…" }
+}
+
+fn dim(px: u32, shift: u32) -> u32 {
+    let r = ((px >> 16) & 0xFF) >> shift;
+    let g = ((px >> 8) & 0xFF) >> shift;
+    let b = (px & 0xFF) >> shift;
+    (r << 16) | (g << 8) | b
+}
+
+fn fill_rect(buf: &mut [u32], bw: usize, bh: usize, x0: usize, y0: usize, w: usize, h: usize, color: u32) {
+    for y in y0..(y0 + h).min(bh) {
+        for x in x0..(x0 + w).min(bw) {
+            buf[y * bw + x] = color;
+        }
+    }
+}
+
+fn border_rect(buf: &mut [u32], bw: usize, bh: usize, x0: usize, y0: usize, w: usize, h: usize, color: u32) {
+    if w == 0 || h == 0 { return; }
+    let x1 = (x0 + w - 1).min(bw.saturating_sub(1));
+    let y1 = (y0 + h - 1).min(bh.saturating_sub(1));
+    for x in x0..=x1.min(bw.saturating_sub(1)) {
+        if y0 < bh { buf[y0 * bw + x] = color; }
+        if y1 < bh { buf[y1 * bw + x] = color; }
+    }
+    for y in y0..=y1.min(bh.saturating_sub(1)) {
+        if x0 < bw { buf[y * bw + x0] = color; }
+        if x1 < bw { buf[y * bw + x1] = color; }
+    }
+}
+
+// Minimal 5x7 bitmap font for basic ASCII overlay. Keeps no external deps.
+fn glyph(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11],
+        'B' => [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
+        'C' => [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E],
+        'D' => [0x1C,0x12,0x11,0x11,0x11,0x12,0x1C],
+        'E' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F],
+        'F' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10],
+        'G' => [0x0E,0x11,0x10,0x17,0x11,0x11,0x0F],
+        'H' => [0x11,0x11,0x11,0x1F,0x11,0x11,0x11],
+        'I' => [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E],
+        'J' => [0x01,0x01,0x01,0x01,0x11,0x11,0x0E],
+        'K' => [0x11,0x12,0x14,0x18,0x14,0x12,0x11],
+        'L' => [0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
+        'M' => [0x11,0x1B,0x15,0x15,0x11,0x11,0x11],
+        'N' => [0x11,0x19,0x15,0x13,0x11,0x11,0x11],
+        'O' => [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E],
+        'P' => [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
+        'Q' => [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D],
+        'R' => [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11],
+        'S' => [0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E],
+        'T' => [0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
+        'U' => [0x11,0x11,0x11,0x11,0x11,0x11,0x0E],
+        'V' => [0x11,0x11,0x11,0x11,0x11,0x0A,0x04],
+        'W' => [0x11,0x11,0x11,0x15,0x15,0x15,0x0A],
+        'X' => [0x11,0x11,0x0A,0x04,0x0A,0x11,0x11],
+        'Y' => [0x11,0x11,0x0A,0x04,0x04,0x04,0x04],
+        'Z' => [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F],
+        'a' => [0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F],
+        'b' => [0x10,0x10,0x1E,0x11,0x11,0x11,0x1E],
+        'c' => [0x00,0x00,0x0E,0x10,0x10,0x11,0x0E],
+        'd' => [0x01,0x01,0x0F,0x11,0x11,0x11,0x0F],
+        'e' => [0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E],
+        'f' => [0x06,0x09,0x08,0x1C,0x08,0x08,0x08],
+        'g' => [0x00,0x0F,0x11,0x11,0x0F,0x01,0x0E],
+        'h' => [0x10,0x10,0x16,0x19,0x11,0x11,0x11],
+        'i' => [0x04,0x00,0x0C,0x04,0x04,0x04,0x0E],
+        'j' => [0x02,0x00,0x06,0x02,0x02,0x12,0x0C],
+        'k' => [0x10,0x10,0x12,0x14,0x18,0x14,0x12],
+        'l' => [0x0C,0x04,0x04,0x04,0x04,0x04,0x0E],
+        'm' => [0x00,0x00,0x1A,0x15,0x15,0x11,0x11],
+        'n' => [0x00,0x00,0x16,0x19,0x11,0x11,0x11],
+        'o' => [0x00,0x00,0x0E,0x11,0x11,0x11,0x0E],
+        'p' => [0x00,0x00,0x1E,0x11,0x1E,0x10,0x10],
+        'q' => [0x00,0x00,0x0F,0x11,0x0F,0x01,0x01],
+        'r' => [0x00,0x00,0x16,0x19,0x10,0x10,0x10],
+        's' => [0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E],
+        't' => [0x08,0x08,0x1C,0x08,0x08,0x09,0x06],
+        'u' => [0x00,0x00,0x11,0x11,0x11,0x13,0x0D],
+        'v' => [0x00,0x00,0x11,0x11,0x11,0x0A,0x04],
+        'w' => [0x00,0x00,0x11,0x11,0x15,0x15,0x0A],
+        'x' => [0x00,0x00,0x11,0x0A,0x04,0x0A,0x11],
+        'y' => [0x00,0x00,0x11,0x11,0x0F,0x01,0x0E],
+        'z' => [0x00,0x00,0x1F,0x02,0x04,0x08,0x1F],
+        '0' => [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E],
+        '1' => [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E],
+        '2' => [0x0E,0x11,0x01,0x02,0x04,0x08,0x1F],
+        '3' => [0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E],
+        '4' => [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02],
+        '5' => [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E],
+        '6' => [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E],
+        '7' => [0x1F,0x01,0x02,0x04,0x08,0x08,0x08],
+        '8' => [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E],
+        '9' => [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C],
+        ' ' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        ':' => [0x00,0x04,0x00,0x00,0x00,0x04,0x00],
+        '/' => [0x01,0x01,0x02,0x04,0x08,0x10,0x10],
+        '-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00],
+        '_' => [0x00,0x00,0x00,0x00,0x00,0x00,0x1F],
+        '.' => [0x00,0x00,0x00,0x00,0x00,0x06,0x06],
+        '%' => [0x19,0x19,0x02,0x04,0x08,0x13,0x13],
+        '[' => [0x0E,0x08,0x08,0x08,0x08,0x08,0x0E],
+        ']' => [0x0E,0x02,0x02,0x02,0x02,0x02,0x0E],
+        '|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
+        '=' => [0x00,0x00,0x1F,0x00,0x1F,0x00,0x00],
+        '+' => [0x00,0x04,0x04,0x1F,0x04,0x04,0x00],
+        '(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+        ')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+        '@' => [0x0E,0x11,0x17,0x15,0x17,0x10,0x0E],
+        _ => [0x1F,0x11,0x02,0x04,0x04,0x00,0x04], // '?'
+    }
+}
+
+fn draw_text(buf: &mut [u32], bw: usize, bh: usize, x: usize, y: usize, text: &str, color: u32) {
+    let mut cx = x;
+    for ch in text.chars() {
+        if cx + 6 > bw { break; }
+        let g = glyph(ch);
+        for (row, bits) in g.iter().enumerate() {
+            let py = y + row;
+            if py >= bh { continue; }
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    let px = cx + col;
+                    if px < bw { buf[py * bw + px] = color; }
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minifb::Key;
+
+    #[test]
+    fn toggle_and_adjust_resolution() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert!(!p.visible());
+        p.handle_key(Key::F1);
+        assert!(p.visible());
+        p.handle_key(Key::Right); // resolution default 800x480 -> next
+        assert_ne!(p.settings().display_width, 800);
+        assert!(p.dirty());
+        assert!(p.reconnect_required());
+    }
+
+    #[test]
+    fn save_and_reconnect_actions() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        // navigate to Save (index 8)
+        for _ in 0..8 { p.handle_key(Key::Down); }
+        let a = p.handle_key(Key::Enter);
+        assert_eq!(a, UiAction::SaveRequested);
+        p.handle_key(Key::Down);
+        let a = p.handle_key(Key::Enter);
+        assert_eq!(a, UiAction::ReconnectRequested);
+    }
+
+    #[test]
+    fn render_does_not_panic() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        let mut buf = vec![0u32; 320 * 240];
+        p.render(&mut buf, 320, 240);
+        assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    fn panel_on_save_field() -> SettingsPanel {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        for _ in 0..8 { p.handle_key(Key::Down); } // Save is index 8
+        p
+    }
+
+    #[test]
+    fn save_request_does_not_clear_dirty_before_io_success() {
+        let mut p = panel_on_save_field();
+        // Make a real change so dirty is set.
+        p.selected = 0;
+        p.handle_key(Key::Right);
+        assert!(p.dirty());
+        p.selected = 8;
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        // dirty survives until caller confirms a durable save
+        assert!(p.dirty(), "Save must not clear dirty before I/O success");
+        p.mark_saved();
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn failed_save_keeps_dirty_and_allows_retry() {
+        let mut p = panel_on_save_field();
+        p.selected = 0;
+        p.handle_key(Key::Right);
+        p.selected = 8;
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        // caller reports save failure
+        p.mark_save_failed("disk full");
+        assert!(p.dirty(), "failed save must keep dirty");
+        // retry is not suppressed: Save can be activated again
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        assert!(p.dirty());
+        // and a later confirmed save clears dirty
+        p.mark_saved();
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn save_without_changes_still_requests_save_and_stays_clean() {
+        let mut p = panel_on_save_field();
+        assert!(!p.dirty());
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
+        assert!(!p.dirty());
+    }
+
+    #[test]
+    fn escape_closes_panel_without_clearing_dirty_or_emitting_action() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        p.handle_key(Key::Right); // dirty
+        assert!(p.visible() && p.dirty());
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert!(!p.visible(), "Escape closes panel");
+        assert!(p.dirty(), "closing must not discard unsaved changes");
+    }
+
+    #[test]
+    fn hidden_panel_ignores_input_except_f1_toggle() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert_eq!(p.handle_key(Key::Enter), UiAction::None);
+        assert_eq!(p.handle_key(Key::Left), UiAction::None);
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert!(!p.visible());
+        assert!(!p.dirty());
+        p.handle_key(Key::F1);
+        assert!(p.visible());
+    }
+
+    #[test]
+    fn navigation_is_bounded() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        for _ in 0..50 { p.handle_key(Key::Down); }
+        // bottom-most field is Close; no panic, no out-of-range selection
+        assert_eq!(p.handle_key(Key::Enter), UiAction::CloseRequested);
+        assert!(!p.visible());
+        // re-open and bound the top
+        p.toggle();
+        for _ in 0..50 { p.handle_key(Key::Up); }
+        p.handle_key(Key::Right); // adjust top field (Resolution)
+        assert!(p.dirty());
+    }
+}

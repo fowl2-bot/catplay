@@ -6,7 +6,7 @@ use crate::{
     software::{DecodedFrame, H264Decoder},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use std::{
     error::Error,
     sync::{
@@ -647,6 +647,27 @@ pub fn run_source_with_shutdown(
     limit: Option<Duration>,
     shutdown: Option<Arc<AtomicBool>>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_ui_shutdown(source, title, play_audio, limit, None, None, shutdown, None)
+}
+
+pub fn run_source_with_ui(source: Arc<dyn PresentationSource>, title: &str, play_audio: bool, limit: Option<Duration>, ui: Option<&mut crate::ui::SettingsPanel>, config_path: Option<&std::path::Path>) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_ui_actions(source, title, play_audio, limit, ui, config_path, None)
+}
+
+pub fn run_source_with_ui_actions(source: Arc<dyn PresentationSource>, title: &str, play_audio: bool, limit: Option<Duration>, ui: Option<&mut crate::ui::SettingsPanel>, config_path: Option<&std::path::Path>, on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_ui_shutdown(source, title, play_audio, limit, ui, config_path, None, on_action)
+}
+
+pub fn run_source_with_ui_shutdown(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    mut ui: Option<&mut crate::ui::SettingsPanel>,
+    config_path: Option<&std::path::Path>,
+    shutdown: Option<Arc<AtomicBool>>,
+    mut on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
     if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
         return Err("unsupported display geometry".into());
@@ -669,6 +690,7 @@ pub fn run_source_with_shutdown(
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
     let blank = vec![0; w * h];
+    let mut overlay_buf: Vec<u32> = Vec::new();
     let mut touch = Touch::default();
     let mut audio = AudioController::new();
     let start = Instant::now();
@@ -679,13 +701,42 @@ pub fn run_source_with_shutdown(
     let mut win_generation: Option<u64> = None;
     let mut last_trace = Instant::now();
     let result = (|| -> Result<(), Box<dyn Error>> {
-        while window.is_open()
-            && !window.is_key_down(Key::Escape)
-            && limit.is_none_or(|d| start.elapsed() < d)
-            && !shutdown
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
+        while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let keys = window.get_keys_pressed(KeyRepeat::No);
+            let mut ui_visible = false;
+            if let Some(panel) = ui.as_deref_mut() {
+                for key in &keys {
+                    let action = panel.handle_key(*key);
+                    match action {
+                        crate::ui::UiAction::SaveRequested => {
+                            if let Some(path) = config_path {
+                                match crate::settings::save_settings(path, panel.settings()) {
+                                    Ok(()) => panel.mark_saved(),
+                                    Err(e) => panel.set_status(format!("Save failed: {e}")),
+                                }
+                            } else {
+                                panel.set_status("No config path configured");
+                            }
+                        }
+                        crate::ui::UiAction::ReconnectRequested
+                        | crate::ui::UiAction::SettingsChanged => {
+                            if let Some(cb) = on_action.as_deref_mut() {
+                                if let Some(msg) = cb(action, panel.settings()) {
+                                    panel.set_status(msg);
+                                }
+                            } else if action == crate::ui::UiAction::ReconnectRequested {
+                                panel.set_status("Reconnect requested (apply on next session/restart)");
+                                panel.set_reconnect_required(false);
+                            }
+                        }
+                        crate::ui::UiAction::CloseRequested | crate::ui::UiAction::None => {}
+                    }
+                }
+                ui_visible = panel.visible();
+            }
+            if !ui_visible && window.is_key_down(Key::Escape) {
+                break;
+            }
             if pending
                 .as_ref()
                 .is_some_and(|(_, f)| !source.is_current(f.generation))
@@ -761,6 +812,7 @@ pub fn run_source_with_shutdown(
                 display: (dw, dh),
             };
             let active = window.is_active()
+                && !ui_visible
                 && shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
@@ -869,11 +921,17 @@ pub fn run_source_with_shutdown(
             // Check again immediately before submission. Native window submission
             // and receiver ownership change are not atomic; next tick clears the
             // surface. Strict GPU fencing is a later hardware-integration gate.
-            if let Some(f) = shown
-                .as_ref()
+            let source_frame = shown.as_ref()
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
-                .filter(|f| f.width * h == f.height * w)
-            {
+                .filter(|f| f.width * h == f.height * w);
+            if ui_visible {
+                let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
+                overlay_buf.clear();
+                overlay_buf.extend_from_slice(pixels);
+                if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf, ow, oh); }
+                window.update_with_buffer(&overlay_buf, ow, oh)?;
+                if source_frame.is_some() { stats.submissions += 1; }
+            } else if let Some(f) = source_frame {
                 window.update_with_buffer(&f.pixels, f.width, f.height)?;
                 stats.submissions += 1;
             } else if shown.as_ref().is_some() {
