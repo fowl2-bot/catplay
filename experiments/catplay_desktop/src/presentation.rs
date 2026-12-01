@@ -131,6 +131,20 @@ pub fn run_source_with_ui(
     mut ui: Option<&mut crate::ui::SettingsPanel>,
     config_path: Option<&std::path::Path>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_ui_actions(source, title, play_audio, limit, ui, config_path, None)
+}
+
+/// Like `run_source_with_ui`, but invokes `on_action` for settings UI actions so
+/// callers can wire negotiated display/reconnect to a receiver or other runtime.
+pub fn run_source_with_ui_actions(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    mut ui: Option<&mut crate::ui::SettingsPanel>,
+    config_path: Option<&std::path::Path>,
+    mut on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
     if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
         return Err("unsupported display geometry".into());
@@ -164,7 +178,8 @@ pub fn run_source_with_ui(
             let mut ui_visible = false;
             if let Some(panel) = ui.as_deref_mut() {
                 for key in &keys {
-                    match panel.handle_key(*key) {
+                    let action = panel.handle_key(*key);
+                    match action {
                         crate::ui::UiAction::SaveRequested => {
                             if let Some(path) = config_path {
                                 match crate::settings::save_settings(path, panel.settings()) {
@@ -175,13 +190,18 @@ pub fn run_source_with_ui(
                                 panel.set_status("No config path configured");
                             }
                         }
-                        crate::ui::UiAction::ReconnectRequested => {
-                            panel.set_status("Reconnect requested (apply on next session/restart)");
-                            panel.set_reconnect_required(false);
+                        crate::ui::UiAction::ReconnectRequested
+                        | crate::ui::UiAction::SettingsChanged => {
+                            if let Some(cb) = on_action.as_deref_mut() {
+                                if let Some(msg) = cb(action, panel.settings()) {
+                                    panel.set_status(msg);
+                                }
+                            } else if action == crate::ui::UiAction::ReconnectRequested {
+                                panel.set_status("Reconnect requested (apply on next session/restart)");
+                                panel.set_reconnect_required(false);
+                            }
                         }
-                        crate::ui::UiAction::SettingsChanged
-                        | crate::ui::UiAction::CloseRequested
-                        | crate::ui::UiAction::None => {}
+                        crate::ui::UiAction::CloseRequested | crate::ui::UiAction::None => {}
                     }
                 }
                 ui_visible = panel.visible();
