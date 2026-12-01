@@ -95,7 +95,8 @@ pub fn offline_checks() -> Vec<Check> {
             Status::Documented,
             "The probe crate includes a Windows lifecycle wrapper for WiFiDirectAdvertisementPublisher with state transitions, StatusChanged callbacks, adapter identification, cleanup, and observed-channel reporting.",
         )
-        .detail("Lifecycle module: windows_radio_probe::wifi_direct_lifecycle (cfg(windows) implementation + cross-platform synthetic state machine).")
+        .detail("Reusable runtime library: catplay_wifi_direct::lifecycle (cfg(windows) implementation + cross-platform synthetic state machine).")
+        .detail("Probe re-export: windows_radio_probe::wifi_direct_lifecycle.")
         .detail("No live radio activation is performed by synthetic tests; start() is explicit and documented as live radio action."),
         Check::new(
             "wifi-direct-no-hidden-ssid-control",

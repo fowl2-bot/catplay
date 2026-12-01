@@ -8,6 +8,7 @@ description = "Offline-first Windows Wi-Fi Direct legacy AP and Bluetooth Classi
 [workspace]
 
 [dependencies]
+catplay_wifi_direct = { path = "../catplay_wifi_direct" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

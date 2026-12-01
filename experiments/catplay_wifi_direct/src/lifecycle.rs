@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 ///
 /// Channel pinning is intentionally not supported by the public WinRT API; the
 /// observed channel is reported after start when the platform exposes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacyApConfig {
     /// Optional explicit Wi-Fi adapter ID. When `None`, the default adapter is
     /// resolved at start time and recorded in lifecycle events.
@@ -39,6 +39,20 @@ impl Default for LegacyApConfig {
             passphrase: None,
             autonomous_group_owner: true,
         }
+    }
+}
+
+impl fmt::Debug for LegacyApConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LegacyApConfig")
+            .field("adapter_id", &self.adapter_id)
+            .field("ssid", &self.ssid)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("autonomous_group_owner", &self.autonomous_group_owner)
+            .finish()
     }
 }
 
@@ -164,6 +178,7 @@ pub enum LifecycleErrorKind {
     AlreadyStarted,
     NotStarted,
     Cleanup,
+    StopUncertain,
 }
 
 impl LifecycleErrorKind {
@@ -177,6 +192,7 @@ impl LifecycleErrorKind {
             Self::AlreadyStarted => "already_started",
             Self::NotStarted => "not_started",
             Self::Cleanup => "cleanup",
+            Self::StopUncertain => "stop_uncertain",
         }
     }
 }
@@ -215,10 +231,12 @@ impl std::error::Error for LifecycleError {}
 /// Event emitted by the lifecycle. Callbacks must not perform live radio actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleEvent {
+    pub generation: u64,
     pub state: LifecycleState,
     pub status: Option<PublisherStatus>,
     pub adapter: AdapterIdentity,
     pub observed_channel: ObservedChannel,
+    pub effective_ssid: Option<String>,
     pub error: Option<LifecycleError>,
     pub detail: Option<String>,
 }
@@ -227,14 +245,43 @@ pub struct LifecycleEvent {
 pub type LifecycleCallback = Arc<dyn Fn(LifecycleEvent) + Send + Sync + 'static>;
 
 /// A snapshot suitable for status/reporting surfaces.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct LifecycleSnapshot {
+    pub generation: u64,
     pub state: LifecycleState,
     pub status: Option<PublisherStatus>,
     pub adapter: AdapterIdentity,
     pub observed_channel: ObservedChannel,
+    pub effective_ssid: Option<String>,
+    effective_passphrase: Option<String>,
     pub last_error: Option<LifecycleError>,
     pub started: bool,
+}
+
+impl fmt::Debug for LifecycleSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LifecycleSnapshot")
+            .field("generation", &self.generation)
+            .field("state", &self.state)
+            .field("status", &self.status)
+            .field("adapter", &self.adapter)
+            .field("observed_channel", &self.observed_channel)
+            .field("effective_ssid", &self.effective_ssid)
+            .field(
+                "effective_passphrase",
+                &self.effective_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("last_error", &self.last_error)
+            .field("started", &self.started)
+            .finish()
+    }
+}
+
+impl LifecycleSnapshot {
+    /// Effective passphrase for iAP2/Wi-Fi Direct integration. Not exposed via Debug.
+    pub fn effective_passphrase(&self) -> Option<&str> {
+        self.effective_passphrase.as_deref()
+    }
 }
 
 impl Default for LifecycleState {
@@ -258,29 +305,22 @@ impl fmt::Debug for Inner {
     }
 }
 
-impl Inner {
-    fn emit(&mut self, detail: Option<String>) {
-        let event = LifecycleEvent {
-            state: self.snapshot.state,
-            status: self.snapshot.status,
-            adapter: self.snapshot.adapter.clone(),
-            observed_channel: self.snapshot.observed_channel.clone(),
-            error: self.snapshot.last_error.clone(),
-            detail,
-        };
-        let callbacks = self.callbacks.clone();
-        drop(callbacks.iter().map(|cb| cb(event.clone())).collect::<Vec<_>>());
+fn make_event(snapshot: &LifecycleSnapshot, detail: Option<String>) -> LifecycleEvent {
+    LifecycleEvent {
+        generation: snapshot.generation,
+        state: snapshot.state,
+        status: snapshot.status,
+        adapter: snapshot.adapter.clone(),
+        observed_channel: snapshot.observed_channel.clone(),
+        effective_ssid: snapshot.effective_ssid.clone(),
+        error: snapshot.last_error.clone(),
+        detail,
     }
+}
 
-    fn transition(&mut self, state: LifecycleState, detail: impl Into<Option<String>>) {
-        self.snapshot.state = state;
-        self.emit(detail.into());
-    }
-
-    fn fail(&mut self, err: LifecycleError) {
-        self.snapshot.state = LifecycleState::Failed;
-        self.snapshot.last_error = Some(err);
-        self.emit(Some("lifecycle failure".to_string()));
+fn invoke_callbacks(callbacks: Vec<LifecycleCallback>, event: LifecycleEvent) {
+    for cb in callbacks {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event.clone())));
     }
 }
 
@@ -305,88 +345,203 @@ impl LifecycleStateMachine {
         self.inner.lock().expect("lifecycle mutex poisoned").snapshot.clone()
     }
 
+    fn mutate_and_emit<F>(&self, f: F)
+    where
+        F: FnOnce(&mut LifecycleSnapshot) -> Option<String>,
+    {
+        let (callbacks, event) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            let detail = f(&mut inner.snapshot);
+            let event = make_event(&inner.snapshot, detail);
+            (inner.callbacks.clone(), event)
+        };
+        invoke_callbacks(callbacks, event);
+    }
+
     pub fn set_adapter(&self, adapter: AdapterIdentity) {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        inner.snapshot.adapter = adapter;
-        inner.emit(Some("adapter identified".to_string()));
+        self.mutate_and_emit(|snap| {
+            snap.adapter = adapter;
+            Some("adapter identified".to_string())
+        });
+    }
+
+    pub fn set_effective_credentials(&self, ssid: Option<String>, passphrase: Option<String>) {
+        self.mutate_and_emit(|snap| {
+            snap.effective_ssid = ssid;
+            snap.effective_passphrase = passphrase;
+            Some("effective credentials updated".to_string())
+        });
     }
 
     pub fn set_observed_channel(&self, channel: ObservedChannel) {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        inner.snapshot.observed_channel = channel;
-        inner.emit(Some("observed channel updated".to_string()));
+        self.mutate_and_emit(|snap| {
+            snap.observed_channel = channel;
+            Some("observed channel updated".to_string())
+        });
     }
 
-    pub fn begin_start(&self) -> Result<(), LifecycleError> {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        match inner.snapshot.state {
-            LifecycleState::Starting | LifecycleState::Started => {
-                return Err(LifecycleError::new(
-                    LifecycleErrorKind::AlreadyStarted,
-                    "start",
-                    "publisher is already starting/started",
-                ))
+    /// Like set_observed_channel but only applies if generation matches.
+    pub fn set_observed_channel_for_generation(&self, generation: u64, channel: ObservedChannel) -> bool {
+        let mut applied = false;
+        let (callbacks, event) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            if inner.snapshot.generation != generation {
+                return false;
             }
-            _ => {}
+            inner.snapshot.observed_channel = channel;
+            applied = true;
+            let event = make_event(&inner.snapshot, Some("observed channel updated".to_string()));
+            (inner.callbacks.clone(), event)
+        };
+        if applied {
+            invoke_callbacks(callbacks, event);
         }
-        inner.snapshot.last_error = None;
-        inner.snapshot.started = false;
-        inner.transition(LifecycleState::Starting, Some("start requested".to_string()));
-        Ok(())
+        applied
     }
 
-    pub fn begin_stop(&self) -> Result<(), LifecycleError> {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        match inner.snapshot.state {
-            LifecycleState::Started | LifecycleState::Starting => {
-                inner.transition(LifecycleState::Stopping, Some("stop requested".to_string()));
-                Ok(())
+    pub fn begin_start(&self) -> Result<u64, LifecycleError> {
+        let (callbacks, event, generation) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            match inner.snapshot.state {
+                LifecycleState::Starting | LifecycleState::Started => {
+                    return Err(LifecycleError::new(
+                        LifecycleErrorKind::AlreadyStarted,
+                        "start",
+                        "publisher is already starting/started",
+                    ))
+                }
+                LifecycleState::Stopping => {
+                    return Err(LifecycleError::new(
+                        LifecycleErrorKind::WinRt,
+                        "start",
+                        "publisher is stopping; wait for terminal stop before restarting",
+                    ))
+                }
+                _ => {}
             }
-            LifecycleState::Idle | LifecycleState::Stopped | LifecycleState::Failed => {
-                inner.snapshot.started = false;
-                inner.transition(LifecycleState::Stopped, Some("stop no-op".to_string()));
-                Ok(())
-            }
-            LifecycleState::Stopping => Ok(()),
-        }
+            inner.snapshot.generation = inner.snapshot.generation.saturating_add(1);
+            inner.snapshot.state = LifecycleState::Starting;
+            inner.snapshot.status = None;
+            inner.snapshot.observed_channel = ObservedChannel::default();
+            inner.snapshot.last_error = None;
+            inner.snapshot.started = false;
+            let event = make_event(&inner.snapshot, Some("start requested".to_string()));
+            let generation = inner.snapshot.generation;
+            (inner.callbacks.clone(), event, generation)
+        };
+        invoke_callbacks(callbacks, event);
+        Ok(generation)
     }
 
-    pub fn apply_publisher_status(&self, status: PublisherStatus) {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        inner.snapshot.status = Some(status);
-        match status {
-            PublisherStatus::Started => {
-                inner.snapshot.started = true;
-                inner.snapshot.last_error = None;
-                inner.transition(LifecycleState::Started, Some("publisher started".to_string()));
+    pub fn begin_stop(&self) -> Result<u64, LifecycleError> {
+        let (callbacks, event, generation) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            let generation = inner.snapshot.generation;
+            match inner.snapshot.state {
+                LifecycleState::Started | LifecycleState::Starting => {
+                    inner.snapshot.state = LifecycleState::Stopping;
+                    let event = make_event(&inner.snapshot, Some("stop requested".to_string()));
+                    (inner.callbacks.clone(), event, generation)
+                }
+                LifecycleState::Idle | LifecycleState::Stopped | LifecycleState::Failed => {
+                    inner.snapshot.started = false;
+                    inner.snapshot.state = LifecycleState::Stopped;
+                    let event = make_event(&inner.snapshot, Some("stop no-op".to_string()));
+                    (inner.callbacks.clone(), event, generation)
+                }
+                LifecycleState::Stopping => {
+                    return Ok(generation);
+                }
             }
-            PublisherStatus::Stopped | PublisherStatus::Created => {
-                inner.snapshot.started = false;
-                inner.transition(LifecycleState::Stopped, Some("publisher stopped".to_string()));
+        };
+        invoke_callbacks(callbacks, event);
+        Ok(generation)
+    }
+
+    /// Apply a publisher status for the given generation. Returns false if the event is stale.
+    pub fn apply_publisher_status_for_generation(&self, generation: u64, status: PublisherStatus) -> bool {
+        let (callbacks, event) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            if inner.snapshot.generation != generation {
+                return false;
             }
-            PublisherStatus::Aborted => {
-                inner.snapshot.started = false;
-                inner.fail(LifecycleError::new(
-                    LifecycleErrorKind::WinRt,
-                    "status_changed",
-                    "publisher reported Aborted",
-                ));
+            // Do not let late Started override an explicit stop request.
+            if inner.snapshot.state == LifecycleState::Stopping && status == PublisherStatus::Started {
+                inner.snapshot.status = Some(status);
+                let event = make_event(
+                    &inner.snapshot,
+                    Some("ignored late Started while stopping".to_string()),
+                );
+                return {
+                    let callbacks = inner.callbacks.clone();
+                    drop(inner);
+                    invoke_callbacks(callbacks, event);
+                    true
+                };
             }
-            PublisherStatus::Unknown(v) => {
-                inner.snapshot.started = false;
-                inner.fail(LifecycleError::new(
-                    LifecycleErrorKind::WinRt,
-                    "status_changed",
-                    format!("publisher reported unknown status {v}"),
-                ));
+            inner.snapshot.status = Some(status);
+            match status {
+                PublisherStatus::Started => {
+                    inner.snapshot.started = true;
+                    inner.snapshot.last_error = None;
+                    inner.snapshot.state = LifecycleState::Started;
+                    let event = make_event(&inner.snapshot, Some("publisher started".to_string()));
+                    (inner.callbacks.clone(), event)
+                }
+                PublisherStatus::Stopped | PublisherStatus::Created => {
+                    inner.snapshot.started = false;
+                    inner.snapshot.state = LifecycleState::Stopped;
+                    let event = make_event(&inner.snapshot, Some("publisher stopped".to_string()));
+                    (inner.callbacks.clone(), event)
+                }
+                PublisherStatus::Aborted => {
+                    inner.snapshot.started = false;
+                    inner.snapshot.state = LifecycleState::Failed;
+                    inner.snapshot.last_error = Some(LifecycleError::new(
+                        LifecycleErrorKind::WinRt,
+                        "status_changed",
+                        "publisher reported Aborted",
+                    ));
+                    let event = make_event(&inner.snapshot, Some("lifecycle failure".to_string()));
+                    (inner.callbacks.clone(), event)
+                }
+                PublisherStatus::Unknown(v) => {
+                    inner.snapshot.started = false;
+                    inner.snapshot.state = LifecycleState::Failed;
+                    inner.snapshot.last_error = Some(LifecycleError::new(
+                        LifecycleErrorKind::WinRt,
+                        "status_changed",
+                        format!("publisher reported unknown status {v}"),
+                    ));
+                    let event = make_event(&inner.snapshot, Some("lifecycle failure".to_string()));
+                    (inner.callbacks.clone(), event)
+                }
             }
-        }
+        };
+        invoke_callbacks(callbacks, event);
+        true
     }
 
     pub fn fail(&self, err: LifecycleError) {
-        let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
-        inner.snapshot.started = false;
-        inner.fail(err);
+        self.fail_for_generation(None, err);
+    }
+
+    pub fn fail_for_generation(&self, generation: Option<u64>, err: LifecycleError) -> bool {
+        let (callbacks, event) = {
+            let mut inner = self.inner.lock().expect("lifecycle mutex poisoned");
+            if let Some(g) = generation {
+                if inner.snapshot.generation != g {
+                    return false;
+                }
+            }
+            inner.snapshot.started = false;
+            inner.snapshot.state = LifecycleState::Failed;
+            inner.snapshot.last_error = Some(err);
+            let event = make_event(&inner.snapshot, Some("lifecycle failure".to_string()));
+            (inner.callbacks.clone(), event)
+        };
+        invoke_callbacks(callbacks, event);
+        true
     }
 }
 
@@ -458,13 +613,17 @@ mod windows_impl {
     }
 
     fn observe_channel_best_effort() -> ObservedChannel {
+        // Best-effort only: WlanQueryInterface reports per WLAN interface channel.
+        // We cannot reliably correlate a WLAN interface to the Wi-Fi Direct GO
+        // without OS-specific correlation; reporting a wrong home STA channel is worse
+        // than unknown. Also channel number alone is ambiguous across bands in general.
         unsafe {
             let mut negotiated: u32 = 0;
             let mut handle: HANDLE = HANDLE::default();
             let rc = WlanOpenHandle(WLAN_API_VERSION_2_0, None, &mut negotiated, &mut handle);
             if rc != 0 {
                 return ObservedChannel {
-                    note: Some(format!("WlanOpenHandle failed: WIN32_ERROR({rc})")),
+                    note: Some(format!("WlanOpenHandle failed: WIN32_ERROR({rc}); channel not observed")),
                     ..Default::default()
                 };
             }
@@ -473,16 +632,13 @@ mod windows_impl {
             if rc != 0 || list.is_null() {
                 let _ = WlanCloseHandle(handle, None);
                 return ObservedChannel {
-                    note: Some(format!("WlanEnumInterfaces failed: WIN32_ERROR({rc})")),
+                    note: Some(format!("WlanEnumInterfaces failed: WIN32_ERROR({rc}); channel not observed")),
                     ..Default::default()
                 };
             }
             let count = (*list).dwNumberOfItems as usize;
             let first = &(*list).InterfaceInfo as *const _ as *const windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO;
-            let mut observed = ObservedChannel {
-                note: Some("no Wi-Fi Direct/hosted interface channel observed".to_string()),
-                ..Default::default()
-            };
+            let mut candidates: Vec<(u32, String)> = Vec::new();
             for i in 0..count {
                 let info = &*first.add(i);
                 let mut data_size: u32 = 0;
@@ -498,28 +654,42 @@ mod windows_impl {
                 );
                 if rc == 0 && !data.is_null() && data_size as usize >= std::mem::size_of::<u32>() {
                     let channel = *(data as *const u32);
-                    WlanFreeMemory(data);
                     if channel > 0 {
-                        let freq = channel_to_freq_mhz(channel);
-                        observed = ObservedChannel {
-                            channel: Some(channel),
-                            frequency_mhz: freq,
-                            band: freq.map(band_for_freq).map(str::to_string),
-                            source: Some("WlanQueryInterface(wlan_intf_opcode_channel_number)".to_string()),
-                            note: Some(format!(
-                                "observed from WLAN interface {:?}; verify it corresponds to the active Wi-Fi Direct GO",
-                                info.InterfaceGuid
-                            )),
-                        };
-                        break;
+                        candidates.push((channel, format!("{:?}", info.InterfaceGuid)));
                     }
-                } else if !data.is_null() {
+                }
+                if !data.is_null() {
                     WlanFreeMemory(data);
                 }
             }
             WlanFreeMemory(list as *const c_void);
             let _ = WlanCloseHandle(handle, None);
-            observed
+
+            match candidates.len() {
+                0 => ObservedChannel {
+                    note: Some("no WLAN interface channel observed".to_string()),
+                    ..Default::default()
+                },
+                1 => {
+                    let (channel, iface) = &candidates[0];
+                    ObservedChannel {
+                        channel: Some(*channel),
+                        frequency_mhz: None,
+                        band: None,
+                        source: Some("WlanQueryInterface(wlan_intf_opcode_channel_number)".to_string()),
+                        note: Some(format!(
+                            "uncorrelated WLAN interface {iface} reported channel {channel}; not proven to be the Wi-Fi Direct GO; frequency/band omitted because channel number alone is ambiguous across bands"
+                        )),
+                    }
+                }
+                _ => ObservedChannel {
+                    note: Some(format!(
+                        "multiple WLAN interface channels observed ({:?}); cannot safely attribute to Wi-Fi Direct GO",
+                        candidates
+                    )),
+                    ..Default::default()
+                },
+            }
         }
     }
 
@@ -547,9 +717,10 @@ mod windows_impl {
     fn identify_adapter(config: &LegacyApConfig) -> Result<AdapterIdentity, LifecycleError> {
         let explicit = config.adapter_id.is_some();
         if let Some(requested) = &config.adapter_id {
-            // Best-effort validation via DeviceInformation. WiFiDirectAdvertisementPublisher does not bind to adapter.
-            let aqs = "System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
-            let found = DeviceInformation::FindAllAsyncAqsFilter(&HSTRING::from(aqs))
+            // Best-effort validation: check Wi-Fi adapter device selector, not arbitrary interfaces.
+            let selector = WiFiAdapter::GetDeviceSelector()
+                .map_err(|e| winrt_err(LifecycleErrorKind::AdapterUnavailable, "identify_adapter", e))?;
+            let found = DeviceInformation::FindAllAsyncAqsFilter(&selector)
                 .map_err(|e| winrt_err(LifecycleErrorKind::AdapterUnavailable, "identify_adapter", e))?
                 .get()
                 .map_err(|e| winrt_err(LifecycleErrorKind::AdapterUnavailable, "identify_adapter", e))?;
@@ -561,7 +732,7 @@ mod windows_impl {
                         let name = item.Name().map(|s| s.to_string()).ok();
                         matched = Some(AdapterIdentity {
                             id: Some(id),
-                            description: name,
+                            description: name.map(|n| format!("{n} (requested Wi-Fi adapter; WinRT publisher is not adapter-bound by public API)")),
                             explicit: true,
                             wifi_direct_supported: None,
                         });
@@ -575,7 +746,7 @@ mod windows_impl {
             return Err(LifecycleError::new(
                 LifecycleErrorKind::AdapterUnavailable,
                 "identify_adapter",
-                format!("requested adapter ID not found: {requested}"),
+                format!("requested adapter ID not found among Wi-Fi adapters: {requested}"),
             ));
         }
 
@@ -591,12 +762,14 @@ mod windows_impl {
                 "no Wi-Fi adapters found",
             ));
         }
-        let _first = adapters.GetAt(0).map_err(|e| winrt_err(LifecycleErrorKind::AdapterUnavailable, "identify_adapter", e))?;
         Ok(AdapterIdentity {
-            id: config.adapter_id.clone(),
-            description: Some("default/system-selected Wi-Fi adapter present; WinRT WiFiDirectAdvertisementPublisher is not adapter-bound by public API".to_string()),
-            explicit,
-            wifi_direct_supported: Some(true),
+            id: None,
+            description: Some(
+                "Wi-Fi adapter(s) present; WinRT WiFiDirectAdvertisementPublisher is not adapter-bound by public API; actual AP interface not identified"
+                    .to_string(),
+            ),
+            explicit: false,
+            wifi_direct_supported: None,
         })
     }
 
@@ -624,7 +797,6 @@ mod windows_impl {
             let publisher = WiFiDirectAdvertisementPublisher::new()
                 .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "create_publisher", e))?;
 
-            // Configure advertisement/legacy settings without starting.
             let adv = publisher
                 .Advertisement()
                 .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "advertisement", e))?;
@@ -644,6 +816,9 @@ mod windows_impl {
                     .SetPassphrase(&pass)
                     .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "legacy_set_passphrase", e))?;
             }
+            let effective_ssid = legacy.Ssid().ok().map(|s| s.to_string());
+            let effective_passphrase = legacy.Passphrase().ok().and_then(|c| c.Password().ok()).map(|s| s.to_string());
+            state.set_effective_credentials(effective_ssid, effective_passphrase);
 
             let mut lifecycle = Self { state, publisher, status_token: None };
             lifecycle.register_status_handler()?;
@@ -657,23 +832,26 @@ mod windows_impl {
                 WiFiDirectAdvertisementPublisherStatusChangedEventArgs,
             >::new(move |_sender, args| {
                 if let Some(args) = args.as_ref() {
+                    let generation = state.snapshot().generation;
                     if let Ok(status) = args.Status() {
                         let mapped = map_status(status);
-                        state.apply_publisher_status(mapped);
-                        if mapped == PublisherStatus::Started {
+                        let applied = state.apply_publisher_status_for_generation(generation, mapped);
+                        if applied && mapped == PublisherStatus::Started {
                             let channel = observe_channel_best_effort();
-                            state.set_observed_channel(channel);
+                            let _ = state.set_observed_channel_for_generation(generation, channel);
                         }
                     }
                     if let Ok(err) = args.Error() {
-                        // WiFiDirectError is an enum; report as detail via failure only on non-success states.
                         let raw = err.0;
                         if raw != 0 {
-                            state.fail(LifecycleError::new(
-                                LifecycleErrorKind::WinRt,
-                                "status_changed_error",
-                                format!("WiFiDirectError code {raw}"),
-                            ));
+                            let _ = state.fail_for_generation(
+                                Some(generation),
+                                LifecycleError::new(
+                                    LifecycleErrorKind::WinRt,
+                                    "status_changed_error",
+                                    format!("WiFiDirectError code {raw}"),
+                                ),
+                            );
                         }
                     }
                 }
@@ -698,54 +876,62 @@ mod windows_impl {
         /// Starts advertisement. This performs a live radio action on Windows.
         /// Callers must not invoke this in synthetic tests.
         pub fn start(&self) -> Result<(), LifecycleError> {
-            self.state.begin_start()?;
-            self.publisher.Start().map_err(|e| {
+            let generation = self.state.begin_start()?;
+            if let Err(e) = self.publisher.Start() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "start", e);
-                self.state.fail(err.clone());
-                err
-            })?;
+                let _ = self.state.fail_for_generation(Some(generation), err.clone());
+                return Err(err);
+            }
             Ok(())
         }
 
         /// Stops advertisement. Safe to call even if not started.
         pub fn stop(&self) -> Result<(), LifecycleError> {
-            self.state.begin_stop()?;
-            self.publisher.Stop().map_err(|e| {
+            let generation = self.state.begin_stop()?;
+            if let Err(e) = self.publisher.Stop() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "stop", e);
-                self.state.fail(err.clone());
-                err
-            })?;
+                let _ = self.state.fail_for_generation(Some(generation), err.clone());
+                return Err(err);
+            }
             Ok(())
         }
 
         /// Best-effort observed channel refresh. Does not pin channel.
         pub fn refresh_observed_channel(&self) {
-            self.state.set_observed_channel(observe_channel_best_effort());
+            let snap = self.state.snapshot();
+            let channel = observe_channel_best_effort();
+            let _ = self.state.set_observed_channel_for_generation(snap.generation, channel);
         }
 
         /// Explicit cleanup. Stop is attempted and the StatusChanged token removed.
+        /// If stop cannot be confirmed, returns StopUncertain and retains the handler token
+        /// for retry.
         pub fn cleanup(&mut self) -> Result<(), LifecycleError> {
-            let mut first_err = None;
-            // Try to stop if started/starting.
             let snap = self.state.snapshot();
-            if matches!(snap.state, LifecycleState::Started | LifecycleState::Starting) {
+            if matches!(snap.state, LifecycleState::Started | LifecycleState::Starting | LifecycleState::Stopping | LifecycleState::Failed) {
                 if let Err(e) = self.stop() {
-                    first_err = Some(e);
+                    let _ = self.state.fail_for_generation(
+                        Some(snap.generation),
+                        LifecycleError::new(
+                            LifecycleErrorKind::StopUncertain,
+                            "cleanup",
+                            format!("stop failed during cleanup: {e}"),
+                        ),
+                    );
+                    return Err(LifecycleError::new(
+                        LifecycleErrorKind::StopUncertain,
+                        "cleanup",
+                        format!("stop failed during cleanup; handler retained for retry: {e}"),
+                    ));
                 }
             }
             if let Some(token) = self.status_token.take() {
                 if let Err(e) = self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
-                    let err = winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e);
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    self.status_token = Some(token);
+                    return Err(winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e));
                 }
             }
-            if let Some(err) = first_err {
-                Err(err)
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
     }
 
@@ -797,8 +983,8 @@ mod tests {
             explicit: true,
             wifi_direct_supported: Some(true),
         });
-        sm.begin_start().expect("start");
-        sm.apply_publisher_status(PublisherStatus::Started);
+        let g = sm.begin_start().expect("start");
+        sm.apply_publisher_status_for_generation(g, PublisherStatus::Started);
         sm.set_observed_channel(ObservedChannel {
             channel: Some(6),
             frequency_mhz: Some(2437),
@@ -819,8 +1005,8 @@ mod tests {
     #[test]
     fn state_machine_aborted_becomes_failed() {
         let sm = LifecycleStateMachine::new();
-        sm.begin_start().expect("start");
-        sm.apply_publisher_status(PublisherStatus::Aborted);
+        let g = sm.begin_start().expect("start");
+        sm.apply_publisher_status_for_generation(g, PublisherStatus::Aborted);
         let snap = sm.snapshot();
         assert_eq!(snap.state, LifecycleState::Failed);
         assert!(!snap.started);
@@ -850,5 +1036,67 @@ mod tests {
         // No config field for channel pinning exists; this is intentional.
         let cfg = LegacyApConfig::default();
         assert_eq!(cfg.adapter_id, None);
+    }
+
+    #[test]
+    fn callback_can_snapshot_without_deadlock() {
+        let sm = LifecycleStateMachine::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sm2 = sm.clone();
+        let seen2 = seen.clone();
+        sm.register_callback(Arc::new(move |ev| {
+            let snap = sm2.snapshot();
+            seen2.lock().unwrap().push((ev.state, snap.state));
+        }));
+        let g = sm.begin_start().expect("start");
+        sm.apply_publisher_status_for_generation(g, PublisherStatus::Started);
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 2);
+        assert!(seen.iter().any(|(ev, snap)| *ev == LifecycleState::Started && *snap == LifecycleState::Started));
+    }
+
+    #[test]
+    fn stale_generation_status_is_ignored() {
+        let sm = LifecycleStateMachine::new();
+        let g1 = sm.begin_start().expect("start");
+        sm.begin_stop().expect("stop");
+        sm.apply_publisher_status_for_generation(g1, PublisherStatus::Stopped);
+        let g2 = sm.begin_start().expect("restart");
+        assert!(g2 > g1);
+        assert!(!sm.apply_publisher_status_for_generation(g1, PublisherStatus::Started));
+        assert!(sm.apply_publisher_status_for_generation(g2, PublisherStatus::Started));
+        assert_eq!(sm.snapshot().state, LifecycleState::Started);
+    }
+
+    #[test]
+    fn late_started_while_stopping_is_fenced() {
+        let sm = LifecycleStateMachine::new();
+        let g = sm.begin_start().expect("start");
+        sm.begin_stop().expect("stop");
+        // late started for same generation should not override stopping
+        sm.apply_publisher_status_for_generation(g, PublisherStatus::Started);
+        let snap = sm.snapshot();
+        assert_eq!(snap.state, LifecycleState::Stopping);
+        assert!(!snap.started);
+        // terminal stopped should be honored
+        sm.apply_publisher_status_for_generation(g, PublisherStatus::Stopped);
+        assert_eq!(sm.snapshot().state, LifecycleState::Stopped);
+    }
+
+    #[test]
+    fn passphrase_is_redacted_in_debug() {
+        let cfg = LegacyApConfig {
+            ssid: Some("ssid".into()),
+            passphrase: Some("supersecret".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("supersecret"));
+        assert!(dbg.contains("<redacted>"));
+        let sm = LifecycleStateMachine::new();
+        sm.set_effective_credentials(Some("ssid".into()), Some("supersecret".into()));
+        let snap_dbg = format!("{:?}", sm.snapshot());
+        assert!(!snap_dbg.contains("supersecret"));
+        assert_eq!(sm.snapshot().effective_passphrase(), Some("supersecret"));
     }
 }

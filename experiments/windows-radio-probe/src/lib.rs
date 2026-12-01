@@ -2,7 +2,8 @@ pub mod bluetooth_rfcomm;
 pub mod model;
 pub mod report;
 pub mod wifi_direct;
-pub mod wifi_direct_lifecycle;
+
+pub use catplay_wifi_direct::lifecycle as wifi_direct_lifecycle;
 
 use model::{ProbeMode, ProbeReport};
 

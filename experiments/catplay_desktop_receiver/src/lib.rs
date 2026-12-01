@@ -2,6 +2,9 @@
 //! Does not create a radio, listener, MFi device or receiver server.
 //! A presentation worker must configure its decoder/audio device from these
 //! contracts, and check the generation immediately before displaying a frame.
+
+#[cfg(feature = "wifi-direct")]
+pub mod wifi_direct;
 use async_trait::async_trait;
 use catplay_carplay::{
     audio::{AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
