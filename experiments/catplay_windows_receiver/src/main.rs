@@ -15,7 +15,9 @@ use std::time::Duration;
 use catplay_carplay::carplay_rx::sink::AirPlayServerShared;
 use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetState, WirelessIdentityPaths};
 use catplay_desktop::bootstrap;
-use catplay_desktop::presentation::run_source_with_shutdown;
+use catplay_desktop::presentation::run_source_with_ui_shutdown;
+use catplay_desktop::settings::{self, DesktopSettings};
+use catplay_desktop::ui::{SettingsPanel, UiAction};
 use catplay_desktop::worker::{DEFAULT_WORKER_JOIN_TIMEOUT, spawn_supervised_worker};
 use catplay_desktop_receiver::Desktop;
 use catplay_hap::HomekitStorageFile;
@@ -129,7 +131,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     eprintln!("MFi certificate available (not logged)");
 
-    let desktop = Arc::new(Desktop::new());
+    let config_path = settings::default_settings_path();
+    let initial = match &config_path {
+        Some(path) => settings::load_settings_or_default(path)?,
+        None => DesktopSettings::default(),
+    };
+    let display = initial.negotiated_display();
+    let desktop = Arc::new(Desktop::with_display_config(display.width, display.height, u32::from(display.fps)));
+    let mut panel = SettingsPanel::new(initial);
+    let reconnect = Arc::new(AtomicBool::new(false));
+    let worker_reconnect = reconnect.clone();
     let sink_desktop = desktop.clone();
     // Shared flag (same underlying Arc as `shutdown`): used by the worker
     // loop and set by supervision on every worker exit.
@@ -148,9 +159,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             .build()
             .map_err(|e| e.to_string())?;
         rt.block_on(async move {
-            let mut receiver = CarPlayWirelessGadget::new(
-                homekit,
-                Some(mfi),
+            // Recreate the transport only after the previous instance has
+            // completed shutdown. Keep the same pairing identity and cache.
+            let make_receiver = || {
+                let sink_desktop = sink_desktop.clone();
+                CarPlayWirelessGadget::new(
+                homekit.clone(),
+                Some(mfi.clone()),
                 AirPlayServerShared::new(),
                 "CatPlay Windows Lab",
                 &bt_adapter,
@@ -161,9 +176,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 None,
                 bt_cache.as_deref(),
                 move || sink_desktop.sink(),
-            );
+                )
+            };
+            let mut receiver = make_receiver();
             let mut previous = None;
             while !worker_shutdown.load(Ordering::Acquire) {
+                if worker_reconnect.swap(false, Ordering::AcqRel) {
+                    receiver.shutdown().await;
+                    if worker_shutdown.load(Ordering::Acquire) { break; }
+                    receiver = make_receiver();
+                    previous = None;
+                }
                 let _ = receiver.reconcile().await;
                 if previous.as_ref() != Some(receiver.state()) {
                     eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
@@ -187,12 +210,28 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let present_result = run_source_with_shutdown(
+    let mut on_action = |action: UiAction, settings: &DesktopSettings| {
+        let needs_reconnect = desktop.apply_desktop_settings(settings);
+        match action {
+            UiAction::ReconnectRequested if needs_reconnect => {
+                reconnect.store(true, Ordering::Release);
+                Some("Restart requested; waiting for active session confirmation".into())
+            }
+            UiAction::ReconnectRequested => Some("Waiting for controller to confirm negotiated display".into()),
+            UiAction::SettingsChanged if needs_reconnect => Some("Display staged; select Request reconnect to apply".into()),
+            UiAction::SettingsChanged => Some("Settings updated; save to persist".into()),
+            _ => None,
+        }
+    };
+    let present_result = run_source_with_ui_shutdown(
         desktop.clone(),
-        "CatPlay Windows Receiver (Esc exits)",
-        false,
+        "CatPlay Windows Receiver (F1 settings, Esc exits)",
+        true,
         None,
+        Some(&mut panel),
+        config_path.as_deref(),
         Some(shutdown.clone()),
+        Some(&mut on_action),
     );
 
     // Request shutdown and wait BOUNDED for actual worker termination.
@@ -204,6 +243,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // (`bootstrap::wait_for_shutdown_complete(5s)`, Windows
     // CTRL_CLOSE/LOGOFF/SHUTDOWN), which only bounds waiting for
     // `bootstrap::mark_shutdown_complete`, not worker reconcile/shutdown.
+    shutdown.store(true, Ordering::Release);
     let worker_result = worker
         .join_bounded(DEFAULT_WORKER_JOIN_TIMEOUT)
         .into_result();
