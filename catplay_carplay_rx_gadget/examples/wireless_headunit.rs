@@ -91,13 +91,18 @@ impl LocalPairing {
             self.last = None;
             return Ok(());
         };
+        let kind = if req.is_just_works() {
+            ConsentKind::JustWorks(&req.remote_mac)
+        } else {
+            ConsentKind::Numeric(req.passkey)
+        };
         if !self.last.as_ref().is_some_and(|previous| previous.same_request(&req)) {
             self.clear();
             self.sequence += 1;
             let tmp = self.dir.join("request.tmp");
             use std::io::Write;
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            writeln!(file, "{}", ConsentKind::Numeric(req.passkey).request(self.sequence))?;
+            writeln!(file, "{}", kind.request(self.sequence))?;
             fs::rename(tmp, self.dir.join("request"))?;
             self.last = Some(req.clone());
             eprintln!("PAIRING_CONFIRMATION_PENDING");
@@ -105,7 +110,7 @@ impl LocalPairing {
         match fs::read_to_string(self.dir.join("response")) {
             Ok(answer) => {
                 fs::remove_file(self.dir.join("response"))?;
-                let accept = ConsentKind::Numeric(req.passkey).response_matches(&answer, self.sequence);
+                let accept = kind.response_matches(&answer, self.sequence);
                 let resolved = handle.resolve_pairing(&req, accept);
                 self.clear();
                 self.last = None;

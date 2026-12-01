@@ -10,7 +10,6 @@ catplay_iap2_usb_gadget = { path = "../usb/catplay_iap2_usb_gadget", optional = 
 catplay_iap2_client = { path = "../async/catplay_iap2_client" }
 catplay_bt = { path = "../bluetooth/catplay_bt" }
 catplay_iap2_bt = { path = "../bluetooth/catplay_iap2_bt" }
-catplay_bt = { path = "../bluetooth/catplay_bt" }
 catplay_util = { path = "../core/catplay_util" }
 catplay_hap = { path = "../core/catplay_hap" }
 catplay_bonjour = { path = "../core/catplay_bonjour" }
