@@ -769,6 +769,27 @@ mod tests {
     }
 
     #[test]
+    fn live_gap_between_partial_packet_and_fresh_packet_preserves_fresh_pcm() {
+        let (mut session, capture, peer) = session(HistoryEncoder {
+            hook: Arc::new(Mutex::new(None)), previous: 0,
+        });
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        {
+            let mut capture = capture.lock().unwrap();
+            let ring = capture.ring.as_mut().unwrap();
+            ring.write(&[1; 40]);
+            ring.advance_timeline(100);
+            ring.write(&[7; 704]);
+        }
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 844);
+        assert_wire(&peer, 0, 70, &[7, 0]);
+    }
+
+    #[test]
     fn asynchronous_failure_request_does_not_acquire_control_lock() {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {

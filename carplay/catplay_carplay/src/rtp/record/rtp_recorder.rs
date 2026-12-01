@@ -315,12 +315,23 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         let mut samples_to_skip = packet_samples;
         let frames = match segments.next() {
             Some(RingSegment::Data(frames)) if frames.len() == packet_samples => Some(frames),
-            Some(RingSegment::Data(_)) if matches!(segments.next(), Some(RingSegment::Gap(_))) => None,
+            Some(RingSegment::Data(frames)) => match segments.next() {
+                Some(RingSegment::Gap(n)) => {
+                    if live_capture {
+                        samples_to_skip = frames.len() + n;
+                    }
+                    None
+                }
+                _ => {
+                    segments.drop_without_commit();
+                    return EncodeStep::Empty;
+                }
+            },
             Some(RingSegment::Gap(n)) | Some(RingSegment::Overflow(n)) => {
                 samples_to_skip = n;
                 None
             }
-            Some(RingSegment::Data(_)) | None => {
+            None => {
                 segments.drop_without_commit();
                 return EncodeStep::Empty;
             }
@@ -333,12 +344,11 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         } else {
             segments.drop_without_commit();
             if live_capture {
-                // Do not round a live gap beyond the current producer head:
-                // doing so would consume subsequently captured fresh PCM.
+                // Skip only the missing samples and any incomplete packet
+                // preceding them, never the valid PCM after a live gap.
                 let frame = self.frame_size_in_samples.get();
                 let readable = self.ring.stat().readable;
-                let skip = samples_to_skip.div_ceil(packet_samples).saturating_mul(packet_samples)
-                    .min(readable) / frame * frame;
+                let skip = samples_to_skip.min(readable) / frame * frame;
                 if skip == 0 { return EncodeStep::Empty; }
                 self.ring.read_commit(skip);
                 self.ts += (skip / frame) as u64;

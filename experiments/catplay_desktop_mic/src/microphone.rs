@@ -134,7 +134,9 @@ impl CaptureGate {
     }
 
     fn is_running(&self) -> bool {
-        *self.lock() == GatePhase::Running && !self.control.is_failed()
+        // Called only on the serialized recorder lifecycle path. Avoid
+        // contending with the real-time capture gate on a duplicate Start.
+        self.control.is_running()
     }
 
     /// Complete a previously reserved startup. Returns false if the startup was
@@ -146,7 +148,7 @@ impl CaptureGate {
         }
         *phase = GatePhase::Running;
         self.control.start();
-        true
+        self.control.is_running()
     }
 
     /// Cancel a reserved startup that did not reach a running device.
@@ -195,7 +197,8 @@ impl CaptureGate {
     }
 
     /// Driver callbacks cannot wait for the phase/control lock. The terminal
-    /// flag fences new commits immediately; transport wake performs cleanup.
+    /// flag fences new capture guards; an already authorized callback may
+    /// finish. Transport wake performs cleanup.
     #[cfg_attr(not(feature = "cpal-capture"), allow(dead_code))]
     pub(crate) fn fail_from_callback(&self) { self.control.fail_from_callback(); }
 
@@ -825,9 +828,12 @@ mod tests {
         assert_eq!(&got[..capacity - 2], &prefix);
         assert_eq!(&got[capacity - 2..], &[1, 2]);
         assert_eq!(rec.source_mut().push(&[7, 8]), 2);
-        let mut after = [0; 2];
-        consumer.read(&mut after).unwrap();
-        assert_eq!(after, [7, 8]);
+        // The five rejected samples are now represented as a gap rather
+        // than silently compressing the capture timeline.
+        let mut after = [0; 7];
+        let report = consumer.read(&mut after).unwrap_err();
+        assert_eq!(report.gaps, 5);
+        assert_eq!(after, [0, 0, 0, 0, 0, 7, 8]);
     }
 
     #[test]
@@ -993,7 +999,7 @@ mod tests {
             self.start_barrier.wait();
             self.start_barrier.wait();
             let channels = format.channels_per_frame.max(1) as usize;
-            *self.state.lock().unwrap() = Some(SyntheticStarted { ring, control, gate, channels });
+            *self.state.lock().unwrap() = Some(SyntheticStarted { ring, control, gate, channels, handoff: CaptureHandoff::default() });
             Ok(())
         }
 
