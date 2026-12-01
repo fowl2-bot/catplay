@@ -141,7 +141,13 @@ fn format_matches(a: PcmFormat, b: PcmFormat) -> bool {
     a.id == b.id && a.rate == b.rate && a.channels == b.channels
 }
 
-fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, out: &mut [i16]) {
+fn fill_i16_output(
+    source: &dyn PresentationSource,
+    fmt: PcmFormat,
+    converter: &mut Option<AudioConverter>,
+    last_epoch: &mut u64,
+    out: &mut [i16],
+) {
     let dst_channels = converter
         .as_ref()
         .map(|c| c.dst().channels as usize)
@@ -150,16 +156,36 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
         out.fill(0);
         return;
     }
-    // Callback-side generation/validity fence: never emit stale carry/history after
-    // format/id changes or ownership loss observed between UI ticks.
-    let current = source.audio_format();
-    let valid = current.is_some_and(|c| format_matches(c, fmt));
-    if !valid {
-        if let Some(conv) = converter.as_mut() {
-            conv.reset();
+    // Callback-side generation/validity fence. Prefer nonblocking epoch when supported.
+    match source.audio_validity_epoch(fmt.id) {
+        Some(0) => {
+            if let Some(conv) = converter.as_mut() {
+                conv.reset();
+            }
+            *last_epoch = 0;
+            out.fill(0);
+            return;
         }
-        out.fill(0);
-        return;
+        Some(epoch) => {
+            if *last_epoch != epoch {
+                if let Some(conv) = converter.as_mut() {
+                    conv.reset();
+                }
+                *last_epoch = epoch;
+            }
+        }
+        None => {
+            let current = source.audio_format();
+            let valid = current.is_some_and(|c| format_matches(c, fmt));
+            if !valid {
+                if let Some(conv) = converter.as_mut() {
+                    conv.reset();
+                }
+                *last_epoch = 0;
+                out.fill(0);
+                return;
+            }
+        }
     }
 
     let Some(conv) = converter.as_mut() else {
@@ -185,7 +211,6 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
 
         let needed_new = conv.needed_new_frames_for(remaining);
         if needed_new == 0 {
-            // No new input required; try to drain any producible output.
             let (_, got) = conv.convert_from_scratch(0, dst_slice);
             if got == 0 {
                 out[out_off..].fill(0);
@@ -209,9 +234,6 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
         let (accepted, got) = conv.convert_from_scratch(actual_src_frames, dst_slice);
         if got > 0 {
             produced += got;
-            // accepted may be < actual_src_frames if scratch/carry bounded; remaining
-            // unread bytes in this callback are discarded and next callback re-reads.
-            // This is bounded by needed_new accounting.
             let _ = accepted;
             continue;
         }
@@ -219,7 +241,6 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
             out[out_off..].fill(0);
             break;
         }
-        // Accepted but no output yet (filter warmup); loop will drain/ask more as needed.
     }
 }
 
@@ -242,22 +263,26 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
     };
     let config = selected.config.clone();
     let stream = match selected.sample_format {
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |out: &mut [i16], _| {
-                fill_i16_output(source.as_ref(), fmt, &mut converter, out);
-            },
-            err,
-            None,
-        )?,
+        cpal::SampleFormat::I16 => {
+            let mut last_epoch = 0u64;
+            device.build_output_stream(
+                &config,
+                move |out: &mut [i16], _| {
+                    fill_i16_output(source.as_ref(), fmt, &mut converter, &mut last_epoch, out);
+                },
+                err,
+                None,
+            )?
+        }
         cpal::SampleFormat::F32 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
+            let mut last_epoch = 0u64;
             device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut last_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = f32::from(*s) / 32768.0;
                         }
@@ -269,12 +294,13 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
         }
         cpal::SampleFormat::U16 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
+            let mut last_epoch = 0u64;
             device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut last_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = (i32::from(*s) + 32768) as u16;
                         }
@@ -439,6 +465,7 @@ pub fn run_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -449,6 +476,7 @@ mod tests {
         ring: Mutex<VecDeque<i16>>,
         read_calls: AtomicU64,
         read_frames: AtomicU64,
+        epoch: AtomicU64, // 0 = unsupported, u64::MAX = inactive, else active epoch
     }
 
     impl CountingSource {
@@ -458,6 +486,7 @@ mod tests {
                 ring: Mutex::new(VecDeque::new()),
                 read_calls: AtomicU64::new(0),
                 read_frames: AtomicU64::new(0),
+                epoch: AtomicU64::new(0),
             }
         }
         fn push_samples(&self, samples: &[i16]) {
@@ -469,6 +498,9 @@ mod tests {
         }
         fn read_frames_total(&self) -> u64 {
             self.read_frames.load(Ordering::Relaxed)
+        }
+        fn set_epoch(&self, epoch: u64) {
+            self.epoch.store(epoch, Ordering::Relaxed);
         }
     }
 
@@ -505,6 +537,13 @@ mod tests {
             }
             self.read_frames.fetch_add(frames as u64, Ordering::Relaxed);
         }
+        fn audio_validity_epoch(&self, _id: u64) -> Option<u64> {
+            match self.epoch.load(Ordering::Relaxed) {
+                0 => None,
+                u64::MAX => Some(0),
+                v => Some(v),
+            }
+        }
         fn display_size(&self) -> (u16, u16) {
             (800, 480)
         }
@@ -538,7 +577,7 @@ mod tests {
         let mut max_carry = 0usize;
         for _ in 0..100 {
             let mut out = vec![0i16; 441 * 2];
-            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut out);
+            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut 0u64, &mut out);
             total_produced += 441;
             max_carry = max_carry.max(conv.as_ref().unwrap().carry_frames());
         }
@@ -568,7 +607,7 @@ mod tests {
         for i in 0..500 {
             let frames = sizes[i % sizes.len()];
             let mut out = vec![0i16; frames * 2];
-            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut out);
+            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut 0u64, &mut out);
             total_produced += frames;
             max_carry = max_carry.max(conv.as_ref().unwrap().carry_frames());
         }
@@ -599,14 +638,14 @@ mod tests {
         src.push_samples(&vec![20000i16; 4800]);
         let mut conv = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(44100, 1)).unwrap());
         let mut out = vec![0i16; 512];
-        fill_i16_output(src.as_ref(), fmt1, &mut conv, &mut out);
+        fill_i16_output(src.as_ref(), fmt1, &mut conv, &mut 0u64, &mut out);
 
         // Simulate ownership loss / generation replacement between callbacks.
         src.set_fmt(Some(fmt2));
         let mut tail = vec![0i16; 4096];
         for _ in 0..10 {
             let mut buf = vec![0i16; 441];
-            fill_i16_output(src.as_ref(), fmt1, &mut conv, &mut buf);
+            fill_i16_output(src.as_ref(), fmt1, &mut conv, &mut 0u64, &mut buf);
             tail.extend_from_slice(&buf);
         }
         let max_tail = tail.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
@@ -624,10 +663,10 @@ mod tests {
         src.push_samples(&vec![15000i16; 4800]);
         let mut conv = Some(AudioConverter::new(AudioSpec::new(48000, 2), AudioSpec::new(48000, 2)).unwrap());
         let mut out = vec![0i16; 512];
-        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut out);
+        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut 0u64, &mut out);
         src.set_fmt(None);
         let mut buf = vec![7i16; 1024];
-        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut buf);
+        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut 0u64, &mut buf);
         assert!(buf.iter().all(|s| *s == 0), "expected silence on ownership loss");
     }
 
@@ -697,5 +736,49 @@ mod tests {
         let sel = select_output_candidate(src, candidates).expect("should pick viable fallback");
         assert!(sel.rate == 48000 || sel.rate == 44100);
         assert!(AudioConverter::conversion_supported(src, AudioSpec::new(sel.rate, sel.channels)));
+    }
+
+    #[test]
+    fn epoch_fence_resets_carry_on_mute_and_reacquire_same_format() {
+        // Review 197: same format/id while muted/ownership lost must not leak FIR carry.
+        let fmt = PcmFormat {
+            id: 1,
+            rate: 48000,
+            channels: 1,
+        };
+        let src = Arc::new(CountingSource::new(fmt));
+        src.set_epoch(1); // active
+        src.push_samples(&vec![20000i16; 9600]);
+        let mut conv = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(44100, 1)).unwrap());
+        let mut epoch = 0u64;
+        let mut out = vec![0i16; 441];
+        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut out);
+        assert!(out.iter().any(|s| *s != 0), "expected audible output before mute");
+
+        src.set_epoch(u64::MAX); // inactive/muted, same format/id
+        src.push_samples(&vec![0i16; 9600]);
+        let mut muted_tail = Vec::new();
+        for _ in 0..20 {
+            let mut buf = vec![0i16; 441];
+            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut buf);
+            muted_tail.extend_from_slice(&buf);
+        }
+        let max_muted = muted_tail
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_muted, 0, "stale carry leaked during mute: {max_muted}");
+
+        src.set_epoch(2); // reacquire, same format/id
+        src.push_samples(&vec![0i16; 9600]);
+        let mut reacq = Vec::new();
+        for _ in 0..20 {
+            let mut buf = vec![0i16; 441];
+            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut buf);
+            reacq.extend_from_slice(&buf);
+        }
+        let max_reacq = reacq.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert_eq!(max_reacq, 0, "stale carry leaked after reacquire: {max_reacq}");
     }
 }
