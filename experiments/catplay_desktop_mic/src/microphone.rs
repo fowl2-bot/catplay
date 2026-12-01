@@ -620,7 +620,10 @@ mod tests {
 
     #[test]
     fn bounded_handoff_does_not_overwrite_when_full() {
-        let (producer, mut consumer) = RingBuffer::spsc(4);
+        let (mut producer, mut consumer) = RingBuffer::spsc(4);
+        // Unix may round the requested ring size up to a page boundary.
+        let capacity = producer.capacity();
+        let prefix = vec![42i16; capacity - 2];
         let mut rec = MicrophoneCapture::new(
             MicrophonePermission::grant_user_consent(),
             MicrophoneConfig::default(),
@@ -629,22 +632,51 @@ mod tests {
         let control = AudioRecorderControl::default();
         rec.init(producer, format(1, 16_000), control).unwrap();
         rec.on_event(AudioRecorderEvent::Start);
-        let wrote = rec.source_mut().push(&[1, 2, 3, 4, 5, 6]);
-        assert!(wrote <= 4);
-        let mut got = [0i16; 4];
-        let _ = consumer.read(&mut got);
-        assert_eq!(&got[..wrote], &vec![1, 2, 3, 4, 5, 6][..wrote]);
+        assert_eq!(rec.source_mut().push(&prefix), capacity - 2);
+        assert_eq!(rec.source_mut().push(&[1, 2, 3, 4, 5, 6]), 2);
+        assert_eq!(rec.source_mut().push(&[99]), 0);
+        let mut got = vec![0i16; capacity];
+        consumer.read(&mut got).unwrap();
+        assert_eq!(&got[..capacity - 2], &prefix);
+        assert_eq!(&got[capacity - 2..], &[1, 2]);
+        assert_eq!(rec.source_mut().push(&[7, 8]), 2);
+        let mut after = [0; 2];
+        consumer.read(&mut after).unwrap();
+        assert_eq!(after, [7, 8]);
     }
 
     #[test]
     fn partial_write_commits_only_frame_aligned_samples() {
-        // capacity 4 samples, stereo => 2 frames max
         let (mut producer, mut consumer) = RingBuffer::spsc(4);
-        let wrote = write_samples_to_ring(&mut producer, &[1, 2, 3, 4, 5, 6], 2);
-        assert_eq!(wrote, 4); // 2 frames
-        let mut got = [0i16; 4];
-        let _ = consumer.read(&mut got);
-        assert_eq!(got, [1, 2, 3, 4]);
+        let capacity = producer.capacity();
+        let prefix = vec![42i16; capacity - 2];
+        assert_eq!(write_samples_to_ring(&mut producer, &prefix, 2), prefix.len());
+        assert_eq!(write_samples_to_ring(&mut producer, &[1, 2, 3, 4, 5, 6], 2), 2);
+        assert_eq!(write_samples_to_ring(&mut producer, &[99, 99], 2), 0);
+        let mut got = vec![0i16; capacity];
+        consumer.read(&mut got).unwrap();
+        assert_eq!(&got[..capacity - 2], &prefix);
+        assert_eq!(&got[capacity - 2..], &[1, 2]);
+    }
+
+    #[test]
+    fn non_power_of_two_frames_and_silence_respect_free_space() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(8);
+        let capacity = producer.capacity();
+        let whole = capacity / 3 * 3;
+        let prefix = vec![17i16; whole - 3];
+        assert_eq!(write_samples_to_ring(&mut producer, &prefix, 3), prefix.len());
+        assert_eq!(write_silence_to_ring(&mut producer, 7, 3), 3);
+        assert_eq!(write_samples_to_ring(&mut producer, &[9, 9, 9], 3), 0);
+        assert_eq!(write_silence_to_ring(&mut producer, 3, 3), 0);
+        let mut got = vec![1i16; whole];
+        consumer.read(&mut got).unwrap();
+        assert_eq!(&got[..whole - 3], &prefix);
+        assert_eq!(&got[whole - 3..], &[0, 0, 0]);
+        assert_eq!(write_samples_to_ring(&mut producer, &[3, 4, 5, 6, 7], 3), 3);
+        let mut after = [0; 3];
+        consumer.read(&mut after).unwrap();
+        assert_eq!(after, [3, 4, 5]);
     }
 
     #[test]
