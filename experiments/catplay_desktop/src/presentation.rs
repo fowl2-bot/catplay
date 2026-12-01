@@ -1,7 +1,7 @@
 //! Native window/audio implementation, independent of CatPlay transport.
 //! Software decoding is a lab fallback, not a certified live receiver.
 use crate::{
-    PcmFormat, PresentationSource, Touch, Viewport,
+    DisplayGeometry, PcmFormat, PresentationSource, Touch, Viewport,
     audio::{AudioConverter, AudioSpec},
     inhibit::{DisplayInhibitor, IdleInhibitorBackend, default_backend},
     software::{DecodedFrame, H264Decoder},
@@ -692,10 +692,8 @@ fn run_source_combined(
     inhibitor: Option<Arc<dyn IdleInhibitorBackend>>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
-    if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
-        return Err("unsupported display geometry".into());
-    }
-    let (w, h) = (usize::from(dw), usize::from(dh));
+    let mut geometry = DisplayGeometry::new(dw, dh).ok_or("unsupported display geometry")?;
+    let (mut w, mut h) = (usize::from(dw), usize::from(dh));
     let mut window = Window::new(
         title,
         w,
@@ -715,7 +713,7 @@ fn run_source_combined(
     let mut decoder = H264Decoder::new()?;
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
-    let blank = vec![0; w * h];
+    let mut blank = vec![0; w * h];
     let mut overlay_buf: Vec<u32> = Vec::new();
     let mut touch = Touch::default();
     let mut audio = AudioController::new();
@@ -752,14 +750,45 @@ fn run_source_combined(
                                     panel.set_status(msg);
                                 }
                             } else if action == crate::ui::UiAction::ReconnectRequested {
-                                panel.set_status("Reconnect requested (apply on next session/restart)");
-                                panel.set_reconnect_required(false);
+                                panel.set_status("Reconnect unavailable here; reconnect the controller manually");
                             }
                         }
                         crate::ui::UiAction::CloseRequested | crate::ui::UiAction::None => {}
                     }
                 }
                 ui_visible = panel.visible();
+            }
+            // Geometry can change on a confirmed reconnect while the UI window
+            // remains open. Reset decoder/queued raster/touch before decoding
+            // against the new geometry. minifb accepts new raster dimensions
+            // through update_with_buffer; keep the existing native window and
+            // pointer hook rather than recreating a window mid-event.
+            let (dw, dh) = source.display_size();
+            let next = DisplayGeometry::new(dw, dh).ok_or("unsupported display geometry")?;
+            if next != geometry {
+                if let Some(old) = shown.take() {
+                    if let Some(report) = touch.cancel() { source.send_touch(old.generation, report); }
+                } else { touch.cancel(); }
+                pending = None;
+                decoder.reset()?;
+                geometry = next;
+                (w, h) = (usize::from(dw), usize::from(dh));
+                blank.resize(w * h, 0);
+                blank.fill(0);
+                overlay_buf.clear();
+                #[cfg(target_os = "windows")]
+                {
+                    win_active_touch = None;
+                    win_generation = None;
+                    if let Some(cap) = win_capture.as_ref() { let _ = cap.drain(); }
+                }
+            }
+            if let Some(panel) = ui.as_deref_mut() {
+                let desired = panel.settings().negotiated_display();
+                if panel.reconnect_required() && source.active_display() == Some((desired.width, desired.height, u32::from(desired.fps))) {
+                    panel.set_reconnect_required(false);
+                    panel.set_status("Active session confirmed requested display settings");
+                }
             }
             if !ui_visible && window.is_key_down(Key::Escape) {
                 break;
@@ -784,7 +813,7 @@ fn run_source_combined(
                 if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
                         match decoder.decode(&packet) {
-                            Ok(Some(f)) if f.width * h == f.height * w => pending = Some((deadline, f)),
+                            Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => pending = Some((deadline, f)),
                             Ok(Some(_)) => {
                                 stats.codec_errors += 1;
                                 decoder.reset()?;
@@ -850,6 +879,7 @@ fn run_source_combined(
                 display: (dw, dh),
             };
             let active = window.is_active()
+                && source.display_size() == (dw, dh)
                 && !ui_visible
                 && shown
                     .as_ref()
@@ -960,8 +990,9 @@ fn run_source_combined(
             // and receiver ownership change are not atomic; next tick clears the
             // surface. Strict GPU fencing is a later hardware-integration gate.
             let source_frame = shown.as_ref()
+                .filter(|_| source.display_size() == (dw, dh))
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
-                .filter(|f| f.width * h == f.height * w);
+                .filter(|f| geometry.accepts_raster(f.width, f.height, f.pixels.len()));
             if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
                 overlay_buf.clear();

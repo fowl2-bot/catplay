@@ -222,11 +222,11 @@ impl SettingsPanel {
 
     /// Render a simple overlay into an ARGB/XRGB 0x00RRGGBB buffer.
     pub fn render(&self, buf: &mut [u32], width: usize, height: usize) {
-        if !self.visible || width == 0 || height == 0 || buf.len() < width * height {
+        if !self.visible || width < 280 || height < 240 || width.checked_mul(height).is_none_or(|len| buf.len() < len) {
             return;
         }
-        let panel_w = width.min(720).saturating_sub(40).max(280);
-        let panel_h = height.min(520).saturating_sub(40).max(240);
+        let panel_w = width.min(720).saturating_sub(40).max(280).min(width);
+        let panel_h = height.min(520).saturating_sub(40).max(240).min(height);
         let x0 = (width - panel_w) / 2;
         let y0 = (height - panel_h) / 2;
         // dim background

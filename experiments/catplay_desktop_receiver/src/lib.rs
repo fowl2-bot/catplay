@@ -386,7 +386,8 @@ impl Desktop {
             fps: fps.clamp(1, 120),
         };
         let mut s = self.0.lock().unwrap();
-        if s.display == next && s.pending_display.is_none() {
+        if s.display == next {
+            s.pending_display = None;
             s.reconnect_required = false;
             return false;
         }
@@ -685,6 +686,11 @@ impl PresentationSource for Desktop {
     fn display_size(&self) -> (u16, u16) {
         let s = self.0.lock().unwrap();
         (s.display.width, s.display.height)
+    }
+    fn active_display(&self) -> Option<(u16, u16, u32)> {
+        let s = self.0.lock().unwrap();
+        (s.session.is_some() && s.screen.is_some() && s.configured && s.visible)
+            .then_some((s.display.width, s.display.height, s.display.fps))
     }
 }
 
@@ -1238,6 +1244,13 @@ mod tests {
         assert!(d.reconnect_required());
         // Active display remains stable until reconnect/close.
         assert_eq!(d.display_size(), (1280, 720));
+        assert_eq!(d.active_display(), None, "not yet confirmed by an active screen");
+        assert!(!d.set_negotiated_display(1280, 720, 60), "reverting to the active geometry cancels pending settings");
+        assert!(!d.reconnect_required());
+        assert!(d.set_negotiated_display(800, 480, 30));
+        r.stop();
+        assert_eq!(d.display_size(), (800, 480));
+        assert_eq!(d.active_display(), None, "disconnect is not an active confirmation");
     }
 
     #[test]

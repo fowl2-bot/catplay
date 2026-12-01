@@ -65,6 +65,10 @@ pub trait PresentationSource: Send + Sync + 'static {
     }
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
+    /// Confirmed negotiated geometry of an active session, not staged settings.
+    fn active_display(&self) -> Option<(u16, u16, u32)> { None }
+    /// Output gain, read on the audio callback without taking a UI lock.
+    fn playback_volume(&self) -> u8 { 100 }
     /// Whether audio id is currently valid for playback (ownership/visibility/playing).
     /// Default is conservative: valid only when format matches.
     fn audio_valid(&self, id: u64) -> bool {
@@ -87,6 +91,37 @@ pub trait PresentationSource: Send + Sync + 'static {
 pub mod bootstrap;
 pub mod worker;
 pub mod inhibit;
+
+/// Validate negotiated HID geometry independently of decoded raster dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayGeometry { pub width: u16, pub height: u16 }
+impl DisplayGeometry {
+    pub fn new(width: u16, height: u16) -> Option<Self> {
+        (width > 0 && height > 0 && width <= 1920 && height <= 1080)
+            .then_some(Self { width, height })
+    }
+    pub fn accepts_raster(self, width: usize, height: usize, len: usize) -> bool {
+        width > 0 && height > 0 && width <= 3840 && height <= 2160
+            && width.checked_mul(height) == Some(len)
+            && width * usize::from(self.height) == height * usize::from(self.width)
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[test]
+    fn changed_aspect_and_scaled_raster() {
+        let old = DisplayGeometry::new(800, 480).unwrap();
+        let new = DisplayGeometry::new(1280, 720).unwrap();
+        assert_ne!(old, new);
+        assert!(!old.accepts_raster(1280, 720, 1280 * 720));
+        assert!(new.accepts_raster(1280, 720, 1280 * 720));
+        assert!(new.accepts_raster(640, 360, 640 * 360));
+        assert!(!new.accepts_raster(640, 360, 640 * 360 - 1));
+        assert!(DisplayGeometry::new(0, 720).is_none());
+    }
+}
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
