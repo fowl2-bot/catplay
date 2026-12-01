@@ -31,16 +31,23 @@ lock_xwin() {
 # Preserve existing registry values; repair absent values in this dedicated
 # build prefix only. Do not clear the temp directory or change host settings.
 repair_wine_temp() {
-  local variable repaired=0
+  local variable query_out query_rc repaired=0
   for variable in TEMP TMP; do
-    if ! wine reg query 'HKCU\Environment' /v "$variable" >/dev/null 2>&1; then
-      if [[ ! -d "$WINEPREFIX/drive_c/windows/temp" || ! -w "$WINEPREFIX/drive_c/windows/temp" ]]; then
-        echo 'Wine Windows temp directory is absent or not writable.' >&2
-        return 1
-      fi
-      wine reg add 'HKCU\Environment' /v "$variable" /t REG_SZ /d 'C:\windows\temp' /f
-      repaired=1
+    query_rc=0
+    query_out=$(wine reg query 'HKCU\Environment' /v "$variable" 2>&1) || query_rc=$?
+    if (( query_rc == 0 )); then
+      continue
     fi
+    if (( query_rc != 1 )) || { [[ -n "$query_out" ]] && ! grep -qiE 'unable to find|not found|does not exist' <<<"$query_out"; }; then
+      echo "Failed to query Wine HKCU\\Environment\\$variable (exit $query_rc): $query_out" >&2
+      return 1
+    fi
+    if [[ ! -d "$WINEPREFIX/drive_c/windows/temp" || ! -w "$WINEPREFIX/drive_c/windows/temp" ]]; then
+      echo 'Wine Windows temp directory is absent or not writable.' >&2
+      return 1
+    fi
+    wine reg add 'HKCU\Environment' /v "$variable" /t REG_SZ /d 'C:\windows\temp' /f
+    repaired=1
   done
   if (( repaired )); then
     wineboot -u
