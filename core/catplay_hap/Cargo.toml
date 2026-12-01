@@ -26,7 +26,7 @@ poly1305 = "0.8.0"
 
 # SRP
 srp = "0.7.0-rc.1"
-digest = "0.11.0-rc.9"
+digest = "0.11.3"
 #num-bigint = "0.4.6"
 
 # Others
