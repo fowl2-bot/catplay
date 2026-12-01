@@ -35,8 +35,15 @@ shutdown flag. `presentation::run_source_with_shutdown` checks that flag in the
 window loop and exits cleanly: the last touch is released, audio output is
 dropped, and the process exits without leaking window/audio handles or
 background presentation threads. Startup errors are reported with step context
-and non-zero exit. No live radio, device, or audio validation is performed by
-this bootstrap.
+and non-zero exit.
+
+On Windows, CTRL_C/CTRL_BREAK request shutdown and return immediately. For
+CTRL_CLOSE/LOGOFF/SHUTDOWN, Windows may terminate the process after the handler
+returns; the handler performs a bounded completion handshake
+(`wait_for_shutdown_complete`, 5s timeout) before returning. This is
+best-effort and not a guarantee of full cleanup under forced OS termination.
+
+No live radio, device, or audio validation is performed by this bootstrap.
 
 ## Architecture and tradeoffs
 

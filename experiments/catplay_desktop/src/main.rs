@@ -151,6 +151,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     })?;
     println!("Presented {} frames, {} native buffer submissions", stats.frames, stats.submissions);
     eprintln!("{}", bootstrap::shutdown_message(bootstrap::shutdown_requested()));
+    bootstrap::mark_shutdown_complete();
     if window_smoke && (stats.frames == 0 || stats.submissions == 0) {
         return Err("window smoke presented no video".into());
     }
@@ -158,7 +159,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
-    if let Err(err) = run() {
+    let result = run();
+    bootstrap::mark_shutdown_complete();
+    if let Err(err) = result {
         report_error(err.as_ref());
         std::process::exit(1);
     }
