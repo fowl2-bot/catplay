@@ -110,12 +110,20 @@ impl PulseSimple {
         if handle.is_null() {
             return Err(format!("pa_simple_new failed: {}", lib.err_str(err)));
         }
-        Ok(Self { lib, handle, channels: usize::from(channels) })
+        Ok(Self {
+            lib,
+            handle,
+            channels: usize::from(channels),
+        })
     }
 
     pub fn write_i16(&mut self, samples: &[i16]) -> Result<(), String> {
-        if samples.len() % self.channels != 0 { return Err("partial PCM frame".into()); }
-        if samples.is_empty() { return Ok(()); }
+        if samples.len() % self.channels != 0 {
+            return Err("partial PCM frame".into());
+        }
+        if samples.is_empty() {
+            return Ok(());
+        }
         let mut err: c_int = 0;
         let bytes = samples.len() * 2;
         let rc = unsafe { (self.lib.pa_simple_write)(self.handle, samples.as_ptr() as *const c_void, bytes, &mut err) };
@@ -162,15 +170,21 @@ impl Lib {
             }
             Ok(unsafe { std::mem::transmute_copy(&p) })
         }
-        let result = (|| -> Result<Lib, String> { Ok(Lib {
-            _handle: handle,
-            pa_simple_new: unsafe { sym(handle, b"pa_simple_new\0")? },
-            pa_simple_write: unsafe { sym(handle, b"pa_simple_write\0")? },
-            pa_simple_drain: unsafe { sym(handle, b"pa_simple_drain\0")? },
-            pa_simple_free: unsafe { sym(handle, b"pa_simple_free\0")? },
-            pa_strerror: unsafe { sym(handle, b"pa_strerror\0") }.ok(),
-        }) })();
-        if result.is_err() { unsafe { libc::dlclose(handle); } }
+        let result = (|| -> Result<Lib, String> {
+            Ok(Lib {
+                _handle: handle,
+                pa_simple_new: unsafe { sym(handle, b"pa_simple_new\0")? },
+                pa_simple_write: unsafe { sym(handle, b"pa_simple_write\0")? },
+                pa_simple_drain: unsafe { sym(handle, b"pa_simple_drain\0")? },
+                pa_simple_free: unsafe { sym(handle, b"pa_simple_free\0")? },
+                pa_strerror: unsafe { sym(handle, b"pa_strerror\0") }.ok(),
+            })
+        })();
+        if result.is_err() {
+            unsafe {
+                libc::dlclose(handle);
+            }
+        }
         result
     }
 
@@ -202,7 +216,9 @@ mod tests {
     #[test]
     fn invalid_geometry_is_rejected_without_touching_audio() {
         for (rate, channels) in [(0, 2), (48_000, 0), (48_000, 257), (u32::MAX, 2)] {
-            let err = PulseSimple::open(rate, channels, "catplay-test", "test").err().unwrap();
+            let err = PulseSimple::open(rate, channels, "catplay-test", "test")
+                .err()
+                .unwrap();
             assert_eq!(err, "unsupported pulse PCM geometry");
         }
     }

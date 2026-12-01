@@ -35,6 +35,11 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn read_pcm(&self, id: u64, out: &mut [i16]);
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
+    /// Whether audio id is currently valid for playback (ownership/visibility/playing).
+    /// Default is conservative: valid only when format matches.
+    fn audio_valid(&self, id: u64) -> bool {
+        self.audio_format().is_some_and(|f| f.id == id)
+    }
 }
 
 #[cfg(feature = "desktop")]

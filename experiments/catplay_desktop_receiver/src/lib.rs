@@ -215,6 +215,12 @@ impl PresentationSource for Desktop {
     fn read_pcm(&self, id: u64, out: &mut [i16]) {
         Desktop::read_pcm(self, id, out);
     }
+    fn audio_valid(&self, id: u64) -> bool {
+        let Ok(s) = self.0.try_lock() else { return false; };
+        if !s.audio_visible { return false; }
+        let Some(a) = s.audio.as_ref() else { return false; };
+        a.id == id && a.playing && a.ring.is_some() && a.format.channels_per_frame > 0
+    }
     fn display_size(&self) -> (u16, u16) {
         (800, 480)
     }

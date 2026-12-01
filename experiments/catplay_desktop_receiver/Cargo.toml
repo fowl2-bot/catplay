@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-catplay_desktop = { path = "../catplay_desktop" }
+catplay_desktop = { path = "../catplay_desktop", features = ["desktop"] }
 catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }
 catplay_hid = { path = "../../carplay/catplay_hid" }
 catplay_util = { path = "../../core/catplay_util" }

@@ -104,47 +104,6 @@ impl Drop for SessionOutput {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub struct PulseOutput {
-    stop: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
-    pump: Option<JoinHandle<()>>,
-}
-
-#[cfg(target_os = "linux")]
-impl PulseOutput {
-    pub fn failed(&self) -> Arc<AtomicBool> {
-        self.failed.clone()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for PulseOutput {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.failed.store(true, Ordering::Release);
-        // pa_simple_write/drain have no cancellation; joining can deadlock if
-        // the pump is blocked in libpulse. Detach on drop: the thread observes
-        // stop/failed on the next loop iteration and owns all resources.
-        if let Some(_pump) = self.pump.take() {
-            // Dropping JoinHandle detaches the thread.
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-pub struct PulseOutput {
-    _private: (),
-}
-
-#[cfg(not(target_os = "linux"))]
-impl PulseOutput {
-    pub fn failed(&self) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(true))
-    }
-}
-
 pub fn requested_backend() -> AudioBackend {
     match std::env::var(BACKEND_ENV) {
         Ok(v) if !v.trim().is_empty() => AudioBackend::parse(&v).unwrap_or(AudioBackend::Auto),
@@ -234,6 +193,41 @@ pub fn discover_session_target() -> Result<SessionTarget, String> {
         runtime_dir,
         username: Some(username),
     })
+}
+
+/// Best-effort target for the current desktop user. Used for same-user
+/// subprocess isolation (cancellable/bounded teardown) when not elevated.
+#[cfg(target_os = "linux")]
+pub fn current_session_target() -> Result<SessionTarget, String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() as u32 };
+    if uid == 0 {
+        return Err("current uid is root; use discover_session_target for session separation".into());
+    }
+    let runtime_dir = std::env::var(XDG_RUNTIME_DIR_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let meta = std::fs::symlink_metadata(&runtime_dir).map_err(|e| format!("runtime dir {} unavailable: {e}", runtime_dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("runtime dir {} is not a safe directory", runtime_dir.display()));
+    }
+    if meta.uid() != uid {
+        return Err(format!("runtime dir {} not owned by uid {uid}", runtime_dir.display()));
+    }
+    let (gid, username) = resolve_account(uid)?;
+    Ok(SessionTarget {
+        uid,
+        gid,
+        runtime_dir,
+        username: Some(username),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn current_session_target() -> Result<SessionTarget, String> {
+    Err("desktop session separation is only supported on Linux".to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -373,8 +367,13 @@ pub fn spawn_session_output(
 ) -> Result<SessionOutput, String> {
     use std::os::unix::process::CommandExt;
 
-    if target.uid == 0 || !is_elevated() {
-        return Err("session helper requires an elevated parent and non-root target".into());
+    let elevated = is_elevated();
+    let current_uid = unsafe { libc::geteuid() as u32 };
+    if target.uid == 0 {
+        return Err("desktop session target uid 0 is unsafe; refusing session helper".into());
+    }
+    if !elevated && target.uid != current_uid {
+        return Err("session helper requires elevated parent when targeting another user".into());
     }
     let (gid, username) = resolve_account(target.uid)?;
     if gid != target.gid || target.username.as_deref() != Some(username.as_str()) {
@@ -411,16 +410,19 @@ pub fn spawn_session_output(
         cmd.env("PULSE_SERVER", format!("unix:{}", pulse_sock.display()));
     }
 
+    let drop_privs = elevated && target.uid != current_uid;
     let uid = target.uid;
     unsafe {
         cmd.pre_exec(move || {
             // Linux >= 5.11: fail closed when CLOEXEC marking is unsupported.
             // No NSS calls, allocations, or fabricated account names in child.
             mark_inherited_fds_cloexec()?;
-            // The session socket is owned by the target uid; supplementary
-            // device groups are not needed for session audio. Drop all groups.
-            if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
-                return Err(std::io::Error::last_os_error());
+            if drop_privs {
+                // The session socket is owned by the target uid; supplementary
+                // device groups are not needed for session audio. Drop all groups.
+                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -461,55 +463,6 @@ pub fn spawn_session_output(
         pump: Some(pump),
         failed,
     })
-}
-
-#[cfg(target_os = "linux")]
-pub fn spawn_pulse_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, dst: AudioSpec) -> Result<PulseOutput, String> {
-    let mut pulse = crate::audio_pulse::PulseSimple::open(dst.rate, dst.channels, "catplay-desktop", "CatPlay audio")?;
-    let failed = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let pump_failed = failed.clone();
-    let pump_stop = stop.clone();
-    let src_spec = AudioSpec::new(fmt.rate, fmt.channels);
-
-    let pump = std::thread::Builder::new()
-        .name("catplay-audio-pulse-pump".to_string())
-        .spawn(move || {
-            let mut converter = if src_spec == dst {
-                None
-            } else {
-                match AudioConverter::new(src_spec, dst) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        eprintln!("audio pulse pump: converter init failed: {e}");
-                        pump_failed.store(true, Ordering::Release);
-                        return;
-                    }
-                }
-            };
-            let mut dst_buf = vec![0i16; 1024 * dst.channels as usize];
-            while !pump_stop.load(Ordering::Acquire) && !pump_failed.load(Ordering::Acquire) {
-                fill_output_i16(source.as_ref(), fmt, &mut converter, &mut dst_buf);
-                if let Err(e) = pulse.write_i16(&dst_buf) {
-                    eprintln!("audio pulse pump: write failed: {e}");
-                    pump_failed.store(true, Ordering::Release);
-                    break;
-                }
-            }
-            let _ = pulse.drain();
-        })
-        .map_err(|e| format!("spawn pulse pump thread: {e}"))?;
-
-    Ok(PulseOutput {
-        stop,
-        failed,
-        pump: Some(pump),
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn spawn_pulse_output(_source: Arc<dyn PresentationSource>, _fmt: PcmFormat, _dst: AudioSpec) -> Result<PulseOutput, String> {
-    Err("native pulse backend is only supported on Linux".to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -576,6 +529,13 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
         out.fill(0);
         return;
     }
+    if !source.audio_valid(fmt.id) {
+        out.fill(0);
+        if let Some(conv) = converter.as_mut() {
+            conv.reset();
+        }
+        return;
+    }
     let Some(conv) = converter.as_mut() else {
         source.read_pcm(fmt.id, out);
         return;
@@ -631,7 +591,11 @@ impl PcmFrameDecoder {
         if !matches!(channels, 1 | 2) {
             return Err("unsupported helper channel count".into());
         }
-        Ok(Self { frame: [0; 4], used: 0, frame_bytes: usize::from(channels) * 2 })
+        Ok(Self {
+            frame: [0; 4],
+            used: 0,
+            frame_bytes: usize::from(channels) * 2,
+        })
     }
 
     fn decode(&mut self, bytes: &[u8], samples: &mut Vec<i16>) {
@@ -640,14 +604,19 @@ impl PcmFrameDecoder {
             self.frame[self.used] = byte;
             self.used += 1;
             if self.used == self.frame_bytes {
-                samples.extend(self.frame[..self.frame_bytes].chunks_exact(2)
-                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+                samples.extend(
+                    self.frame[..self.frame_bytes]
+                        .chunks_exact(2)
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                );
                 self.used = 0;
             }
         }
     }
 
-    fn complete(&self) -> bool { self.used == 0 }
+    fn complete(&self) -> bool {
+        self.used == 0
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "desktop"))]
@@ -878,7 +847,9 @@ pub fn run_audio_helper_session_from_env() -> i32 {
         }
         match stdin.read(&mut buf) {
             Ok(0) => {
-                if !decoder.complete() { return 10; }
+                if !decoder.complete() {
+                    return 10;
+                }
                 break;
             }
             Ok(n) => {
@@ -901,9 +872,13 @@ pub fn run_audio_helper_session_from_env() -> i32 {
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 fn fill_from_ring_i16(ring: &std::sync::Mutex<std::collections::VecDeque<i16>>, out: &mut [i16], channels: usize) {
     out.fill(0);
-    let Ok(mut r) = ring.try_lock() else { return; };
+    let Ok(mut r) = ring.try_lock() else {
+        return;
+    };
     for frame in out.chunks_exact_mut(channels) {
-        if r.len() < channels { break; }
+        if r.len() < channels {
+            break;
+        }
         for sample in frame {
             *sample = r.pop_front().expect("complete frame");
         }
@@ -911,13 +886,10 @@ fn fill_from_ring_i16(ring: &std::sync::Mutex<std::collections::VecDeque<i16>>, 
 }
 
 #[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
-fn push_ring_frames(
-    ring: &std::sync::Mutex<std::collections::VecDeque<i16>>,
-    capacity: usize,
-    channels: usize,
-    samples: &[i16],
-) {
-    if channels == 0 || capacity < channels { return; }
+fn push_ring_frames(ring: &std::sync::Mutex<std::collections::VecDeque<i16>>, capacity: usize, channels: usize, samples: &[i16]) {
+    if channels == 0 || capacity < channels {
+        return;
+    }
     let mut r = ring.lock().unwrap_or_else(|p| p.into_inner());
     for frame in samples.chunks_exact(channels) {
         while r.len() + channels > capacity {

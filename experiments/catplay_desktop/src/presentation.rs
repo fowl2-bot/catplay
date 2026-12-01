@@ -17,13 +17,8 @@ use std::{
 };
 
 enum Output {
-    Cpal {
-        _stream: cpal::Stream,
-        failed: Arc<AtomicBool>,
-    },
+    Cpal { _stream: cpal::Stream, failed: Arc<AtomicBool> },
     Session(crate::audio_session::SessionOutput),
-    #[cfg(target_os = "linux")]
-    Pulse(crate::audio_session::PulseOutput),
 }
 
 impl Output {
@@ -31,8 +26,6 @@ impl Output {
         match self {
             Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
             Self::Session(s) => s.failed().load(Ordering::Acquire),
-            #[cfg(target_os = "linux")]
-            Self::Pulse(p) => p.failed().load(Ordering::Acquire),
         }
     }
 }
@@ -218,12 +211,19 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
             if decision.effective == crate::audio_session::AudioBackend::Pulse && !elevated {
                 #[cfg(target_os = "linux")]
                 {
+                    let target = crate::audio_session::current_session_target().map_err(|e| format!("pulse backend unavailable: {e}"))?;
                     let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
                     let dst = AudioSpec::new(48_000, dst_channels);
-                    match crate::audio_session::spawn_pulse_output(source.clone(), fmt, dst) {
+                    match crate::audio_session::spawn_session_output(
+                        source.clone(),
+                        fmt,
+                        dst,
+                        &target,
+                        crate::audio_session::AudioBackend::Pulse,
+                    ) {
                         Ok(out) => {
-                            eprintln!("audio native pulse backend active (in-process libpulse-simple)");
-                            return Ok(Output::Pulse(out));
+                            eprintln!("audio native pulse backend active (same-user subprocess libpulse-simple)");
+                            return Ok(Output::Session(out));
                         }
                         Err(e) => {
                             if requested == crate::audio_session::AudioBackend::Pulse {
