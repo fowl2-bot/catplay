@@ -291,7 +291,7 @@ fn build_stream<T: cpal::SizedSample>(
             })();
             let stat = ring.stat();
             boundary_handle.store(
-                stat.consumed.saturating_add(stat.readable),
+                stat.written,
                 Ordering::Release,
             );
             drop(guard);

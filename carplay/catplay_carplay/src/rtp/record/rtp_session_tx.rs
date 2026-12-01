@@ -24,7 +24,6 @@ pub struct RtpSessionTx<E: AudioEncoder> {
     ready: bool,
     stopped: bool,
     applied_pause: Duration,
-    recorder_generation: u64,
 }
 
 impl<E: AudioEncoder> RtpSessionTx<E> {
@@ -86,7 +85,6 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             ready: false,
             stopped: false,
             applied_pause: Duration::ZERO,
-            recorder_generation: 0,
         })
     }
 
@@ -107,116 +105,53 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             self.stop();
             return Err(RtspError::DisconnectNow);
         }
-        let snap = self.control.snapshot();
         if self.stopped || !self.ready {
             return Ok(());
         }
-        let discard_on_pause = snap.discard_queued_on_pause;
-        let pause_boundary = snap.pause_discard_boundary;
-        let generation = snap.generation;
-        if generation != self.recorder_generation {
-            if let Some(recorder) = self.recorder.as_mut() {
-                recorder.discard_pending_transmit();
-            }
-            self.recorder_generation = generation;
-        }
-        if !snap.running {
-            if discard_on_pause {
-                if let Some(recorder) = self.recorder.as_mut() {
-                    let delta = snap.paused_total.saturating_sub(self.applied_pause);
+        let snapshot = self.control.playback_state();
+        if let Some(recorder) = self.recorder.as_mut() {
+            // Apply/acknowledge only the exact snapshot under the control lock.
+            // Sink events happen after unlock and can trigger a new generation.
+            let consumed = recorder.total_consumed();
+            let applied = self.control.reconcile_snapshot(snapshot, || {
+                if snapshot.running || snapshot.discard_on_pause {
+                    let delta = snapshot.paused_total.saturating_sub(self.applied_pause);
                     if !delta.is_zero() {
                         recorder.delay_pacing(delta);
-                        self.applied_pause = snap.paused_total;
+                        self.applied_pause = snapshot.paused_total;
                     }
-                    let consumed = recorder.total_consumed();
-                    if let Some(boundary) = pause_boundary {
+                }
+                if snapshot.discard_on_pause {
+                    if let Some(boundary) = snapshot.pause_boundary {
                         recorder.mark_pause_discard_boundary(boundary);
-                    } else {
+                    } else if !snapshot.running {
                         recorder.discard_paused_queued_audio(true);
                     }
-                    if recorder.total_consumed() != consumed {
-                        if let Some(sink) = self.recorder_sink.as_mut() {
-                            sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
-                        }
+                    if snapshot.running {
+                        recorder.finish_pause_discard();
                     }
                 }
-            }
-            return Ok(());
-        }
-        if let (Some(recorder), Some(peer)) = (self.recorder.as_mut(), peer) {
-            let delta = snap.paused_total.saturating_sub(self.applied_pause);
-            if !delta.is_zero() {
-                recorder.delay_pacing(delta);
-                self.applied_pause = snap.paused_total;
-            }
-            let mut consumed = recorder.total_consumed();
-            if discard_on_pause {
-                if let Some(boundary) = pause_boundary {
-                    recorder.mark_pause_discard_boundary(boundary);
-                }
-                recorder.finish_pause_discard();
-                if pause_boundary.is_some() {
-                    self.control.clear_pause_discard_boundary_if_generation(generation);
-                }
+            });
+            if applied.is_none() {
+                return Ok(());
             }
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
                     sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
                 }
-                consumed = recorder.total_consumed();
             }
-            // Encode/drain only while the control snapshot is still current.
-            loop {
-                if self.control.snapshot().generation != generation {
-                    recorder.discard_pending_transmit();
-                    self.transmit_deadline = Deadline::Never;
-                    return Ok(());
-                }
-                if let Err(err) = recorder.encode_all() {
-                    if recorder.total_consumed() != consumed {
-                        if let Some(sink) = self.recorder_sink.as_mut() {
-                            sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
-                        }
-                    }
-                    warn!("RTP recorder crash: {err:?}");
-                    return Err(RtspError::DisconnectNow);
-                }
-                if !recorder.has_pending_transmit() {
-                    self.transmit_deadline = Deadline::Never;
-                    break;
-                }
-                match recorder.drain_encoded(&mut |batch| {
-                    match self.control.when_running_in_generation(generation, || peer.send_multiple(batch)) {
-                        Some(result) => result,
-                        None if self.control.is_failed() => Err(RtspError::DisconnectNow),
-                        None => Ok(0),
-                    }
-                }) {
-                    Ok(Some(wake_at)) => {
-                        self.transmit_deadline = Deadline::new(wake_at);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        if recorder.total_consumed() != consumed {
-                            if let Some(sink) = self.recorder_sink.as_mut() {
-                                sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
-                            }
-                        }
-                        if self.control.is_failed() {
-                            self.stop();
-                            return Err(RtspError::DisconnectNow);
-                        }
-                        if self.control.snapshot().generation != generation {
-                            recorder.discard_pending_transmit();
-                            self.transmit_deadline = Deadline::Never;
-                            return Ok(());
-                        }
-                        warn!("RTP recorder crash: {err:?}");
-                        return Err(RtspError::DisconnectNow);
-                    }
-                }
+            if !snapshot.running {
+                return Ok(());
             }
+            let Some(peer) = peer else { return Ok(()); };
+            let consumed = recorder.total_consumed();
+            let result = recorder.flush_for_epoch(&self.control, snapshot.generation, &mut |batch| {
+                match self.control.when_running(snapshot.generation, || peer.send_multiple(batch)) {
+                    Some(result) => result,
+                    None if self.control.is_failed() => Err(RtspError::DisconnectNow),
+                    None => Ok(0),
+                }
+            });
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {
                     sink.on_event(AudioRecorderEvent::DrainedDataFromRing);
@@ -226,9 +161,14 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                 self.stop();
                 return Err(RtspError::DisconnectNow);
             }
-            if self.control.snapshot().generation != generation {
-                recorder.discard_pending_transmit();
-                self.transmit_deadline = Deadline::Never;
+            match result {
+                Ok(wake_at) => {
+                    self.transmit_deadline = wake_at.map(Deadline::new).unwrap_or(Deadline::Never);
+                }
+                Err(err) => {
+                    warn!("RTP recorder crash: {err:?}");
+                    return Err(RtspError::DisconnectNow);
+                }
             }
         }
         Ok(())
@@ -314,7 +254,6 @@ mod tests {
             ready: true,
             stopped: false,
             applied_pause: Duration::ZERO,
-            recorder_generation: 0,
         };
         let peer = Peer {
             blocked: Cell::new(true),
@@ -340,6 +279,7 @@ mod tests {
         ring: Option<RingProducer<i16>>,
         control: Option<AudioRecorderControl>,
         events: Vec<AudioRecorderEvent>,
+        on_drain: Option<Box<dyn FnOnce(&mut Capture) + Send>>,
     }
 
     struct Sink(Arc<Mutex<Capture>>);
@@ -355,7 +295,11 @@ mod tests {
         }
 
         fn on_event(&mut self, event: AudioRecorderEvent) {
-            self.0.lock().unwrap().events.push(event);
+            let mut capture = self.0.lock().unwrap();
+            capture.events.push(event);
+            if event == AudioRecorderEvent::DrainedDataFromRing {
+                if let Some(hook) = capture.on_drain.take() { hook(&mut capture); }
+            }
         }
     }
 
@@ -535,8 +479,7 @@ mod tests {
             let stat = capture.ring.as_mut().unwrap().stat();
             stat.consumed.saturating_add(stat.readable)
         };
-        control.pause();
-        control.mark_pause_discard_boundary(pause_boundary);
+        control.pause_at_boundary(pause_boundary);
         control.start();
 
         // Fresh post-resume data arrives before transport reconciliation.
@@ -552,88 +495,6 @@ mod tests {
             .events
             .iter()
             .any(|event| *event == AudioRecorderEvent::DrainedDataFromRing));
-    }
-
-    #[test]
-    fn live_capture_fast_pause_resume_during_drain_ack_discards_stale_pending_packets() {
-        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-
-        struct BarrierPeer {
-            sent: Cell<usize>,
-            barrier: Arc<std::sync::Barrier>,
-            fired: AtomicBool,
-        }
-
-        impl<E: AudioEncoder> UdpSocketPeer<RtpSessionTx<E>> for BarrierPeer {
-            fn send(&self, _: &[u8]) -> RtspResult<()> {
-                unreachable!()
-            }
-
-            fn send_multiple(&self, batch: &[&[u8]]) -> RtspResult<usize> {
-                if !self.fired.swap(true, AtomicOrdering::SeqCst) {
-                    self.barrier.wait();
-                    return Ok(0);
-                }
-                self.sent.set(self.sent.get() + batch.len());
-                Ok(batch.len())
-            }
-        }
-
-        let capture = Arc::new(Mutex::new(Capture::default()));
-        let mut session = RtpSessionTx::new_with_cipher(
-            RtpCipher::None,
-            StreamType::MainAudio,
-            32,
-            TestEncoder,
-            Box::new(Sink(capture.clone())),
-        )
-        .unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let peer = BarrierPeer {
-            sent: Cell::new(0),
-            barrier: barrier.clone(),
-            fired: AtomicBool::new(false),
-        };
-        session
-            .on_connect("127.0.0.1:1234".parse().unwrap(), &peer)
-            .unwrap();
-        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
-        control.set_discard_queued_on_pause(true);
-        control.start();
-        session.reconcile(Some(&peer)).unwrap();
-
-        capture.lock().unwrap().ring.as_mut().unwrap().write(&[1; 704]);
-        control.added_data_to_ring();
-
-        let pauser_capture = capture.clone();
-        let pauser_control = control.clone();
-        let pauser = std::thread::spawn(move || {
-            barrier.wait();
-            let boundary = {
-                let mut cap = pauser_capture.lock().unwrap();
-                let stat = cap.ring.as_mut().unwrap().stat();
-                stat.consumed.saturating_add(stat.readable)
-            };
-            pauser_control.pause_with_discard_boundary(boundary);
-            pauser_control.start();
-            pauser_capture
-                .lock()
-                .unwrap()
-                .ring
-                .as_mut()
-                .unwrap()
-                .write(&[7; 704]);
-            pauser_control.added_data_to_ring();
-        });
-
-        session.reconcile(Some(&peer)).unwrap();
-        pauser.join().unwrap();
-
-        // Either the stale packet was blocked by generation check or dropped as stale epoch.
-        // Fresh post-resume data must remain available for a clean reconcile.
-        session.reconcile(Some(&peer)).unwrap();
-        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
-        assert_eq!(peer.sent.get(), 1);
     }
 
     #[tokio::test]
@@ -661,8 +522,7 @@ mod tests {
             let stat = capture.ring.as_mut().unwrap().stat();
             stat.consumed.saturating_add(stat.readable)
         };
-        control.pause();
-        control.mark_pause_discard_boundary(pause_boundary);
+        control.pause_at_boundary(pause_boundary);
         control.start();
 
         capture.lock().unwrap().ring.as_mut().unwrap().write(&[7; 704]);
@@ -671,6 +531,57 @@ mod tests {
 
         assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 1408);
         assert_eq!(peer.sent.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_resume_during_discard_notification_cannot_encode_new_epoch() {
+        let (mut session, capture, peer) = session(TestEncoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        {
+            let mut capture = capture.lock().unwrap();
+            let ring = capture.ring.as_mut().unwrap();
+            ring.write(&[1; 704]);
+            control.pause_at_boundary(ring.stat().written);
+            control.start();
+            ring.write(&[2; 704]);
+            capture.on_drain = Some(Box::new(|capture| {
+                let control = capture.control.as_ref().unwrap();
+                let ring = capture.ring.as_mut().unwrap();
+                // A second pause happens after the first boundary was applied,
+                // before that reconciliation is allowed to encode/send.
+                control.pause_at_boundary(ring.stat().written);
+                control.start();
+                ring.write(&[3; 704]);
+                control.added_data_to_ring();
+            }));
+        }
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 704);
+        assert_eq!(peer.sent.get(), 0);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().total_consumed(), 2112);
+        assert_eq!(peer.sent.get(), 1);
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_ack_new_boundary_or_authorize_send() {
+        let control = AudioRecorderControl::default();
+        control.set_discard_queued_on_pause(true);
+        control.start();
+        control.pause_at_boundary(100);
+        control.start();
+        let old = control.playback_state();
+        control.pause_at_boundary(200);
+        control.start();
+        assert!(control.reconcile_snapshot(old, || panic!("stale discard")).is_none());
+        assert!(control.when_running(old.generation, || panic!("stale send")).is_none());
+        let current = control.playback_state();
+        assert_eq!(current.pause_boundary, Some(200));
+        assert!(control.reconcile_snapshot(current, || ()).is_some());
+        assert_eq!(control.playback_state().pause_boundary, None);
     }
 
     #[tokio::test]

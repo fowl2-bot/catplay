@@ -105,7 +105,7 @@ impl CaptureGate {
         }
     }
 
-    /// Shared producer-commit watermark (ring consumed + readable). Updated by
+    /// Shared producer-commit watermark (ring write head). Updated by
     /// capture callbacks after commits; read at pause under the phase lock so
     /// fast pause/resume can discard exactly pre-pause audio.
     pub fn committed_boundary_handle(&self) -> Arc<AtomicUsize> {
@@ -171,7 +171,7 @@ impl CaptureGate {
         if *phase != GatePhase::Closed {
             *phase = GatePhase::Paused;
             let boundary = self.committed_boundary.load(Ordering::Acquire);
-            self.control.pause_with_discard_boundary(boundary);
+            self.control.pause_at_boundary(boundary);
         }
     }
 
@@ -335,7 +335,7 @@ impl SyntheticMicrophoneSource {
         state
             .gate
             .committed_boundary_handle()
-            .store(stat.consumed.saturating_add(stat.readable), Ordering::Release);
+            .store(stat.written, Ordering::Release);
         if n > 0 {
             state.control.added_data_to_ring();
         }
@@ -354,7 +354,7 @@ impl SyntheticMicrophoneSource {
         state
             .gate
             .committed_boundary_handle()
-            .store(stat.consumed.saturating_add(stat.readable), Ordering::Release);
+            .store(stat.written, Ordering::Release);
         if n > 0 {
             state.control.added_data_to_ring();
         }

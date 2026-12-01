@@ -11,7 +11,7 @@ use catplay_util::ModSeq;
 use log::{trace, warn};
 
 use crate::{
-    audio::{RingBuffer, RingConsumer, RingProducer, codec::AudioEncoder},
+    audio::{AudioRecorderControl, RingBuffer, RingConsumer, RingProducer, codec::AudioEncoder},
     msg::StreamType,
     rtp::{RTP_HEADER_SIZE, RTP_PACKET_OVERHEAD_CHACHA, RtpChaChaBuffer, RtpCipher, RtpHeader},
     rtsp_frame::RtspError,
@@ -121,16 +121,6 @@ impl<T: AudioEncoder> RtpRecorder<T> {
 
     pub fn total_consumed(&mut self) -> usize {
         self.ring.stat().consumed
-    }
-
-    pub(crate) fn has_pending_transmit(&self) -> bool {
-        !self.pending_transmit.is_empty()
-    }
-
-    pub(crate) fn discard_pending_transmit(&mut self) {
-        while let Some(packet) = self.pending_transmit.pop_front() {
-            self.empty_buffers.push_back(packet.buffer);
-        }
     }
 
     pub fn delay_pacing(&mut self, duration: Duration) {
@@ -291,76 +281,104 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     }
 
     pub fn encode_all(&mut self) -> Result<(), RtpRecorderError<T::Error>> {
-        let packet_samples = self.samples_per_packet.get();
-        let ts_jump = (packet_samples / self.frame_size_in_samples.get()) as u64;
-
-        // If we know for certain that remote is playing a TS that's `> read_head` we could also `rewind_rounding`
-        // and `drop_packets_older_than_ts` here, but it's a an unlikely scenario.
-
-        while !self.empty_buffers.is_empty() {
-            // One transaction per packet: incomplete input stays unread, while
-            // a failed encode consumes the packet and advances its timestamp.
-            let mut segments = self.ring.iter_segments(packet_samples, false);
-            let mut samples_to_skip = packet_samples;
-            let frames = match segments.next() {
-                Some(RingSegment::Data(frames)) if frames.len() == packet_samples => Some(frames),
-                // A short Data segment followed by a gap skips this packet.
-                Some(RingSegment::Data(_)) if matches!(segments.next(), Some(RingSegment::Gap(_))) => None,
-                Some(RingSegment::Gap(n)) | Some(RingSegment::Overflow(n)) => {
-                    warn!("Missing audio during recording; skipping at least {n} samples");
-                    samples_to_skip = n;
-                    None
-                }
-                Some(RingSegment::Data(_)) | None => {
-                    segments.drop_without_commit();
-                    break;
-                }
-                Some(RingSegment::Underflow(_)) => unreachable!("underflow emission is disabled"),
-            };
-            let Some(frames) = frames else {
-                segments.drop_without_commit();
-                self.rewind_rounding(samples_to_skip);
-                continue;
-            };
-
-            let buffer = self.empty_buffers.front_mut().unwrap();
-            if let Err(err) = Self::prepare_packet(
-                &mut self.cipher,
-                &mut self.encoder,
-                frames,
-                buffer,
-                self.stream_type as _,
-                ModSeq(self.ts as u32),
-                self.seq,
-            ) {
-                drop(segments);
-                self.ts += ts_jump;
-                return Err(err);
-            }
-            drop(segments);
-
-            let meta = RtpPacketMeta {
-                first_ts: self.ts,
-                end_ts: self.ts + ts_jump,
-            };
-            self.ts += ts_jump;
-            self.seq = self.seq + 1;
-            self.pending_transmit.push_back(EncodedPacket {
-                buffer: self.empty_buffers.pop_front().unwrap(),
-                meta,
-            });
-        }
-
+        while self.encode_one()? {}
         Ok(())
     }
 
-    /// Encode and transmit until the input is exhausted or pacing requires a wakeup.
+    /// One packet or one gap/overflow step. Bounded so capture transitions
+    /// need not wait for an entire recorder flush.
+    fn encode_one(&mut self) -> Result<bool, RtpRecorderError<T::Error>> {
+        if self.empty_buffers.is_empty() {
+            return Ok(false);
+        }
+        let packet_samples = self.samples_per_packet.get();
+        let ts_jump = (packet_samples / self.frame_size_in_samples.get()) as u64;
+        // One transaction per packet: incomplete input stays unread, while
+        // a failed encode consumes the packet and advances its timestamp.
+        let mut segments = self.ring.iter_segments(packet_samples, false);
+        let mut samples_to_skip = packet_samples;
+        let frames = match segments.next() {
+            Some(RingSegment::Data(frames)) if frames.len() == packet_samples => Some(frames),
+            // A short Data segment followed by a gap skips this packet.
+            Some(RingSegment::Data(_)) if matches!(segments.next(), Some(RingSegment::Gap(_))) => None,
+            Some(RingSegment::Gap(n)) | Some(RingSegment::Overflow(n)) => {
+                warn!("Missing audio during recording; skipping at least {n} samples");
+                samples_to_skip = n;
+                None
+            }
+            Some(RingSegment::Data(_)) | None => {
+                segments.drop_without_commit();
+                return Ok(false);
+            }
+            Some(RingSegment::Underflow(_)) => unreachable!("underflow emission is disabled"),
+        };
+        let Some(frames) = frames else {
+            segments.drop_without_commit();
+            self.rewind_rounding(samples_to_skip);
+            return Ok(true);
+        };
+
+        let buffer = self.empty_buffers.front_mut().unwrap();
+        if let Err(err) = Self::prepare_packet(
+            &mut self.cipher,
+            &mut self.encoder,
+            frames,
+            buffer,
+            self.stream_type as _,
+            ModSeq(self.ts as u32),
+            self.seq,
+        ) {
+            drop(segments);
+            self.ts += ts_jump;
+            return Err(err);
+        }
+        drop(segments);
+
+        let meta = RtpPacketMeta {
+            first_ts: self.ts,
+            end_ts: self.ts + ts_jump,
+        };
+        self.ts += ts_jump;
+        self.seq = self.seq + 1;
+        self.pending_transmit.push_back(EncodedPacket {
+            buffer: self.empty_buffers.pop_front().unwrap(),
+            meta,
+        });
+        Ok(true)
+    }
+
+    /// Encode and transmit until input is exhausted or pacing requires a wakeup.
     pub fn flush(
         &mut self,
         callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>,
     ) -> Result<Option<Instant>, RtpRecorderError<T::Error>> {
+        self.flush_guarded(callback, |recorder| Some(recorder.encode_one()))
+    }
+
+    /// Revalidate the captured control epoch for each packet transaction.
+    /// A transition cannot interrupt a packet's ring commit, and no old flush
+    /// can drain fresh post-resume PCM. Sends have their own epoch guard.
+    pub(crate) fn flush_for_epoch(
+        &mut self,
+        control: &AudioRecorderControl,
+        generation: u64,
+        callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>,
+    ) -> Result<Option<Instant>, RtpRecorderError<T::Error>> {
+        self.flush_guarded(callback, |recorder| control.when_running(generation, || recorder.encode_one()))
+    }
+
+    fn flush_guarded(
+        &mut self,
+        callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>,
+        mut encode: impl FnMut(&mut Self) -> Option<Result<bool, RtpRecorderError<T::Error>>>,
+    ) -> Result<Option<Instant>, RtpRecorderError<T::Error>> {
         loop {
-            self.encode_all()?;
+            loop {
+                match encode(self) {
+                    None => return Ok(None),
+                    Some(result) => if !result? { break; },
+                }
+            }
             if self.pending_transmit.is_empty() {
                 return Ok(None);
             }
@@ -370,7 +388,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         }
     }
 
-    pub(crate) fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
+    fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
         self.drain_encoded_with_clock(callback, Instant::now)
     }
 
