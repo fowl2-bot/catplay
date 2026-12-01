@@ -34,7 +34,11 @@ impl Output {
     /// controller tag threaded into callbacks/pump (not resampled at startup).
     fn activate(&mut self, source: &Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<(), String> {
         match self {
-            Self::Cpal { stream, .. } => {
+            Self::Cpal { stream, session_epoch: prepared_epoch, .. } => {
+                if *prepared_epoch != session_epoch || source.audio_epoch(fmt.id) != session_epoch
+                    || source.audio_format() != Some(fmt) || !source.audio_valid(fmt.id) {
+                    return Err("audio ownership changed before CPAL activation".into());
+                }
                 // dormant CPAL built earlier; no reads until now
                 stream.play().map_err(|e| format!("cpal play: {e}"))?;
                 Ok(())
@@ -107,8 +111,8 @@ fn pick_rate(preferred: u32, min: u32, max: u32) -> Option<u32> {
 
 const CALLBACK_SCRATCH_FRAMES: usize = 4096;
 
-fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, fenced_epoch: &mut u64, out: &mut [i16]) {
-    crate::audio_session::fill_output_i16(source, fmt, converter, fenced_epoch, out)
+fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, session_epoch: u64, out: &mut [i16]) {
+    crate::audio_session::fill_output_i16(source, fmt, converter, session_epoch, out)
 }
 
 fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
@@ -131,11 +135,10 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
     let config = selected.config.clone();
     let stream = match selected.sample_format {
         cpal::SampleFormat::I16 => {
-            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [i16], _| {
-                    fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, out);
+                    fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, out);
                 },
                 err,
                 None,
@@ -143,13 +146,12 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
         }
         cpal::SampleFormat::F32 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
-            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = f32::from(*s) / 32768.0;
                         }
@@ -161,13 +163,12 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
         }
         cpal::SampleFormat::U16 => {
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
-            let mut fenced_epoch = session_epoch;
             device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, buf);
+                        fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = (i32::from(*s) + 32768) as u16;
                         }

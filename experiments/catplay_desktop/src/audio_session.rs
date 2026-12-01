@@ -111,7 +111,8 @@ impl SessionOutput {
             return Err("audio helper failed".into());
         }
         // recheck matching + immutable original session epoch before any read/pump
-        if source.audio_format() != Some(fmt)
+        if self.session_epoch != session_epoch
+            || source.audio_format() != Some(fmt)
             || !source.audio_valid(fmt.id)
             || source.audio_epoch(fmt.id) != session_epoch
         {
@@ -666,7 +667,6 @@ fn pump_loop(
     // stale queued PCM) + resets converter; helper is killed/flushed on drop.
     // immutable ORIGINAL controller-tagged session epoch; not resampled here.
     let pump_epoch = session_epoch;
-    let mut fenced_epoch = session_epoch;
 
     while !failed.load(Ordering::Acquire) {
         // Re-check immutable session epoch BEFORE reading/output.
@@ -676,7 +676,7 @@ fn pump_loop(
             return Err("audio ownership epoch changed; stop/flush pump".to_string());
         }
         out.fill(0);
-        fill_output_i16(source.as_ref(), fmt, &mut converter, &mut fenced_epoch, &mut out);
+        fill_output_i16(source.as_ref(), fmt, &mut converter, session_epoch, &mut out);
         // Re-check again BEFORE writing to helper (no stale queued PCM).
         if source.audio_epoch(fmt.id) != pump_epoch {
             if let Some(conv) = converter.as_mut() { conv.reset(); }
@@ -715,7 +715,7 @@ pub fn fill_output_i16(
     source: &dyn PresentationSource,
     fmt: PcmFormat,
     converter: &mut Option<AudioConverter>,
-    fenced_epoch: &mut u64,
+    session_epoch: u64,
     out: &mut [i16],
 ) {
     let dst_channels = converter
@@ -727,19 +727,11 @@ pub fn fill_output_i16(
         return;
     }
     let id = fmt.id;
-    // Immutable session epoch fence ACROSS callbacks (review239): snapshot
-    // epoch, reset resampler carry if it changed since the previous callback
-    // (revoke/reacquire between calls) or if invalid, pair with the read, then
-    // recheck immediately before output. `fenced_epoch` is retained by caller.
-    let epoch = source.audio_epoch(id);
-    let valid = source.audio_valid(id);
-    if epoch != *fenced_epoch || !valid {
-        if let Some(conv) = converter.as_mut() {
-            conv.reset();
-        }
-    }
-    *fenced_epoch = epoch;
-    if !valid || source.audio_epoch(id) != epoch {
+    // A device output belongs to exactly one ownership epoch. A revoked
+    // callback must not adopt a later epoch, even if the format ID is unchanged.
+    let epoch = session_epoch;
+    if source.audio_epoch(id) != epoch || !source.audio_valid(id)
+        || source.audio_epoch(id) != epoch {
         invalidate_output(source, id, converter, out, epoch);
         return;
     }
@@ -761,6 +753,11 @@ pub fn fill_output_i16(
             let src_channels = conv.src().channels as usize;
             let max_scratch_frames = conv.input_scratch_capacity_frames();
             let src_frames = want_src.min(max_scratch_frames).max(1);
+            if source.audio_epoch(id) != epoch || !source.audio_valid(id) {
+                conv.reset();
+                out.fill(0);
+                return;
+            }
             let in_buf = conv.input_scratch_mut(src_frames);
             let actual_src_frames = in_buf.len() / src_channels.max(1);
             if actual_src_frames == 0 {
@@ -1393,8 +1390,8 @@ mod tests {
         let mut conv: Option<AudioConverter> = None;
         let mut out = [0i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        let mut fenced = 0u64;
-        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
+        let fenced = src.audio_epoch(fmt.id);
+        fill_output_i16(&src, fmt, &mut conv, fenced, &mut out);
         // ownership changed across read -> silence + reset
         assert!(out.iter().all(|&s| s == 0), "stale samples emitted: {out:?}");
         assert!(src.reads.load(Ordering::SeqCst) >= 1);
@@ -1406,9 +1403,30 @@ mod tests {
         let mut conv: Option<AudioConverter> = None;
         let mut out = [0i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        let mut fenced = 0u64;
-        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
+        let fenced = src.audio_epoch(fmt.id);
+        fill_output_i16(&src, fmt, &mut conv, fenced, &mut out);
         assert!(out.iter().all(|&s| s == 1000), "expected samples: {out:?}");
+    }
+
+    #[test]
+    fn old_callback_never_reads_reacquired_epoch() {
+        let src = EpochSource { epoch: AtomicU64::new(4), valid: AtomicU64::new(1), reads: AtomicU64::new(0), bump_on_read: false };
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        for mut converter in [None, Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(16000, 1)).unwrap())] {
+            src.epoch.store(4, Ordering::SeqCst);
+            let mut out = [0i16; 16];
+            fill_output_i16(&src, fmt, &mut converter, 4, &mut out);
+            let reads = src.reads.load(Ordering::SeqCst);
+            src.epoch.store(5, Ordering::SeqCst);
+            for _ in 0..2 {
+                out.fill(99);
+                fill_output_i16(&src, fmt, &mut converter, 4, &mut out);
+                assert!(out.iter().all(|&v| v == 0));
+                assert_eq!(src.reads.load(Ordering::SeqCst), reads);
+            }
+            fill_output_i16(&src, fmt, &mut converter, 5, &mut out);
+            assert!(src.reads.load(Ordering::SeqCst) > reads);
+        }
     }
 
     #[test]
@@ -1417,8 +1435,8 @@ mod tests {
         let mut conv: Option<AudioConverter> = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(16000, 1)).unwrap());
         let mut out = [9i16; 16];
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
-        let mut fenced = 0u64;
-        fill_output_i16(&src, fmt, &mut conv, &mut fenced, &mut out);
+        let fenced = src.audio_epoch(fmt.id);
+        fill_output_i16(&src, fmt, &mut conv, fenced, &mut out);
         assert!(out.iter().all(|&s| s == 0));
     }
 
@@ -1464,12 +1482,12 @@ mod tests {
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
         let mut conv_opt = Some(conv);
         let mut out = [0i16; 8];
-        let mut fenced = 0u64;
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out); // build carry
+        let fenced = src.audio_epoch(fmt.id);
+        fill_output_i16(&src, fmt, &mut conv_opt, fenced, &mut out); // build carry
         // revoke
         src.valid.store(0, Ordering::SeqCst);
         let mut out2 = [9i16; 8];
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out2);
+        fill_output_i16(&src, fmt, &mut conv_opt, fenced, &mut out2);
         assert!(out2.iter().all(|&s| s == 0));
     }
 
@@ -1482,17 +1500,18 @@ mod tests {
         let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
         let conv = AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(16000, 1)).unwrap();
         let mut conv_opt = Some(conv);
-        let mut fenced = 0u64;
+        let fenced = src.audio_epoch(fmt.id);
         let mut out = [0i16; 8];
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out); // build carry, fenced=1
+        fill_output_i16(&src, fmt, &mut conv_opt, fenced, &mut out); // build carry, fenced=1
         // revoke + reacquire between callbacks: epoch bumps, source valid again
         src.epoch.store(1 + 1, Ordering::SeqCst); // revoked...
         src.valid.store(0, Ordering::SeqCst);
         src.valid.store(1, Ordering::SeqCst); // reacquired, epoch now 2
         let mut out2 = [9i16; 8];
-        fill_output_i16(&src, fmt, &mut conv_opt, &mut fenced, &mut out2);
-        // fence detected the between-callback change + retained epoch advanced.
-        assert_eq!(fenced, 2, "fenced_epoch tracked reacquire");
+        fill_output_i16(&src, fmt, &mut conv_opt, fenced, &mut out2);
+        // Old output must never adopt the new epoch.
+        assert_eq!(fenced, 1, "old output remains bound to original epoch");
+        assert!(out2.iter().all(|&s| s == 0));
         assert!(conv_opt.is_some());
     }
 
@@ -1568,6 +1587,7 @@ mod tests {
         out.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 4).unwrap();
         // a DIFFERENT passed epoch != original tag while source==original tag fails
         let mut out2 = dormant_child_session(fmt, AudioSpec::new(48000, 1), 4);
+        src.epoch.store(5, Ordering::SeqCst);
         assert!(out2.activate(&(src.clone() as std::sync::Arc<dyn PresentationSource>), fmt, 5).is_err());
     }
 }
