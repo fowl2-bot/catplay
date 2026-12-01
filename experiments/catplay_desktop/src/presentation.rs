@@ -137,6 +137,8 @@ pub fn run_source(
     let mut stats = PresentationStats::default();
     #[cfg(target_os = "windows")]
     let mut win_active_touch: Option<u32> = None;
+    #[cfg(target_os = "windows")]
+    let mut win_generation: Option<u64> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
             if pending
@@ -223,7 +225,29 @@ pub fn run_source(
             #[cfg(target_os = "windows")]
             {
                 if let Some(cap) = win_capture.as_ref() {
-                    for ev in cap.drain() {
+                    let (reset, mut events) = cap.drain();
+                    let generation = shown.as_ref().filter(|_| active).map(|f| f.generation);
+                    if generation != win_generation {
+                        // Messages already queued may belong to the previous projection.
+                        // A new generation/focus epoch requires a fresh native Down.
+                        events.clear();
+                        if win_active_touch.take().is_some() {
+                            if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                                source.send_touch(f.generation, report);
+                            }
+                            pointer_handled = true;
+                        }
+                        win_generation = generation;
+                    }
+                    if reset {
+                        if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                            source.send_touch(f.generation, report);
+                        }
+                        touch = Touch::default();
+                        win_active_touch = None;
+                        pointer_handled = true;
+                    }
+                    for ev in events {
                         match ev.kind {
                             crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {}
                             _ => continue,
@@ -237,10 +261,19 @@ pub fn run_source(
                             ev.phase,
                             crate::win_pointer::PointerPhase::Down | crate::win_pointer::PointerPhase::Update
                         );
-                        if win_active_touch.is_none() && !is_down_or_update {
+                        if win_active_touch.is_none() && ev.phase != crate::win_pointer::PointerPhase::Down {
                             continue;
                         }
-                        if win_active_touch.is_none() && is_down_or_update {
+                        if win_active_touch.is_none() && ev.phase == crate::win_pointer::PointerPhase::Down {
+                            if !active {
+                                continue;
+                            }
+                            // A real native Down is a fresh contact, including after
+                            // cancellation or a previously held mouse fallback.
+                            if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                                source.send_touch(f.generation, report);
+                            }
+                            touch = Touch::default();
                             win_active_touch = Some(ev.id);
                         }
                         let pos = Some((ev.x, ev.y));

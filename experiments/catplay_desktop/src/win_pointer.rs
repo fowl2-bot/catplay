@@ -11,87 +11,6 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-
-#[cfg(windows)]
-mod win32_impl {
-use super::*;
-
-type HWND = isize;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-type UINT = u32;
-type BOOL = i32;
-type DWORD = u32;
-type LONG_PTR = isize;
-
-const GWLP_WNDPROC: i32 = -4;
-const WM_POINTERUPDATE: UINT = 0x0245;
-const WM_POINTERDOWN: UINT = 0x0246;
-const WM_POINTERUP: UINT = 0x0247;
-const WM_POINTERCAPTURECHANGED: UINT = 0x024C;
-const WM_POINTERLEAVE: UINT = 0x0249;
-const MI_WP_SIGNATURE: usize = 0xFF515700;
-const MI_WP_SIGNATURE_MASK: usize = 0xFFFFFF00;
-const PT_TOUCH: u32 = 2;
-const PT_PEN: u32 = 3;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct POINT {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct POINTER_INFO {
-    pointerType: u32,
-    pointerId: u32,
-    frameId: u32,
-    pointerFlags: u32,
-    sourceDevice: isize,
-    hwndTarget: HWND,
-    ptPixelLocation: POINT,
-    ptHimetricLocation: POINT,
-    ptPixelLocationRaw: POINT,
-    ptHimetricLocationRaw: POINT,
-    dwTime: u32,
-    historyCount: u32,
-    InputData: i32,
-    dwKeyStates: u32,
-    PerformanceCount: u64,
-    ButtonChangeType: u32,
-}
-
-type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
-
-unsafe extern "system" {
-    unsafe fn GetPointerInfo(pointerId: u32, pointerInfo: *mut POINTER_INFO) -> BOOL;
-    unsafe fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: LONG_PTR) -> LONG_PTR;
-    unsafe fn CallWindowProcW(lpPrevWndFunc: WNDPROC, hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
-    unsafe fn GetPropW(hWnd: HWND, lpString: *const u16) -> isize;
-    unsafe fn SetPropW(hWnd: HWND, lpString: *const u16, hData: isize) -> BOOL;
-    unsafe fn RemovePropW(hWnd: HWND, lpString: *const u16) -> isize;
-    unsafe fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
-    unsafe fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
-    unsafe fn GetMessageExtraInfo() -> LPARAM;
-    unsafe fn GetActiveWindow() -> HWND;
-}
-
-pub fn active_hwnd() -> HWND {
-    unsafe { GetActiveWindow() }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerKind {
@@ -119,13 +38,121 @@ pub struct PointerEvent {
     pub y: f64,
 }
 
-struct State {
-    #[cfg(windows)]
-    prev_wndproc: isize,
+const MAX_EVENTS: usize = 256;
+
+#[derive(Default)]
+struct PointerQueue {
     events: VecDeque<PointerEvent>,
-    saw_pointer: bool,
-    active_id: Option<u32>,
-    last_pos: Option<(f64, f64)>,
+    active: Option<PointerEvent>,
+    reset: bool,
+}
+
+impl PointerQueue {
+    fn push_event(&mut self, event: PointerEvent) {
+        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen) {
+            return;
+        }
+        match event.phase {
+            PointerPhase::Down if self.active.is_none() => {},
+            PointerPhase::Update | PointerPhase::Up | PointerPhase::Cancel
+                if self.active.is_some_and(|old| old.id == event.id) => {},
+            _ => return,
+        }
+        if self.events.len() == MAX_EVENTS {
+            // A queued update can be coalesced, but losing a Down/Up boundary
+            // can leave the presentation contact stuck. Fail closed instead.
+            if let Some(i) = self.events.iter().position(|e| e.phase == PointerPhase::Update) {
+                self.events.remove(i);
+            } else {
+                self.events.clear();
+                self.active = None;
+                self.reset = true;
+                if event.phase != PointerPhase::Down {
+                    return;
+                }
+            }
+        }
+        self.active = match event.phase {
+            PointerPhase::Down | PointerPhase::Update => Some(event),
+            PointerPhase::Up | PointerPhase::Cancel => None,
+        };
+        self.events.push_back(event);
+    }
+
+    fn drain(&mut self) -> (bool, Vec<PointerEvent>) {
+        (std::mem::take(&mut self.reset), self.events.drain(..).collect())
+    }
+}
+
+#[cfg(windows)]
+mod win32_impl {
+use super::*;
+use std::{marker::PhantomData, rc::Rc, sync::Mutex};
+
+type HWND = isize;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+type UINT = u32;
+type BOOL = i32;
+type LONG_PTR = isize;
+
+const GWLP_WNDPROC: i32 = -4;
+const WM_POINTERUPDATE: UINT = 0x0245;
+const WM_POINTERDOWN: UINT = 0x0246;
+const WM_POINTERUP: UINT = 0x0247;
+const WM_POINTERCAPTURECHANGED: UINT = 0x024C;
+const WM_POINTERLEAVE: UINT = 0x0249;
+const MI_WP_SIGNATURE: usize = 0xFF515700;
+const MI_WP_SIGNATURE_MASK: usize = 0xFFFFFF00;
+const PT_TOUCH: u32 = 2;
+const PT_PEN: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct POINTER_INFO {
+    pointerType: u32,
+    pointerId: u32,
+    frameId: u32,
+    pointerFlags: u32,
+    sourceDevice: isize,
+    hwndTarget: HWND,
+    ptPixelLocation: POINT,
+    ptHimetricLocation: POINT,
+    ptPixelLocationRaw: POINT,
+    ptHimetricLocationRaw: POINT,
+    dwTime: u32,
+    historyCount: u32,
+    InputData: i32,
+    dwKeyStates: u32,
+    PerformanceCount: u64,
+    ButtonChangeType: u32,
+}
+
+type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    unsafe fn GetPointerInfo(pointerId: u32, pointerInfo: *mut POINTER_INFO) -> BOOL;
+    unsafe fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: LONG_PTR) -> LONG_PTR;
+    unsafe fn CallWindowProcW(lpPrevWndFunc: WNDPROC, hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    unsafe fn GetPropW(hWnd: HWND, lpString: *const u16) -> isize;
+    unsafe fn SetPropW(hWnd: HWND, lpString: *const u16, hData: isize) -> BOOL;
+    unsafe fn RemovePropW(hWnd: HWND, lpString: *const u16) -> isize;
+    unsafe fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    unsafe fn GetMessageExtraInfo() -> LPARAM;
+}
+
+struct State {
+    prev_wndproc: isize,
+    queue: PointerQueue,
 }
 
 static PROP: &[u16] = &[
@@ -142,41 +169,8 @@ fn pointer_kind(t: u32) -> PointerKind {
     match t {
         PT_TOUCH => PointerKind::Touch,
         PT_PEN => PointerKind::Pen,
-        1 => PointerKind::Mouse,
+        4 => PointerKind::Mouse,
         other => PointerKind::Other(other),
-    }
-}
-
-impl State {
-    fn push_event(&mut self, event: PointerEvent) {
-        self.saw_pointer = true;
-        if matches!(event.phase, PointerPhase::Down | PointerPhase::Update) {
-            self.active_id = Some(event.id);
-            self.last_pos = Some((event.x, event.y));
-        } else if matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel) && self.active_id == Some(event.id) {
-            self.active_id = None;
-            self.last_pos = None;
-        }
-        // Keep bounded; never discard terminal release/cancel events.
-        if self.events.len() > 256 {
-            if let Some(idx) = self.events.iter().position(|e| matches!(e.phase, PointerPhase::Update)) {
-                self.events.remove(idx);
-            } else if !matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel) {
-                self.events.pop_front();
-            }
-            if self.events.len() > 256 {
-                if let Some(idx) = self
-                    .events
-                    .iter()
-                    .position(|e| !matches!(e.phase, PointerPhase::Up | PointerPhase::Cancel))
-                {
-                    self.events.remove(idx);
-                } else {
-                    self.events.pop_front();
-                }
-            }
-        }
-        self.events.push_back(event);
     }
 }
 
@@ -202,32 +196,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             };
             let (kind, x, y, has_pos) = if got_info {
                 let mut pt = info.ptPixelLocation;
-                unsafe { ScreenToClient(hwnd, &mut pt) };
+                let converted = unsafe { ScreenToClient(hwnd, &mut pt) } != 0;
                 (
                     pointer_kind(info.pointerType),
                     f64::from(pt.x),
                     f64::from(pt.y),
-                    true,
+                    converted,
                 )
             } else {
                 (PointerKind::Other(0), 0.0, 0.0, false)
             };
 
             if let Ok(mut guard) = mutex.lock() {
-                let tracked = guard.active_id == Some(pointer_id);
+                let tracked = guard.queue.active.filter(|event| event.id == pointer_id);
                 let is_cancel_like = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
-                if !got_info && !(tracked && is_cancel_like) {
+                if !has_pos && !(tracked.is_some() && is_cancel_like) {
                     // No reliable info; ignore unless it's a terminal event for tracked contact.
                 } else {
                     let (ex, ey) = if has_pos {
                         (x, y)
-                    } else if let Some((lx, ly)) = guard.last_pos {
-                        (lx, ly)
+                    } else if let Some(last) = tracked {
+                        (last.x, last.y)
                     } else {
                         (0.0, 0.0)
                     };
-                    let ekind = if got_info { kind } else { PointerKind::Touch };
-                    guard.push_event(PointerEvent {
+                    let ekind = tracked.map(|last| last.kind).unwrap_or(kind);
+                    guard.queue.push_event(PointerEvent {
                         id: pointer_id,
                         kind: ekind,
                         phase,
@@ -254,27 +248,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
 pub struct Capture {
     hwnd: HWND,
     state: &'static Mutex<State>,
+    // HWND subclass must be restored on its installing thread.
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Capture {
     /// Installs a WndProc subclass on `hwnd`. Call on the window thread.
     pub unsafe fn install(hwnd: HWND) -> Option<Self> {
-        if hwnd == 0 {
+        if hwnd == 0 || unsafe { GetPropW(hwnd, PROP.as_ptr()) } != 0 {
             return None;
         }
         let boxed = Box::new(Mutex::new(State {
             prev_wndproc: 0,
-            events: VecDeque::new(),
-            saw_pointer: false,
-            active_id: None,
-            last_pos: None,
+            queue: PointerQueue::default(),
         }));
         let ptr = Box::into_raw(boxed);
         if unsafe { SetPropW(hwnd, PROP.as_ptr(), ptr as isize) } == 0 {
             drop(unsafe { Box::from_raw(ptr) });
             return None;
         }
-        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as usize as LONG_PTR) };
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as LONG_PTR) };
         if prev == 0 {
             unsafe { RemovePropW(hwnd, PROP.as_ptr()) };
             drop(unsafe { Box::from_raw(ptr) });
@@ -284,16 +277,12 @@ impl Capture {
         if let Ok(mut guard) = state.lock() {
             guard.prev_wndproc = prev;
         }
-        Some(Self { hwnd, state })
+        Some(Self { hwnd, state, _thread_bound: PhantomData })
     }
 
-    pub fn drain(&self) -> Vec<PointerEvent> {
-        let Ok(mut guard) = self.state.lock() else { return Vec::new() };
-        guard.events.drain(..).collect()
-    }
-
-    pub fn saw_pointer(&self) -> bool {
-        self.state.lock().map(|g| g.saw_pointer).unwrap_or(false)
+    pub fn drain(&self) -> (bool, Vec<PointerEvent>) {
+        let Ok(mut guard) = self.state.lock() else { return (true, Vec::new()); };
+        guard.queue.drain()
     }
 }
 
@@ -315,7 +304,7 @@ impl Drop for Capture {
 }
 
 #[cfg(windows)]
-pub use win32_impl::{active_hwnd, Capture};
+pub use win32_impl::Capture;
 
 #[cfg(test)]
 mod tests {
@@ -325,38 +314,55 @@ mod tests {
         PointerEvent { id, kind: PointerKind::Touch, phase, x, y }
     }
 
-    fn new_state() -> State {
-        State {
-            #[cfg(windows)]
-            prev_wndproc: 0,
-            events: VecDeque::new(),
-            saw_pointer: false,
-            active_id: None,
-            last_pos: None,
-        }
-    }
-
     #[test]
     fn queue_overflow_keeps_terminal_release() {
-        let mut s = new_state();
-        for i in 0..257 {
+        let mut s = PointerQueue::default();
+        s.push_event(ev(1, PointerPhase::Down, 0.0, 0.0));
+        for i in 0..300 {
             s.push_event(ev(1, PointerPhase::Update, i as f64, 0.0));
         }
-        // push terminal event when full; must not drop it
         s.push_event(ev(1, PointerPhase::Up, 999.0, 0.0));
-        assert!(s.events.iter().any(|e| matches!(e.phase, PointerPhase::Up) && e.id == 1));
-        assert!(s.events.len() <= 257);
+        let (reset, events) = s.drain();
+        assert!(!reset);
+        assert_eq!(events.first().unwrap().phase, PointerPhase::Down);
+        assert_eq!(events.last().unwrap().phase, PointerPhase::Up);
+        assert!(events.len() <= MAX_EVENTS);
     }
 
     #[test]
     fn capture_loss_terminal_for_tracked_contact_clears_state() {
-        let mut s = new_state();
+        let mut s = PointerQueue::default();
         s.push_event(ev(7, PointerPhase::Down, 10.0, 20.0));
         s.push_event(ev(7, PointerPhase::Update, 11.0, 21.0));
-        // Simulate capture-changed/cancel with last known position (as wndproc would do when GetPointerInfo fails)
         s.push_event(ev(7, PointerPhase::Cancel, 11.0, 21.0));
-        assert_eq!(s.active_id, None);
-        assert_eq!(s.last_pos, None);
-        assert!(matches!(s.events.back().unwrap().phase, PointerPhase::Cancel));
+        assert!(s.active.is_none());
+        assert_eq!(s.events.back().unwrap().phase, PointerPhase::Cancel);
+    }
+
+    #[test]
+    fn secondary_contact_and_hover_do_not_replace_tracked_contact() {
+        let mut s = PointerQueue::default();
+        s.push_event(ev(2, PointerPhase::Update, 0.0, 0.0));
+        assert!(s.events.is_empty());
+        s.push_event(ev(1, PointerPhase::Down, 0.0, 0.0));
+        s.push_event(ev(2, PointerPhase::Down, 1.0, 1.0));
+        s.push_event(ev(2, PointerPhase::Update, 2.0, 2.0));
+        s.push_event(ev(1, PointerPhase::Cancel, 0.0, 0.0));
+        assert_eq!(s.events.len(), 2);
+        assert!(s.active.is_none());
+    }
+
+    #[test]
+    fn boundary_only_overflow_requires_presentation_reset() {
+        let mut s = PointerQueue::default();
+        for _ in 0..MAX_EVENTS/2 {
+            s.push_event(ev(1, PointerPhase::Down, 0.0, 0.0));
+            s.push_event(ev(1, PointerPhase::Up, 0.0, 0.0));
+        }
+        s.push_event(ev(2, PointerPhase::Down, 0.0, 0.0));
+        let (reset, events) = s.drain();
+        assert!(reset);
+        assert_eq!(events, vec![ev(2, PointerPhase::Down, 0.0, 0.0)]);
+        assert!(!s.drain().0);
     }
 }

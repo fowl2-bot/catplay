@@ -35,7 +35,7 @@ pub trait PresentationSource: Send + Sync + 'static {
 #[cfg(feature = "desktop")]
 pub mod presentation;
 
-#[cfg(feature = "desktop")]
+#[cfg(any(test, all(feature = "desktop", windows)))]
 pub mod win_pointer;
 
 #[derive(Debug, PartialEq, Eq)]
