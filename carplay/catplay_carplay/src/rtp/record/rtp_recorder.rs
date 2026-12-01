@@ -41,6 +41,7 @@ pub struct RtpRecorder<T: AudioEncoder> {
     /// to avoid flooding remote's UDP receive buffer.
     empty_buffers: VecDeque<Box<RtpChaChaBuffer>>,
     pending_transmit: VecDeque<EncodedPacket>,
+    pause_discard_up_to: Option<usize>,
 }
 
 struct EncodedPacket {
@@ -105,6 +106,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 pacer,
                 empty_buffers,
                 pending_transmit: VecDeque::new(),
+                pause_discard_up_to: None,
             },
             producer,
         )
@@ -121,8 +123,86 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         self.ring.stat().consumed
     }
 
+    pub(crate) fn has_pending_transmit(&self) -> bool {
+        !self.pending_transmit.is_empty()
+    }
+
+    pub(crate) fn discard_pending_transmit(&mut self) {
+        while let Some(packet) = self.pending_transmit.pop_front() {
+            self.empty_buffers.push_back(packet.buffer);
+        }
+    }
+
     pub fn delay_pacing(&mut self, duration: Duration) {
         self.pacer.delay(duration);
+    }
+
+    /// Mark/discard pre-pause queued audio. While paused, `extend_boundary`
+    /// advances the discard boundary to include newly queued stale data. On
+    /// resume, keep the boundary fixed so fresh post-resume capture is preserved.
+    /// Returns the number of samples consumed from the ring.
+    pub(crate) fn discard_paused_queued_audio(&mut self, extend_boundary: bool) -> usize {
+        let stat = self.ring.stat();
+        let boundary = stat.consumed.saturating_add(stat.readable);
+        match self.pause_discard_up_to {
+            None => {
+                self.pause_discard_up_to = Some(boundary);
+                while let Some(packet) = self.pending_transmit.pop_front() {
+                    self.empty_buffers.push_back(packet.buffer);
+                }
+            }
+            Some(limit) if extend_boundary => {
+                self.pause_discard_up_to = Some(limit.max(boundary));
+            }
+            Some(_) => {}
+        }
+        let Some(limit) = self.pause_discard_up_to else { return 0; };
+        let discard = limit.saturating_sub(stat.consumed).min(stat.readable);
+        if discard == 0 {
+            return 0;
+        }
+        let frames = (discard / self.frame_size_in_samples.get()) as u64;
+        self.ring.read_commit(discard);
+        self.ts += frames;
+        discard
+    }
+
+    /// Apply an explicit pause-discard boundary captured at the producer gate.
+    /// This is authoritative for fast pause/resume where no reconcile ran while
+    /// paused. Pending encoded packets are stale and are drained.
+    pub(crate) fn mark_pause_discard_boundary(&mut self, boundary: usize) {
+        let stat = self.ring.stat();
+        let boundary = boundary.max(stat.consumed);
+        match self.pause_discard_up_to {
+            None => {
+                self.pause_discard_up_to = Some(boundary);
+            }
+            Some(limit) => {
+                self.pause_discard_up_to = Some(limit.max(boundary));
+            }
+        }
+        while let Some(packet) = self.pending_transmit.pop_front() {
+            self.empty_buffers.push_back(packet.buffer);
+        }
+        let Some(limit) = self.pause_discard_up_to else { return; };
+        let discard = limit.saturating_sub(stat.consumed).min(stat.readable);
+        if discard == 0 {
+            return;
+        }
+        let frames = (discard / self.frame_size_in_samples.get()) as u64;
+        self.ring.read_commit(discard);
+        self.ts += frames;
+    }
+
+    /// Discard any remaining pre-pause audio up to the pause boundary, then
+    /// clear the boundary so post-resume capture flows normally.
+    pub(crate) fn finish_pause_discard(&mut self) -> usize {
+        if self.pause_discard_up_to.is_none() {
+            return 0;
+        }
+        let discarded = self.discard_paused_queued_audio(false);
+        self.pause_discard_up_to = None;
+        discarded
     }
 
     pub fn latency_ms(&self) -> u64 {
@@ -290,7 +370,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         }
     }
 
-    fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
+    pub(crate) fn drain_encoded(&mut self, callback: &mut dyn FnMut(&[&[u8]]) -> Result<usize, RtspError>) -> Result<Option<Instant>, RtspError> {
         self.drain_encoded_with_clock(callback, Instant::now)
     }
 

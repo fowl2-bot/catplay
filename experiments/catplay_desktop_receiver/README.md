@@ -17,8 +17,10 @@ CatPlay's protocol dependency graph is still being ported.
 - Preserves per-stream generation/ownership and stop/stale-drop isolation:
   each `AudioPlayer` instance owns its stream id; stale stop/drop/events do not
   affect a replacement stream.
-- Explicitly unsupported: duplex/mic (`open_audio` duplex=true returns
-  `NotSupported`; `open_microphone` remains unsupported by default).
+- Duplex microphone is disabled by default. Explicit user consent and a fresh
+  microphone factory are required for a negotiated main/general duplex stream.
+  Main ownership loss, stream teardown or session close revokes its lease.
+  Alternate audio remains playback-only.
 - Bounded nonblocking callback: `read_pcm` uses `try_lock`, no heap
   allocations, fixed stack scratch, and fills silence on contention.
 - Per-role mode gating: main follows `AirPlayModeState.main_audio`; alt/nav
