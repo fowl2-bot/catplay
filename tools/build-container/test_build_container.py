@@ -40,6 +40,8 @@ class BuildContainerTests(unittest.TestCase):
         self.env["HOME"] = str(self.cache / "home")
         self.env["XWIN_ARCH"] = "x86_64"
         self.env["MSVC_ROOT"] = str(self.cache / "msvc")
+        # Existing Wine settings by default; tests below exercise missing values.
+        write_exe(self.bin / "wine", "#!/bin/bash\nexit 0\n")
 
     def fake_cargo(self, body: str) -> None:
         write_exe(self.bin / "cargo", "#!/bin/bash\nset -euo pipefail\n" + body)
@@ -148,6 +150,28 @@ class BuildContainerTests(unittest.TestCase):
             p.communicate(timeout=5)
         p2 = self.run_backend("xwin", "build", env=e, check=False)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+
+    def test_msvc_repairs_only_missing_windows_temp_values(self):
+        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        log = self.log
+        self.env["WINE_TEST_LOG"] = str(log)
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            set -eu
+            printf '%s\n' "$*" >> "$WINE_TEST_LOG"
+            if [[ "$2" == query && "$5" == TEMP ]]; then exit 0; fi
+            if [[ "$2" == query && "$5" == TMP ]]; then exit 1; fi
+            if [[ "$2" == add && "$5" == TMP && "$9" == 'C:\windows\temp' ]]; then exit 0; fi
+            exit 99
+        """).lstrip())
+        self.fake_cargo("exit 0\n")
+        self.run_backend("msvc", "build")
+        entries = log.read_text().splitlines()
+        self.assertEqual(len(entries), 3)
+        self.assertIn("/v TEMP", entries[0])
+        self.assertIn("/v TMP", entries[1])
+        self.assertIn(r"/v TMP /t REG_SZ /d C:\windows\temp /f", entries[2])
 
     def test_msvc_and_xwin_overlap_independent_locks(self):
         # Real overlap proves independent lock files.
