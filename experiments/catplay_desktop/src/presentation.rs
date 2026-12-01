@@ -125,7 +125,7 @@ pub fn run_source(
     )?;
     window.set_target_fps(120);
     #[cfg(target_os = "windows")]
-    let win_capture = unsafe { crate::win_pointer::Capture::install(crate::win_pointer::active_hwnd()) };
+    let win_capture = unsafe { crate::win_pointer::Capture::install(window.get_window_handle() as isize) };
     let mut decoder = H264Decoder::new()?;
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
