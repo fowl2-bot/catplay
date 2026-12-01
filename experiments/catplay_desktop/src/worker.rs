@@ -137,12 +137,15 @@ where
         .spawn(move || {
             // Signal shutdown on EVERY exit path, including panic unwind, before
             // signaling completion to the caller.
-            let _shutdown_guard = ShutdownOnDrop::new(worker_shutdown);
+            let shutdown_guard = ShutdownOnDrop::new(worker_shutdown);
             let outcome = match catch_unwind(AssertUnwindSafe(body)) {
                 Ok(Ok(())) => WorkerOutcome::Ok,
                 Ok(Err(e)) => WorkerOutcome::Error(e),
                 Err(payload) => WorkerOutcome::Panicked(panic_message(payload.as_ref())),
             };
+            // Publish shutdown before completion, including on a caught panic.
+            // A caller observing the channel must not race the guard's drop.
+            drop(shutdown_guard);
             let _ = done_tx.send(outcome);
         });
 
@@ -252,6 +255,26 @@ mod tests {
         }));
         assert!(r.is_err());
         assert!(s.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completion_is_published_after_shutdown_without_join_request() {
+        for result in [Ok(()), Err("startup failed".to_string())] {
+            let shutdown = flag();
+            let worker = spawn_supervised_worker("completion-order", shutdown.clone(), move || result)
+                .expect("spawn");
+            // Observe the channel directly: join_bounded would set the flag itself.
+            let _ = worker.done.recv_timeout(Duration::from_secs(2)).expect("completion");
+            assert!(shutdown.load(Ordering::Acquire));
+        }
+        let shutdown = flag();
+        let worker = spawn_supervised_worker("panic-order", shutdown.clone(), || panic!("test panic"))
+            .expect("spawn");
+        assert!(matches!(
+            worker.done.recv_timeout(Duration::from_secs(2)).expect("completion"),
+            WorkerOutcome::Panicked(_)
+        ));
+        assert!(shutdown.load(Ordering::Acquire));
     }
 
     #[test]
