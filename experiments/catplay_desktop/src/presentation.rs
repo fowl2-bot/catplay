@@ -20,6 +20,7 @@ use std::{
 enum Output {
     /// Dormant CPAL stream built but NOT playing; no source reads until `activate`.
     Cpal { stream: cpal::Stream, failed: Arc<AtomicBool>, session_epoch: u64 },
+    #[cfg(target_os = "linux")]
     Session(crate::audio_session::SessionOutput),
 }
 
@@ -27,6 +28,7 @@ impl Output {
     fn failed(&self) -> bool {
         match self {
             Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
+            #[cfg(target_os = "linux")]
             Self::Session(s) => s.failed().load(Ordering::Acquire),
         }
     }
@@ -44,6 +46,7 @@ impl Output {
                 stream.play().map_err(|e| format!("cpal play: {e}"))?;
                 Ok(())
             }
+            #[cfg(target_os = "linux")]
             Self::Session(s) => s.activate(source, fmt, session_epoch),
         }
     }
@@ -276,6 +279,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, s
 
     match decision.effective {
         crate::audio_session::AudioBackend::Session | crate::audio_session::AudioBackend::Pulse => {
+            #[cfg(target_os = "linux")]
             if let Some(target) = decision.target {
                 // Prefer stable 48k for session helper compatibility; pump converts as needed.
                 let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
