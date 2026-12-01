@@ -184,15 +184,9 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat) -> Result<Out
             let target = decision
                 .target
                 .ok_or_else(|| format!("session backend selected but unavailable: {}", decision.reason))?;
-            // Keep output rate/channels simple and stable for helper; 48k/stereo or src.
-            let dst = if src.rate == 48_000 && matches!(src.channels, 1 | 2) {
-                src
-            } else if src.rate > 0 && matches!(src.channels, 1 | 2) {
-                // Preserve source rate/channels for simplicity; helper opens matching CPAL config.
-                src
-            } else {
-                AudioSpec::new(48_000, 2)
-            };
+            // Prefer stable 48k for session helper compatibility; pump converts as needed.
+            let dst_channels = if matches!(src.channels, 1 | 2) { src.channels } else { 2 };
+            let dst = AudioSpec::new(48_000, dst_channels);
             match crate::audio_session::spawn_session_output(source.clone(), fmt, dst, &target) {
                 Ok(out) => {
                     eprintln!(

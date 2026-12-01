@@ -91,13 +91,13 @@ impl SessionOutput {
 impl Drop for SessionOutput {
     fn drop(&mut self) {
         self.failed.store(true, Ordering::Release);
-        // Closing stdin (pipe writer end in pump thread) signals EOF to helper.
-        // Join pump first so it drops writer, then reap child.
+        // Kill/reap child first so a pump blocked in write_all unblocks with
+        // BrokenPipe/EPIPE, then join pump for bounded cleanup.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -127,6 +127,9 @@ pub fn discover_session_target() -> Result<SessionTarget, String> {
     } else {
         return Err("no desktop session target uid (set CATPLAY_DESKTOP_UID or run via sudo/pkexec)".to_string());
     };
+    if uid == 0 {
+        return Err("desktop session target uid 0 is unsafe; refusing session separation".to_string());
+    }
 
     let runtime_dir = if let Ok(v) = std::env::var(XDG_RUNTIME_DIR_ENV) {
         let p = PathBuf::from(v);
@@ -269,14 +272,42 @@ pub fn spawn_session_output(
     let username = target.username.clone();
     unsafe {
         cmd.pre_exec(move || {
-            // Drop supplementary groups, then gid, then uid. No-op-ish failures
-            // are surfaced as process spawn failure.
+            // Close inherited non-CLOEXEC fds (>=3) before dropping privileges.
+            // Rust std error pipe is CLOEXEC and remains open.
+            #[cfg(target_os = "linux")]
+            {
+                let ret = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+                if ret != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOSYS) && err.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(err);
+                    }
+                    let max = libc::sysconf(libc::_SC_OPEN_MAX);
+                    let max = if max > 0 { max as libc::c_int } else { 1024 };
+                    for fd in 3..max {
+                        let _ = libc::close(fd);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let max = libc::sysconf(libc::_SC_OPEN_MAX);
+                let max = if max > 0 { max as libc::c_int } else { 1024 };
+                for fd in 3..max {
+                    let _ = libc::close(fd);
+                }
+            }
+
+            // Drop supplementary groups, then gid, then uid while still privileged.
+            // Do NOT also set CommandExt uid/gid; std applies those before pre_exec,
+            // which would clear groups and make initgroups fail with EPERM.
             let c_user = std::ffi::CString::new(username.as_deref().unwrap_or("user"))
                 .unwrap_or_else(|_| std::ffi::CString::new("user").expect("static"));
             if libc::initgroups(c_user.as_ptr(), gid) != 0 {
-                // Fallback: clear supplementary groups.
                 let empty: [libc::gid_t; 0] = [];
-                let _ = libc::setgroups(0, empty.as_ptr());
+                if libc::setgroups(0, empty.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             if libc::setgid(gid) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -287,7 +318,6 @@ pub fn spawn_session_output(
             Ok(())
         });
     }
-    cmd.uid(uid).gid(gid);
 
     let mut child = cmd
         .spawn()
