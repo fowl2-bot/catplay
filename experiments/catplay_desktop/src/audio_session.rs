@@ -616,6 +616,40 @@ pub fn fill_output_i16(source: &dyn PresentationSource, fmt: PcmFormat, converte
     }
 }
 
+/// Reassemble raw little-endian PCM into complete interleaved frames.
+/// Pipes can split writes at any byte, including between stereo samples.
+#[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
+struct PcmFrameDecoder {
+    frame: [u8; 4],
+    used: usize,
+    frame_bytes: usize,
+}
+
+#[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
+impl PcmFrameDecoder {
+    fn new(channels: u16) -> Result<Self, String> {
+        if !matches!(channels, 1 | 2) {
+            return Err("unsupported helper channel count".into());
+        }
+        Ok(Self { frame: [0; 4], used: 0, frame_bytes: usize::from(channels) * 2 })
+    }
+
+    fn decode(&mut self, bytes: &[u8], samples: &mut Vec<i16>) {
+        samples.clear();
+        for &byte in bytes {
+            self.frame[self.used] = byte;
+            self.used += 1;
+            if self.used == self.frame_bytes {
+                samples.extend(self.frame[..self.frame_bytes].chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+                self.used = 0;
+            }
+        }
+    }
+
+    fn complete(&self) -> bool { self.used == 0 }
+}
+
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 fn run_pulse_helper(rate: u32, channels: u16) -> Result<i32, String> {
     use std::io::Read;
@@ -628,28 +662,19 @@ fn run_pulse_helper(rate: u32, channels: u16) -> Result<i32, String> {
 
     let mut stdin = std::io::stdin().lock();
     let mut buf = [0u8; 8192];
-    let mut pending: u8 = 0;
-    let mut has_pending = false;
-    let mut samples: Vec<i16> = Vec::with_capacity(4096);
+    let mut decoder = PcmFrameDecoder::new(channels)?;
+    let mut samples: Vec<i16> = Vec::with_capacity(4098);
     loop {
         match stdin.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                if !decoder.complete() {
+                    eprintln!("audio helper: incomplete PCM frame at EOF");
+                    return Ok(12);
+                }
+                break;
+            }
             Ok(n) => {
-                samples.clear();
-                let mut i = 0usize;
-                if has_pending && n > 0 {
-                    samples.push(i16::from_le_bytes([pending, buf[0]]));
-                    has_pending = false;
-                    i = 1;
-                }
-                while i + 1 < n {
-                    samples.push(i16::from_le_bytes([buf[i], buf[i + 1]]));
-                    i += 2;
-                }
-                if i < n {
-                    pending = buf[i];
-                    has_pending = true;
-                }
+                decoder.decode(&buf[..n], &mut samples);
                 if !samples.is_empty() {
                     if let Err(e) = pulse.write_i16(&samples) {
                         eprintln!("audio helper: pulse write failed after readiness: {e}");
@@ -762,7 +787,7 @@ pub fn run_audio_helper_session_from_env() -> i32 {
             device.build_output_stream(
                 &config,
                 move |out: &mut [i16], _| {
-                    fill_from_ring_i16(&ring_reader, out);
+                    fill_from_ring_i16(&ring_reader, out, usize::from(channels));
                 },
                 move |e: cpal::StreamError| {
                     eprintln!("audio helper: stream error: {e}");
@@ -782,7 +807,7 @@ pub fn run_audio_helper_session_from_env() -> i32 {
                         tmp.resize(out.len(), 0);
                     }
                     let buf = &mut tmp[..out.len()];
-                    fill_from_ring_i16(&ring_reader, buf);
+                    fill_from_ring_i16(&ring_reader, buf, usize::from(channels));
                     for (o, s) in out.iter_mut().zip(buf.iter()) {
                         *o = f32::from(*s) / 32768.0;
                     }
@@ -805,7 +830,7 @@ pub fn run_audio_helper_session_from_env() -> i32 {
                         tmp.resize(out.len(), 0);
                     }
                     let buf = &mut tmp[..out.len()];
-                    fill_from_ring_i16(&ring_reader, buf);
+                    fill_from_ring_i16(&ring_reader, buf, usize::from(channels));
                     for (o, s) in out.iter_mut().zip(buf.iter()) {
                         *o = (i32::from(*s) + 32768) as u16;
                     }
@@ -842,31 +867,23 @@ pub fn run_audio_helper_session_from_env() -> i32 {
     // Read stdin into bounded ring. Stdin is raw PCM from parent pump.
     let mut stdin = std::io::stdin().lock();
     let mut buf = [0u8; 4096];
-    let mut pending: u8 = 0;
-    let mut has_pending = false;
+    let mut decoder = match PcmFrameDecoder::new(channels) {
+        Ok(decoder) => decoder,
+        Err(_) => return 2,
+    };
+    let mut samples = Vec::with_capacity(2050);
     loop {
         if failed.load(Ordering::Acquire) || cb_failed.load(Ordering::Acquire) {
             return 9;
         }
         match stdin.read(&mut buf) {
-            Ok(0) => break, // EOF - parent closed
+            Ok(0) => {
+                if !decoder.complete() { return 10; }
+                break;
+            }
             Ok(n) => {
-                let mut i = 0usize;
-                if has_pending && n > 0 {
-                    let sample = i16::from_le_bytes([pending, buf[0]]);
-                    push_ring(&ring, ring_capacity, sample);
-                    has_pending = false;
-                    i = 1;
-                }
-                while i + 1 < n {
-                    let sample = i16::from_le_bytes([buf[i], buf[i + 1]]);
-                    push_ring(&ring, ring_capacity, sample);
-                    i += 2;
-                }
-                if i < n {
-                    pending = buf[i];
-                    has_pending = true;
-                }
+                decoder.decode(&buf[..n], &mut samples);
+                push_ring_frames(&ring, ring_capacity, usize::from(channels), &samples);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -882,26 +899,32 @@ pub fn run_audio_helper_session_from_env() -> i32 {
 }
 
 #[cfg(all(target_os = "linux", feature = "desktop"))]
-fn fill_from_ring_i16(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, out: &mut [i16]) {
-    let mut r = match ring.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    for s in out.iter_mut() {
-        *s = r.pop_front().unwrap_or(0);
+fn fill_from_ring_i16(ring: &std::sync::Mutex<std::collections::VecDeque<i16>>, out: &mut [i16], channels: usize) {
+    out.fill(0);
+    let Ok(mut r) = ring.try_lock() else { return; };
+    for frame in out.chunks_exact_mut(channels) {
+        if r.len() < channels { break; }
+        for sample in frame {
+            *sample = r.pop_front().expect("complete frame");
+        }
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "desktop"))]
-fn push_ring(ring: &Arc<std::sync::Mutex<std::collections::VecDeque<i16>>>, capacity: usize, sample: i16) {
-    let mut r = match ring.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if r.len() >= capacity {
-        let _ = r.pop_front();
+#[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
+fn push_ring_frames(
+    ring: &std::sync::Mutex<std::collections::VecDeque<i16>>,
+    capacity: usize,
+    channels: usize,
+    samples: &[i16],
+) {
+    if channels == 0 || capacity < channels { return; }
+    let mut r = ring.lock().unwrap_or_else(|p| p.into_inner());
+    for frame in samples.chunks_exact(channels) {
+        while r.len() + channels > capacity {
+            r.drain(..channels);
+        }
+        r.extend(frame.iter().copied());
     }
-    r.push_back(sample);
 }
 
 pub fn decide_backend_with(requested: AudioBackend, elevated: bool, target: Result<SessionTarget, String>) -> AudioSessionDecision {
@@ -1039,6 +1062,39 @@ mod tests {
             terminate_child(&mut child);
             assert_eq!(result.is_ok(), expect_ok, "{script}: {result:?}");
         }
+    }
+
+    #[test]
+    fn pcm_decoder_handles_every_split_and_partial_eof() {
+        let input = [1i16, -2, 3, -4, 5, -6];
+        let bytes: Vec<u8> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
+        for split in 0..=bytes.len() {
+            let mut decoder = PcmFrameDecoder::new(2).unwrap();
+            let mut out = Vec::new();
+            decoder.decode(&bytes[..split], &mut out);
+            assert_eq!(out.len() % 2, 0);
+            let mut combined = out.clone();
+            decoder.decode(&bytes[split..], &mut out);
+            assert_eq!(out.len() % 2, 0);
+            combined.extend_from_slice(&out);
+            assert_eq!(combined, input);
+            assert!(decoder.complete());
+        }
+        let mut decoder = PcmFrameDecoder::new(2).unwrap();
+        let mut out = Vec::new();
+        decoder.decode(&bytes[..3], &mut out);
+        assert!(out.is_empty());
+        assert!(!decoder.complete());
+        decoder.decode(&bytes[3..4], &mut out);
+        assert_eq!(out, [1, -2]);
+        assert!(decoder.complete());
+    }
+
+    #[test]
+    fn helper_ring_overflow_preserves_stereo_frames() {
+        let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
+        push_ring_frames(&ring, 4, 2, &[1, 10, 2, 20, 3, 30]);
+        assert_eq!(ring.into_inner().unwrap().into_iter().collect::<Vec<_>>(), [2, 20, 3, 30]);
     }
 
     #[test]
