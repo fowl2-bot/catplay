@@ -40,7 +40,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
         }
         let negotiated = PcmFormat {
             sample_rate: format.sample_rate,
-            channels: format.channels_per_frame,
+            channels: format.channels_per_frame.try_into().map_err(|_| CaptureError::FormatUnsupported("channel count exceeds CPAL range".into()))?,
         };
 
         let converter = self.config.converter.clone();
@@ -170,7 +170,7 @@ fn select_input_config(
     let configs = device
         .supported_input_configs()
         .map_err(|e| CaptureError::DeviceUnavailable(e.to_string()))?;
-    let mut matching = configs.filter(|c| {
+    let matching = configs.filter(|c| {
         matches!(
             c.sample_format(),
             cpal::SampleFormat::I16 | cpal::SampleFormat::F32 | cpal::SampleFormat::U16
