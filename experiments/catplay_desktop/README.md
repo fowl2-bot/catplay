@@ -25,6 +25,16 @@ the normal window runs for 60 seconds or until Escape. Optional --audio opens
 CPAL output for a quiet generated tone; headless mode cannot open audio/window.
 No input is sent to a phone.
 
+## Display idle inhibition (ISSUE-483)
+
+The desktop presentation loop can hold an app-owned idle/screen blanking
+inhibitor while active projection is being presented. Inhibition is released on
+disconnect, window close, errors, and shutdown; no persistent system settings
+are changed. Linux uses a desktop-session D-Bus ScreenSaver inhibit held on a
+persistent connection and best-effort X11 `xdg-screensaver` suspend/resume when
+a window id is available. Windows uses `SetThreadExecutionState`. Tests inject a
+mock backend; no live desktop session is required.
+
 ## Architecture and tradeoffs
 
 OpenH264/minifb is the small software-decode lab fallback instead of requiring

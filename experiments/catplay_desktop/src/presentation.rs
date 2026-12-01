@@ -2,6 +2,7 @@
 //! Software decoding is a lab fallback, not a certified live receiver.
 use crate::{
     PcmFormat, PresentationSource, Touch, Viewport,
+    inhibit::{DisplayInhibitor, IdleInhibitorBackend, default_backend},
     software::{DecodedFrame, H264Decoder},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -108,6 +109,32 @@ pub fn run_source(
     play_audio: bool,
     limit: Option<Duration>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_options(source, title, play_audio, limit, None, default_backend("CatPlay", "Active CarPlay projection"))
+}
+
+/// Compatibility wrapper for #468 bootstrap/shutdown wiring.
+pub fn run_source_with_shutdown(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
+    run_source_with_options(source, title, play_audio, limit, shutdown, default_backend("CatPlay", "Active CarPlay projection"))
+}
+
+/// Like [`run_source`], but also exits when `shutdown` is set and manages an
+/// explicitly selected display idle inhibitor (None disables inhibition). The
+/// inhibitor is held only while active projection is being presented, and is
+/// released on disconnect/window close, errors, and shutdown.
+pub fn run_source_with_options(
+    source: Arc<dyn PresentationSource>,
+    title: &str,
+    play_audio: bool,
+    limit: Option<Duration>,
+    shutdown: Option<Arc<AtomicBool>>,
+    inhibitor: Option<Arc<dyn IdleInhibitorBackend>>,
+) -> Result<PresentationStats, Box<dyn Error>> {
     let (dw, dh) = source.display_size();
     if dw == 0 || dh == 0 || dw > 1920 || dh > 1080 {
         return Err("unsupported display geometry".into());
@@ -126,6 +153,9 @@ pub fn run_source(
     window.set_target_fps(120);
     #[cfg(target_os = "windows")]
     let win_capture = unsafe { crate::win_pointer::Capture::install(window.get_window_handle() as isize) };
+    if let Some(inhibitor) = inhibitor.as_ref() {
+        inhibitor.set_window_hint(title, None);
+    }
     let mut decoder = H264Decoder::new()?;
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
@@ -133,6 +163,7 @@ pub fn run_source(
     let mut touch = Touch::default();
     let mut audio_format = None;
     let mut output: Option<Output> = None;
+    let inhibitor = inhibitor.map(DisplayInhibitor::new);
     let start = Instant::now();
     let mut stats = PresentationStats::default();
     #[cfg(target_os = "windows")]
@@ -140,7 +171,13 @@ pub fn run_source(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
-        while window.is_open() && !window.is_key_down(Key::Escape) && limit.is_none_or(|d| start.elapsed() < d) {
+        while window.is_open()
+            && !window.is_key_down(Key::Escape)
+            && limit.is_none_or(|d| start.elapsed() < d)
+            && !shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
             if pending
                 .as_ref()
                 .is_some_and(|(_, f)| !source.is_current(f.generation))
@@ -209,6 +246,17 @@ pub fn run_source(
                 {
                     output = None;
                     eprintln!("audio device failed; waiting for stream change");
+                }
+            }
+            // Inhibition is driven by projection ownership (session active or a
+            // current frame shown), independent of touch-input focus gating.
+            let active_projection = source.is_projection_active()
+                || shown
+                    .as_ref()
+                    .is_some_and(|f| source.is_current(f.generation));
+            if let Some(inhibitor) = inhibitor.as_ref() {
+                if let Err(err) = inhibitor.sync(active_projection) {
+                    eprintln!("display inhibitor sync failed: {err}");
                 }
             }
             let (ww, wh) = window.get_size();
@@ -334,6 +382,9 @@ pub fn run_source(
         }
         Ok(())
     })();
+    if let Some(inhibitor) = inhibitor.as_ref() {
+        inhibitor.release_if_active();
+    }
     if let (Some(f), Some(report)) = (shown, touch.cancel()) {
         source.send_touch(f.generation, report);
     }

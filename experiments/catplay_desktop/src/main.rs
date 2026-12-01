@@ -1,7 +1,7 @@
 //! Synthetic-only native desktop smoke. No radio or receiver connection.
 use catplay_desktop::{
-    Frame, PcmFormat, PresentationSource,
-    presentation::run_source,
+    Frame, PcmFormat, PresentationSource, inhibit,
+    presentation::run_source_with_options,
     software::{HEIGHT, SyntheticEncoder, SyntheticVideo, WIDTH},
 };
 use std::{
@@ -121,11 +121,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("synthetic H.264 decoded {frames}/30 frames; no window/audio/radio");
         return Ok(());
     }
-    let stats = run_source(
+    let inhibitor = inhibit::default_backend("catplay-desktop", "Active CarPlay projection");
+    let stats = run_source_with_options(
         Arc::new(Synthetic::new()?),
         "CatPlay synthetic desktop (Esc exits)",
         play_audio,
         Some(Duration::from_secs(if window_smoke { 3 } else { 60 })),
+        None,
+        inhibitor,
     )?;
     println!("Presented {} frames, {} native buffer submissions", stats.frames, stats.submissions);
     if window_smoke && (stats.frames == 0 || stats.submissions == 0) {

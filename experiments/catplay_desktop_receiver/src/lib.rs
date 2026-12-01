@@ -129,6 +129,11 @@ impl Desktop {
         let s = self.0.lock().unwrap();
         s.visible && s.configured && s.screen.is_some() && s.video_generation == Some(generation)
     }
+    /// True while CarPlay projection is actively owned and configured.
+    pub fn is_projection_active(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.visible && s.configured && s.screen.is_some() && s.session.is_some()
+    }
     /// Report a decoder error for the active generation only.
     pub fn decoder_failed(&self, generation: u64) {
         let mut s = self.0.lock().unwrap();
@@ -197,6 +202,9 @@ impl PresentationSource for Desktop {
     }
     fn is_current(&self, generation: u64) -> bool {
         Desktop::is_current(self, generation)
+    }
+    fn is_projection_active(&self) -> bool {
+        Desktop::is_projection_active(self)
     }
     fn decoder_failed(&self, generation: u64) {
         Desktop::decoder_failed(self, generation);

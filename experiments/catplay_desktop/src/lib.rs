@@ -24,6 +24,11 @@ pub struct PcmFormat {
 pub trait PresentationSource: Send + Sync + 'static {
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;
+    /// True while the source owns an active projection/session that should keep
+    /// the display awake, even before the first frame is presented.
+    fn is_projection_active(&self) -> bool {
+        false
+    }
     fn decoder_failed(&self, generation: u64);
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn audio_format(&self) -> Option<PcmFormat>;
@@ -31,6 +36,8 @@ pub trait PresentationSource: Send + Sync + 'static {
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
 }
+
+pub mod inhibit;
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
