@@ -842,6 +842,8 @@ fn run_source_combined(
     let mut multi_generation = None;
     #[cfg(target_os = "windows")]
     source.native_touch_capture_ready(win_capture.as_ref().is_some_and(|cap| cap.supports_multitouch()));
+    let mut lab = crate::lab::Lab::default();
+    let mut lab_cpu_stamp = None;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
     let mut presented = 0u64;
@@ -870,9 +872,27 @@ fn run_source_combined(
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
-            let panel_was_visible = ui.as_deref().is_some_and(|panel| panel.visible());
-            let mut ui_visible = false;
-            if let Some(panel) = ui.as_deref_mut() {
+            let panel_was_visible = lab.visible || ui.as_deref().is_some_and(|panel| panel.visible());
+            if keys.contains(&Key::F2) {
+                if let Some(panel) = ui.as_deref_mut() { if panel.visible() { panel.toggle(); } }
+                lab.toggle();
+            } else if lab.visible && keys.contains(&Key::F1) {
+                lab.toggle();
+                if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
+            } else if lab.visible {
+                for key in &keys {
+                    match key {
+                        Key::Escape => lab.toggle(),
+                        Key::Left => lab.navigate(-1),
+                        Key::Right => lab.navigate(1),
+                        Key::Up => lab.scroll(-1),
+                        Key::Down => lab.scroll(1),
+                        Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
+                        Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
+                        _ => {}
+                    }
+                }
+            } else if let Some(panel) = ui.as_deref_mut() {
                 panel.set_microphone_state(source.microphone_state());
                 for key in &keys {
                     let action = panel.handle_key((*key).into());
@@ -901,7 +921,7 @@ fn run_source_combined(
                         crate::ui::UiAction::CloseRequested | crate::ui::UiAction::None => {}
                     }
                 }
-                ui_visible = panel.visible();
+                let ui_visible = panel.visible();
                 if ui_visible && !panel_was_visible && device_scan.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     if std::thread::Builder::new().name("catplay-device-list".into()).spawn(move || {
@@ -924,6 +944,8 @@ fn run_source_combined(
                     }
                 }
             }
+            let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
+            if !lab.visible { lab_cpu_stamp = None; }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
             // against the new geometry. minifb accepts new raster dimensions
@@ -1311,14 +1333,19 @@ fn run_source_combined(
             if let Some(presenter) = gpu_presenter.as_mut() {
                 use crate::gpu_present::Content;
                 let size = window.get_size();
-                let content = if ui_visible { Content::Settings }
+                let content = if lab.visible { Content::Lab { revision: lab.revision() } }
+                    else if ui_visible { Content::Settings }
                     else if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
                     let ui_pixels = if ui_visible && size.0 > 0 && size.1 > 0 {
                         if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
                         overlay_buf.resize(size.0*size.1,0);
-                        if let Some(panel) = ui.as_deref_mut() { panel.render_overlay(&mut overlay_buf,size.0,size.1); }
+                        if lab.visible {
+                            overlay_buf.fill(0);
+                            lab.render(&mut overlay_buf,size.0,size.1);
+                            for pixel in &mut overlay_buf { *pixel |= 0xff000000; }
+                        } else if let Some(panel) = ui.as_deref_mut() { panel.render_overlay(&mut overlay_buf,size.0,size.1); }
                         else { overlay_buf.fill(0); }
                         Some(overlay_buf.as_slice())
                     } else { None };
@@ -1342,6 +1369,7 @@ fn run_source_combined(
                                     last_gpu_serial = Some(stats.frames);
                                 }
                             }
+                            Content::Lab { .. } => {}
                         }
                     }
                 }
@@ -1355,6 +1383,17 @@ fn run_source_combined(
             }
             if gpu_handled {
                 // Swap-chain submission already handled.
+            } else if lab.visible {
+                let (ow, oh) = window.get_size();
+                if ow > 0 && oh > 0 && ow <= 7680 && oh <= 4320 {
+                    let stamp = (lab.revision(), ow, oh);
+                    if lab_cpu_stamp != Some(stamp) {
+                        overlay_buf.resize(ow * oh,0);
+                        lab.render(&mut overlay_buf,ow,oh);
+                        window.update_with_buffer(&overlay_buf,ow,oh)?;
+                        lab_cpu_stamp = Some(stamp);
+                    } else { window.update(); }
+                } else { window.update(); }
             } else if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
                 overlay_buf.clear();
@@ -1379,7 +1418,7 @@ fn run_source_combined(
                 stats.submissions += 1;
             }
             if !gpu_handled {
-                submitted_fresh = fresh_frame && source_frame.is_some();
+                submitted_fresh = !lab.visible && fresh_frame && source_frame.is_some();
                 pacing.submission(submit_started,Instant::now(),
                     if submitted_fresh { shown_deadline.zip(source_frame).map(|(due,f)| (f.generation,due)) } else { None },
                     frame_period_ms);
@@ -1411,6 +1450,15 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                lab.sample(crate::lab::Sample {
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    backend: decoder.backend(),
+                    presented_fps: fps, decoded_fps: decode_fps,
+                    mean_decode_ms: decode_mean_ms, max_decode_ms: decode_max_us as f64 / 1000.,
+                    max_late_ms: late_us as f64 / 1000., raster: last_raster, codec_errors: stats.codec_errors,
+                    source: source.diagnostics(), session: source.lab_session(),
+                    desired: ui.as_deref().map(|p| { let d=p.settings().negotiated_display(); (d.width,d.height,u32::from(d.fps)) }),
+                });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
                 let title_suffix = requested_fps.map_or_else(
                     || format!("{fps:.1} FPS"),

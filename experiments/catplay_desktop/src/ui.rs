@@ -493,7 +493,7 @@ impl Canvas<'_> {
 }
 
 // Minimal 5x7 bitmap font for basic ASCII overlay. Keeps no external deps.
-fn glyph(ch: char) -> [u8; 7] {
+pub(crate) fn glyph(ch: char) -> [u8; 7] {
     match ch {
         'A' => [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11],
         'B' => [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
