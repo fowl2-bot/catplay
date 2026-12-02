@@ -782,6 +782,7 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let mut lab = crate::lab::Lab::default();
+    let mut lab_cpu_stamp = None;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
     let mut presented = 0u64;
@@ -857,6 +858,7 @@ fn run_source_combined(
                 }
             }
             let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
+            if !lab.visible { lab_cpu_stamp = None; }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
             // against the new geometry. minifb accepts new raster dimensions
@@ -1162,7 +1164,8 @@ fn run_source_combined(
             if let Some(presenter) = gpu_presenter.as_mut() {
                 use crate::gpu_present::Content;
                 let size = window.get_size();
-                let content = if ui_visible { Content::Settings }
+                let content = if lab.visible { Content::Lab { revision: lab.revision() } }
+                    else if ui_visible { Content::Settings }
                     else if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
@@ -1188,7 +1191,7 @@ fn run_source_combined(
                                 if shown.is_some() { stats.black_incompatible_retained += 1; }
                                 else { stats.black_no_frame += 1; }
                             }
-                            Content::Settings => {}
+                            Content::Settings | Content::Lab { .. } => {}
                         }
                     }
                 }
@@ -1205,9 +1208,13 @@ fn run_source_combined(
             } else if lab.visible {
                 let (ow, oh) = window.get_size();
                 if ow > 0 && oh > 0 && ow <= 7680 && oh <= 4320 {
-                    overlay_buf.resize(ow * oh,0);
-                    lab.render(&mut overlay_buf,ow,oh);
-                    window.update_with_buffer(&overlay_buf,ow,oh)?;
+                    let stamp = (lab.revision(), ow, oh);
+                    if lab_cpu_stamp != Some(stamp) {
+                        overlay_buf.resize(ow * oh,0);
+                        lab.render(&mut overlay_buf,ow,oh);
+                        window.update_with_buffer(&overlay_buf,ow,oh)?;
+                        lab_cpu_stamp = Some(stamp);
+                    } else { window.update(); }
                 } else { window.update(); }
             } else if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
@@ -1233,7 +1240,7 @@ fn run_source_combined(
                 stats.submissions += 1;
             }
             if !gpu_handled {
-                submitted_fresh = fresh_frame && source_frame.is_some();
+                submitted_fresh = !lab.visible && fresh_frame && source_frame.is_some();
                 pacing.submission(submit_started,Instant::now(),
                     if submitted_fresh { shown_deadline.zip(source_frame).map(|(due,f)| (f.generation,due)) } else { None },
                     frame_period_ms);

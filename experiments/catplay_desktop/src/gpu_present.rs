@@ -78,6 +78,7 @@ pub(crate) enum Content {
     Black,
     Video { generation: u64, serial: u64 },
     Settings,
+    Lab { revision: u64 },
 }
 #[derive(Default)]
 struct Stats { presented: u64, not_ready: u64, blit_us: u64, present_us: u64 }
@@ -165,7 +166,7 @@ impl Presenter {
                     self.device.CreateRenderTargetView(&back,None,Some(&mut view))?;
                     self.context.ClearRenderTargetView(&view.ok_or("missing swap-chain render view")?,&[0.,0.,0.,1.]);
                 }
-                Content::Settings => {
+                Content::Settings | Content::Lab { .. } => {
                     let pixels = ui.ok_or("missing settings pixels")?;
                     if pixels.len() != size.0 as usize*size.1 as usize { return Err("invalid settings raster".into()); }
                     // Only the settings panel is uploaded from the CPU. No
