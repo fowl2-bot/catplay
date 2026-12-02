@@ -22,6 +22,12 @@ use windows_sys::Win32::{
 
 use crate::adapter::{Adapter, select};
 
+/// Stable Windows adapter GUID, used to correlate an explicitly selected
+/// interface with its active WLAN connection profile.
+pub fn adapter_id(selector: &str) -> io::Result<String> {
+    Ok(select(selector, &adapters(selector)?)?.id.clone())
+}
+
 pub fn find_mac_address(selector: &str) -> io::Result<MacAddr6> {
     select(selector, &adapters(selector)?)?.mac_address()
 }

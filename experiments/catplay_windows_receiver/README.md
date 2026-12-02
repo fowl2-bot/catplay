@@ -29,3 +29,44 @@ Opt in to microphone capture with `--microphone` only when needed.
 
 Existing numeric loopback signer addresses remain supported in place of
 `--local-mfi-dir DIR`. The direct local mode opens no signer listener.
+
+## Existing LAN (Windows, experimental)
+
+Connect the PC and iPhone to the same trusted WPA personal WLAN beforehand.
+Disable router client isolation for those two clients. No hotspot is required.
+Bluetooth must remain on for the iAP2 bootstrap.
+
+Use `--check-existing-lan IFACE SSID` to check the actual connected WLAN,
+its adapter identity, and its scoped IPv4 / IPv6 link-local addresses, without
+starting Bluetooth or requesting the passphrase.
+
+Use `--existing-lan PEER_BT_MAC` on the live command, selecting the iPhone's
+Bluetooth Classic address explicitly. This mode accepts that peer only over
+the existing authenticated/encrypted RFCOMM service, and never reuses an
+unrelated cached peer. Supply the matching WLAN passphrase in
+`CATPLAY_LAN_WIFI_PASSWORD` locally for this launch; the receiver does not
+generate, retrieve from Windows, or save this password. The password is sent
+to the selected phone as part of normal iAP2 Wi-Fi configuration. Do not put
+the password on the command line, in a log, or in source control.
+
+Example (PowerShell, with an already configured local credential directory):
+
+```powershell
+$secret = Read-Host 'Current WLAN WPA passphrase' -AsSecureString
+$env:CATPLAY_LAN_WIFI_PASSWORD = [System.Net.NetworkCredential]::new('', $secret).Password
+try {
+    .\catplay-windows-receiver.exe --live default WiFi 'Your SSID' --local-mfi-dir "$env:USERPROFILE\catplay-certs\mfi" --existing-lan '02:00:00:00:00:01'
+} finally {
+    Remove-Item Env:CATPLAY_LAN_WIFI_PASSWORD -ErrorAction SilentlyContinue
+}
+```
+
+Replace the illustrative interface, SSID and Bluetooth MAC with your actual
+values. An optional separate `--state-dir` retains CarPlay pairing identity,
+but the infrastructure passphrase is not saved there. No AP, routes, firewall
+or WLAN association are changed. The receiver stops on detected profile or
+scoped address changes. Requires the selected network to have usable IPv4 and
+IPv6 link-local addresses; this is not a Bluetooth-free bootstrap.
+
+Prior art: DiPlay Existing Wi-Fi / Same LAN (#223, released 2026-10-04):
+https://github.com/shihabal3amri/DiPlay/blob/main/docs/EXISTING_WIFI.md

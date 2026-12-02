@@ -55,6 +55,7 @@ pub struct BluetoothManager {
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
     registration_live: tokio::sync::watch::Sender<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
+    allowed_peer: Option<MacAddr6>,
     service: Option<WindowsRfcommService>,
     accept_task: Option<tokio::task::JoinHandle<()>>,
     handler: Option<ConnectionHandler>,
@@ -78,6 +79,7 @@ impl BluetoothManager {
             last_connect: Default::default(),
             registration_live: tokio::sync::watch::channel(false).0,
             admission: Arc::new(|| true),
+            allowed_peer: None,
             service: None,
             accept_task: None,
             handler: None,
@@ -185,6 +187,7 @@ impl BluetoothManager {
         let registration = self.registration_live.subscribe();
         let admission = self.admission.clone();
         let csm = self.csm.clone();
+        let allowed_peer = self.allowed_peer;
         let server = self.server;
         let handle = tokio::runtime::Handle::current();
         let last_connect = self.last_connect.clone();
@@ -205,6 +208,10 @@ impl BluetoothManager {
                 }
             };
             if !registration_admitted(&registration, admission.as_ref()) {
+                return false;
+            }
+            if allowed_peer.is_some_and(|allowed| allowed != peer) {
+                warn!("Rejected RFCOMM peer outside explicit LAN peer allowlist");
                 return false;
             }
             info!("New Bluetooth iAP2 conn from peer: {}", peer);
@@ -259,6 +266,7 @@ impl BluetoothManager {
         }
         Some(BluetoothPager {
             adapter: self.adapter.clone(),
+            allowed_peer: self.allowed_peer,
             registration: self.registration_live.subscribe(),
             admission: self.admission.clone(),
             handler: Some(handler),
@@ -274,6 +282,11 @@ impl BluetoothManager {
         }
         self.service.take();
         self.enabled = false;
+    }
+
+    /// Must be set before starting registration; handlers snapshot the pin.
+    pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
+        self.allowed_peer = Some(peer);
     }
 
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
@@ -294,6 +307,7 @@ impl Drop for BluetoothManager {
 #[derive(Clone)]
 pub struct BluetoothPager {
     adapter: String,
+    allowed_peer: Option<MacAddr6>,
     registration: tokio::sync::watch::Receiver<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     handler: Option<ConnectionHandler>,
@@ -306,6 +320,9 @@ impl BluetoothPager {
         }
         let peer = MacAddr6::from_str(addr)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Bluetooth peer address"))?;
+        if self.allowed_peer.is_some_and(|allowed| allowed != peer) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth peer is outside explicit LAN peer allowlist").into());
+        }
         if !registration_admitted(&self.registration, self.admission.as_ref()) || !admit() {
             return Err(BluetoothError::ProfileLost);
         }

@@ -49,6 +49,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     invites_blocked: bool,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     last_mac: Option<MacAddr6>,
+    #[cfg(windows)]
+    allowed_peer: Option<MacAddr6>,
     #[cfg(target_os = "linux")]
     just_works_repair_window: catplay_bt::JustWorksRepairWindow,
 
@@ -99,6 +101,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 invites_blocked: false,
                 admission: Arc::new(|| true),
                 last_mac: None,
+                #[cfg(windows)]
+                allowed_peer: None,
                 #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
@@ -290,6 +294,15 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
 
         None
+    }
+
+    /// Explicit peer pin for infrastructure credentials; set before reconcile.
+    #[cfg(windows)]
+    pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
+        self.allowed_peer = Some(peer);
+        // Never load a hotspot peer from a previous session.
+        self.bt_last_connect_cache_file = None;
+        self.last_bt_peer = None;
     }
 
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
@@ -491,6 +504,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
+                #[cfg(windows)]
+                if let Some(peer) = self.allowed_peer {
+                    mgr.set_allowed_peer(peer);
+                }
                 let admission = self.admission.clone();
                 mgr.set_connection_admission(move || admission());
                 mgr.start_with_alias(&self.name)
