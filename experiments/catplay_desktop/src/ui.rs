@@ -7,6 +7,29 @@
 
 use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, WindowMode, SETTINGS_FILE_NAME};
 
+/// Platform-independent settings input; the native window maps its keys here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiKey {
+    F1, Escape, Up, Down, Left, Right, Enter, Space, Other,
+}
+
+#[cfg(feature = "desktop")]
+impl From<minifb::Key> for UiKey {
+    fn from(key: minifb::Key) -> Self {
+        match key {
+            minifb::Key::F1 => Self::F1,
+            minifb::Key::Escape => Self::Escape,
+            minifb::Key::Up => Self::Up,
+            minifb::Key::Down => Self::Down,
+            minifb::Key::Left => Self::Left,
+            minifb::Key::Right => Self::Right,
+            minifb::Key::Enter => Self::Enter,
+            minifb::Key::Space => Self::Space,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     None,
@@ -68,6 +91,7 @@ pub struct SettingsPanel {
     settings: DesktopSettings,
     dirty: bool,
     reconnect_required: bool,
+    active_display: Option<(u16, u16, u32)>,
     status: String,
 }
 
@@ -79,6 +103,7 @@ impl SettingsPanel {
             settings,
             dirty: false,
             reconnect_required: false,
+            active_display: None,
             status: String::new(),
         }
     }
@@ -92,6 +117,26 @@ impl SettingsPanel {
         self.reconnect_required = value;
     }
 
+    /// Observe confirmed active-session display configuration, not merely the
+    /// desired or staged settings. Disconnection never acknowledges a change.
+    pub fn observe_active_display(&mut self, active: Option<(u16, u16, u32)>) {
+        self.active_display = active;
+        let desired = self.settings.negotiated_display();
+        if self.reconnect_required
+            && active == Some((desired.width, desired.height, u32::from(desired.fps)))
+        {
+            self.reconnect_required = false;
+            self.status = "Active session confirmed display settings".into();
+        }
+    }
+
+    fn active_display_label(&self) -> String {
+        match self.active_display {
+            Some((w, h, fps)) => format!("Active: {w}x{h} @ {fps} FPS max"),
+            None => "Active: no confirmed screen".into(),
+        }
+    }
+
     pub fn set_status<S: Into<String>>(&mut self, status: S) {
         self.status = status.into();
     }
@@ -103,8 +148,8 @@ impl SettingsPanel {
         }
     }
 
-    pub fn handle_key(&mut self, key: minifb::Key) -> UiAction {
-        use minifb::Key::*;
+    pub fn handle_key(&mut self, key: UiKey) -> UiAction {
+        use UiKey::*;
         if key == F1 {
             self.toggle();
             return UiAction::None;
@@ -259,6 +304,8 @@ impl SettingsPanel {
             self.status.clone()
         };
         draw_text(buf, width, height, x0 + 12, status_y, &truncate(&status, (panel_w.saturating_sub(24)) / 8), 0x00FFD080);
+        draw_text(buf, width, height, x0 + 12, status_y + 16,
+            &truncate(&self.active_display_label(), (panel_w.saturating_sub(24)) / 8), 0x0090A8C0);
     }
 
     fn field_value(&self, field: Field) -> String {
@@ -417,7 +464,7 @@ fn draw_text(buf: &mut [u32], bw: usize, bh: usize, x: usize, y: usize, text: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minifb::Key;
+    use super::UiKey as Key;
 
     #[test]
     fn toggle_and_adjust_resolution() {
@@ -429,6 +476,26 @@ mod tests {
         assert_ne!(p.settings().display_width, 800);
         assert!(p.dirty());
         assert!(p.reconnect_required());
+    }
+
+    #[test]
+    fn display_confirmation_is_distinct_from_staged_settings_and_disconnect() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.observe_active_display(Some((800, 480, 30)));
+        p.toggle();
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!((p.settings().display_width, p.settings().display_height), (1024, 600));
+        assert!(p.reconnect_required());
+        assert_eq!(p.active_display_label(), "Active: 800x480 @ 30 FPS max");
+        p.observe_active_display(None);
+        assert!(p.reconnect_required());
+        assert_eq!(p.active_display_label(), "Active: no confirmed screen");
+        p.observe_active_display(Some((1024, 600, 24)));
+        assert!(p.reconnect_required(), "FPS mismatch is not confirmation");
+        p.observe_active_display(Some((1024, 600, 30)));
+        assert!(!p.reconnect_required());
+        assert!(p.dirty(), "negotiation must not imply settings were saved");
+        assert_eq!(p.active_display_label(), "Active: 1024x600 @ 30 FPS max");
     }
 
     #[test]

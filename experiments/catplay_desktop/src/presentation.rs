@@ -783,7 +783,7 @@ fn run_source_combined(
             let mut ui_visible = false;
             if let Some(panel) = ui.as_deref_mut() {
                 for key in &keys {
-                    let action = panel.handle_key(*key);
+                    let action = panel.handle_key((*key).into());
                     match action {
                         crate::ui::UiAction::SaveRequested => {
                             if let Some(path) = config_path {
@@ -836,11 +836,7 @@ fn run_source_combined(
                 }
             }
             if let Some(panel) = ui.as_deref_mut() {
-                let desired = panel.settings().negotiated_display();
-                if panel.reconnect_required() && source.active_display() == Some((desired.width, desired.height, u32::from(desired.fps))) {
-                    panel.set_reconnect_required(false);
-                    panel.set_status("Active session confirmed requested display settings");
-                }
+                panel.observe_active_display(source.active_display());
             }
             // Escape closes an open settings panel without also exiting the
             // application; use the key edge, not its held state.

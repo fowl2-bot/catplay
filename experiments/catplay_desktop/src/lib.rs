@@ -125,7 +125,6 @@ mod geometry_tests {
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
-#[cfg(feature = "desktop")]
 pub mod ui;
 
 #[cfg(any(test, all(feature = "desktop", windows)))]

@@ -133,11 +133,15 @@ Desktop settings are persisted separately from secrets as JSON (default:
 `$XDG_CONFIG_HOME/catplay/desktop-settings.json` or `~/.config/catplay/desktop-settings.json`).
 The synthetic desktop binary accepts `--config <path>` and `--print-settings`.
 
-Runtime settings cover negotiated resolution/FPS/aspect ratio, window mode,
-audio backend/device/volume, trace toggle, auto-reconnect, and status. The
-in-window settings panel is keyboard-driven (F1 toggle, arrows/Enter) and is an
-isolated UI seam; minifb has no native screen-reader integration, so the JSON
-config file is the accessible/external edit path.
+The in-window settings panel (F1, arrows/Enter) exposes resolution, maximum
+FPS, audio backend, volume, save and explicit reconnect. It displays the
+confirmed active display configuration separately from the requested values;
+maximum FPS is an advertised cap, not measured playback FPS. Disconnection
+alone does not acknowledge a pending change. JSON also retains fields for
+aspect, window mode/size, audio device, trace and auto-reconnect, but those
+are not independently implemented runtime controls and are not shown as such.
+minifb has no native screen-reader integration. The panel logic and renderer
+are tested without native window or audio dependencies.
 
 Resolution negotiation updates the actual advertised CarPlay display info and
 HID touch mapping in `catplay_desktop_receiver`. Window resizing alone is not
