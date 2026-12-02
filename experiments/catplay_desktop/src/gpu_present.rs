@@ -20,11 +20,14 @@ pub(crate) struct GpuFrame {
     _sample: IMFSample,
     texture: ID3D11Texture2D,
     slice: u32,
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
 }
 impl GpuFrame {
-    pub fn new(sample: IMFSample, width: usize, height: usize) -> Result<Self> {
+    pub fn new(sample: IMFSample, rect: (usize,usize,usize,usize)) -> Result<Self> {
+        let (x,y,width,height) = rect;
         unsafe {
             let buffer = sample.GetBufferByIndex(0)?;
             let surface = buffer.cast::<IMFDXGIBuffer>()?;
@@ -37,18 +40,18 @@ impl GpuFrame {
             let slice = surface.GetSubresourceIndex()?;
             if width == 0 || height == 0 || width > 1920 || height > 1080 ||
                 width % 2 != 0 || height % 2 != 0 || desc.Format != DXGI_FORMAT_NV12 ||
-                desc.Width < width as u32 || desc.Height < height as u32 ||
+                x%2 != 0 || y%2 != 0 || x.checked_add(width).is_none_or(|v| v>desc.Width as usize) || y.checked_add(height).is_none_or(|v| v>desc.Height as usize) ||
                 desc.Width > 2048 || desc.Height > 1152 || desc.MipLevels != 1 ||
                 slice >= desc.ArraySize || desc.SampleDesc.Count != 1 {
                 return Err("unsupported DXGI decoder texture".into());
             }
-            Ok(Self { _sample: sample, texture, slice, width: width as u32, height: height as u32 })
+            Ok(Self { _sample: sample, texture, slice, x:x as u32, y:y as u32, width: width as u32, height: height as u32 })
         }
     }
 }
 
 struct Processor {
-    dims: (u32,u32,u32,u32),
+    dims: (u32,u32,u32,u32,u32,u32,u32,u32),
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
 }
@@ -244,12 +247,14 @@ impl Presenter {
 
     unsafe fn blit(&mut self, back: &ID3D11Texture2D, frame: &GpuFrame) -> Result<()> {
         unsafe {
-            let dims = (frame.width,frame.height,self.size.0,self.size.1);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            frame.texture.GetDesc(&mut desc);
+            let dims = (desc.Width,desc.Height,frame.x,frame.y,frame.width,frame.height,self.size.0,self.size.1);
             if self.processor.as_ref().is_none_or(|p| p.dims != dims) {
                 let rate = DXGI_RATIONAL {Numerator:60,Denominator:1};
                 let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC{
                     InputFrameFormat:D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                    InputFrameRate:rate,InputWidth:frame.width,InputHeight:frame.height,
+                    InputFrameRate:rate,InputWidth:desc.Width,InputHeight:desc.Height,
                     OutputFrameRate:rate,OutputWidth:self.size.0,OutputHeight:self.size.1,
                     Usage:D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
                 };
@@ -266,7 +271,7 @@ impl Presenter {
                 self.video_context.VideoProcessorSetOutputColorSpace1(&processor,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
                 self.video_context.VideoProcessorSetOutputBackgroundColor(&processor,false,&D3D11_VIDEO_COLOR{
                     Anonymous:D3D11_VIDEO_COLOR_0{RGBA:D3D11_VIDEO_COLOR_RGBA{R:0.,G:0.,B:0.,A:1.}}});
-                let src = RECT{left:0,top:0,right:frame.width as i32,bottom:frame.height as i32};
+                let src = RECT{left:frame.x as i32,top:frame.y as i32,right:(frame.x+frame.width) as i32,bottom:(frame.y+frame.height) as i32};
                 let dst = destination((frame.width,frame.height),self.size);
                 let full = RECT{left:0,top:0,right:self.size.0 as i32,bottom:self.size.1 as i32};
                 self.video_context.VideoProcessorSetStreamSourceRect(&processor,0,true,Some(&src));

@@ -61,7 +61,7 @@ impl Action {
 
 const DEFAULT: &str = "Left=left,Right=right,Up=up,Down=down,Enter=select,Home=home,Backspace=back,PageUp=rotate-right,PageDown=rotate-left,Space=play-pause,F7=previous,F8=play-pause,F9=next";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Keymap(BTreeMap<String, Action>);
 impl Default for Keymap {
     fn default() -> Self {
@@ -121,6 +121,23 @@ impl InputGate {
         self.0 = generation;
         stable
     }
+}
+
+/// Windows virtual-key names match the public keymap without relying on
+/// minifb's sampled key state. F1/F2/Escape remain local overlay shortcuts.
+#[cfg(any(windows, test))]
+pub(crate) fn virtual_key_name(vk: usize) -> Option<String> {
+    let name = match vk {
+        0x25 => "Left", 0x26 => "Up", 0x27 => "Right", 0x28 => "Down",
+        0x0d => "Enter", 0x24 => "Home", 0x08 => "Backspace",
+        0x21 => "PageUp", 0x22 => "PageDown", 0x20 => "Space",
+        0x09 => "Tab", 0x23 => "End", 0x2d => "Insert", 0x2e => "Delete",
+        0x41..=0x5a => return Some((vk as u8 as char).to_string()),
+        0x30..=0x39 => return Some(format!("Key{}",vk-0x30)),
+        0x72..=0x7e => return Some(format!("F{}",vk-0x6f)),
+        _ => return None,
+    };
+    Some(name.into())
 }
 
 /// Native window-only consumer commands (WM_APPCOMMAND).
@@ -201,6 +218,17 @@ impl NativeControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_virtual_keys_match_default_map_and_reserve_overlay() {
+        let map = Keymap::default();
+        assert_eq!(map.get(&virtual_key_name(0x25).unwrap()),Some(Action::Move(-127,0)));
+        assert_eq!(map.get(&virtual_key_name(0x0d).unwrap()),Some(Action::Select));
+        assert_eq!(virtual_key_name(0x77).as_deref(),Some("F8"));
+        assert!(virtual_key_name(0x70).is_none());
+        assert!(virtual_key_name(0x71).is_none());
+        assert!(virtual_key_name(0x1b).is_none());
+    }
+
     #[test]
     fn native_queue_focus_and_wheel_remainder() {
         let mut queue = NativeControls::default();

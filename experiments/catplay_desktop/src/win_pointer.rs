@@ -49,7 +49,7 @@ struct PointerQueue {
 
 impl PointerQueue {
     fn push_event(&mut self, event: PointerEvent) {
-        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen) {
+        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen | PointerKind::Mouse) {
             return;
         }
         let existing = self.active.iter().position(|old| old.is_some_and(|e| e.id == event.id));
@@ -171,12 +171,17 @@ unsafe extern "system" {
     unsafe fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     unsafe fn GetMessageExtraInfo() -> LPARAM;
     unsafe fn GetForegroundWindow() -> HWND;
+    unsafe fn GetKeyState(vk: i32) -> i16;
+    unsafe fn SetCapture(hWnd: HWND) -> HWND;
+    unsafe fn GetCapture() -> HWND;
+    unsafe fn ReleaseCapture() -> BOOL;
 }
 
 struct State {
     prev_wndproc: isize,
     queue: PointerQueue,
     controls: crate::input::NativeControls,
+    keymap: crate::input::Keymap,
 }
 
 static PROP: &[u16] = &[
@@ -223,7 +228,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
                     if let Some(action) = media_virtual_key(wparam) {
                         if lparam as usize & (1 << 30) != 0 { return 0; }
                         Some(action)
-                    } else { None }
+                    } else {
+                        // Do not synthesize projection navigation from shortcuts.
+                        let modified = [0x10,0x11,0x12,0x5b,0x5c].iter().any(|&vk| unsafe { GetKeyState(vk) } < 0);
+                        if !modified && msg == 0x0100 && lparam as usize & (1 << 30) == 0 {
+                            crate::input::virtual_key_name(wparam).and_then(|name| guard.keymap.get(&name))
+                        } else { None }
+                    }
                 }
                 0x020a if unsafe { GetMessageExtraInfo() } as usize & MI_WP_SIGNATURE_MASK != MI_WP_SIGNATURE => {
                     guard.controls.wheel(((wparam >> 16) as u16) as i16);
@@ -233,7 +244,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             };
             if let Some(action) = action {
                 guard.controls.push(action);
-                return if msg == 0x0319 { 1 } else { 0 };
+                if msg == 0x0319 { return 1; }
+                if crate::input::media_virtual_key(wparam).is_some() { return 0; }
             }
         }
     }
@@ -287,6 +299,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             }
             // Let minifb/DefWindowProc also process; we only observe.
         }
+        0x0215 => { // WM_CAPTURECHANGED, cancel only a still-held mouse.
+            if let Ok(mut guard) = mutex.lock() {
+                if let Some(mut last) = guard.queue.active.iter().flatten().find(|e| e.id == u32::MAX).copied() {
+                    last.phase = PointerPhase::Cancel;
+                    guard.queue.push_event(last);
+                }
+            }
+        }
         0x0008 | 0x001F => { // WM_KILLFOCUS / WM_CANCELMODE
             if let Ok(mut guard) = mutex.lock() { guard.queue.reset(); }
         }
@@ -295,6 +315,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             let extra = unsafe { GetMessageExtraInfo() } as usize;
             if extra & MI_WP_SIGNATURE_MASK == MI_WP_SIGNATURE {
                 return 0;
+            }
+            // Preserve both edges even if a full click happens inside one
+            // window.update(). Use a reserved ID outside WM_POINTER's range.
+            let phase = match msg {
+                0x0201 | 0x0203 => Some(PointerPhase::Down), // LBUTTONDOWN/DBLCLK
+                0x0202 => Some(PointerPhase::Up),
+                0x0200 => Some(PointerPhase::Update),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                if let Ok(mut guard) = mutex.lock() {
+                    guard.queue.push_event(PointerEvent {
+                        id: u32::MAX, kind: PointerKind::Mouse, phase,
+                        x: f64::from(lparam as i16),
+                        y: f64::from((lparam >> 16) as i16),
+                    });
+                }
+                // Capture while dragging; release outside the lock because
+                // these Win32 calls may synchronously reenter the subclass.
+                if phase == PointerPhase::Down {
+                    unsafe { SetCapture(hwnd); }
+                } else if phase == PointerPhase::Up && unsafe { GetCapture() } == hwnd {
+                    unsafe { ReleaseCapture(); }
+                }
             }
         }
         _ => {}
@@ -320,6 +364,7 @@ impl Capture {
             prev_wndproc: 0,
             queue: PointerQueue::default(),
             controls: crate::input::NativeControls::default(),
+            keymap: crate::input::Keymap::default(),
         }));
         let ptr = Box::into_raw(boxed);
         if unsafe { SetPropW(hwnd, PROP.as_ptr(), ptr as isize) } == 0 {
@@ -337,6 +382,10 @@ impl Capture {
             guard.prev_wndproc = prev;
         }
         Some(Self { hwnd, state, _thread_bound: PhantomData })
+    }
+
+    pub fn set_keymap(&self, keymap: crate::input::Keymap) {
+        if let Ok(mut guard) = self.state.lock() { guard.keymap = keymap; }
     }
 
     /// Called on the window thread after focus/overlay/generation checks.
@@ -385,6 +434,21 @@ mod tests {
 
     fn ev(id: u32, phase: PointerPhase, x: f64, y: f64) -> PointerEvent {
         PointerEvent { id, kind: PointerKind::Touch, phase, x, y }
+    }
+
+    #[test]
+    fn rapid_mouse_edges_survive_same_drain() {
+        let mut q = PointerQueue::default();
+        let mut click = PointerEvent { id: u32::MAX, kind: PointerKind::Mouse,
+            phase: PointerPhase::Down, x: 10., y: 20. };
+        q.push_event(click);
+        click.phase = PointerPhase::Up;
+        q.push_event(click);
+        let (reset, events) = q.drain();
+        assert!(!reset);
+        assert_eq!(events.len(),2);
+        assert_eq!(events[0].phase,PointerPhase::Down);
+        assert_eq!(events[1].phase,PointerPhase::Up);
     }
 
     #[test]

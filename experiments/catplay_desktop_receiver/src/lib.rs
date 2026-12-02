@@ -1424,6 +1424,9 @@ impl AudioPlayer for Player {
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
+        if !matches!(event, AudioPlayerEvent::Start | AudioPlayerEvent::Pause | AudioPlayerEvent::Stop) {
+            return;
+        }
         eprintln!("[catplay-audio] player.on_event id={} event={:?}", self.id, event);
         if event == AudioPlayerEvent::Stop {
             self.stop();

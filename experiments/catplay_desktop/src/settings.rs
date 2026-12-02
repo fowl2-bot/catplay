@@ -319,6 +319,9 @@ impl DesktopSettings {
         };
         let (width, height) = match ratio {
             Some((x, y)) => {
+                // NV12/H.264 4:2:0 require even visible dimensions. Scale
+                // the primitive ratio by two to preserve exact aspect.
+                let (x, y) = (x * 2, y * 2);
                 let min = MIN_WIDTH.div_ceil(x).max(MIN_HEIGHT.div_ceil(y));
                 let max = (MAX_WIDTH / x).min(MAX_HEIGHT / y);
                 let scale = ((u32::from(self.display_width) + u32::from(x) / 2)
@@ -884,6 +887,18 @@ mod tests {
         assert_eq!((d.width, d.height), (320, 240));
         s.aspect_ratio = AspectRatio::Native;
         assert_eq!(s.negotiated_display().height, s.display_height);
+    }
+
+    #[test]
+    fn explicit_ratios_always_negotiate_even_rasters() {
+        for ratio in [AspectRatio::R4x3,AspectRatio::R16x9,AspectRatio::R16x10] {
+            for width in [320,641,801,1023,1281,1920] {
+                let settings = DesktopSettings {display_width:width,aspect_ratio:ratio,..DesktopSettings::default()};
+                let d=settings.negotiated_display();
+                assert_eq!((d.width%2,d.height%2),(0,0));
+                assert!(d.width<=MAX_WIDTH && d.height<=MAX_HEIGHT);
+            }
+        }
     }
 
     #[test]

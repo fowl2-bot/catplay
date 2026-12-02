@@ -55,6 +55,7 @@ struct Layout {
     width: usize,
     height: usize,
     stride: usize,
+    aperture: Option<(usize,usize,usize,usize)>,
 }
 
 pub(crate) struct Decoder {
@@ -111,14 +112,36 @@ fn set_nv12(transform: &IMFTransform) -> Result<Layout> {
             if width != 0 || height != 0 {
                 validate_layout(width, height, stride as usize)?;
             }
-            return Ok(Layout { width, height, stride: stride as usize });
+            // Frame size can describe the padded coded surface rather than
+            // the displayed H.264 picture. Honour explicit MF aperture data.
+            let mut aperture = None;
+            for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+                let mut area = MFVideoArea::default();
+                let bytes = std::slice::from_raw_parts_mut(
+                    (&mut area as *mut MFVideoArea).cast::<u8>(), std::mem::size_of::<MFVideoArea>());
+                let mut size = 0;
+                if ty.GetBlob(key,bytes,Some(&mut size)).is_ok() && size as usize == bytes.len()
+                    && area.OffsetX.fract == 0 && area.OffsetY.fract == 0 {
+                    if let (Ok(x),Ok(y),Ok(w),Ok(h)) = (
+                        usize::try_from(area.OffsetX.value),usize::try_from(area.OffsetY.value),
+                        usize::try_from(area.Area.cx),usize::try_from(area.Area.cy)) {
+                        if w > 0 && h > 0 && x%2==0 && y%2==0 && w%2==0 && h%2==0
+                            && x+w<=width && y+h<=height && w<=1920 && h<=1080 {
+                            aperture = Some((x,y,w,h));
+                            break;
+                        }
+                    }
+                }
+            }
+            eprintln!("video_mft_layout: coded={width}x{height} stride={stride} aperture={aperture:?}");
+            return Ok(Layout { width, height, stride: stride as usize, aperture });
         }
     }
     Err("Media Foundation did not expose NV12".into())
 }
 
 fn validate_layout(w: usize, h: usize, stride: usize) -> Result<usize> {
-    if !(2..=1920).contains(&w) || !(2..=1080).contains(&h) ||
+    if !(2..=1920).contains(&w) || !(2..=1088).contains(&h) ||
         w % 2 != 0 || h % 2 != 0 || stride < w || stride % 2 != 0 || stride > 8192 {
         return Err("unsupported Media Foundation NV12 geometry".into());
     }
@@ -131,7 +154,7 @@ fn nv12_to_rgb(bytes: &[u8], layout: Layout) -> Result<Vec<u32>> {
 }
 
 fn nv12_to_rgb_padded(bytes: &[u8], layout: Layout, plane_height: usize) -> Result<Vec<u32>> {
-    let Layout {width:w,height:h,stride:s} = layout;
+    let Layout {width:w,height:h,stride:s,..} = layout;
     validate_layout(w,h,s)?;
     if plane_height < h || plane_height > 1152 || plane_height % 2 != 0 {
         return Err("invalid NV12 coded height".into());
@@ -165,6 +188,28 @@ fn nv12_to_rgb_padded(bytes: &[u8], layout: Layout, plane_height: usize) -> Resu
         }
     }
     Ok(pixels)
+}
+
+// Prefer the decoder's declared aperture. When it has no aperture and the
+// raster exactly matches 16-pixel rounding of the negotiated display, allow
+// top-left macroblock padding only; never accept arbitrary aspect mismatches.
+fn visible_rect(layout: Layout, dimensions: (u16,u16)) -> (usize,usize,usize,usize) {
+    if let Some(rect) = layout.aperture { return rect; }
+    let (w,h) = (usize::from(dimensions.0),usize::from(dimensions.1));
+    if w>0 && h>0 && w%2==0 && h%2==0
+        && layout.width == w.div_ceil(16)*16 && layout.height == h.div_ceil(16)*16
+        && layout.width*h != layout.height*w {
+        return (0,0,w,h);
+    }
+    (0,0,layout.width,layout.height)
+}
+
+fn crop_rgb(pixels: Vec<u32>, width: usize, height: usize, rect: (usize,usize,usize,usize)) -> Vec<u32> {
+    let (x,y,w,h) = rect;
+    if (x,y,w,h)==(0,0,width,height) { return pixels; }
+    let mut cropped = Vec::with_capacity(w*h);
+    for row in y..y+h { cropped.extend_from_slice(&pixels[row*width+x..row*width+x+w]); }
+    cropped
 }
 
 fn sample_from_packet(packet: &Frame) -> Result<IMFSample> {
@@ -294,8 +339,10 @@ impl Decoder {
             let copy_start = Instant::now();
             let wait_us = copy_start.saturating_duration_since(meta.submitted).as_micros() as u64;
             let mut surface_frame = None;
+            let rect = visible_rect(self.layout,self.dimensions);
+            let (_,_,visible_width,visible_height) = rect;
             let pixels = if self.direct_present {
-                surface_frame = Some(crate::gpu_present::GpuFrame::new(sample, self.layout.width, self.layout.height)?);
+                surface_frame = Some(crate::gpu_present::GpuFrame::new(sample, rect)?);
                 self.stats.gpu_surfaces += 1;
                 Vec::new()
             } else if let Some(gpu) = self.gpu.as_mut() {
@@ -308,13 +355,16 @@ impl Decoder {
                 self.stats.gpu_surfaces += 1;
                 pixels
             } else { read_pixels(&sample, self.layout)? };
+            let pixels = if self.direct_present { pixels } else {
+                crop_rgb(pixels,self.layout.width,self.layout.height,rect)
+            };
             let copy_us = copy_start.elapsed().as_micros() as u64;
             self.stats.outputs += 1;
             self.stats.decode_us += wait_us;
             self.stats.decode_max_us = self.stats.decode_max_us.max(wait_us);
             self.stats.copy_us += copy_us;
             self.stats.copy_max_us = self.stats.copy_max_us.max(copy_us);
-            self.ready.push_back((meta.deadline, DecodedFrame {ownership_epoch:meta.ownership_epoch, generation:meta.generation, pts_us:meta.pts_us,width:self.layout.width,height:self.layout.height,pixels,gpu:surface_frame}));
+            self.ready.push_back((meta.deadline, DecodedFrame {ownership_epoch:meta.ownership_epoch, generation:meta.generation, pts_us:meta.pts_us,width:visible_width,height:visible_height,pixels,gpu:surface_frame}));
         }
         Err("MF output drain did not reach need-more-input".into())
     }
@@ -349,6 +399,16 @@ fn read_pixels(sample: &IMFSample, layout: Layout) -> Result<Vec<u32>> {
 mod tests {
     use super::*;
     #[test]
+    fn padded_four_three_aperture_preserves_negotiated_geometry() {
+        let layout = Layout {width:800,height:608,stride:800,aperture:None};
+        assert_eq!(visible_rect(layout,(800,600)),(0,0,800,600));
+        assert_eq!(visible_rect(layout,(800,480)),(0,0,800,608));
+        let layout = Layout {aperture:Some((2,4,792,594)),..layout};
+        assert_eq!(visible_rect(layout,(800,600)),(2,4,792,594));
+        assert_eq!(crop_rgb((0..16).collect(),4,4,(1,1,2,2)),vec![5,6,9,10]);
+    }
+
+    #[test]
     fn native_mft_decodes_synthetic_annex_b_and_resets_generation() {
         use crate::software::{SyntheticEncoder, WIDTH, HEIGHT};
         let mut encoder = SyntheticEncoder::new().unwrap();
@@ -376,7 +436,7 @@ mod tests {
 
     #[test]
     fn nv12_stride_and_truncation() {
-        let layout = Layout {width:2,height:2,stride:4};
+        let layout = Layout {width:2,height:2,stride:4,aperture:None};
         let buf = [16,235,99,99, 235,16,99,99, 128,128,99,99];
         assert_eq!(nv12_to_rgb(&buf,layout).unwrap(), [0,0xffffff,0xffffff,0]);
         assert!(nv12_to_rgb(&buf[..11],layout).is_err());

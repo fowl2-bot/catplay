@@ -12,7 +12,7 @@ impl MultiTouch {
     pub fn active(&self) -> bool { self.ids.iter().any(Option::is_some) }
 
     pub fn event(&mut self, viewport: Viewport, event: PointerEvent) -> Option<[u8; 12]> {
-        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen) { return None; }
+        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen | PointerKind::Mouse) { return None; }
         let existing = self.ids.iter().position(|id| *id == Some(event.id));
         let index = match event.phase {
             PointerPhase::Down => {

@@ -33,6 +33,8 @@ impl PresentationSource for VolumeSource {
     fn send_control(&self, generation: u64, action: crate::input::Action) -> bool { self.inner.send_control(generation, action) }
     fn microphone_state(&self) -> crate::MicrophoneState { self.inner.microphone_state() }
     fn diagnostics(&self) -> Option<crate::SourceDiagnostics> { self.inner.diagnostics() }
+    fn lab_session(&self) -> Option<crate::lab::Session> { self.inner.lab_session() }
+    fn lab_request_keyframe(&self) -> bool { self.inner.lab_request_keyframe() }
     fn native_touch_capture_ready(&self, ready: bool) { self.inner.native_touch_capture_ready(ready); }
     fn multitouch_active(&self, generation: u64) -> bool { self.inner.multitouch_active(generation) }
     fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool { self.inner.send_multitouch(generation, report) }
@@ -824,6 +826,8 @@ fn run_source_combined(
         Err(std::env::VarError::NotPresent) => crate::input::Keymap::default(),
         Err(e) => return Err(e.into()),
     };
+    #[cfg(windows)]
+    if let Some(cap) = win_capture.as_ref() { cap.set_keymap(keymap.clone()); }
     let mut input_gate = crate::input::InputGate::default();
     let mut audio = AudioController::new();
     let gain = Arc::new(AtomicU8::new(100));
@@ -1166,11 +1170,16 @@ fn run_source_combined(
             // projection commands. UI keys are consumed by the settings panel.
             let modified = [Key::LeftAlt, Key::RightAlt, Key::LeftCtrl, Key::RightCtrl,
                 Key::LeftSuper, Key::RightSuper, Key::LeftShift, Key::RightShift].iter().any(|key| window.is_key_down(*key));
-            if stable_controls && !focus_reset && !modified {
+            #[cfg(windows)]
+            let sampled_controls = win_capture.is_none();
+            #[cfg(not(windows))]
+            let sampled_controls = true;
+            if sampled_controls && stable_controls && !focus_reset && !modified {
                 if let Some(generation) = control_generation {
                     for key in &keys {
                         if let Some(action) = keymap.get(&format!("{key:?}")) {
-                            source.send_control(generation, action);
+                            let accepted = source.send_control(generation, action);
+                            if force_trace { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
                         }
                     }
                 }
@@ -1179,7 +1188,8 @@ fn run_source_combined(
             if stable_controls && !focus_reset {
                 if let Some(generation) = control_generation {
                     for action in native_actions {
-                        source.send_control(generation, action);
+                        let accepted = source.send_control(generation, action);
+                        if force_trace { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
                     }
                 }
             }
@@ -1244,7 +1254,7 @@ fn run_source_combined(
                         }
                         for ev in events {
                             match ev.kind {
-                                crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {}
+                                crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen | crate::win_pointer::PointerKind::Mouse => {}
                                 _ => continue,
                             }
                             if let Some(id) = win_active_touch {
@@ -1300,6 +1310,9 @@ fn run_source_combined(
                             pointer_handled = true;
                         }
                     }
+                    // With the native queue installed, polling would duplicate
+                    // a held mouse and discard fast press/release boundaries.
+                    pointer_handled = true;
                 }
             }
 
