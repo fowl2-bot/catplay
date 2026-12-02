@@ -399,6 +399,7 @@ name = "catplay_desktop_mic"
 version = "0.1.0"
 dependencies = [
  "catplay_carplay",
+ "catplay_desktop",
  "cpal",
 ]
 
