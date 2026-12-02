@@ -10,6 +10,7 @@ macaddr = "1.0.1"
 libc = "0.2.183"
 
 [target.'cfg(windows)'.dependencies]
+socket2 = "0.6.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",

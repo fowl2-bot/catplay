@@ -219,6 +219,33 @@ class BuildContainerTests(unittest.TestCase):
         self.fake_cargo('[[ -z "${CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc:-}" ]]\n')
         self.run_backend("linux", "build", env={"CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": ""})
 
+    def test_msvc_fails_explicitly_on_unexpected_wine_query_error(self):
+        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            echo "ERROR: registry access denied" >&2
+            exit 1
+        """).lstrip())
+        self.fake_cargo("exit 0\n")
+        p = self.run_backend("msvc", "build", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Cannot read Wine HKCU Environment", p.stderr)
+        self.assertIn("registry access denied", p.stderr)
+
+    def test_msvc_fails_when_windows_temp_dir_missing(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            # Successful enumeration of a key with no TEMP or TMP values.
+            echo 'HKEY_CURRENT_USER\Environment'
+            exit 0
+        """).lstrip())
+        self.fake_cargo("exit 0\n")
+        p = self.run_backend("msvc", "build", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("absent or not writable", p.stderr)
+
     def test_msvc_and_xwin_overlap_independent_locks(self):
         # Real overlap proves independent lock files.
         xwin_started = self.tmpdir / "xwin-started"
