@@ -1,6 +1,5 @@
-//! Synchronous Windows H.264 MFT. First integration deliberately returns
-//! system-memory NV12 converted to RGB for the existing presenter. This is
-//! not a claim of hardware acceleration; D3D11 surface ownership is separate.
+//! Synchronous Windows H.264 MFT with optional D3D11 output surfaces.
+//! Both paths still convert NV12 to CPU RGB for the existing presenter.
 use crate::{Frame, software::DecodedFrame};
 use std::{collections::VecDeque, error::Error, mem::ManuallyDrop, time::Instant};
 use windows::{
@@ -45,6 +44,7 @@ impl Drop for Runtime {
 #[derive(Clone, Copy)]
 struct Meta {
     deadline: Instant,
+    submitted: Instant,
     ownership_epoch: u64,
     generation: u64,
     pts_us: u64,
@@ -64,10 +64,12 @@ pub(crate) struct Decoder {
     ready: VecDeque<Output>,
     generation: Option<u64>,
     dimensions: (u16, u16),
+    gpu: Option<crate::mf_d3d11::Device>,
+    stats: crate::video_decoder::DecoderStats,
     _runtime: Runtime,
 }
 
-fn make_transform(dimensions: (u16, u16)) -> Result<(IMFTransform, Layout)> {
+fn make_transform(dimensions: (u16, u16), gpu: Option<&crate::mf_d3d11::Device>) -> Result<(IMFTransform, Layout)> {
     unsafe {
         let transform: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
         // The decoder may infer dimensions from the first in-band SPS.
@@ -76,6 +78,7 @@ fn make_transform(dimensions: (u16, u16)) -> Result<(IMFTransform, Layout)> {
                 eprintln!("video_backend: MF low-latency attribute unavailable: {e}");
             }
         }
+        if let Some(gpu) = gpu { gpu.attach(&transform)?; }
         let input = MFCreateMediaType()?;
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -123,23 +126,41 @@ fn validate_layout(w: usize, h: usize, stride: usize) -> Result<usize> {
 }
 
 fn nv12_to_rgb(bytes: &[u8], layout: Layout) -> Result<Vec<u32>> {
+    nv12_to_rgb_padded(bytes, layout, layout.height)
+}
+
+fn nv12_to_rgb_padded(bytes: &[u8], layout: Layout, plane_height: usize) -> Result<Vec<u32>> {
     let Layout {width:w,height:h,stride:s} = layout;
-    let required = validate_layout(w,h,s)?;
-    if bytes.len() < required { return Err("truncated Media Foundation NV12 output".into()); }
-    let mut pixels = Vec::with_capacity(w*h);
-    let uv_offset = s*h;
-    // BT.601 limited range for the first system-memory comparison; color
-    // matrix/range metadata and GPU conversion are a follow-up.
-    for y in 0..h {
-        for x in 0..w {
-            let l = (i32::from(bytes[y*s+x])-16).max(0);
-            let uv = uv_offset+(y/2)*s+(x/2)*2;
-            let u = i32::from(bytes[uv])-128;
-            let v = i32::from(bytes[uv+1])-128;
-            let r = ((298*l+409*v+128)>>8).clamp(0,255) as u32;
-            let g = ((298*l-100*u-208*v+128)>>8).clamp(0,255) as u32;
-            let b = ((298*l+516*u+128)>>8).clamp(0,255) as u32;
-            pixels.push((r<<16)|(g<<8)|b);
+    validate_layout(w,h,s)?;
+    if plane_height < h || plane_height > 1152 || plane_height % 2 != 0 {
+        return Err("invalid NV12 coded height".into());
+    }
+    let required = s.checked_mul(plane_height + h/2).ok_or("NV12 size overflow")?;
+    if bytes.len() < required || required > MAX_BUFFER { return Err("truncated Media Foundation NV12 output".into()); }
+    let (luma,chroma) = bytes.split_at(s*plane_height);
+    let mut pixels = vec![0;w*h];
+    // Reuse each chroma pair across its 2x2 luma block. Preserve the previous
+    // BT.601 limited-range matrix bit-for-bit; avoid per-pixel UV indexing.
+    for row in 0..h/2 {
+        let y0 = &luma[row*2*s..row*2*s+w];
+        let y1 = &luma[(row*2+1)*s..(row*2+1)*s+w];
+        let uv = &chroma[row*s..row*s+w];
+        let (out0,out1) = pixels[row*2*w..(row*2+2)*w].split_at_mut(w);
+        for ((((a,b),c),p),q) in y0.chunks_exact(2).zip(y1.chunks_exact(2))
+            .zip(uv.chunks_exact(2)).zip(out0.chunks_exact_mut(2)).zip(out1.chunks_exact_mut(2)) {
+            let u = i32::from(c[0])-128;
+            let v = i32::from(c[1])-128;
+            let r = 409*v+128;
+            let g = -100*u-208*v+128;
+            let b_add = 516*u+128;
+            let rgb = |y: u8| {
+                let l = 298*(i32::from(y)-16).max(0);
+                ((((l+r)>>8).clamp(0,255) as u32)<<16) |
+                ((((l+g)>>8).clamp(0,255) as u32)<<8) |
+                (((l+b_add)>>8).clamp(0,255) as u32)
+            };
+            p[0]=rgb(a[0]); p[1]=rgb(a[1]);
+            q[0]=rgb(b[0]); q[1]=rgb(b[1]);
         }
     }
     Ok(pixels)
@@ -169,17 +190,18 @@ fn sample_from_packet(packet: &Frame) -> Result<IMFSample> {
 }
 
 impl Decoder {
-    pub(crate) fn new(dimensions: (u16, u16)) -> Result<Self> {
+    pub(crate) fn new(dimensions: (u16, u16), d3d11: bool) -> Result<Self> {
         let runtime = Runtime::new()?;
-        let (transform, layout) = make_transform(dimensions)?;
-        Ok(Self {transform, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, _runtime:runtime})
+        let gpu = if d3d11 { Some(crate::mf_d3d11::Device::new()?) } else { None };
+        let (transform, layout) = make_transform(dimensions, gpu.as_ref())?;
+        Ok(Self {transform, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, stats:Default::default(), _runtime:runtime})
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pending.clear();
         self.ready.clear();
         self.generation = None;
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?; }
-        let (transform, layout) = make_transform(self.dimensions)?;
+        let (transform, layout) = make_transform(self.dimensions, self.gpu.as_ref())?;
         self.transform = transform;
         self.layout = layout;
         Ok(())
@@ -187,6 +209,15 @@ impl Decoder {
     pub(crate) fn resize(&mut self, dimensions: (u16, u16)) -> Result<()> {
         self.dimensions = dimensions;
         self.reset()
+    }
+    pub(crate) fn backend(&self) -> &'static str {
+        if self.gpu.is_some() { "media-foundation-d3d11" } else { "media-foundation" }
+    }
+    pub(crate) fn take_stats(&mut self) -> crate::video_decoder::DecoderStats {
+        let mut stats = std::mem::take(&mut self.stats);
+        stats.buffered = self.pending.len();
+        stats.ready = self.ready.len();
+        stats
     }
     pub(crate) fn pop_ready(&mut self) -> Option<Output> { self.ready.pop_front() }
 
@@ -199,6 +230,7 @@ impl Decoder {
             self.generation = Some(packet.generation);
         }
         if self.pending.len() >= MAX_PENDING { return Err("MF input metadata queue exceeded bound".into()); }
+        let submitted = Instant::now();
         let sample = sample_from_packet(packet)?;
         unsafe {
             match self.transform.ProcessInput(0, &sample, 0) {
@@ -210,7 +242,7 @@ impl Decoder {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.pending.push_back(Meta {deadline, ownership_epoch:packet.ownership_epoch, generation:packet.generation, pts_us:packet.pts_us});
+        self.pending.push_back(Meta {deadline, submitted, ownership_epoch:packet.ownership_epoch, generation:packet.generation, pts_us:packet.pts_us});
         self.drain_output()?;
         Ok(self.pop_ready())
     }
@@ -219,7 +251,8 @@ impl Decoder {
         // Both output count and stream changes are bounded per input.
         for _ in 0..16 {
             let info = unsafe { self.transform.GetOutputStreamInfo(0)? };
-            let provided = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+            let provided = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 ||
+                (self.gpu.is_some() && info.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32 != 0);
             let sample = if provided { None } else {
                 if info.cbSize == 0 || info.cbSize as usize > MAX_BUFFER { return Err("invalid MF output allocation size".into()); }
                 unsafe {
@@ -252,7 +285,24 @@ impl Decoder {
                 .ok_or("MF output has no corresponding input timestamp")?;
             let meta = self.pending.remove(index).ok_or("MF metadata missing")?;
             // Only a fresh exact matching input timestamp can transfer ownership.
-            let pixels = read_pixels(&sample, self.layout)?;
+            let copy_start = Instant::now();
+            let wait_us = copy_start.saturating_duration_since(meta.submitted).as_micros() as u64;
+            let pixels = if let Some(gpu) = self.gpu.as_mut() {
+                let buffer = unsafe { sample.GetBufferByIndex(0)? };
+                let surface = buffer.cast::<IMFDXGIBuffer>().map_err(|_| "D3D11 mode returned a non-DXGI sample")?;
+                let layout = self.layout;
+                let pixels = gpu.with_nv12(&surface, layout.width, layout.height, |bytes, pitch, coded_h| {
+                    nv12_to_rgb_padded(bytes, Layout {stride:pitch, ..layout}, coded_h)
+                })?;
+                self.stats.gpu_surfaces += 1;
+                pixels
+            } else { read_pixels(&sample, self.layout)? };
+            let copy_us = copy_start.elapsed().as_micros() as u64;
+            self.stats.outputs += 1;
+            self.stats.decode_us += wait_us;
+            self.stats.decode_max_us = self.stats.decode_max_us.max(wait_us);
+            self.stats.copy_us += copy_us;
+            self.stats.copy_max_us = self.stats.copy_max_us.max(copy_us);
             self.ready.push_back((meta.deadline, DecodedFrame {ownership_epoch:meta.ownership_epoch, generation:meta.generation, pts_us:meta.pts_us,width:self.layout.width,height:self.layout.height,pixels}));
         }
         Err("MF output drain did not reach need-more-input".into())
@@ -291,7 +341,7 @@ mod tests {
     fn native_mft_decodes_synthetic_annex_b_and_resets_generation() {
         use crate::software::{SyntheticEncoder, WIDTH, HEIGHT};
         let mut encoder = SyntheticEncoder::new().unwrap();
-        let mut decoder = Decoder::new((WIDTH as u16, HEIGHT as u16)).unwrap();
+        let mut decoder = Decoder::new((WIDTH as u16, HEIGHT as u16), false).unwrap();
         let mut count = 0;
         for generation in [1, 2] {
             encoder.request_keyframe();
@@ -320,5 +370,7 @@ mod tests {
         assert_eq!(nv12_to_rgb(&buf,layout).unwrap(), [0,0xffffff,0xffffff,0]);
         assert!(nv12_to_rgb(&buf[..11],layout).is_err());
         assert!(validate_layout(1920,1081,1920).is_err());
+        let padded = [16,235,99,99, 235,16,99,99, 0,0,0,0, 0,0,0,0, 128,128,99,99, 0,0,0,0];
+        assert_eq!(nv12_to_rgb_padded(&padded,layout,4).unwrap(), [0,0xffffff,0xffffff,0]);
     }
 }

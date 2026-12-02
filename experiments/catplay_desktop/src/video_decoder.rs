@@ -7,6 +7,26 @@ use std::{error::Error, time::Instant};
 type Output = (Instant, DecodedFrame);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Default)]
+pub(crate) struct DecoderStats {
+    pub outputs: u64,
+    pub gpu_surfaces: u64,
+    pub decode_us: u64,
+    pub decode_max_us: u64,
+    pub copy_us: u64,
+    pub copy_max_us: u64,
+    pub buffered: usize,
+    pub ready: usize,
+}
+
+impl DecoderStats {
+    pub fn log(&self) {
+        let n = self.outputs.max(1) as f64;
+        eprintln!("video_mft: outputs={} gpu_surfaces={} buffered={} ready={} input_to_output_mean_ms={:.2} input_to_output_max_ms={:.2} copy_rgb_mean_ms={:.2} copy_rgb_max_ms={:.2}",
+            self.outputs,self.gpu_surfaces,self.buffered,self.ready,self.decode_us as f64/n/1000.,self.decode_max_us as f64/1000.,self.copy_us as f64/n/1000.,self.copy_max_us as f64/1000.);
+    }
+}
+
 pub(crate) enum LiveDecoder {
     Software(H264Decoder),
     #[cfg(windows)]
@@ -18,21 +38,21 @@ impl LiveDecoder {
         let requested = std::env::var("CATPLAY_VIDEO_DECODER").unwrap_or_else(|_| "auto".into());
         match requested.as_str() {
             "openh264" => Ok(Self::Software(H264Decoder::new()?)),
-            "auto" | "media-foundation" => {
+            "auto" | "media-foundation" | "media-foundation-d3d11" => {
                 #[cfg(windows)]
-                match crate::media_foundation::Decoder::new(_dimensions) {
+                match crate::media_foundation::Decoder::new(_dimensions, requested == "media-foundation-d3d11") {
                     Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
                     Err(error) if requested == "auto" => {
                         eprintln!("video_backend: Media Foundation unavailable: {error}; using OpenH264");
                     }
                     Err(error) => return Err(error),
                 }
-                if requested == "media-foundation" {
+                if requested != "auto" {
                     return Err("Media Foundation unavailable on this platform".into());
                 }
                 Ok(Self::Software(H264Decoder::new()?))
             }
-            _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation or openh264".into()),
+            _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation, media-foundation-d3d11 or openh264".into()),
         }
     }
 
@@ -40,8 +60,13 @@ impl LiveDecoder {
         match self {
             Self::Software(_) => "openh264",
             #[cfg(windows)]
-            Self::MediaFoundation(_) => "media-foundation",
+            Self::MediaFoundation(d) => d.backend(),
         }
+    }
+
+    pub(crate) fn log_stats(&mut self) {
+        #[cfg(windows)]
+        if let Self::MediaFoundation(d) = self { d.take_stats().log(); }
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {

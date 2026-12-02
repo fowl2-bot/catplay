@@ -1089,6 +1089,7 @@ fn run_source_combined(
                 stats.submissions += 1;
             }
             if last_trace.elapsed() >= Duration::from_secs(5) {
+                decoder.log_stats();
                 eprintln!(
                     "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
                     stats.frames,

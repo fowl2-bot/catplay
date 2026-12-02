@@ -161,3 +161,14 @@ handling and GPU-engine verification are not part of this experimental path.
 No hardware-acceleration claim is made until a native GPU bench test.
 
 Windows tests: `cargo test --locked --features desktop --lib media_foundation::tests`.
+
+An experimental `CATPLAY_VIDEO_DECODER=media-foundation-d3d11` mode now
+requires a D3D11-aware H.264 transform and DXGI output surfaces. It creates a
+hardware D3D11 device with multithread protection, then reuses an NV12 staging
+texture for CPU readback. The mode fails rather than silently switching to
+software output. The renderer still needs CPU RGB; this is not zero-copy.
+The periodic `video_mft` line reports observed GPU surfaces, MFT buffering,
+input-to-output time and readback/conversion time. Positive GPU surface counts
+confirm the negotiated surface path, not independent measurement of video
+engine utilization. The system-memory mode remains the default until the
+D3D11 path has been validated on hardware.

@@ -526,3 +526,6 @@ mod tests {
 mod video_decoder;
 #[cfg(all(windows, feature = "desktop"))]
 mod media_foundation;
+
+#[cfg(all(windows, feature = "desktop"))]
+mod mf_d3d11;
