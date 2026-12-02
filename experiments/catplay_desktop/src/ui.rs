@@ -339,21 +339,25 @@ impl SettingsPanel {
         if !self.visible || width < 280 || height < 240 || width.checked_mul(height).is_none_or(|len| buf.len() < len) {
             return;
         }
+        // Layout in logical units, scaling proportionally to the available
+        // raster. Use both axes to avoid clipping on ultrawide displays.
+        let scale = (width.saturating_mul(1000) / 800)
+            .min(height.saturating_mul(1000) / 480).clamp(1000, 8000);
+        let mut canvas = Canvas { buf, width, height, scale };
+        let width = width.saturating_mul(1000) / scale;
+        let height = height.saturating_mul(1000) / scale;
         let panel_w = width.min(720).saturating_sub(40).max(280).min(width);
         let panel_h = height.min(520).saturating_sub(40).max(240).min(height);
         let x0 = (width - panel_w) / 2;
         let y0 = (height - panel_h) / 2;
         // dim background
-        for y in 0..height {
-            for x in 0..width {
-                let px = &mut buf[y * width + x];
-                *px = dim(*px, 2);
-            }
+        for px in &mut canvas.buf[..canvas.width * canvas.height] {
+            *px = dim(*px, 2);
         }
-        fill_rect(buf, width, height, x0, y0, panel_w, panel_h, 0x00101820);
-        border_rect(buf, width, height, x0, y0, panel_w, panel_h, 0x00A0C0FF);
-        draw_text(buf, width, height, x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
-        draw_text(buf, width, height, x0 + 12, y0 + 28, "F1 close | Up/Down/Left/Right/Enter", 0x0090A8C0);
+        canvas.fill_rect(x0, y0, panel_w, panel_h, 0x00101820);
+        canvas.border_rect(x0, y0, panel_w, panel_h, 0x00A0C0FF);
+        canvas.draw_text(x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
+        canvas.draw_text(x0 + 12, y0 + 28, "F1 close | Up/Down/Left/Right/Enter", 0x0090A8C0);
         let mut y = y0 + 52;
         let rows = ((panel_h.saturating_sub(112)) / 20).max(1);
         let first = self.selected.saturating_sub(rows - 1).min(Field::ALL.len().saturating_sub(rows));
@@ -362,11 +366,11 @@ impl SettingsPanel {
             let fg = if selected { 0x00001018 } else { 0x00E0E8F0 };
             let bg = if selected { 0x0090C8FF } else { 0x00101820 };
             if selected {
-                fill_rect(buf, width, height, x0 + 8, y - 2, panel_w - 16, 18, bg);
+                canvas.fill_rect(x0 + 8, y - 2, panel_w - 16, 18, bg);
             }
             let value = self.field_value(*field);
-            draw_text(buf, width, height, x0 + 12, y, field.label(), fg);
-            draw_text(buf, width, height, x0 + panel_w / 2, y, &truncate(&value, (panel_w / 2 - 12) / 6), fg);
+            canvas.draw_text(x0 + 12, y, field.label(), fg);
+            canvas.draw_text(x0 + panel_w / 2, y, &truncate(&value, (panel_w / 2 - 12) / 6), fg);
             y += 20;
         }
         let status_y = y0 + panel_h - 52;
@@ -377,10 +381,10 @@ impl SettingsPanel {
         } else {
             self.status.clone()
         };
-        draw_text(buf, width, height, x0 + 12, status_y, &truncate(&status, (panel_w.saturating_sub(24)) / 8), 0x00FFD080);
-        draw_text(buf, width, height, x0 + 12, status_y + 16,
+        canvas.draw_text(x0 + 12, status_y, &truncate(&status, (panel_w.saturating_sub(24)) / 8), 0x00FFD080);
+        canvas.draw_text(x0 + 12, status_y + 16,
             &truncate(&self.active_display_label(), (panel_w.saturating_sub(24)) / 8), 0x0090A8C0);
-        draw_text(buf, width, height, x0 + 12, status_y + 32,
+        canvas.draw_text(x0 + 12, status_y + 32,
             &truncate(&format!("Audio: {}", self.audio_status), (panel_w.saturating_sub(24)) / 6), 0x0090A8C0);
     }
 
@@ -428,25 +432,49 @@ fn dim(px: u32, shift: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-fn fill_rect(buf: &mut [u32], bw: usize, bh: usize, x0: usize, y0: usize, w: usize, h: usize, color: u32) {
-    for y in y0..(y0 + h).min(bh) {
-        for x in x0..(x0 + w).min(bw) {
-            buf[y * bw + x] = color;
-        }
-    }
+struct Canvas<'a> {
+    buf: &'a mut [u32],
+    width: usize,
+    height: usize,
+    scale: usize,
 }
 
-fn border_rect(buf: &mut [u32], bw: usize, bh: usize, x0: usize, y0: usize, w: usize, h: usize, color: u32) {
-    if w == 0 || h == 0 { return; }
-    let x1 = (x0 + w - 1).min(bw.saturating_sub(1));
-    let y1 = (y0 + h - 1).min(bh.saturating_sub(1));
-    for x in x0..=x1.min(bw.saturating_sub(1)) {
-        if y0 < bh { buf[y0 * bw + x] = color; }
-        if y1 < bh { buf[y1 * bw + x] = color; }
+impl Canvas<'_> {
+    fn physical(&self, logical: usize) -> usize {
+        logical.saturating_mul(self.scale) / 1000
     }
-    for y in y0..=y1.min(bh.saturating_sub(1)) {
-        if x0 < bw { buf[y * bw + x0] = color; }
-        if x1 < bw { buf[y * bw + x1] = color; }
+
+    fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        let x0 = self.physical(x).min(self.width);
+        let x1 = self.physical(x.saturating_add(w)).min(self.width);
+        let y0 = self.physical(y).min(self.height);
+        let y1 = self.physical(y.saturating_add(h)).min(self.height);
+        for row in y0..y1 {
+            self.buf[row*self.width+x0..row*self.width+x1].fill(color);
+        }
+    }
+
+    fn border_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        if w == 0 || h == 0 { return; }
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y+h-1, w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x+w-1, y, 1, h, color);
+    }
+
+    fn draw_text(&mut self, x: usize, y: usize, text: &str, color: u32) {
+        let mut cx = x;
+        for ch in text.chars() {
+            if self.physical(cx+6) > self.width { break; }
+            for (row, bits) in glyph(ch).iter().enumerate() {
+                for col in 0..5 {
+                    if bits & (1 << (4-col)) != 0 {
+                        self.fill_rect(cx+col, y+row, 1, 1, color);
+                    }
+                }
+            }
+            cx += 6;
+        }
     }
 }
 
@@ -531,25 +559,6 @@ fn glyph(ch: char) -> [u8; 7] {
         ')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
         '@' => [0x0E,0x11,0x17,0x15,0x17,0x10,0x0E],
         _ => [0x1F,0x11,0x02,0x04,0x04,0x00,0x04], // '?'
-    }
-}
-
-fn draw_text(buf: &mut [u32], bw: usize, bh: usize, x: usize, y: usize, text: &str, color: u32) {
-    let mut cx = x;
-    for ch in text.chars() {
-        if cx + 6 > bw { break; }
-        let g = glyph(ch);
-        for (row, bits) in g.iter().enumerate() {
-            let py = y + row;
-            if py >= bh { continue; }
-            for col in 0..5 {
-                if bits & (1 << (4 - col)) != 0 {
-                    let px = cx + col;
-                    if px < bw { buf[py * bw + px] = color; }
-                }
-            }
-        }
-        cx += 6;
     }
 }
 
@@ -645,6 +654,26 @@ mod tests {
         let mut buf = vec![0u32; 320 * 240];
         p.render(&mut buf, 320, 240);
         assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    #[test]
+    fn overlay_scales_with_raster_without_clipping() {
+        let mut panel = SettingsPanel::new(DesktopSettings::default());
+        panel.toggle();
+        for (w,h,expected_w,expected_h) in [(800,480,680,440),(1280,720,1020,660),(1920,1080,1530,990),(1920,720,1020,660)] {
+            let mut buf = vec![0;w*h];
+            panel.render(&mut buf,w,h);
+            let mut bounds = (w,h,0,0);
+            for (i,pixel) in buf.iter().enumerate() {
+                if *pixel == 0x00A0C0FF {
+                    bounds.0=bounds.0.min(i%w);
+                    bounds.1=bounds.1.min(i/w);
+                    bounds.2=bounds.2.max(i%w);
+                    bounds.3=bounds.3.max(i/w);
+                }
+            }
+            assert_eq!((bounds.2-bounds.0+1,bounds.3-bounds.1+1),(expected_w,expected_h));
+        }
     }
 
     fn panel_on_save_field() -> SettingsPanel {
