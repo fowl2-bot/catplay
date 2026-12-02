@@ -21,7 +21,7 @@ use catplay_desktop::ui::{SettingsPanel, UiAction};
 use catplay_desktop::worker::{DEFAULT_WORKER_JOIN_TIMEOUT, spawn_supervised_worker};
 use catplay_desktop_receiver::Desktop;
 use catplay_hap::HomekitStorageFile;
-use catplay_mfi::{MfiDevice, server::MfiDeviceRemoteClient};
+use catplay_mfi::{MfiDeficeRef, MfiDeviceLocal, server::MfiDeviceRemoteClient};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
@@ -34,20 +34,53 @@ fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
     Ok(addr)
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>, bool), Box<dyn Error>> {
+#[derive(Debug, PartialEq, Eq)]
+enum Signer {
+    Remote(SocketAddr),
+    LocalDir(PathBuf),
+}
+
+fn parse_signer(args: &[String]) -> Result<(Signer, usize), Box<dyn Error>> {
+    match args.first().map(String::as_str) {
+        Some("--local-mfi-dir") => {
+            let dir = args.get(1).filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or("--local-mfi-dir requires a directory")?;
+            Ok((Signer::LocalDir(PathBuf::from(dir)), 2))
+        }
+        Some(addr) => Ok((Signer::Remote(signer_address(addr)?), 1)),
+        None => Err("specify a loopback MFi address or --local-mfi-dir DIR".into()),
+    }
+}
+
+fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
+    match signer {
+        Signer::Remote(addr) => Ok(Arc::new(MfiDeviceRemoteClient::new(addr.to_string())?)),
+        Signer::LocalDir(dir) => {
+            let certificate = std::fs::read(dir.join("certificate.p7b"))
+                .map_err(|e| format!("read local MFi certificate: {e}"))?;
+            let identity = std::fs::read(dir.join("identity.pk8"))
+                .map_err(|e| format!("read local MFi identity: {e}"))?;
+            Ok(Arc::new(MfiDeviceLocal::new(&certificate, &identity)?))
+        }
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR] [--microphone]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
+             --local-mfi-dir DIR: read authorised certificate.p7b and identity.pk8 locally; no listener.\n\
              CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for Wi-Fi passphrase."
                 .into(),
         );
     }
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
     let mut microphone = false;
-    let mut i = 5;
+    let (signer, consumed) = parse_signer(&args[4..])?;
+    let mut i = 4 + consumed;
     while i < args.len() {
         match args[i].as_str() {
             "--state-dir" => {
@@ -65,7 +98,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir, microphone))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -115,8 +148,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, mfi_addr, state_dir, microphone) = parse_args(&args)?;
-    let addr = signer_address(&mfi_addr)?;
+    let (bt_adapter, iface, ssid, signer, state_dir, microphone) = parse_args(&args)?;
+    // Validate credentials before creating persistent identity or starting radio work.
+    let mfi = open_signer(&signer)?;
+    if mfi.read_certificate()?.is_empty() {
+        return Err("MFi backend returned empty certificate".into());
+    }
+    eprintln!("MFi certificate available (not logged)");
     let password = resolve_password(state_dir.as_ref())?;
 
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
@@ -131,12 +169,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let bt_cache = state
         .as_ref()
         .map(|p| p.bt_last_connect().to_string_lossy().into_owned());
-
-    let mfi = Arc::new(MfiDeviceRemoteClient::new(addr.to_string())?);
-    if mfi.read_certificate()?.is_empty() {
-        return Err("MFi backend returned empty certificate".into());
-    }
-    eprintln!("MFi certificate available (not logged)");
 
     let config_path = settings::default_settings_path();
     let initial = match &config_path {
@@ -281,10 +313,63 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
-    let result = run();
+    // Explicit offline credential-load preflight: never start networking,
+    // Bluetooth, the presentation loop, or a signing listener.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = if args.first().map(String::as_str) == Some("--check-local-mfi-dir") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() != 2 || args[1].is_empty() || args[1].starts_with("--") {
+                return Err("usage: --check-local-mfi-dir DIR".into());
+            }
+            let device = open_signer(&Signer::LocalDir(PathBuf::from(&args[1])))?;
+            if device.read_certificate()?.is_empty() {
+                return Err("MFi backend returned empty certificate".into());
+            }
+            println!("Local MFi credential load passed (no credentials logged; no radio actions)");
+            Ok(())
+        })()
+    } else {
+        run()
+    };
     bootstrap::mark_shutdown_complete();
     if let Err(err) = result {
         report_error(err.as_ref());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod signer_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn local_signer_with_spaces_and_following_options() {
+        let (_, _, _, signer, state, _) = parse_args(&args(&[
+            "--live", "adapter", "WiFi", "Lab", "--local-mfi-dir",
+            "C:/a directory", "--state-dir", "C:/state",
+        ])).unwrap();
+        assert_eq!(signer, Signer::LocalDir(PathBuf::from("C:/a directory")));
+        assert_eq!(state, Some(PathBuf::from("C:/state")));
+    }
+
+    #[test]
+    fn existing_loopback_syntax_still_works() {
+        let (signer, consumed) = parse_signer(&args(&["127.0.0.1:19002"])).unwrap();
+        assert_eq!(signer, Signer::Remote("127.0.0.1:19002".parse().unwrap()));
+        assert_eq!(consumed, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_or_ambiguous_signer_arguments() {
+        for values in [vec![], vec!["--local-mfi-dir"], vec!["--local-mfi-dir", "--state-dir"],
+            vec!["192.0.2.1:19002"], vec!["127.0.0.1:0"]] {
+            assert!(parse_signer(&args(&values)).is_err());
+        }
+        assert!(parse_args(&args(&["--live", "adapter", "WiFi", "Lab",
+            "127.0.0.1:19002", "--local-mfi-dir", "dir"])).is_err());
     }
 }
