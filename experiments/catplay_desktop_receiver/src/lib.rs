@@ -978,6 +978,13 @@ impl ScreenReceiverSink for Screen {
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
         }
+        // The phone may repeat identical VideoConfig before IDRs. Treating
+        // each repeat as a new screen epoch clears the presented raster and
+        // touch, and requesting another IDR can create a feedback loop.
+        // Only an actual config change (or genuine ownership loss) invalidates.
+        if s.configured && self.config.as_ref() == Some(&config) {
+            return Ok(());
+        }
         s.release_touch();
         s.bump_epoch();
         s.reset_video();
@@ -1732,8 +1739,21 @@ mod tests {
         let (_, frame) = d.pop_video().unwrap();
         assert!(frame.keyframe && frame.annex_b.starts_with(&cfg.avcc.sps_pps));
         assert!(d.is_current(frame.generation));
-        block_on(screen.set_avcc_config(cfg)).unwrap();
+        // A repeated config must preserve the current frame and allow
+        // subsequent non-IDR packets, without a generation reset.
+        block_on(screen.set_avcc_config(cfg.clone())).unwrap();
+        assert!(d.is_current(frame.generation));
+        assert!(d.can_retain(frame.ownership_epoch));
+        block_on(screen.process_frame(make_frame(0x41))).unwrap();
+        let (_, continuation) = d.pop_video().unwrap();
+        assert_eq!(continuation.generation, frame.generation);
+        assert_eq!(continuation.ownership_epoch, frame.ownership_epoch);
+
+        let mut changed = cfg;
+        changed.avcc.sps_pps.push(0x80);
+        block_on(screen.set_avcc_config(changed)).unwrap();
         assert!(!d.is_current(frame.generation));
+        assert!(!d.can_retain(frame.ownership_epoch));
         block_on(screen.process_frame(make_frame(0x41))).unwrap();
         assert!(d.pop_video().is_none());
         block_on(screen.process_frame(make_frame(0x65))).unwrap();
