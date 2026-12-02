@@ -2029,12 +2029,21 @@ mod tests {
         let new = d.audio_epoch(id);
         assert!(new > old);
         producer.write(&[1234; 16]);
+        let readable = || {
+            d.0.lock().unwrap().main_audio.as_mut().unwrap()
+                .ring.as_mut().unwrap().stat().readable
+        };
+        let before = readable();
+        assert!(before > 0);
         let mut out = [99; 16];
-        assert!(!d.read_pcm_epoch_locked(id, old, &mut out));
+        // Exercise the public callback interface, not just the locked helper.
+        assert!(!PresentationSource::read_pcm_epoch(&d, id, old, &mut out));
         assert_eq!(out, [0; 16]);
-        // Same stream id, new epoch. Old callback must not consume new PCM.
-        assert!(d.read_pcm_epoch_locked(id, new, &mut out));
+        assert_eq!(readable(), before, "stale callback consumed replacement PCM");
+        // Same stream id, new epoch. Only the current callback may consume PCM.
+        assert!(PresentationSource::read_pcm_epoch(&d, id, new, &mut out));
         assert!(out.iter().any(|&s| s != 0));
+        assert!(readable() < before);
         player.on_event(AudioPlayerEvent::Stop);
         assert!(d.audio_epoch(id) > new);
         assert!(!d.audio_valid(id));
