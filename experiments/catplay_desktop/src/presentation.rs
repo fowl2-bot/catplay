@@ -819,6 +819,7 @@ fn run_source_combined(
             let panel_was_visible = ui.as_deref().is_some_and(|panel| panel.visible());
             let mut ui_visible = false;
             if let Some(panel) = ui.as_deref_mut() {
+                panel.set_microphone_state(source.microphone_state());
                 for key in &keys {
                     let action = panel.handle_key((*key).into());
                     match action {
@@ -832,7 +833,8 @@ fn run_source_combined(
                                 panel.set_status("No config path configured");
                             }
                         }
-                        crate::ui::UiAction::ReconnectRequested
+                        crate::ui::UiAction::MicrophoneRequested(_)
+                        | crate::ui::UiAction::ReconnectRequested
                         | crate::ui::UiAction::SettingsChanged => {
                             if let Some(cb) = on_action.as_deref_mut() {
                                 if let Some(msg) = cb(action, panel.settings()) {

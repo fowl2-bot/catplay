@@ -282,6 +282,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         automatic.store(settings.auto_reconnect, Ordering::Release);
         let needs_reconnect = desktop.apply_desktop_settings(settings);
         match action {
+            UiAction::MicrophoneRequested(enabled) => {
+                match desktop.set_microphone_enabled(enabled) {
+                    Ok(()) => Some(if enabled {
+                        "Microphone enabled; request reconnect to advertise input".into()
+                    } else {
+                        "Microphone disabled; request reconnect to withdraw input".into()
+                    }),
+                    Err(e) => Some(e.into()),
+                }
+            }
             UiAction::ReconnectRequested => {
                 reconnect.store(true, Ordering::Release);
                 Some("Restart requested; waiting for active session confirmation".into())

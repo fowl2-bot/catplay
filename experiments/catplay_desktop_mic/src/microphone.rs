@@ -227,6 +227,17 @@ impl MicrophoneLease {
         true
     }
 
+    /// Observe only the capture gate, not audio data or device identity.
+    pub fn capture_status(&self) -> &'static str {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revoked { "revoked" }
+        else if let Some(gate) = &state.gate {
+            if gate.failed() { "failed" }
+            else if gate.is_running() { "running" }
+            else { "idle" }
+        } else { "negotiated" }
+    }
+
     pub fn revoke(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.revoked = true;
@@ -488,6 +499,7 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         format: AudioStreamBasicDescription,
         control: AudioRecorderControl,
     ) -> RtspResult<()> {
+        eprintln!("MIC_INIT rate={} channels={} bits={}", format.sample_rate, format.channels_per_frame, format.bits_per_channel);
         if self.init.is_some() || self.started {
             return Err(RtspError::DisconnectNow);
         }
@@ -512,6 +524,7 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
 
     fn on_event(&mut self, event: AudioRecorderEvent) {
         if self.gate.as_ref().is_some_and(CaptureGate::failed) {
+            if !self.failed { eprintln!("MIC_EVENT capture_gate_failed"); }
             self.failed = true;
             self.invalidate();
             return;
@@ -544,17 +557,30 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                     gate.cancel_start();
                     return;
                 };
+                eprintln!("MIC_START requested rate={} channels={}", init.format.sample_rate, init.format.channels_per_frame);
                 match self.source.start(init.ring, init.format, init.control, gate.clone()) {
                     Ok(()) => {
                         if gate.complete_start() {
                             self.started = true;
+                            eprintln!("MIC_START result=running");
                         } else {
+                            eprintln!("MIC_START result=revoked");
                             self.source.stop();
                             self.failed = true;
                             self.invalidate();
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        let category = match e {
+                            CaptureError::PermissionRequired => "permission",
+                            CaptureError::AlreadyInitialized => "already_initialized",
+                            CaptureError::NotInitialized => "not_initialized",
+                            CaptureError::DeviceUnavailable(_) => "device_unavailable",
+                            CaptureError::FormatUnsupported(_) => "format_unsupported",
+                            CaptureError::Backend(_) => "backend_error",
+                            CaptureError::Disconnected => "disconnected",
+                        };
+                        eprintln!("MIC_START result=failed category={category}");
                         gate.fail();
                         self.failed = true;
                         self.invalidate();
@@ -562,6 +588,7 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                 }
             }
             AudioRecorderEvent::Pause => {
+                eprintln!("MIC_EVENT pause");
                 let Some(gate) = &self.gate else { return; };
                 gate.pause();
                 self.source.pause();
@@ -572,7 +599,10 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
                     }
                 }
             }
-            AudioRecorderEvent::Stop => self.invalidate(),
+            AudioRecorderEvent::Stop => {
+                eprintln!("MIC_EVENT stop");
+                self.invalidate();
+            }
             AudioRecorderEvent::DrainedDataFromRing => {}
         }
     }

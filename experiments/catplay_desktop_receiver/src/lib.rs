@@ -235,7 +235,10 @@ impl State {
         self.telemetry.generation_changes += 1;
     }
     fn revoke_microphone(&mut self) {
-        if let Some(lease) = self.microphone.upgrade() { lease.revoke(); }
+        if let Some(lease) = self.microphone.upgrade() {
+            lease.revoke();
+            eprintln!("MIC_LEASE revoked session={:?}", self.session);
+        }
         self.microphone = Weak::new();
     }
     fn revoke_ownership(&mut self) {
@@ -350,12 +353,44 @@ impl Desktop {
             {
                 let desktop = Self::with_cpal_microphone(MicrophonePermission::grant_user_consent(), MicrophoneConfig::default);
                 desktop.set_negotiated_display(display.width, display.height, u32::from(display.fps));
+                eprintln!("MIC_PERMISSION enabled=true source=launch");
                 return Ok(desktop);
             }
             #[cfg(not(feature = "cpal-capture"))]
             return Err("microphone requested but this build has no cpal-capture feature");
         }
+        eprintln!("MIC_PERMISSION enabled=false source=launch");
         Ok(Self::with_display_config(display.width, display.height, u32::from(display.fps)))
+    }
+
+    /// Explicit user action, not persisted. Turning capture off revokes the
+    /// current lease immediately; enabling never opens the input device.
+    pub fn set_microphone_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+        let mut s = self.0.lock().unwrap();
+        if !enabled {
+            s.revoke_microphone();
+            s.microphone_factory = None;
+            eprintln!("MIC_PERMISSION enabled=false");
+            return Ok(());
+        }
+        #[cfg(feature = "cpal-capture")]
+        {
+            if s.microphone_factory.is_none() {
+                s.microphone_factory = Some(Arc::new(|lease| {
+                    let config = MicrophoneConfig::default();
+                    let source = catplay_desktop_mic::CpalMicrophoneSource::new(config.clone());
+                    Box::new(MicrophoneCapture::new(MicrophonePermission::grant_user_consent(), config, source).with_lease(lease))
+                }));
+            }
+            eprintln!("MIC_PERMISSION enabled=true");
+            Ok(())
+        }
+        #[cfg(not(feature = "cpal-capture"))]
+        Err("microphone capture unavailable in this build")
+    }
+
+    pub fn microphone_enabled(&self) -> bool {
+        self.0.lock().unwrap().microphone_factory.is_some()
     }
 
     pub fn telemetry(&self) -> DesktopTelemetry {
@@ -659,6 +694,22 @@ impl Desktop {
 }
 
 impl PresentationSource for Desktop {
+    fn microphone_state(&self) -> catplay_desktop::MicrophoneState {
+        let s = self.0.lock().unwrap();
+        if s.microphone_factory.is_none() {
+            if cfg!(feature = "cpal-capture") { catplay_desktop::MicrophoneState::Off }
+            else { catplay_desktop::MicrophoneState::Unavailable }
+        } else if let Some(lease) = s.microphone.upgrade() {
+            match lease.capture_status() {
+                "running" => catplay_desktop::MicrophoneState::Running,
+                "failed" | "revoked" => catplay_desktop::MicrophoneState::Failed,
+                _ => catplay_desktop::MicrophoneState::Negotiated,
+            }
+        } else {
+            catplay_desktop::MicrophoneState::Enabled
+        }
+    }
+
     fn pop_video(&self) -> Option<(Instant, Frame)> {
         Desktop::pop_video(self)
     }
@@ -770,6 +821,16 @@ impl AirPlayReceiverSink for Receiver {
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
+        // Core inserts generic duplex defaults before invoking this sink hook.
+        // Preserve output formats (including call/Siri playback), but remove
+        // every input format and input latency when no capture is authorized.
+        let enabled = s.microphone_factory.is_some();
+        if !enabled {
+            for audio in &mut info.audio_formats { audio.audio_input_formats = None; }
+            for latency in &mut info.audio_latencies { latency.input_latency_micros = None; }
+        }
+        eprintln!("MIC_ADVERTISE session={:?} enabled={} input_formats={}", s.session, enabled,
+            info.audio_formats.iter().filter(|a| a.audio_input_formats.is_some()).count());
     }
     async fn on_modes(&mut self, modes: &AirPlayModeState) {
         let mut s = self.desktop.0.lock().unwrap();
@@ -785,6 +846,7 @@ impl AirPlayReceiverSink for Receiver {
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
+            eprintln!("AUDIO_MODE session={:?} screen={} main={} alt={}", s.session, visible, main_audio_visible, alt_audio_visible);
         }
         if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
@@ -844,22 +906,29 @@ impl AirPlayReceiverSink for Receiver {
     }
     async fn open_audio(
         &mut self,
-        _: Duration,
+        latency: Duration,
         stream: StreamType,
         _audio_type: AudioType,
-        _: AudioFormat,
+        wire_format: AudioFormat,
         format: AudioStreamBasicDescription,
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
+        eprintln!("AUDIO_SETUP session={:?} stream={stream:?} type={_audio_type:?} wire_format={wire_format:?} duplex={duplex} rate={} channels={} bits={} latency_ms={}",
+            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel, latency.as_millis());
         let Some(role) = AudioRole::from_stream_type(stream) else {
+            eprintln!("AUDIO_REJECT reason=unsupported_stream");
             return Err(RtspError::NotSupported);
         };
-        if duplex && role != AudioRole::Main { return Err(RtspError::NotSupported); }
+        if duplex && role != AudioRole::Main {
+            eprintln!("AUDIO_REJECT reason=duplex_non_main");
+            return Err(RtspError::NotSupported);
+        }
         if !format.format.is_pcm()
             || format.bits_per_channel != 16
             || !matches!(format.channels_per_frame, 1 | 2)
             || !(MIN_RATE..=MAX_RATE).contains(&format.sample_rate)
         {
+            eprintln!("AUDIO_REJECT reason=unsupported_pcm");
             return Err(RtspError::NotSupported);
         }
         let src = AudioSpec::new(format.sample_rate, format.channels_per_frame as u16);
@@ -870,9 +939,11 @@ impl AirPlayReceiverSink for Receiver {
             return Err(RtspError::Closed);
         }
         if duplex && (s.microphone_factory.is_none() || !s.main_audio_visible) {
+            eprintln!("AUDIO_REJECT reason=duplex_gate mic_enabled={} main_owned={}", s.microphone_factory.is_some(), s.main_audio_visible);
             return Err(RtspError::NotSupported);
         }
         if s.audio_slot(role).is_some() {
+            eprintln!("AUDIO_REJECT reason=stream_conflict stream={stream:?}");
             return Err(RtspError::StreamConflict(stream));
         }
         if !s.has_any_audio() {
@@ -893,7 +964,7 @@ impl AirPlayReceiverSink for Receiver {
             silent_run_chunks: 0,
             duplex_stream: duplex.then_some(stream),
         });
-        let _ = output_audio_id;
+        eprintln!("AUDIO_ACCEPT session={:?} stream={stream:?} id={id} output_id={output_audio_id}", self.id);
         s.bump_audio_epoch();
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
@@ -904,27 +975,37 @@ impl AirPlayReceiverSink for Receiver {
     async fn open_microphone(
         &mut self,
         stream: StreamType,
-        _: AudioType,
+        audio_type: AudioType,
         format: AudioStreamBasicDescription,
     ) -> RtspResult<AudioRecorderBox<i16>> {
+        eprintln!("MIC_SETUP session={:?} stream={stream:?} type={audio_type:?} rate={} channels={} bits={}",
+            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel);
         let (factory, lease) = {
             let mut s = self.desktop.0.lock().unwrap();
             if self.id.is_none() || s.session != self.id {
+                eprintln!("MIC_REJECT reason=stale_session");
                 return Err(RtspError::Closed);
             }
             if !s.main_audio_visible || !s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream))
                 || !format.format.is_pcm() || format.bits_per_channel != 16
                 || !matches!(format.channels_per_frame, 1 | 2) || format.sample_rate == 0 {
+                eprintln!("MIC_REJECT reason=ownership_or_format main_owned={} duplex_present={}", s.main_audio_visible,
+                    s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream)));
                 return Err(RtspError::NotSupported);
             }
-            let factory = s.microphone_factory.clone().ok_or(RtspError::NotSupported)?;
+            let factory = s.microphone_factory.clone().ok_or_else(|| {
+                eprintln!("MIC_REJECT reason=permission_disabled");
+                RtspError::NotSupported
+            })?;
             if s.microphone.upgrade().is_some() {
+                eprintln!("MIC_REJECT reason=stream_conflict");
                 return Err(RtspError::StreamConflict(stream));
             }
             let lease = Arc::new(MicrophoneLease::default());
             s.microphone = Arc::downgrade(&lease);
             (factory, lease)
         };
+        eprintln!("MIC_ACCEPT session={:?} stream={stream:?}", self.id);
         Ok(factory(lease))
     }
 
@@ -1636,6 +1717,30 @@ mod tests {
         }
         // Correct carry accounting should keep producing through most of these reads.
         assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
+    }
+
+    #[test]
+    fn disabled_microphone_removes_all_advertised_input_capabilities() {
+        use catplay_carplay::carplay_rx::sink::AirPlayReceiver;
+        use futures::executor::block_on;
+        for enabled in [false, true] {
+            let d = if enabled {
+                Desktop::with_microphone_source(MicrophonePermission::grant_user_consent(), || {
+                    (MicrophoneConfig::default(), catplay_desktop_mic::SyntheticMicrophoneSource::new())
+                })
+            } else { Desktop::new() };
+            d.0.lock().unwrap().session = Some(1);
+            let mut receiver = Receiver { desktop: d.clone(), id: Some(1) };
+            let mut info = InfoMessageResponse::default();
+            AirPlayReceiver::setup_audio_defaults(&mut info);
+            let outputs = info.audio_formats.iter().map(|f| f.audio_output_formats).collect::<Vec<_>>();
+            block_on(receiver.on_info(&mut info));
+            assert_eq!(info.audio_formats.iter().any(|f| f.audio_input_formats.is_some()), enabled);
+            assert_eq!(info.audio_latencies.iter().any(|l| l.input_latency_micros.is_some()), enabled);
+            assert_eq!(info.audio_formats.iter().map(|f| f.audio_output_formats).collect::<Vec<_>>(), outputs);
+            d.set_microphone_enabled(false).unwrap();
+            assert!(!d.microphone_enabled());
+        }
     }
 
     #[test]

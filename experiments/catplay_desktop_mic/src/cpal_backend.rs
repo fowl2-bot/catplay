@@ -89,6 +89,8 @@ impl MicrophoneSource for CpalMicrophoneSource {
             sample_rate: stream_config.sample_rate.0,
             channels: stream_config.channels,
         };
+        eprintln!("MIC_DEVICE_CONFIG requested={}Hz/{}ch selected={}Hz/{}ch converter={}",
+            negotiated.sample_rate, negotiated.channels, actual_source.sample_rate, actual_source.channels, converter.is_some());
         // If no converter, actual must match negotiated. If converter present, converter must match actual source.
         if converter.is_none() {
             if actual_source != negotiated {

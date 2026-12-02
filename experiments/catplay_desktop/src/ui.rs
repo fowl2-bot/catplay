@@ -34,6 +34,7 @@ impl From<minifb::Key> for UiKey {
 pub enum UiAction {
     None,
     SettingsChanged,
+    MicrophoneRequested(bool),
     SaveRequested,
     ReconnectRequested,
     CloseRequested,
@@ -49,6 +50,7 @@ enum Field {
     AudioBackend,
     AudioDevice,
     Volume,
+    Microphone,
     Trace,
     AutoReconnect,
     Save,
@@ -57,7 +59,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 13] = [
+    const ALL: [Field; 14] = [
         Field::Resolution,
         Field::Fps,
         Field::Aspect,
@@ -66,6 +68,7 @@ impl Field {
         Field::AudioBackend,
         Field::AudioDevice,
         Field::Volume,
+        Field::Microphone,
         Field::Trace,
         Field::AutoReconnect,
         Field::Save,
@@ -83,6 +86,7 @@ impl Field {
             Field::AudioBackend => "Audio backend",
             Field::AudioDevice => "Output device",
             Field::Volume => "Volume",
+            Field::Microphone => "Microphone (Enter)",
             Field::Trace => "Trace",
             Field::AutoReconnect => "Auto reconnect",
             Field::Save => "Save settings",
@@ -106,6 +110,7 @@ pub struct SettingsPanel {
     status: String,
     audio_devices: Vec<String>,
     audio_status: String,
+    microphone_state: crate::MicrophoneState,
 }
 
 impl SettingsPanel {
@@ -120,6 +125,7 @@ impl SettingsPanel {
             status: String::new(),
             audio_devices: Vec::new(),
             audio_status: "waiting".into(),
+            microphone_state: crate::MicrophoneState::Unavailable,
         }
     }
 
@@ -129,6 +135,10 @@ impl SettingsPanel {
         names.sort();
         names.dedup();
         self.audio_devices = names;
+    }
+
+    pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
+        self.microphone_state = state;
     }
 
     pub fn set_audio_status(&mut self, status: &str) {
@@ -190,6 +200,7 @@ impl SettingsPanel {
             Down => { if self.selected + 1 < Field::ALL.len() { self.selected += 1; } UiAction::None }
             Left => self.adjust(-1),
             Right => self.adjust(1),
+            Space if Field::ALL[self.selected] == Field::Microphone => UiAction::None,
             Enter | Space => self.activate(),
             _ => UiAction::None,
         }
@@ -263,7 +274,7 @@ impl SettingsPanel {
             }
             Field::Trace => { self.settings.trace_enabled = !self.settings.trace_enabled; }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
-            Field::Save | Field::Reconnect | Field::Close => return UiAction::None,
+            Field::Microphone | Field::Save | Field::Reconnect | Field::Close => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
@@ -281,6 +292,14 @@ impl SettingsPanel {
 
     fn activate(&mut self) -> UiAction {
         match Field::ALL[self.selected] {
+            Field::Microphone => match self.microphone_state {
+                crate::MicrophoneState::Unavailable => {
+                    self.status = "Microphone unavailable in this build".into();
+                    UiAction::None
+                }
+                crate::MicrophoneState::Off => UiAction::MicrophoneRequested(true),
+                _ => UiAction::MicrophoneRequested(false),
+            },
             Field::Save => {
                 // Do NOT clear `dirty` here: the caller must confirm persistence
                 // succeeded via `mark_saved`. On save failure `dirty` stays set
@@ -381,6 +400,14 @@ impl SettingsPanel {
             },
             Field::AudioDevice => self.settings.audio_device.clone().unwrap_or_else(|| "Default".into()),
             Field::Volume => format!("{}%", self.settings.volume_percent),
+            Field::Microphone => match self.microphone_state {
+                crate::MicrophoneState::Unavailable => "Unavailable".into(),
+                crate::MicrophoneState::Off => "Off".into(),
+                crate::MicrophoneState::Enabled => "Enabled (idle)".into(),
+                crate::MicrophoneState::Negotiated => "Stream negotiated".into(),
+                crate::MicrophoneState::Running => "Capturing".into(),
+                crate::MicrophoneState::Failed => "Failed / revoked".into(),
+            },
             Field::Trace => if self.settings.trace_enabled { "on".into() } else { "off".into() },
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
@@ -594,6 +621,21 @@ mod tests {
         p.selected = Field::ALL.iter().position(|f| *f == Field::AutoReconnect).unwrap();
         p.handle_key(Key::Enter);
         assert!(!p.settings().auto_reconnect);
+    }
+
+    #[test]
+    fn microphone_requires_explicit_enter_and_is_not_persisted() {
+        let mut panel = SettingsPanel::new(DesktopSettings::default());
+        panel.toggle();
+        panel.selected = Field::ALL.iter().position(|f| *f == Field::Microphone).unwrap();
+        assert_eq!(panel.handle_key(Key::Enter), UiAction::None);
+        panel.set_microphone_state(crate::MicrophoneState::Off);
+        assert_eq!(panel.handle_key(Key::Right), UiAction::None);
+        assert_eq!(panel.handle_key(Key::Space), UiAction::None);
+        assert_eq!(panel.handle_key(Key::Enter), UiAction::MicrophoneRequested(true));
+        panel.set_microphone_state(crate::MicrophoneState::Running);
+        assert_eq!(panel.handle_key(Key::Enter), UiAction::MicrophoneRequested(false));
+        assert!(!panel.dirty());
     }
 
     #[test]

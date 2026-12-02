@@ -27,9 +27,23 @@ pub mod audio;
 pub mod audio_pulse;
 pub mod audio_session;
 
+/// Permission/lease status, including capture gate running (not a signal-quality claim).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicrophoneState {
+    #[default]
+    Unavailable,
+    Off,
+    Enabled,
+    Negotiated,
+    Running,
+    Failed,
+}
+
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
+    fn microphone_state(&self) -> MicrophoneState { MicrophoneState::Unavailable }
+
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;
     /// True when screen ownership is still held for the same ownership epoch,

@@ -160,6 +160,11 @@ values from the active session and actual audio state.
   does not revoke an established session or stop passive listening. Explicit
   Request reconnect restarts the receiver and allows invitations for up to 60
   seconds or until receiving; it never overrides pairing consent.
+- Microphone: Enter on the microphone row explicitly grants or revokes capture
+  for this process; permission is never saved. A build without capture support
+  reports unavailable. Disable immediately revokes the lease; reconnect to
+  update advertised input formats. The row distinguishes enabled/idle,
+  negotiated, capturing and failed/revoked gate state.
 - Trace: toggle periodic categorical presentation counters, not sensitive
   payloads or essential errors. Save persists settings separately from secrets.
 
