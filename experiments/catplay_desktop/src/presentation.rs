@@ -194,14 +194,22 @@ fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &
     crate::audio_session::fill_output_i16(source, fmt, converter, session_epoch, out)
 }
 
-fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
+fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, device_name: Option<&str>) -> Result<Output, Box<dyn Error>> {
     let src = AudioSpec::new(fmt.rate, fmt.channels);
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
     }
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("no audio output device")?;
+    let host = cpal::default_host();
+    let device = if let Some(name) = device_name {
+        let mut devices = host.output_devices()?.filter(|device| device.name().is_ok_and(|n| n == name));
+        let device = devices.next().ok_or("selected output device unavailable")?;
+        if devices.next().is_some() {
+            return Err("selected output device name is ambiguous".into());
+        }
+        device
+    } else {
+        host.default_output_device().ok_or("no audio output device")?
+    };
     let selected = select_output_config(&device, src)?;
     let dst = AudioSpec::new(selected.rate, selected.channels);
     let mut converter = if src == dst { None } else { Some(AudioConverter::new(src, dst)?) };
@@ -273,7 +281,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
 }
 
 fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
-    open_audio_cancellable(source, fmt, session_epoch, None, crate::audio_session::requested_backend())
+    open_audio_cancellable(source, fmt, session_epoch, None, crate::audio_session::requested_backend(), None)
 }
 
 /// As [`open_audio`], with a cancellation token threaded into the session-helper
@@ -281,13 +289,18 @@ fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch
 /// readiness; any produced helper is killed/flushed on cancel; CPAL result is
 /// dropped on cancel. Returns Err on cancel. Caller (AudioController) only
 /// adopts a result whose (format,epoch) still matches.
-fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, cancel: Option<&AtomicBool>, requested: crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>> {
+fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, cancel: Option<&AtomicBool>, requested: crate::audio_session::AudioBackend, device_name: Option<&str>) -> Result<Output, Box<dyn Error>> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("audio open cancelled".into());
     }
     let src = AudioSpec::new(fmt.rate, fmt.channels);
     if !src.is_valid() {
         return Err("unsupported PCM geometry".into());
+    }
+    if device_name.is_some() {
+        // Explicit output selection must not silently fall back to default
+        // or a session helper with different device enumeration semantics.
+        return open_cpal_output(source, fmt, session_epoch, device_name);
     }
     let elevated = crate::audio_session::is_elevated();
     let decision = crate::audio_session::decide_backend(requested, elevated);
@@ -323,7 +336,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, s
                             return Err(format!("session audio backend failed: {e}").into());
                         }
                         eprintln!("audio session helper unavailable ({e}); falling back to cpal");
-                        return open_cpal_output(source, fmt, session_epoch);
+                        return open_cpal_output(source, fmt, session_epoch, None);
                     }
                 }
             }
@@ -352,7 +365,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, s
                                 return Err(format!("native pulse backend failed: {e}").into());
                             }
                             eprintln!("native pulse backend unavailable ({e}); falling back to cpal");
-                            return open_cpal_output(source, fmt, session_epoch);
+                            return open_cpal_output(source, fmt, session_epoch, None);
                         }
                     }
                 }
@@ -369,7 +382,7 @@ fn open_audio_cancellable(source: Arc<dyn PresentationSource>, fmt: PcmFormat, s
             )
             .into())
         }
-        crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt, session_epoch),
+        crate::audio_session::AudioBackend::Cpal | crate::audio_session::AudioBackend::Auto => open_cpal_output(source, fmt, session_epoch, None),
     }
 }
 
@@ -403,6 +416,7 @@ struct PendingAudio {
 
 struct AudioController {
     requested_backend: crate::audio_session::AudioBackend,
+    requested_device: Option<String>,
     output: Option<Output>,
     pending: Option<PendingAudio>,
     audio_format: Option<PcmFormat>,
@@ -415,12 +429,13 @@ struct AudioController {
     open: AudioOpener,
 }
 
-type AudioOpener = fn(Arc<dyn PresentationSource>, PcmFormat, u64, Option<&AtomicBool>, crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>>;
+type AudioOpener = fn(Arc<dyn PresentationSource>, PcmFormat, u64, Option<&AtomicBool>, crate::audio_session::AudioBackend, Option<&str>) -> Result<Output, Box<dyn Error>>;
 
 impl AudioController {
     fn new() -> Self {
         Self {
             requested_backend: crate::audio_session::requested_backend(),
+            requested_device: None,
             output: None,
             pending: None,
             audio_format: None,
@@ -433,9 +448,10 @@ impl AudioController {
     }
     /// Request cancellation; do NOT drop the in-flight slot — retain until ack
     /// so no second worker is started before the first has drained.
-    fn set_requested_backend(&mut self, requested: crate::audio_session::AudioBackend) {
-        if self.requested_backend != requested {
+    fn set_requested_output(&mut self, requested: crate::audio_session::AudioBackend, device: Option<&str>) {
+        if self.requested_backend != requested || self.requested_device.as_deref() != device {
             self.requested_backend = requested;
+            self.requested_device = device.map(str::to_owned);
             self.cancel_pending();
             self.stop_flush_output();
             self.audio_format = None;
@@ -461,6 +477,13 @@ impl AudioController {
         self.stop_flush_output();
         self.revoked = true;
         self.epoch_seen = 0;
+    }
+    fn status(&self) -> &'static str {
+        if self.output.is_some() { "playing" }
+        else if self.pending.as_ref().is_some_and(|p| !p.cancelling) { "starting" }
+        else if self.retry_count >= AUDIO_MAX_RETRIES { "unavailable (see terminal)" }
+        else if self.next_retry_at.is_some() { "retrying" }
+        else { "waiting for audio" }
     }
     fn output_failed(&self) -> bool {
         self.output.as_ref().is_some_and(|o| o.failed())
@@ -590,6 +613,7 @@ impl AudioController {
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
         let requested = self.requested_backend;
+        let device = self.requested_device.clone();
         let open = self.open;
         let spawned = std::thread::Builder::new()
             .name("catplay-audio-open".to_string())
@@ -599,7 +623,7 @@ impl AudioController {
                     let _ = tx.send(AudioOpenMsg::Cancelled);
                     return;
                 }
-                let result = open(src, fmt, tag_epoch, Some(&cancel_worker), requested).map_err(|e| e.to_string());
+                let result = open(src, fmt, tag_epoch, Some(&cancel_worker), requested, device.as_deref()).map_err(|e| e.to_string());
                 if cancel_worker.load(Ordering::Acquire) {
                     if let Ok(o) = result {
                         drop(o); // flush produced helper on cancellation
@@ -737,10 +761,12 @@ fn run_source_combined(
     let (dw, dh) = source.display_size();
     let mut geometry = DisplayGeometry::new(dw, dh).ok_or("unsupported display geometry")?;
     let (mut w, mut h) = (usize::from(dw), usize::from(dh));
+    let initial_window = ui.as_deref().map(|panel| crate::native_window::WindowConfig::from(panel.settings()));
+    let (window_w, window_h) = initial_window.map(|c| (c.width as usize, c.height as usize)).unwrap_or((w,h));
     let mut window = Window::new(
         title,
-        w,
-        h,
+        window_w,
+        window_h,
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::AspectRatioStretch,
@@ -748,6 +774,16 @@ fn run_source_combined(
         },
     )?;
     window.set_target_fps(120);
+    let mut native_window = if initial_window.is_some() {
+        match unsafe { crate::native_window::NativeWindow::new(window.get_window_handle() as usize) } {
+            Ok(controller) => Some(controller),
+            Err(e) => {
+                if let Some(panel) = ui.as_deref_mut() { panel.set_status(format!("Window controls: {e}")); }
+                None
+            }
+        }
+    } else { None };
+    let mut last_window_config = None;
     #[cfg(target_os = "windows")]
     let win_capture = unsafe { crate::win_pointer::Capture::install(window.get_window_handle() as isize) };
     if let Some(inhibitor) = inhibitor.as_ref() {
@@ -776,6 +812,7 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let mut last_trace = Instant::now();
+    let mut device_scan: Option<std::sync::mpsc::Receiver<Vec<String>>> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
@@ -809,6 +846,27 @@ fn run_source_combined(
                     }
                 }
                 ui_visible = panel.visible();
+                if ui_visible && !panel_was_visible && device_scan.is_none() {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    if std::thread::Builder::new().name("catplay-device-list".into()).spawn(move || {
+                        let names = cpal::default_host().output_devices().map(|devices| {
+                            devices.take(128).filter_map(|device| device.name().ok()).collect()
+                        }).unwrap_or_default();
+                        let _ = tx.send(names);
+                    }).is_ok() {
+                        device_scan = Some(rx);
+                    }
+                }
+                if let Some(rx) = device_scan.as_ref() {
+                    match rx.try_recv() {
+                        Ok(names) => {
+                            panel.set_audio_devices(names);
+                            device_scan = None;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => device_scan = None,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                }
             }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
@@ -905,19 +963,41 @@ fn run_source_combined(
                     stats.frames += 1;
                 }
             }
+            if let Some(panel) = ui.as_deref_mut() {
+                let config = crate::native_window::WindowConfig::from(panel.settings());
+                if last_window_config != Some(config) {
+                    last_window_config = Some(config);
+                    match native_window.as_mut() {
+                        Some(native) => {
+                            if let Err(e) = native.apply(config) { panel.set_status(format!("Window request: {e}")); }
+                        }
+                        None => panel.set_status("Native window controls unavailable"),
+                    }
+                }
+                if let Some(native) = native_window.as_mut() {
+                    if let Err(e) = native.poll() { panel.set_status(format!("Window request: {e}")); }
+                }
+            }
             let settings = ui.as_deref().map(|panel| panel.settings());
             let audio_policy = settings.map(|s| s.audio_backend).unwrap_or(crate::settings::AudioBackend::Auto);
             gain.store(settings.map(|s| s.volume_percent).unwrap_or(100).min(100), Ordering::Relaxed);
             let requested = match audio_policy {
                 crate::settings::AudioBackend::SystemDefault => crate::audio_session::AudioBackend::Cpal,
+                crate::settings::AudioBackend::Pulse => crate::audio_session::AudioBackend::Pulse,
+                crate::settings::AudioBackend::Session => crate::audio_session::AudioBackend::Session,
                 _ => initial_backend,
             };
-            audio.set_requested_backend(requested);
+            audio.set_requested_output(requested, settings.and_then(|s| s.audio_device.as_deref()));
             if play_audio && audio_policy != crate::settings::AudioBackend::Disabled {
                 audio.poll(&audio_source, audio_source.audio_format(), true, Instant::now());
                 audio.failed_flush(Instant::now());
             } else {
                 audio.poll(&audio_source, None, false, Instant::now());
+            }
+            if let Some(panel) = ui.as_deref_mut() {
+                panel.set_audio_status(if !play_audio || audio_policy == crate::settings::AudioBackend::Disabled {
+                    "disabled"
+                } else { audio.status() });
             }
             // Inhibition is driven by projection ownership (session active or a
             // current frame shown), independent of touch-input focus gating.
@@ -1071,7 +1151,7 @@ fn run_source_combined(
                 stats.black_no_frame += 1;
                 stats.submissions += 1;
             }
-            if last_trace.elapsed() >= Duration::from_secs(5) {
+            if ui.as_deref().is_none_or(|p| p.settings().trace_enabled) && last_trace.elapsed() >= Duration::from_secs(5) {
                 eprintln!(
                     "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
                     stats.frames,
@@ -1569,7 +1649,7 @@ mod audio_controller_tests {
     }
 
     /// Offline fake opener: reports a failed open without touching any audio device.
-    fn offline_fake_open(_: Arc<dyn PresentationSource>, _: PcmFormat, _: u64, _: Option<&AtomicBool>, _: crate::audio_session::AudioBackend) -> Result<Output, Box<dyn Error>> {
+    fn offline_fake_open(_: Arc<dyn PresentationSource>, _: PcmFormat, _: u64, _: Option<&AtomicBool>, _: crate::audio_session::AudioBackend, _: Option<&str>) -> Result<Output, Box<dyn Error>> {
         Err("offline fake opener: no audio device".into())
     }
 

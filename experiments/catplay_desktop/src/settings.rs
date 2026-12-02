@@ -79,6 +79,8 @@ impl Default for AspectRatio {
 pub enum AudioBackend {
     Auto,
     SystemDefault,
+    Pulse,
+    Session,
     Disabled,
 }
 
@@ -87,6 +89,8 @@ impl AudioBackend {
         match self {
             Self::Auto => "auto",
             Self::SystemDefault => "system-default",
+            Self::Pulse => "pulse",
+            Self::Session => "session",
             Self::Disabled => "disabled",
         }
     }
@@ -94,7 +98,9 @@ impl AudioBackend {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
-            "system-default" | "system_default" | "default" => Some(Self::SystemDefault),
+            "system-default" | "system_default" | "default" | "cpal" => Some(Self::SystemDefault),
+            "pulse" | "pipewire-pulse" => Some(Self::Pulse),
+            "session" => Some(Self::Session),
             "disabled" | "off" | "none" => Some(Self::Disabled),
             _ => None,
         }
@@ -185,6 +191,26 @@ impl NegotiatedDisplay {
     }
 }
 
+/// Gate proactive invitations without disabling incoming connections. A manual
+/// request temporarily permits invitations even when automatic reconnect is off.
+#[derive(Default)]
+pub struct ReconnectPolicy {
+    manual_until: Option<std::time::Instant>,
+}
+
+impl ReconnectPolicy {
+    pub fn request(&mut self, now: std::time::Instant) {
+        self.manual_until = Some(now + std::time::Duration::from_secs(60));
+    }
+
+    pub fn invites_blocked(&mut self, automatic: bool, receiving: bool, now: std::time::Instant) -> bool {
+        if receiving || self.manual_until.is_some_and(|deadline| now >= deadline) {
+            self.manual_until = None;
+        }
+        !automatic && self.manual_until.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsChange {
     pub previous: DesktopSettings,
@@ -241,8 +267,8 @@ impl DesktopSettings {
         if !(1..=120).contains(&self.fps) {
             return Err(SettingsError::Invalid(format!("fps {} out of range 1..=120", self.fps)));
         }
-        if self.window_width < 1 || self.window_height < 1 {
-            return Err(SettingsError::Invalid("window size must be positive".into()));
+        if !(1..=8192).contains(&self.window_width) || !(1..=8192).contains(&self.window_height) {
+            return Err(SettingsError::Invalid("window dimensions must be within 1..=8192".into()));
         }
         if self.volume_percent > 100 {
             return Err(SettingsError::Invalid(format!(
@@ -251,6 +277,9 @@ impl DesktopSettings {
             )));
         }
         if let Some(device) = &self.audio_device {
+            if matches!(self.audio_backend, AudioBackend::Pulse | AudioBackend::Session) {
+                return Err(SettingsError::Invalid("named device requires CPAL output".into()));
+            }
             if device.trim().is_empty() {
                 return Err(SettingsError::Invalid("audio_device must not be empty when set".into()));
             }
@@ -266,8 +295,8 @@ impl DesktopSettings {
         self.display_height = self.display_height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         self.fps = self.fps.clamp(1, 120);
         self.volume_percent = self.volume_percent.min(100);
-        self.window_width = self.window_width.max(1);
-        self.window_height = self.window_height.max(1);
+        self.window_width = self.window_width.clamp(1, 8192);
+        self.window_height = self.window_height.clamp(1, 8192);
         self.audio_device = self.audio_device.and_then(|d| {
             let trimmed = d.trim();
             if trimmed.is_empty() || trimmed.len() > 256 {
@@ -280,19 +309,36 @@ impl DesktopSettings {
     }
 
     pub fn negotiated_display(&self) -> NegotiatedDisplay {
+        // Explicit aspect modes select an exact integer-ratio raster, preserving
+        // the requested width as closely as the supported bounds permit.
+        let ratio = match self.aspect_ratio {
+            AspectRatio::R16x9 => Some((16u16, 9u16)),
+            AspectRatio::R16x10 => Some((16, 10)),
+            AspectRatio::R4x3 => Some((4, 3)),
+            AspectRatio::Auto | AspectRatio::Native => None,
+        };
+        let (width, height) = match ratio {
+            Some((x, y)) => {
+                let min = MIN_WIDTH.div_ceil(x).max(MIN_HEIGHT.div_ceil(y));
+                let max = (MAX_WIDTH / x).min(MAX_HEIGHT / y);
+                let scale = ((u32::from(self.display_width) + u32::from(x) / 2)
+                    / u32::from(x)).clamp(u32::from(min), u32::from(max)) as u16;
+                (x * scale, y * scale)
+            }
+            None => (self.display_width, self.display_height),
+        };
         NegotiatedDisplay {
-            width: self.display_width,
-            height: self.display_height,
+            width,
+            height,
             fps: self.fps,
             aspect_ratio: self.aspect_ratio,
         }
     }
 
     pub fn display_negotiation_changed(&self, other: &Self) -> bool {
-        self.display_width != other.display_width
-            || self.display_height != other.display_height
-            || self.fps != other.fps
-            || self.aspect_ratio != other.aspect_ratio
+        let a = self.negotiated_display();
+        let b = other.negotiated_display();
+        (a.width, a.height, a.fps) != (b.width, b.height, b.fps)
     }
 
     pub fn reconnect_required_for(&self, other: &Self) -> bool {
@@ -797,6 +843,38 @@ mod tests {
         let change = c.change_from(a);
         assert!(!change.display_changed);
         assert!(!change.reconnect_required);
+    }
+
+    #[test]
+    fn explicit_aspect_changes_advertised_raster_and_respects_bounds() {
+        let mut s = DesktopSettings::default();
+        s.aspect_ratio = AspectRatio::R16x9;
+        let d = s.negotiated_display();
+        assert_eq!((d.width, d.height), (800, 450));
+        s.display_width = MAX_WIDTH;
+        s.aspect_ratio = AspectRatio::R4x3;
+        let d = s.negotiated_display();
+        assert_eq!((d.width, d.height), (1440, 1080));
+        s.display_width = MIN_WIDTH;
+        let d = s.negotiated_display();
+        assert_eq!((d.width, d.height), (320, 240));
+        s.aspect_ratio = AspectRatio::Native;
+        assert_eq!(s.negotiated_display().height, s.display_height);
+    }
+
+    #[test]
+    fn manual_reconnect_permission_expires_or_is_consumed() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut p = ReconnectPolicy::default();
+        assert!(p.invites_blocked(false, false, now));
+        assert!(!p.invites_blocked(true, false, now));
+        p.request(now);
+        assert!(!p.invites_blocked(false, false, now));
+        assert!(p.invites_blocked(false, true, now));
+        assert!(p.invites_blocked(false, false, now));
+        p.request(now);
+        assert!(p.invites_blocked(false, false, now + Duration::from_secs(60)));
     }
 
     #[test]

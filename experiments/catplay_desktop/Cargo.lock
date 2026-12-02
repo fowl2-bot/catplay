@@ -222,6 +222,7 @@ dependencies = [
  "minifb",
  "openh264",
  "serde_json",
+ "x11-dl",
  "zbus",
 ]
 

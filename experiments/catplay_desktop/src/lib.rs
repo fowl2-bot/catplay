@@ -125,6 +125,8 @@ mod geometry_tests {
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
+#[cfg(feature = "native-window")]
+mod native_window;
 pub mod ui;
 
 #[cfg(any(test, all(feature = "desktop", windows)))]

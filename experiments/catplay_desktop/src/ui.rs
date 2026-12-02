@@ -45,7 +45,9 @@ enum Field {
     Fps,
     Aspect,
     WindowMode,
+    WindowSize,
     AudioBackend,
+    AudioDevice,
     Volume,
     Trace,
     AutoReconnect,
@@ -55,11 +57,17 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 7] = [
+    const ALL: [Field; 13] = [
         Field::Resolution,
         Field::Fps,
+        Field::Aspect,
+        Field::WindowMode,
+        Field::WindowSize,
         Field::AudioBackend,
+        Field::AudioDevice,
         Field::Volume,
+        Field::Trace,
+        Field::AutoReconnect,
         Field::Save,
         Field::Reconnect,
         Field::Close,
@@ -71,7 +79,9 @@ impl Field {
             Field::Fps => "FPS",
             Field::Aspect => "Aspect ratio",
             Field::WindowMode => "Window mode",
+            Field::WindowSize => "Window size",
             Field::AudioBackend => "Audio backend",
+            Field::AudioDevice => "Output device",
             Field::Volume => "Volume",
             Field::Trace => "Trace",
             Field::AutoReconnect => "Auto reconnect",
@@ -83,6 +93,7 @@ impl Field {
 }
 
 const RESOLUTIONS: [(u16, u16); 5] = [(800, 480), (1024, 600), (1280, 720), (1920, 720), (1920, 1080)];
+const WINDOW_SIZES: [(u32, u32); 6] = [(640, 480), (800, 480), (1024, 600), (1280, 720), (1600, 900), (1920, 1080)];
 const FPS_OPTIONS: [u16; 4] = [30, 60, 45, 24];
 
 pub struct SettingsPanel {
@@ -93,6 +104,8 @@ pub struct SettingsPanel {
     reconnect_required: bool,
     active_display: Option<(u16, u16, u32)>,
     status: String,
+    audio_devices: Vec<String>,
+    audio_status: String,
 }
 
 impl SettingsPanel {
@@ -105,7 +118,21 @@ impl SettingsPanel {
             reconnect_required: false,
             active_display: None,
             status: String::new(),
+            audio_devices: Vec::new(),
+            audio_status: "waiting".into(),
         }
+    }
+
+    /// Native frontend supplies device names; settings remain editable offline.
+    pub fn set_audio_devices(&mut self, mut names: Vec<String>) {
+        names.retain(|name| !name.trim().is_empty() && name.len() <= 256);
+        names.sort();
+        names.dedup();
+        self.audio_devices = names;
+    }
+
+    pub fn set_audio_status(&mut self, status: &str) {
+        if self.audio_status != status { self.audio_status = status.into(); }
     }
 
     pub fn visible(&self) -> bool { self.visible }
@@ -197,11 +224,38 @@ impl SettingsPanel {
                     WindowMode::Fullscreen => WindowMode::Windowed,
                 };
             }
+            Field::WindowSize => {
+                let cur = (self.settings.window_width, self.settings.window_height);
+                let idx = WINDOW_SIZES.iter().position(|r| *r == cur).map(|i| i as i32).unwrap_or(-1);
+                let next = (idx + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize;
+                (self.settings.window_width, self.settings.window_height) = WINDOW_SIZES[next];
+            }
             Field::AudioBackend => {
+                #[cfg(target_os = "linux")]
+                let opts = [AudioBackend::Auto, AudioBackend::SystemDefault, AudioBackend::Pulse, AudioBackend::Session, AudioBackend::Disabled];
+                #[cfg(not(target_os = "linux"))]
                 let opts = [AudioBackend::Auto, AudioBackend::SystemDefault, AudioBackend::Disabled];
                 let mut idx = opts.iter().position(|a| *a == self.settings.audio_backend).unwrap_or(0) as i32;
                 idx = (idx + dir).rem_euclid(opts.len() as i32);
                 self.settings.audio_backend = opts[idx as usize];
+                if matches!(self.settings.audio_backend, AudioBackend::Auto | AudioBackend::Pulse | AudioBackend::Session) {
+                    self.settings.audio_device = None;
+                }
+            }
+            Field::AudioDevice => {
+                // A named CPAL output is explicit: do not silently route to
+                // a Linux session helper or fall back to another device.
+                let len = self.audio_devices.len() as i32 + 1;
+                let current = self.settings.audio_device.as_ref()
+                    .and_then(|name| self.audio_devices.iter().position(|n| n == name))
+                    .map(|i| i as i32 + 1).unwrap_or(0);
+                let next = (current + dir).rem_euclid(len);
+                self.settings.audio_device = if next == 0 { None } else {
+                    Some(self.audio_devices[next as usize - 1].clone())
+                };
+                if self.settings.audio_device.is_some() {
+                    self.settings.audio_backend = AudioBackend::SystemDefault;
+                }
             }
             Field::Volume => {
                 let v = self.settings.volume_percent as i32 + dir * 5;
@@ -282,8 +336,9 @@ impl SettingsPanel {
         draw_text(buf, width, height, x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
         draw_text(buf, width, height, x0 + 12, y0 + 28, "F1 close | Up/Down/Left/Right/Enter", 0x0090A8C0);
         let mut y = y0 + 52;
-        for (i, field) in Field::ALL.iter().enumerate() {
-            if y + 18 > y0 + panel_h - 44 { break; }
+        let rows = ((panel_h.saturating_sub(112)) / 20).max(1);
+        let first = self.selected.saturating_sub(rows - 1).min(Field::ALL.len().saturating_sub(rows));
+        for (i, field) in Field::ALL.iter().enumerate().skip(first).take(rows) {
             let selected = i == self.selected;
             let fg = if selected { 0x00001018 } else { 0x00E0E8F0 };
             let bg = if selected { 0x0090C8FF } else { 0x00101820 };
@@ -292,10 +347,10 @@ impl SettingsPanel {
             }
             let value = self.field_value(*field);
             draw_text(buf, width, height, x0 + 12, y, field.label(), fg);
-            draw_text(buf, width, height, x0 + panel_w / 2, y, &value, fg);
+            draw_text(buf, width, height, x0 + panel_w / 2, y, &truncate(&value, (panel_w / 2 - 12) / 6), fg);
             y += 20;
         }
-        let status_y = y0 + panel_h - 36;
+        let status_y = y0 + panel_h - 52;
         let status = if self.reconnect_required {
             format!("RECONNECT REQUIRED | {}", self.status)
         } else if self.dirty {
@@ -306,15 +361,25 @@ impl SettingsPanel {
         draw_text(buf, width, height, x0 + 12, status_y, &truncate(&status, (panel_w.saturating_sub(24)) / 8), 0x00FFD080);
         draw_text(buf, width, height, x0 + 12, status_y + 16,
             &truncate(&self.active_display_label(), (panel_w.saturating_sub(24)) / 8), 0x0090A8C0);
+        draw_text(buf, width, height, x0 + 12, status_y + 32,
+            &truncate(&format!("Audio: {}", self.audio_status), (panel_w.saturating_sub(24)) / 6), 0x0090A8C0);
     }
 
     fn field_value(&self, field: Field) -> String {
         match field {
-            Field::Resolution => format!("{}x{}", self.settings.display_width, self.settings.display_height),
+            Field::Resolution => {
+                let d = self.settings.negotiated_display();
+                format!("{}x{}", d.width, d.height)
+            }
             Field::Fps => format!("{}", self.settings.fps),
             Field::Aspect => self.settings.aspect_ratio.label().into(),
             Field::WindowMode => self.settings.window_mode.label().into(),
-            Field::AudioBackend => self.settings.audio_backend.label().into(),
+            Field::WindowSize => format!("{}x{}", self.settings.window_width, self.settings.window_height),
+            Field::AudioBackend => match self.settings.audio_backend {
+                AudioBackend::SystemDefault => "CPAL".into(),
+                backend => backend.label().into(),
+            },
+            Field::AudioDevice => self.settings.audio_device.clone().unwrap_or_else(|| "Default".into()),
             Field::Volume => format!("{}%", self.settings.volume_percent),
             Field::Trace => if self.settings.trace_enabled { "on".into() } else { "off".into() },
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
@@ -502,13 +567,33 @@ mod tests {
     fn save_and_reconnect_actions() {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         p.toggle();
-        // navigate to Save (index 4)
-        for _ in 0..4 { p.handle_key(Key::Down); }
+        // navigate to Save
+        for _ in 0..Field::ALL.iter().position(|f| *f == Field::Save).unwrap() { p.handle_key(Key::Down); }
         let a = p.handle_key(Key::Enter);
         assert_eq!(a, UiAction::SaveRequested);
         p.handle_key(Key::Down);
         let a = p.handle_key(Key::Enter);
         assert_eq!(a, UiAction::ReconnectRequested);
+    }
+
+    #[test]
+    fn exposes_every_runtime_control_and_device_selection() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.set_audio_devices(vec!["USB DAC".into(), "USB DAC".into(), "Speakers".into()]);
+        p.toggle();
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Aspect).unwrap();
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings().negotiated_display().height, 450);
+        p.selected = Field::ALL.iter().position(|f| *f == Field::AudioDevice).unwrap();
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings().audio_device.as_deref(), Some("Speakers"));
+        assert_eq!(p.settings().audio_backend, AudioBackend::SystemDefault);
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Trace).unwrap();
+        p.handle_key(Key::Enter);
+        assert!(p.settings().trace_enabled);
+        p.selected = Field::ALL.iter().position(|f| *f == Field::AutoReconnect).unwrap();
+        p.handle_key(Key::Enter);
+        assert!(!p.settings().auto_reconnect);
     }
 
     #[test]
@@ -523,7 +608,7 @@ mod tests {
     fn panel_on_save_field() -> SettingsPanel {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         p.toggle();
-        for _ in 0..4 { p.handle_key(Key::Down); } // Save is index 4
+        for _ in 0..Field::ALL.iter().position(|f| *f == Field::Save).unwrap() { p.handle_key(Key::Down); }
         p
     }
 
@@ -534,7 +619,7 @@ mod tests {
         p.selected = 0;
         p.handle_key(Key::Right);
         assert!(p.dirty());
-        p.selected = 4;
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Save).unwrap();
         assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
         // dirty survives until caller confirms a durable save
         assert!(p.dirty(), "Save must not clear dirty before I/O success");
@@ -547,7 +632,7 @@ mod tests {
         let mut p = panel_on_save_field();
         p.selected = 0;
         p.handle_key(Key::Right);
-        p.selected = 4;
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Save).unwrap();
         assert_eq!(p.handle_key(Key::Enter), UiAction::SaveRequested);
         // caller reports save failure
         p.mark_save_failed("disk full");
