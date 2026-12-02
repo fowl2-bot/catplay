@@ -8,9 +8,10 @@ publish = false
 
 [features]
 default = []
-cpal-capture = ["dep:cpal"]
+cpal-capture = ["dep:cpal", "dep:catplay_desktop"]
 
 [dependencies]
+catplay_desktop = { path = "../catplay_desktop", optional = true, default-features = false }
 catplay_carplay = { path = "../../carplay/catplay_carplay", default-features = false }
 cpal = { version = "=0.16.0", optional = true, default-features = false }
 
