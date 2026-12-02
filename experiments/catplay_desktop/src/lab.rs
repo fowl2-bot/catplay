@@ -1,8 +1,12 @@
 //! Receiver laboratory: bounded, sanitized snapshots and local native diagnostics.
 //! No network, credentials, raw packets, device identifiers or media samples.
 use crate::SourceDiagnostics;
-use std::{collections::VecDeque, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Advertised {
@@ -50,19 +54,43 @@ const HISTORY: usize = 120;
 const EVENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page { Overview, Video, Audio, Capabilities, Events, Controls }
+pub enum Page {
+    Overview,
+    Video,
+    Audio,
+    Capabilities,
+    Events,
+    Controls,
+}
 impl Page {
-    const ALL: [Self; 6] = [Self::Overview, Self::Video, Self::Audio, Self::Capabilities, Self::Events, Self::Controls];
+    const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Video,
+        Self::Audio,
+        Self::Capabilities,
+        Self::Events,
+        Self::Controls,
+    ];
     fn name(self) -> &'static str {
-        match self { Self::Overview => "Overview", Self::Video => "Video", Self::Audio => "Audio",
-            Self::Capabilities => "Capabilities", Self::Events => "Events", Self::Controls => "Controls" }
+        match self {
+            Self::Overview => "Overview",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Capabilities => "Capabilities",
+            Self::Events => "Events",
+            Self::Controls => "Controls",
+        }
     }
 }
 #[derive(Debug, Clone, Copy)]
-struct Event { elapsed_ms: u64, kind: &'static str }
+struct Event {
+    elapsed_ms: u64,
+    kind: &'static str,
+}
 #[derive(Debug)]
 pub struct Lab {
     pub visible: bool,
+    revision: u64,
     page: usize,
     offset: usize,
     history: VecDeque<Sample>,
@@ -72,72 +100,138 @@ pub struct Lab {
 }
 impl Default for Lab {
     fn default() -> Self {
-        Self { visible: false, page: 0, offset: 0, history: VecDeque::with_capacity(HISTORY),
-            events: VecDeque::with_capacity(EVENTS), status: String::new(), last_keyframe_ms: None }
+        Self {
+            visible: false,
+            revision: 0,
+            page: 0,
+            offset: 0,
+            history: VecDeque::with_capacity(HISTORY),
+            events: VecDeque::with_capacity(EVENTS),
+            status: String::new(),
+            last_keyframe_ms: None,
+        }
     }
 }
 impl Lab {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
     pub fn sample(&mut self, s: Sample) {
+        self.changed();
         if let Some(prev) = self.history.back().copied() {
             if let (Some(a), Some(b)) = (prev.session, s.session) {
-                if a.connected != b.connected { self.event(s.elapsed_ms, if b.connected { "Session connected" } else { "Session disconnected" }); }
-                if a.generation != b.generation { self.event(s.elapsed_ms, "Video generation changed"); }
-                if a.screen_owned != b.screen_owned { self.event(s.elapsed_ms, "Screen ownership changed"); }
-                if a.main_owned != b.main_owned || a.alt_owned != b.alt_owned { self.event(s.elapsed_ms, "Audio ownership changed"); }
-                if a.main != b.main || a.alt != b.alt { self.event(s.elapsed_ms, "Audio stream state changed"); }
-                if a.microphone_enabled != b.microphone_enabled { self.event(s.elapsed_ms, "Microphone permission changed"); }
-                if a.microphone_negotiated != b.microphone_negotiated { self.event(s.elapsed_ms, "Microphone lease changed"); }
-                if a.advertised != b.advertised { self.event(s.elapsed_ms, "Advertised capabilities changed"); }
-                if a.active_display != b.active_display { self.event(s.elapsed_ms, "Active display changed"); }
+                if a.connected != b.connected {
+                    self.event(s.elapsed_ms, if b.connected { "Session connected" } else { "Session disconnected" });
+                }
+                if a.generation != b.generation {
+                    self.event(s.elapsed_ms, "Video generation changed");
+                }
+                if a.screen_owned != b.screen_owned {
+                    self.event(s.elapsed_ms, "Screen ownership changed");
+                }
+                if a.main_owned != b.main_owned || a.alt_owned != b.alt_owned {
+                    self.event(s.elapsed_ms, "Audio ownership changed");
+                }
+                if a.main != b.main || a.alt != b.alt {
+                    self.event(s.elapsed_ms, "Audio stream state changed");
+                }
+                if a.microphone_enabled != b.microphone_enabled {
+                    self.event(s.elapsed_ms, "Microphone permission changed");
+                }
+                if a.microphone_negotiated != b.microphone_negotiated {
+                    self.event(s.elapsed_ms, "Microphone lease changed");
+                }
+                if a.advertised != b.advertised {
+                    self.event(s.elapsed_ms, "Advertised capabilities changed");
+                }
+                if a.active_display != b.active_display {
+                    self.event(s.elapsed_ms, "Active display changed");
+                }
             }
-            if s.codec_errors > prev.codec_errors { self.event(s.elapsed_ms, "Decoder error counter increased"); }
+            if s.codec_errors > prev.codec_errors {
+                self.event(s.elapsed_ms, "Decoder error counter increased");
+            }
             if let (Some(a), Some(b)) = (prev.source, s.source) {
-                if b.video_overflows > a.video_overflows { self.event(s.elapsed_ms, "Video queue overflow"); }
+                if b.video_overflows > a.video_overflows {
+                    self.event(s.elapsed_ms, "Video queue overflow");
+                }
                 if b.main_pcm_short_frames > a.main_pcm_short_frames || b.alt_pcm_short_frames > a.alt_pcm_short_frames {
                     self.event(s.elapsed_ms, "PCM short-read counter increased");
                 }
             }
         }
-        if self.history.len() == HISTORY { self.history.pop_front(); }
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
         self.history.push_back(s);
     }
     fn event(&mut self, elapsed_ms: u64, kind: &'static str) {
-        if self.events.len() == EVENTS { self.events.pop_front(); }
+        if self.events.len() == EVENTS {
+            self.events.pop_front();
+        }
         self.events.push_back(Event { elapsed_ms, kind });
     }
-    pub fn toggle(&mut self) { self.visible = !self.visible; self.offset = 0; }
+    pub fn toggle(&mut self) {
+        self.visible = !self.visible;
+        self.offset = 0;
+        self.changed();
+    }
     pub fn navigate(&mut self, direction: i32) {
+        self.changed();
         self.page = (self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize;
         self.offset = 0;
     }
     pub fn scroll(&mut self, direction: i32) {
+        self.changed();
         self.offset = (self.offset as i32 + direction).clamp(0, EVENTS as i32 - 1) as usize;
     }
-    pub fn controls_page(&self) -> bool { Page::ALL[self.page] == Page::Controls }
+    pub fn controls_page(&self) -> bool {
+        Page::ALL[self.page] == Page::Controls
+    }
     pub fn keyframe(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
-        if !self.visible || !self.controls_page() { return; }
-        if self.last_keyframe_ms.is_some_and(|last| now_ms.saturating_sub(last) < 1000) {
-            self.status = "Keyframe request rate limited".into(); return;
+        if !self.visible || !self.controls_page() {
+            return;
+        }
+        self.changed();
+        if self
+            .last_keyframe_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < 1000)
+        {
+            self.status = "Keyframe request rate limited".into();
+            return;
         }
         self.last_keyframe_ms = Some(now_ms);
         if source.lab_request_keyframe() {
             self.status = "Keyframe requested (not acknowledged)".into();
             self.event(now_ms, "Operator requested keyframe");
-        } else { self.status = "Keyframe unavailable: no current owned screen or busy".into(); }
+        } else {
+            self.status = "Keyframe unavailable: no current owned screen or busy".into();
+        }
     }
     pub fn export(&mut self, directory: Option<&Path>) {
-        self.status = match directory.ok_or_else(|| std::io::Error::other("No config directory")).and_then(|d| self.write_export(d)) {
+        self.changed();
+        self.status = match directory
+            .ok_or_else(|| std::io::Error::other("No config directory"))
+            .and_then(|d| self.write_export(d))
+        {
             Ok(path) => format!("Export saved: {}", path.file_name().unwrap_or_default().to_string_lossy()),
             Err(_) => "Export failed (no writable config directory)".into(),
         };
     }
     fn write_export(&self, directory: &Path) -> std::io::Result<PathBuf> {
         use std::io::Write;
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_millis();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_millis();
         let path = directory.join(format!("receiver-lab-{stamp}.json"));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -180,164 +274,319 @@ mod render {
     const ACCENT: u32 = 0x55d9bf;
     fn rect(b: &mut [u32], w: usize, h: usize, x: usize, y: usize, rw: usize, rh: usize, c: u32) {
         for py in y.min(h)..y.saturating_add(rh).min(h) {
-            b[py*w+x.min(w)..py*w+x.saturating_add(rw).min(w)].fill(c);
+            b[py * w + x.min(w)..py * w + x.saturating_add(rw).min(w)].fill(c);
         }
     }
     fn text(b: &mut [u32], w: usize, h: usize, x: usize, y: usize, s: &str, scale: usize, c: u32) {
         for (i, ch) in s.chars().enumerate() {
-            let xx = x + i*6*scale;
-            if xx + 5*scale > w { break; }
+            let xx = x + i * 6 * scale;
+            if xx + 5 * scale > w {
+                break;
+            }
             for (dy, bits) in crate::ui::glyph(ch.to_ascii_uppercase()).iter().enumerate() {
                 for dx in 0..5 {
-                    if bits & (1 << (4-dx)) != 0 { rect(b,w,h,xx+dx*scale,y+dy*scale,scale,scale,c); }
+                    if bits & (1 << (4 - dx)) != 0 {
+                        rect(b, w, h, xx + dx * scale, y + dy * scale, scale, scale, c);
+                    }
                 }
             }
         }
     }
-    fn display(d: Option<(u16,u16,u32)>) -> String {
-        d.map(|(w,h,f)| format!("{w}x{h} @ {f} FPS max")).unwrap_or_else(|| "Not confirmed".into())
+    fn display(d: Option<(u16, u16, u32)>) -> String {
+        d.map(|(w, h, f)| format!("{w}x{h} @ {f} FPS max"))
+            .unwrap_or_else(|| "Not confirmed".into())
     }
-    fn audio(a: Option<(u32,u16,bool)>) -> String {
-        a.map(|(r,c,p)| format!("{r} Hz / {c} ch / {}", if p {"playing"} else {"idle"})).unwrap_or_else(|| "No stream".into())
+    fn audio(a: Option<(u32, u16, bool)>) -> String {
+        a.map(|(r, c, p)| format!("{r} Hz / {c} ch / {}", if p { "playing" } else { "idle" }))
+            .unwrap_or_else(|| "No stream".into())
     }
     impl Lab {
         pub fn render(&self, b: &mut [u32], w: usize, h: usize) {
-            if w.checked_mul(h) != Some(b.len()) { return; }
+            if w.checked_mul(h) != Some(b.len()) {
+                return;
+            }
             b.fill(BG);
-            if w < 280 || h < 220 { return; }
-            let scale = (w / 440).clamp(1, 4).min((h/260).max(1));
-            let m = 12*scale;
-            let line = 15*scale;
-            text(b,w,h,m,m,"CATPLAY / RECEIVER LAB",scale,ACCENT);
+            if w < 280 || h < 220 {
+                return;
+            }
+            let scale = (w / 440).clamp(1, 4).min((h / 260).max(1));
+            let m = 12 * scale;
+            let line = 15 * scale;
+            text(b, w, h, m, m, "CATPLAY / RECEIVER LAB", scale, ACCENT);
             let page = Page::ALL[self.page];
-            text(b,w,h,m,m+line,&format!("{}/{}  {}  [LEFT / RIGHT]",self.page+1,Page::ALL.len(),page.name()),scale,MUTED);
+            text(
+                b,
+                w,
+                h,
+                m,
+                m + line,
+                &format!("{}/{}  {}  [LEFT / RIGHT]", self.page + 1, Page::ALL.len(), page.name()),
+                scale,
+                MUTED,
+            );
             let s = self.history.back().copied().unwrap_or_default();
             let x = s.session.unwrap_or_default();
             let d = s.source;
-            let mut rows: Vec<(String,String)> = Vec::new();
-            let mut row = |label: &str, value: String| rows.push((label.into(),value));
+            let mut rows: Vec<(String, String)> = Vec::new();
+            let mut row = |label: &str, value: String| rows.push((label.into(), value));
             match page {
                 Page::Overview => {
-                    row("Session", if s.session.is_none() {"Unknown"} else if x.connected {"Connected"} else {"Disconnected"}.into());
-                    row("Projection FPS", format!("{:.1}",s.presented_fps));
-                    row("Decoder FPS", format!("{:.1}",s.decoded_fps));
-                    row("Backend",s.backend.into());
-                    row("Active display",display(x.active_display));
-                    row("Microphone",if s.session.is_none() {"Unknown"} else if x.microphone_negotiated {"Negotiated"} else if x.microphone_enabled {"Enabled / idle"} else {"Off"}.into());
-                    row("Queue",d.map(|a|format!("{} frames",a.video_queue_depth)).unwrap_or("Unavailable".into()));
+                    row(
+                        "Session",
+                        if s.session.is_none() {
+                            "Unknown"
+                        } else if x.connected {
+                            "Connected"
+                        } else {
+                            "Disconnected"
+                        }
+                        .into(),
+                    );
+                    row("Projection FPS", format!("{:.1} (lab replaces video)", s.presented_fps));
+                    row("Decoder FPS", format!("{:.1}", s.decoded_fps));
+                    row("Backend", s.backend.into());
+                    row("Active display", display(x.active_display));
+                    row(
+                        "Microphone",
+                        if s.session.is_none() {
+                            "Unknown"
+                        } else if x.microphone_negotiated {
+                            "Negotiated"
+                        } else if x.microphone_enabled {
+                            "Enabled / idle"
+                        } else {
+                            "Off"
+                        }
+                        .into(),
+                    );
+                    row(
+                        "Queue",
+                        d.map(|a| format!("{} frames", a.video_queue_depth))
+                            .unwrap_or("Unavailable".into()),
+                    );
                 }
                 Page::Video => {
-                    row("Decoded raster",s.raster.map(|(w,h)|format!("{w}x{h}")).unwrap_or("Unknown".into()));
-                    row("Decode mean / max",format!("{:.2} / {:.2} ms",s.mean_decode_ms,s.max_decode_ms));
-                    row("Max late",format!("{:.2} ms",s.max_late_ms));
-                    row("Codec errors",s.codec_errors.to_string());
-                    if let Some(d)=d {
-                        row("Queue depth / bytes",format!("{} / {}",d.video_queue_depth,d.video_queue_bytes));
-                        row("Oldest / PTS span",format!("{:.1} / {:.1} ms",d.video_queue_oldest_us as f64/1000.,d.video_queue_pts_span_us as f64/1000.));
-                        row("Overflows / invalid PTS",format!("{} / {}",d.video_overflows,d.video_invalid_timestamps));
-                        row("Received / accepted",format!("{} / {}",d.video_received,d.video_accepted));
-                    } else { row("Source","Unavailable".into()); }
+                    row(
+                        "Decoded raster",
+                        s.raster
+                            .map(|(w, h)| format!("{w}x{h}"))
+                            .unwrap_or("Unknown".into()),
+                    );
+                    row("Decode mean / max", format!("{:.2} / {:.2} ms", s.mean_decode_ms, s.max_decode_ms));
+                    row("Max late", format!("{:.2} ms", s.max_late_ms));
+                    row("Codec errors", s.codec_errors.to_string());
+                    if let Some(d) = d {
+                        row("Queue depth / bytes", format!("{} / {}", d.video_queue_depth, d.video_queue_bytes));
+                        row(
+                            "Oldest / PTS span",
+                            format!(
+                                "{:.1} / {:.1} ms",
+                                d.video_queue_oldest_us as f64 / 1000.,
+                                d.video_queue_pts_span_us as f64 / 1000.
+                            ),
+                        );
+                        row(
+                            "Overflows / invalid PTS",
+                            format!("{} / {}", d.video_overflows, d.video_invalid_timestamps),
+                        );
+                        row("Received / accepted", format!("{} / {}", d.video_received, d.video_accepted));
+                    } else {
+                        row("Source", "Unavailable".into());
+                    }
                 }
                 Page::Audio => {
-                    row("Main stream",audio(x.main)); row("Alt stream",audio(x.alt));
-                    row("Main / alt owned",format!("{} / {}",x.main_owned,x.alt_owned));
-                    row("Mic permission / lease",format!("{} / {}",x.microphone_enabled,x.microphone_negotiated));
-                    if let Some(d)=d {
-                        row("Main PCM short frames",d.main_pcm_short_frames.to_string());
-                        row("Alt PCM short frames",d.alt_pcm_short_frames.to_string());
-                        row("PCM lock misses",d.pcm_lock_misses.to_string());
+                    if s.session.is_none() {
+                        row("Session snapshot", "Unavailable / busy".into());
+                    } else {
+                        row("Main stream", audio(x.main));
+                        row("Alt stream", audio(x.alt));
+                        row("Main / alt owned", format!("{} / {}", x.main_owned, x.alt_owned));
+                        row(
+                            "Mic permission / lease",
+                            format!("{} / {}", x.microphone_enabled, x.microphone_negotiated),
+                        );
+                    }
+                    if let Some(d) = d {
+                        row("Main PCM short frames", d.main_pcm_short_frames.to_string());
+                        row("Alt PCM short frames", d.alt_pcm_short_frames.to_string());
+                        row("PCM lock misses", d.pcm_lock_misses.to_string());
                     }
                 }
                 Page::Capabilities => {
-                    row("Requested",display(s.desired));
-                    row("Advertised",display(x.advertised.map(|a|a.display)));
-                    row("Active",display(x.active_display));
-                    if let Some(a)=x.advertised {
-                        row("Display / HID count",format!("{} / {}",a.displays,a.hid_devices));
-                        row("Audio input / output rows",format!("{} / {}",a.audio_input_rows,a.audio_output_rows));
-                        row("Audio latency rows",a.audio_latency_rows.to_string());
-                    } else { row("Capabilities","Not observed".into()); }
-                    row("Reconnect pending",x.reconnect_required.to_string());
+                    row("Requested", display(s.desired));
+                    row("Advertised", display(x.advertised.map(|a| a.display)));
+                    row("Active", display(x.active_display));
+                    if let Some(a) = x.advertised {
+                        row("Display / HID count", format!("{} / {}", a.displays, a.hid_devices));
+                        row(
+                            "Audio input / output rows",
+                            format!("{} / {}", a.audio_input_rows, a.audio_output_rows),
+                        );
+                        row("Audio latency rows", a.audio_latency_rows.to_string());
+                    } else {
+                        row("Capabilities", "Not observed".into());
+                    }
+                    row(
+                        "Reconnect pending",
+                        s.session
+                            .map(|v| v.reconnect_required.to_string())
+                            .unwrap_or("Unknown".into()),
+                    );
                 }
                 Page::Events => {
-                    for e in self.events.iter().rev().skip(self.offset) { row(&format!("{:.1}s",e.elapsed_ms as f64/1000.),e.kind.into()); }
-                    if rows.is_empty() { rows.push(("Events".into(),"No sampled changes".into())); }
+                    for e in self.events.iter().rev().skip(self.offset) {
+                        row(&format!("{:.1}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
+                    }
+                    if rows.is_empty() {
+                        rows.push(("Events".into(), "No sampled changes".into()));
+                    }
                 }
                 Page::Controls => {
-                    row("F6: Request keyframe","Live / explicit / rate limited".into());
-                    row("F1: Settings","Display changes require reconnect".into());
-                    row("F8: Export JSON","Local / sanitized".into());
-                    row("Touch & other inputs","Projection only; hidden here".into());
-                    row("Other protocol commands","Not implemented".into());
+                    row("F6: Request keyframe", "Live / explicit / rate limited".into());
+                    row("F1: Settings", "Display changes require reconnect".into());
+                    row("F8: Export JSON", "Local / sanitized".into());
+                    row("Touch & other inputs", "Projection only; hidden here".into());
+                    row("Other protocol commands", "Not implemented".into());
                 }
             }
-            let y0=m+line*2+scale*4;
-            let footer=h.saturating_sub(line*2);
-            let graph_h=if page==Page::Overview && h>=400 { h/5 } else {0};
-            let available=footer.saturating_sub(y0+graph_h);
-            let shown_rows=(available/line).max(1);
-            let skip=if page==Page::Events {0} else {self.offset.min(rows.len().saturating_sub(shown_rows))};
-            for (i,(label,value)) in rows.iter().skip(skip).take(shown_rows).enumerate() {
-                let y=y0+i*line;
-                rect(b,w,h,m,y,w.saturating_sub(2*m),line-scale*2,CARD);
-                let label_chars = (w/2).saturating_sub(m+scale*4)/(6*scale);
+            let y0 = m + line * 2 + scale * 4;
+            let footer = h.saturating_sub(line * 2);
+            let graph_h = if page == Page::Overview && h >= 400 { h / 5 } else { 0 };
+            let available = footer.saturating_sub(y0 + graph_h);
+            let shown_rows = (available / line).max(1);
+            let skip = if page == Page::Events {
+                0
+            } else {
+                self.offset.min(rows.len().saturating_sub(shown_rows))
+            };
+            for (i, (label, value)) in rows.iter().skip(skip).take(shown_rows).enumerate() {
+                let y = y0 + i * line;
+                rect(b, w, h, m, y, w.saturating_sub(2 * m), line - scale * 2, CARD);
+                let label_chars = (w / 2).saturating_sub(m + scale * 4) / (6 * scale);
                 let bounded: String = label.chars().take(label_chars).collect();
-                text(b,w,h,m+scale*3,y+scale*3,&bounded,scale,MUTED);
-                text(b,w,h,w/2,y+scale*3,value,scale,TEXT);
+                text(b, w, h, m + scale * 3, y + scale * 3, &bounded, scale, MUTED);
+                text(b, w, h, w / 2, y + scale * 3, value, scale, TEXT);
             }
-            if graph_h>0 {
-                let y=footer-graph_h;
-                text(b,w,h,m,y,"DECODE FPS / LAST 120 SAMPLES",scale,MUTED);
-                let gh=graph_h.saturating_sub(line);
-                let gw=w.saturating_sub(2*m);
-                let top=y+line;
-                rect(b,w,h,m,top,gw,gh,CARD);
-                let peak=self.history.iter().map(|s|s.decoded_fps).fold(1.0f64,f64::max);
-                for (i,s) in self.history.iter().enumerate() {
-                    let a=m+i*gw/HISTORY; let z=m+(i+1)*gw/HISTORY;
-                    let bh=(s.decoded_fps.max(0.)/peak*gh as f64) as usize;
-                    rect(b,w,h,a,top+gh.saturating_sub(bh),z.saturating_sub(a).saturating_sub(1).max(1),bh,ACCENT);
+            if graph_h > 0 {
+                let y = footer - graph_h;
+                text(b, w, h, m, y, "DECODE FPS / LAST 120 SAMPLES", scale, MUTED);
+                let gh = graph_h.saturating_sub(line);
+                let gw = w.saturating_sub(2 * m);
+                let top = y + line;
+                rect(b, w, h, m, top, gw, gh, CARD);
+                let peak = self
+                    .history
+                    .iter()
+                    .map(|s| s.decoded_fps)
+                    .fold(1.0f64, f64::max);
+                for (i, s) in self.history.iter().enumerate() {
+                    let a = m + i * gw / HISTORY;
+                    let z = m + (i + 1) * gw / HISTORY;
+                    let bh = (s.decoded_fps.max(0.) / peak * gh as f64) as usize;
+                    rect(
+                        b,
+                        w,
+                        h,
+                        a,
+                        top + gh.saturating_sub(bh),
+                        z.saturating_sub(a).saturating_sub(1).max(1),
+                        bh,
+                        ACCENT,
+                    );
                 }
             }
-            text(b,w,h,m,footer,if self.status.is_empty() {"F2 close / F1 settings / F8 export / UP-DOWN scroll"} else {&self.status},scale,ACCENT);
-            text(b,w,h,m,footer+line,"1s sampled diagnostics / no media or identifiers",scale,MUTED);
+            text(
+                b,
+                w,
+                h,
+                m,
+                footer,
+                if self.status.is_empty() {
+                    "F2 close / F1 settings / F8 export / UP-DOWN scroll"
+                } else {
+                    &self.status
+                },
+                scale,
+                ACCENT,
+            );
+            text(
+                b,
+                w,
+                h,
+                m,
+                footer + line,
+                "1s sampled diagnostics / no media or identifiers",
+                scale,
+                MUTED,
+            );
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn history_is_bounded_and_export_is_typed() {
-        let mut lab=Lab::default();
-        for n in 0..200 { lab.sample(Sample { elapsed_ms:n*1000, session:Some(Session {connected:n%2==0,..Default::default()}), ..Default::default() }); }
-        let v=lab.export_json();
-        assert_eq!(v["samples"].as_array().unwrap().len(),HISTORY);
-        assert_eq!(v["events"].as_array().unwrap().len(),EVENTS);
-        assert_eq!(v["samples"][0]["elapsed_ms"],80000);
-        assert_eq!(v["events_are_sampled_changes"],true);
+    #[test]
+    fn history_is_bounded_and_export_is_typed() {
+        let mut lab = Lab::default();
+        for n in 0..200 {
+            lab.sample(Sample {
+                elapsed_ms: n * 1000,
+                session: Some(Session {
+                    connected: n % 2 == 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let v = lab.export_json();
+        assert_eq!(v["samples"].as_array().unwrap().len(), HISTORY);
+        assert_eq!(v["events"].as_array().unwrap().len(), EVENTS);
+        assert_eq!(v["samples"][0]["elapsed_ms"], 80000);
+        assert_eq!(v["events_are_sampled_changes"], true);
     }
-    #[test] fn missing_snapshot_does_not_invent_disconnect() {
-        let mut lab=Lab::default();
-        lab.sample(Sample{session:Some(Session{connected:true,..Default::default()}),..Default::default()});
+    #[test]
+    fn missing_snapshot_does_not_invent_disconnect() {
+        let mut lab = Lab::default();
+        lab.sample(Sample {
+            session: Some(Session {
+                connected: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         lab.sample(Sample::default());
         assert!(lab.events.is_empty());
         assert!(lab.export_json()["samples"][1]["session"].is_null());
     }
-    #[test] fn navigation_wraps_and_export_does_not_overwrite() {
-        let mut lab=Lab::default(); lab.navigate(-1); assert!(lab.controls_page());
-        lab.navigate(1); assert!(!lab.controls_page());
-        let dir=std::env::temp_dir().join(format!("catplay-lab-test-{}",std::process::id()));
+    #[test]
+    fn navigation_wraps_and_export_does_not_overwrite() {
+        let mut lab = Lab::default();
+        lab.navigate(-1);
+        assert!(lab.controls_page());
+        lab.navigate(1);
+        assert!(!lab.controls_page());
+        let dir = std::env::temp_dir().join(format!("catplay-lab-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let path=lab.write_export(&dir).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"schema\""));
+        let path = lab.write_export(&dir).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"schema\"")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(feature="desktop")]
-    #[test] fn render_all_pages_small_and_large() {
-        let mut lab=Lab::default(); lab.toggle();
-        for (w,h) in [(320,240),(800,480),(1280,720)] {
-            let mut b=vec![0;w*h];
-            for _ in 0..6 { lab.render(&mut b,w,h); assert!(b.iter().any(|&p|p!=0)); lab.navigate(1); }
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn render_all_pages_small_and_large() {
+        let mut lab = Lab::default();
+        lab.toggle();
+        for (w, h) in [(320, 240), (800, 480), (1280, 720)] {
+            let mut b = vec![0; w * h];
+            for _ in 0..6 {
+                lab.render(&mut b, w, h);
+                assert!(b.iter().any(|&p| p != 0));
+                lab.navigate(1);
+            }
         }
     }
 }

@@ -187,3 +187,30 @@ presentation slots, blit submission and present-call times (not scanout).
 This mode is experimental and fails explicitly if required capabilities are
 missing. Use the existing `media-foundation-d3d11` or system-memory
 `media-foundation` mode for comparison or rollback.
+
+
+## Receiver Laboratory (F2)
+
+F2 opens or closes the laboratory in the existing native receiver window.
+Left/Right switches between Overview, Video, Audio, Capabilities, Events
+and Controls. Up/Down scrolls, F1 returns to Settings, and Escape closes
+the laboratory. F8 explicitly exports bounded, sanitized JSON in the
+settings file's directory (no automatic export). F6 on Controls requests
+a keyframe only while an owned, current screen is available; it is rate
+limited and is not proof of controller acknowledgement.
+
+Diagnostics are sampled about once per second, retaining 120 samples and
+64 categorical change events. The history is not a complete protocol
+trace; changes between samples may be missed. A busy/unavailable source
+snapshot is unknown, not proof of disconnection. Capability counts are
+from the actual outgoing /info response, not inferred controller support.
+Advertised, requested and confirmed active geometry remain separate.
+The microphone row reports permission and recorder lease, not audible
+capture. The lab replaces video presentation while open: decode FPS
+remains useful but projected FPS is not a live playback benchmark in
+this mode. Closing the panel restores the existing GPU or CPU path.
+
+This is the first diagnostic slice of #556, not a complete protocol
+capability inventory. Additional HID simulation, commands, profiles and
+protocol-level event capture require separate validation. No device
+addresses, credentials, raw packets, PCM or video samples are exported.
