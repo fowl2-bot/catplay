@@ -760,20 +760,50 @@ impl PresentationSource for Desktop {
     fn lab_events(&self) -> Option<Vec<catplay_desktop::lab::ProtocolEvent>> {
         Some(self.0.try_lock().ok()?.lab_events.iter().copied().collect())
     }
-    fn lab_command(&self, cmd: catplay_desktop::lab::Command, generation: u64) -> bool {
-        use catplay_carplay::msg::{Command, CommandSetNightMode, CommandSetLimitedUI};
-        use catplay_desktop::lab::Command as LabCommand;
-        let Ok(mut s) = self.0.try_lock() else { return false; };
-        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured || s.video_generation != Some(generation) { return false; }
+    fn lab_command(&self, cmd: catplay_desktop::lab::Command, generation: u64) -> Option<catplay_desktop::lab::Receipt> {
+        use catplay_carplay::{msg::{Command, CommandSetNightMode, CommandSetLimitedUI}, rtsp_frame::HttpStatus};
+        use catplay_desktop::lab::{Command as LabCommand, Receipt, Outcome};
+        let mut s = self.0.try_lock().ok()?;
+        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured || s.video_generation != Some(generation) { return None; }
         let command = match cmd {
             LabCommand::DayMode | LabCommand::NightMode =>
                 Command::SetNightMode(CommandSetNightMode { night_mode: cmd == LabCommand::NightMode }),
             LabCommand::LimitUi | LabCommand::RestoreUi =>
                 Command::SetLimitedUI(CommandSetLimitedUI { limited_ui: cmd == LabCommand::LimitUi }),
+            LabCommand::TouchTest => return None,
         };
-        let Some(h) = s.handle.as_ref() else { return false; };
-        h.send_command_and_forget(command);
+        let h = s.handle.as_ref()?;
+        let receipt = Receipt::default();
+        let result = receipt.clone();
+        h.send_command_observed(command, Box::new(move |response| {
+            result.complete(match response {
+                Ok(r) if r.status == HttpStatus::Ok => Outcome::Accepted,
+                Ok(_) => Outcome::Rejected,
+                Err(RtspError::Timeout) => Outcome::TimedOut,
+                Err(_) => Outcome::Failed,
+            });
+        })).ok()?;
         s.lab_event(cmd.label());
+        Some(receipt)
+    }
+    fn lab_touch(&self, generation: u64, point: (u16, u16), down: bool) -> bool {
+        // Same ownership lock and HID path as normal touch. Release must not
+        // be lost to transient lock contention; stale releases never target a
+        // replacement generation. Ownership reset already releases old touch.
+        let mut s = self.0.lock().unwrap();
+        if !s.visible || !s.configured || s.screen.is_none() || s.video_generation != Some(generation) { return false; }
+        if point.0 > 1000 || point.1 > 1000 { return false; }
+        let x = (u32::from(s.display.width) * u32::from(point.0) / 1000) as u16;
+        let y = (u32::from(s.display.height) * u32::from(point.1) / 1000) as u16;
+        let [xl,xh] = x.to_le_bytes();
+        let [yl,yh] = y.to_le_bytes();
+        let report = [u8::from(down),xl,xh,yl,yh];
+        if down && s.last_touch.is_some() { return false; }
+        if !down && s.last_touch != Some([1,xl,xh,yl,yh]) { return false; }
+        let Some(h) = s.handle.as_ref() else { return false; };
+        h.send_hid_report(Instant::now(), &s.hid, &report);
+        s.last_touch = down.then_some(report);
+        s.lab_event(if down {"Lab touch pressed"} else {"Lab touch released"});
         true
     }
     fn lab_request_keyframe(&self) -> bool {
@@ -1866,7 +1896,8 @@ mod tests {
         assert_eq!(events.len(),64);
         assert_eq!(events[0].sequence,37);
         assert_eq!(events[63].sequence,100);
-        assert!(!d.lab_command(catplay_desktop::lab::Command::DayMode, 1));
+        assert!(d.lab_command(catplay_desktop::lab::Command::DayMode, 1).is_none());
+        assert!(!d.lab_touch(1, (500,500), true));
     }
 
     #[test]

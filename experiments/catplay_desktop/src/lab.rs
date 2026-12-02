@@ -38,6 +38,7 @@ pub enum Command {
     NightMode,
     LimitUi,
     RestoreUi,
+    TouchTest,
 }
 impl Command {
     pub fn label(self) -> &'static str {
@@ -46,7 +47,96 @@ impl Command {
             Self::NightMode => "Night mode",
             Self::LimitUi => "Limited UI on",
             Self::RestoreUi => "Limited UI off",
+            Self::TouchTest => "Test tap",
         }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Pending,
+    Accepted,
+    Rejected,
+    TimedOut,
+    Failed,
+}
+#[derive(Debug, Clone, Default)]
+pub struct Receipt(std::sync::Arc<std::sync::atomic::AtomicU8>);
+impl Receipt {
+    pub fn complete(&self, outcome: Outcome) {
+        if outcome != Outcome::Pending {
+            let _ = self.0.compare_exchange(
+                0,
+                outcome as u8,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+    pub fn outcome(&self) -> Outcome {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Outcome::Accepted,
+            2 => Outcome::Rejected,
+            3 => Outcome::TimedOut,
+            4 => Outcome::Failed,
+            _ => Outcome::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    Navigate(i32),
+    Scroll(i32),
+    Close,
+    Export,
+    Keyframe,
+    Arm(Command),
+    Confirm,
+    Target(u16, u16),
+}
+
+/// Shared draw/hit geometry. No dependence on the decoded raster size.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    scale: usize,
+    m: usize,
+    line: usize,
+    y0: usize,
+    footer: usize,
+    width: usize,
+}
+impl Layout {
+    fn new(width: usize, height: usize) -> Option<Self> {
+        if width < 280 || height < 220 {
+            return None;
+        }
+        let scale = (width / 440).clamp(1, 4).min((height / 260).max(1));
+        let m = 12 * scale;
+        let line = 15 * scale;
+        Some(Self {
+            scale,
+            m,
+            line,
+            y0: m + line * 2 + scale * 4,
+            footer: height.saturating_sub(line * 2),
+            width,
+        })
+    }
+    fn nav(&self, i: usize) -> (usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        (self.m + i * span / 5, self.m + (i + 1) * span / 5)
+    }
+    fn control(&self, i: usize) -> (usize, usize, usize, usize) {
+        let col = i % 2;
+        let row = i / 2;
+        let span = self.width.saturating_sub(self.m * 2);
+        (self.m + col * span / 2, self.y0 + row * self.line, span / 2, self.line)
+    }
+    fn target_rect(&self) -> (usize, usize, usize, usize) {
+        let top = self.y0 + 5 * self.line;
+        (self.m, top, self.width - self.m * 2, self.footer.saturating_sub(top + self.line))
     }
 }
 
@@ -133,6 +223,9 @@ pub struct Lab {
     protocol_events: Vec<ProtocolEvent>,
     armed: Option<(Command, u64)>,
     last_command_ms: Option<u64>,
+    pending: Option<(Command, u64, u64, Receipt)>,
+    touch_target: (u16, u16),
+    touch_hold: Option<(u64, (u16, u16), u64)>,
 }
 impl Default for Lab {
     fn default() -> Self {
@@ -149,6 +242,9 @@ impl Default for Lab {
             protocol_events: Vec::new(),
             armed: None,
             last_command_ms: None,
+            pending: None,
+            touch_target: (500, 500),
+            touch_hold: None,
         }
     }
 }
@@ -295,12 +391,142 @@ impl Lab {
             return;
         }
         self.last_command_ms = Some(now_ms);
-        self.status = if source.lab_command(cmd, generation) {
+        if self.pending.is_some() || self.touch_hold.is_some() {
+            self.status = "Another test is pending".into();
+            return;
+        }
+        if cmd == Command::TouchTest {
+            if source.lab_touch(generation, self.touch_target, true) {
+                self.touch_hold = Some((generation, self.touch_target, now_ms.saturating_add(120)));
+                self.status = "Test touch down; automatic release".into();
+                self.event(now_ms, "Test touch down");
+            } else {
+                self.status = "Touch unavailable".into();
+            }
+        } else if let Some(receipt) = source.lab_command(cmd, generation) {
             self.event(now_ms, cmd.label());
-            format!("{} requested; not acknowledged", cmd.label())
+            self.pending = Some((cmd, generation, now_ms, receipt));
+            self.status = format!("{} awaiting RTSP response", cmd.label());
         } else {
-            "Command unavailable: no current owned screen or busy".into()
-        };
+            self.status = "Command unavailable: no current owned screen or busy".into();
+        }
+    }
+    pub fn tick(&mut self, now_ms: u64, focused: bool, source: &dyn crate::PresentationSource) {
+        if !focused && self.armed.take().is_some() {
+            self.status = "Command cancelled: focus lost".into();
+            self.changed();
+        }
+        if let Some((generation, point, due)) = self.touch_hold {
+            if now_ms >= due || !self.visible || !focused {
+                let sent = source.lab_touch(generation, point, false);
+                self.touch_hold = None;
+                self.status = if sent {
+                    "Test tap sent (HID best effort)"
+                } else {
+                    "Touch ended or generation revoked"
+                }
+                .into();
+                self.event(now_ms, "Test touch ended");
+                self.changed();
+            }
+        }
+        if let Some((cmd, generation, started, receipt)) = self.pending.as_ref() {
+            let outcome = receipt.outcome();
+            let stale = self
+                .history
+                .back()
+                .and_then(|s| s.session)
+                .and_then(|s| s.generation)
+                .is_some_and(|g| g != *generation);
+            if outcome != Outcome::Pending || stale || now_ms.saturating_sub(*started) > 11000 {
+                let detail = if stale {
+                    "Session changed"
+                } else {
+                    match outcome {
+                        Outcome::Accepted => "RTSP accepted",
+                        Outcome::Rejected => "RTSP rejected",
+                        Outcome::TimedOut => "RTSP timeout",
+                        Outcome::Failed => "RTSP failed",
+                        Outcome::Pending => "Response not observed",
+                    }
+                };
+                self.status = format!("{}: {detail}", cmd.label());
+                self.event(now_ms, detail);
+                self.pending = None;
+                self.changed();
+            }
+        }
+    }
+    pub fn release_test(&mut self, source: &dyn crate::PresentationSource) {
+        if let Some((generation, point, _)) = self.touch_hold.take() {
+            source.lab_touch(generation, point, false);
+        }
+        self.armed = None;
+    }
+    pub fn hit(&self, width: usize, height: usize, x: usize, y: usize) -> Option<Click> {
+        if !self.visible || x >= width || y >= height {
+            return None;
+        }
+        let l = Layout::new(width, height)?;
+        if y >= l.m + l.line && y < l.m + 2 * l.line {
+            for (i, c) in [
+                Click::Navigate(-1),
+                Click::Navigate(1),
+                Click::Scroll(-1),
+                Click::Scroll(1),
+                Click::Close,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (a, b) = l.nav(i);
+                if x >= a && x < b {
+                    return Some(c);
+                }
+            }
+        }
+        if self.controls_page() {
+            for (i, c) in [
+                Click::Keyframe,
+                Click::Export,
+                Click::Arm(Command::DayMode),
+                Click::Arm(Command::NightMode),
+                Click::Arm(Command::LimitUi),
+                Click::Arm(Command::RestoreUi),
+                Click::Arm(Command::TouchTest),
+                Click::Confirm,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (a, b, w, h) = l.control(i);
+                if y >= b && y < b + h && x >= a && x < a + w && b + h <= l.footer {
+                    return Some(c);
+                }
+            }
+            let (a, b, w, h) = l.target_rect();
+            if w > 0 && h >= l.scale * 8 && x >= a && x < a + w && y >= b && y < b + h {
+                return Some(Click::Target(((x - a) * 1000 / w) as u16, ((y - b) * 1000 / h) as u16));
+            }
+        }
+        None
+    }
+    pub fn click(&mut self, hit: Click, now_ms: u64, source: &dyn crate::PresentationSource, dir: Option<&Path>) {
+        match hit {
+            Click::Navigate(d) => self.navigate(d),
+            Click::Scroll(d) => self.scroll(d),
+            Click::Close => self.toggle(),
+            Click::Export => self.export(dir),
+            Click::Keyframe => self.keyframe(now_ms, source),
+            Click::Arm(c) => self.arm_command(c),
+            Click::Confirm => self.confirm_command(now_ms, source),
+            Click::Target(x, y) => {
+                self.touch_target = (x, y);
+                self.armed = None;
+                self.status = format!("Target {}%, {}%; select Test tap", x / 10, y / 10);
+                self.changed();
+            }
+        }
     }
     pub fn export(&mut self, directory: Option<&Path>) {
         self.changed();
@@ -403,21 +629,29 @@ mod render {
             if w < 280 || h < 220 {
                 return;
             }
-            let scale = (w / 440).clamp(1, 4).min((h / 260).max(1));
-            let m = 12 * scale;
-            let line = 15 * scale;
-            text(b, w, h, m, m, "CATPLAY / RECEIVER LAB", scale, ACCENT);
+            let Some(l) = Layout::new(w, h) else {
+                return;
+            };
+            let (scale, m, line) = (l.scale, l.m, l.line);
             let page = Page::ALL[self.page];
             text(
                 b,
                 w,
                 h,
                 m,
-                m + line,
-                &format!("{}/{}  {}  [LEFT / RIGHT]", self.page + 1, Page::ALL.len(), page.name()),
+                m,
+                &format!("RECEIVER LAB / {} ({}/{})", page.name(), self.page + 1, Page::ALL.len()),
                 scale,
-                MUTED,
+                ACCENT,
             );
+            for (i, label) in ["< PREV", "NEXT >", "UP", "DOWN", "CLOSE"]
+                .into_iter()
+                .enumerate()
+            {
+                let (a, z) = l.nav(i);
+                rect(b, w, h, a, m + line, z - a - 1, line - 2, CARD);
+                text(b, w, h, a + scale, m + line + scale * 3, label, scale, TEXT);
+            }
             let s = self.history.back().copied().unwrap_or_default();
             let x = s.session.unwrap_or_default();
             let d = s.source;
@@ -555,6 +789,75 @@ mod render {
                     row("Other protocol commands", "Not implemented".into());
                 }
             }
+            if page == Page::Controls {
+                for (i, label) in [
+                    "F6 KEYFRAME",
+                    "F8 EXPORT",
+                    "F3 DAY",
+                    "F4 NIGHT",
+                    "F5 LIMIT UI",
+                    "F7 RESTORE UI",
+                    "F9 TEST TAP",
+                    "ENTER SEND",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (x, y, bw, bh) = l.control(i);
+                    if y + bh > l.footer {
+                        continue;
+                    }
+                    rect(
+                        b,
+                        w,
+                        h,
+                        x,
+                        y,
+                        bw - 2,
+                        bh - 2,
+                        if i == 7 && self.armed.is_some() { 0x365a50 } else { CARD },
+                    );
+                    text(b, w, h, x + scale * 2, y + scale * 3, label, scale, TEXT);
+                }
+                let (x, y, bw, bh) = l.target_rect();
+                if bh >= scale * 8 {
+                    text(b, w, h, m, y - line, "PARKED BENCH / SELECT TAP TARGET", scale, MUTED);
+                    rect(b, w, h, x, y, bw, bh, CARD);
+                    for i in 1..3 {
+                        rect(b, w, h, x + i * bw / 3, y, 1, bh, MUTED);
+                        rect(b, w, h, x, y + i * bh / 3, bw, 1, MUTED);
+                    }
+                    let tx = x + bw * usize::from(self.touch_target.0) / 1000;
+                    let ty = y + bh * usize::from(self.touch_target.1) / 1000;
+                    rect(b, w, h, tx.saturating_sub(scale * 3), ty, scale * 6, scale, ACCENT);
+                    rect(b, w, h, tx, ty.saturating_sub(scale * 3), scale, scale * 6, ACCENT);
+                }
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer,
+                    if self.status.is_empty() {
+                        "Select a command then Enter / send"
+                    } else {
+                        &self.status
+                    },
+                    scale,
+                    ACCENT,
+                );
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer + line,
+                    "HID target is schematic; check phone UI first",
+                    scale,
+                    MUTED,
+                );
+                return;
+            }
             let y0 = m + line * 2 + scale * 4;
             let footer = h.saturating_sub(line * 2);
             let graph_h = if page == Page::Overview && h >= 400 { h / 5 } else { 0 };
@@ -666,6 +969,24 @@ mod tests {
         assert_eq!(lab.armed, Some((Command::NightMode, 7)));
         lab.navigate(1);
         assert!(lab.armed.is_none());
+    }
+    #[test]
+    fn receipt_is_terminal_and_mouse_hits_controls() {
+        let r = Receipt::default();
+        assert_eq!(r.outcome(), Outcome::Pending);
+        r.complete(Outcome::Accepted);
+        r.complete(Outcome::Rejected);
+        assert_eq!(r.outcome(), Outcome::Accepted);
+        let mut lab = Lab::default();
+        lab.toggle();
+        lab.navigate(-1);
+        let l = Layout::new(800, 480).unwrap();
+        let (x, y, _, _) = l.control(7);
+        assert_eq!(lab.hit(800, 480, x + 1, y + 1), Some(Click::Confirm));
+        let (x, y, w, h) = l.target_rect();
+        assert_eq!(lab.hit(800, 480, x + w / 2, y + h / 2), Some(Click::Target(500, 500)));
+        lab.toggle();
+        assert_eq!(lab.hit(800, 480, x + 1, y + 1), None);
     }
     #[test]
     fn missing_snapshot_does_not_invent_disconnect() {

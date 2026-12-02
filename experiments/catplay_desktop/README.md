@@ -226,3 +226,17 @@ Enter to explicitly dispatch a best-effort command. Commands are generation
 fenced and rate limited; no acknowledgement or active controller state is
 inferred. Use only on a parked bench. Synthetic touch injection remains deferred
 until its target preview and input ownership behavior can be validated.
+
+
+Receiver Lab mouse controls: clickable previous/next, scrolling and close
+buttons, command buttons and a separate confirmation button. The Controls
+page includes a schematic normalized touch-target grid (not a phone
+preview); F9 or Test tap, then Enter/Send requests a 120 ms single-touch
+press/release on the current generation. Release is attempted on focus loss,
+lab exit or normal shutdown, with existing receiver ownership revocation
+responsible for releasing stale sessions. Use only on a parked bench;
+inspect the actual phone UI before sending touch. Mode commands now report
+the actual RTSP acceptance/rejection/timeout/failure, not proof the phone
+changed UI state. HID test reports are still best effort, without an
+application-level acknowledgment. Mouse input is polled; very short clicks
+may be missed by the native backend.

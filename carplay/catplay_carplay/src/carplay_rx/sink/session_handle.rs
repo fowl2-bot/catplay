@@ -77,6 +77,15 @@ impl AirPlayReceiverHandle for AirPlayReceiverHandleImpl {
         }
     }
 
+    fn send_command_observed(
+        &self, cmd: Command,
+        complete: Box<dyn FnOnce(RtspResult<crate::rtsp_frame::RtspResponse>) + Send + 'static>,
+    ) -> RtspResult<()> {
+        let fut = self.send_command(cmd)?;
+        self.task_queue.unbounded_send(async move { complete(fut.await); }.boxed())
+            .map_err(|_| RtspError::Closed)
+    }
+
     fn send_command_and_forget(&self, cmd: Command) {
         let start = Instant::now();
         match self.send_command(cmd.clone()) {

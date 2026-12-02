@@ -782,6 +782,8 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let mut lab = crate::lab::Lab::default();
+    let mut lab_mouse_down = false;
+    let mut projection_mouse_fenced = false;
     let mut lab_cpu_stamp = None;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
@@ -817,7 +819,7 @@ fn run_source_combined(
                 lab.toggle();
                 if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
             } else if lab.visible {
-                for key in &keys {
+                for key in keys.iter().filter(|_| window.is_active()) {
                     match key {
                         Key::Escape => lab.toggle(),
                         Key::Left => lab.navigate(-1),
@@ -828,7 +830,8 @@ fn run_source_combined(
                         Key::F4 => lab.arm_command(crate::lab::Command::NightMode),
                         Key::F5 => lab.arm_command(crate::lab::Command::LimitUi),
                         Key::F7 => lab.arm_command(crate::lab::Command::RestoreUi),
-                        Key::Enter => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
+                        Key::F9 => lab.arm_command(crate::lab::Command::TouchTest),
+                        Key::Enter if !keys.iter().any(|k| matches!(k, Key::F3|Key::F4|Key::F5|Key::F7|Key::F9)) => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
                         Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
                         Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
                         _ => {}
@@ -862,7 +865,25 @@ fn run_source_combined(
                     }
                 }
             }
+            let mouse_down = window.get_mouse_down(MouseButton::Left);
+            let now_ms = start.elapsed().as_millis() as u64;
+            if lab.visible && panel_was_visible && window.is_active() && mouse_down && !lab_mouse_down {
+                if let Some((x,y)) = window.get_unscaled_mouse_pos(MouseMode::Discard) {
+                    let (w,h)=window.get_size();
+                    if x>=0. && y>=0. {
+                        if let Some(hit)=lab.hit(w,h,x as usize,y as usize) {
+                            lab.click(hit,now_ms,&*source,config_path.and_then(|p|p.parent()));
+                        }
+                    }
+                }
+            }
+            lab_mouse_down=mouse_down;
+            lab.tick(now_ms,window.is_active(),&*source);
             let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
+            // A mouse press that began on a local UI must never become a
+            // projection touch when that UI closes.
+            if ui_visible || panel_was_visible { projection_mouse_fenced = true; }
+            else if !mouse_down { projection_mouse_fenced=false; }
             if !lab.visible { lab_cpu_stamp = None; }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
@@ -1049,6 +1070,8 @@ fn run_source_combined(
             let active = window.is_active()
                 && source.display_size() == (dw, dh)
                 && !ui_visible
+                && !panel_was_visible
+                && !projection_mouse_fenced
                 && shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
@@ -1354,6 +1377,7 @@ fn run_source_combined(
         }
         Ok(())
     })();
+    lab.release_test(&*source);
     if let Some(inhibitor) = inhibitor.as_ref() {
         inhibitor.release_if_active();
     }
