@@ -73,10 +73,10 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, bool), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -89,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
     let mut microphone = false;
     let mut network_mode = NetworkMode::Hotspot;
+    let mut multitouch = false;
     let (signer, consumed) = parse_signer(&args[4..])?;
     let mut i = 4 + consumed;
     while i < args.len() {
@@ -105,11 +106,12 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
                 }
                 microphone = true;
             }
+            "--multitouch" => multitouch = true,
             unknown => return Err(format!("unknown argument: {unknown}").into()),
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode, multitouch))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -159,7 +161,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode) = parse_args(&args)?;
+    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, multitouch) = parse_args(&args)?;
     // Validate credentials before creating persistent identity or starting radio work.
     let mfi = open_signer(&signer)?;
     if mfi.read_certificate()?.is_empty() {
@@ -205,6 +207,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => DesktopSettings::default(),
     };
     let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
+    desktop.request_multitouch(multitouch);
     let mut panel = SettingsPanel::new(initial);
     let reconnect = Arc::new(AtomicBool::new(false));
     let worker_reconnect = reconnect.clone();
@@ -422,7 +425,7 @@ mod signer_tests {
 
     #[test]
     fn local_signer_with_spaces_and_following_options() {
-        let (_, _, _, signer, state, _, mode) = parse_args(&args(&[
+        let (_, _, _, signer, state, _, mode, _) = parse_args(&args(&[
             "--live", "adapter", "WiFi", "Lab", "--local-mfi-dir",
             "C:/a directory", "--state-dir", "C:/state",
         ])).unwrap();
@@ -433,10 +436,19 @@ mod signer_tests {
 
     #[test]
     fn explicit_existing_lan_mode() {
-        let (_, _, _, _, _, _, mode) = parse_args(&args(&[
+        let (_, _, _, _, _, _, mode, _) = parse_args(&args(&[
             "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan"
         ])).unwrap();
         assert_eq!(mode, NetworkMode::ExistingLan);
+    }
+
+    #[test]
+    fn multitouch_is_explicit_opt_in() {
+        let base = ["--live", "adapter", "WiFi", "Lab", "127.0.0.1:19002"];
+        assert!(!parse_args(&args(&base)).unwrap().7);
+        let mut opted_in = args(&base);
+        opted_in.push("--multitouch".into());
+        assert!(parse_args(&opted_in).unwrap().7);
     }
 
     #[test]

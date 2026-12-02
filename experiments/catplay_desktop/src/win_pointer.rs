@@ -5,8 +5,8 @@
 //! synthesized mouse events (MI_WP_SIGNATURE) so mouse-as-touch fallback does
 //! not double-emit when a real pointer contact is present.
 //!
-//! Single-touch only. Multitouch must remain gated on negotiated HID/protocol
-//! support.
+//! Captures at most two native contacts. Presentation selects the wire format
+//! according to the session capability; never infers it from native pointers.
 
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
 
@@ -43,7 +43,7 @@ const MAX_EVENTS: usize = 256;
 #[derive(Default)]
 struct PointerQueue {
     events: VecDeque<PointerEvent>,
-    active: Option<PointerEvent>,
+    active: [Option<PointerEvent>; 2],
     reset: bool,
 }
 
@@ -52,31 +52,45 @@ impl PointerQueue {
         if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen) {
             return;
         }
-        match event.phase {
-            PointerPhase::Down if self.active.is_none() => {},
-            PointerPhase::Update | PointerPhase::Up | PointerPhase::Cancel
-                if self.active.is_some_and(|old| old.id == event.id) => {},
+        let existing = self.active.iter().position(|old| old.is_some_and(|e| e.id == event.id));
+        let mut slot = match event.phase {
+            PointerPhase::Down if existing.is_none() => match self.active.iter().position(Option::is_none) {
+                Some(slot) => slot,
+                None => return,
+            },
+            PointerPhase::Update | PointerPhase::Up | PointerPhase::Cancel => match existing {
+                Some(slot) => slot,
+                None => return,
+            },
             _ => return,
+        };
+        if event.phase == PointerPhase::Update
+            && self.events.back().is_some_and(|e| e.id == event.id && e.phase == PointerPhase::Update)
+        {
+            self.active[slot] = Some(event);
+            *self.events.back_mut().expect("checked above") = event;
+            return;
         }
         if self.events.len() == MAX_EVENTS {
-            // A queued update can be coalesced, but losing a Down/Up boundary
-            // can leave the presentation contact stuck. Fail closed instead.
             if let Some(i) = self.events.iter().position(|e| e.phase == PointerPhase::Update) {
                 self.events.remove(i);
             } else {
-                self.events.clear();
-                self.active = None;
-                self.reset = true;
-                if event.phase != PointerPhase::Down {
-                    return;
-                }
+                self.reset();
+                if event.phase != PointerPhase::Down { return; }
+                slot = 0;
             }
         }
-        self.active = match event.phase {
+        self.active[slot] = match event.phase {
             PointerPhase::Down | PointerPhase::Update => Some(event),
             PointerPhase::Up | PointerPhase::Cancel => None,
         };
         self.events.push_back(event);
+    }
+
+    fn reset(&mut self) {
+        self.events.clear();
+        self.active = [None; 2];
+        self.reset = true;
     }
 
     fn drain(&mut self) -> (bool, Vec<PointerEvent>) {
@@ -102,7 +116,14 @@ const WM_POINTERUPDATE: UINT = 0x0245;
 const WM_POINTERDOWN: UINT = 0x0246;
 const WM_POINTERUP: UINT = 0x0247;
 const WM_POINTERCAPTURECHANGED: UINT = 0x024C;
-const WM_POINTERLEAVE: UINT = 0x0249;
+const WM_POINTERLEAVE: UINT = 0x024A;
+const POINTER_FLAG_CANCELED: u32 = 0x00008000;
+const SM_DIGITIZER: i32 = 94;
+const SM_MAXIMUMTOUCHES: i32 = 95;
+const NID_INTEGRATED_TOUCH: i32 = 0x01;
+const NID_EXTERNAL_TOUCH: i32 = 0x02;
+const NID_MULTI_INPUT: i32 = 0x40;
+const NID_READY: i32 = 0x80;
 const MI_WP_SIGNATURE: usize = 0xFF515700;
 const MI_WP_SIGNATURE_MASK: usize = 0xFFFFFF00;
 const PT_TOUCH: u32 = 2;
@@ -141,6 +162,7 @@ type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
 #[link(name = "user32")]
 unsafe extern "system" {
     unsafe fn GetPointerInfo(pointerId: u32, pointerInfo: *mut POINTER_INFO) -> BOOL;
+    unsafe fn GetSystemMetrics(nIndex: i32) -> i32;
     unsafe fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: LONG_PTR) -> LONG_PTR;
     unsafe fn CallWindowProcW(lpPrevWndFunc: WNDPROC, hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     unsafe fn GetPropW(hWnd: HWND, lpString: *const u16) -> isize;
@@ -221,12 +243,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             let pointer_id = (wparam & 0xFFFF) as u32;
             let mut info = POINTER_INFO::default();
             let got_info = unsafe { GetPointerInfo(pointer_id, &mut info) } != 0;
-            let phase = match msg {
+            let phase = if got_info && info.pointerFlags & POINTER_FLAG_CANCELED != 0 { PointerPhase::Cancel } else { match msg {
                 WM_POINTERDOWN => PointerPhase::Down,
                 WM_POINTERUP => PointerPhase::Up,
                 WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE => PointerPhase::Cancel,
                 _ => PointerPhase::Update,
-            };
+            }};
             let (kind, x, y, has_pos) = if got_info {
                 let mut pt = info.ptPixelLocation;
                 let converted = unsafe { ScreenToClient(hwnd, &mut pt) } != 0;
@@ -241,7 +263,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             };
 
             if let Ok(mut guard) = mutex.lock() {
-                let tracked = guard.queue.active.filter(|event| event.id == pointer_id);
+                let tracked = guard.queue.active.iter().flatten().find(|event| event.id == pointer_id).copied();
                 let is_cancel_like = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
                 if !has_pos && !(tracked.is_some() && is_cancel_like) {
                     // No reliable info; ignore unless it's a terminal event for tracked contact.
@@ -264,6 +286,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
                 }
             }
             // Let minifb/DefWindowProc also process; we only observe.
+        }
+        0x0008 | 0x001F => { // WM_KILLFOCUS / WM_CANCELMODE
+            if let Ok(mut guard) = mutex.lock() { guard.queue.reset(); }
         }
         0x0200..=0x020E => {
             // Suppress synthesized mouse from touch/pen to avoid double input.
@@ -318,6 +343,14 @@ impl Capture {
     pub fn controls(&self, enabled: bool) -> (bool, Vec<crate::input::Action>) {
         let Ok(mut guard) = self.state.lock() else { return (true, Vec::new()); };
         guard.controls.drain(enabled)
+    }
+
+    /// A successful subclass alone doesn't imply a multi-contact digitizer.
+    pub fn supports_multitouch(&self) -> bool {
+        let digitizer = unsafe { GetSystemMetrics(SM_DIGITIZER) };
+        digitizer & (NID_READY | NID_MULTI_INPUT) == (NID_READY | NID_MULTI_INPUT)
+            && digitizer & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH) != 0
+            && unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) } >= 2
     }
 
     pub fn drain(&self) -> (bool, Vec<PointerEvent>) {
@@ -375,21 +408,26 @@ mod tests {
         s.push_event(ev(7, PointerPhase::Down, 10.0, 20.0));
         s.push_event(ev(7, PointerPhase::Update, 11.0, 21.0));
         s.push_event(ev(7, PointerPhase::Cancel, 11.0, 21.0));
-        assert!(s.active.is_none());
+        assert!(s.active.iter().all(Option::is_none));
         assert_eq!(s.events.back().unwrap().phase, PointerPhase::Cancel);
     }
 
     #[test]
-    fn secondary_contact_and_hover_do_not_replace_tracked_contact() {
+    fn two_contacts_and_hover_or_third_are_bounded() {
         let mut s = PointerQueue::default();
         s.push_event(ev(2, PointerPhase::Update, 0.0, 0.0));
         assert!(s.events.is_empty());
         s.push_event(ev(1, PointerPhase::Down, 0.0, 0.0));
         s.push_event(ev(2, PointerPhase::Down, 1.0, 1.0));
+        s.push_event(ev(3, PointerPhase::Down, 1.0, 1.0));
         s.push_event(ev(2, PointerPhase::Update, 2.0, 2.0));
         s.push_event(ev(1, PointerPhase::Cancel, 0.0, 0.0));
-        assert_eq!(s.events.len(), 2);
-        assert!(s.active.is_none());
+        assert_eq!(s.events.len(), 4);
+        assert!(s.active[0].is_none());
+        assert_eq!(s.active[1].unwrap().id, 2);
+        s.reset();
+        assert!(s.active.iter().all(Option::is_none));
+        assert_eq!(s.drain(), (true, vec![]));
     }
 
     #[test]

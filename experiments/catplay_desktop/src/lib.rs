@@ -74,6 +74,11 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
     fn supports_controls(&self) -> bool { false }
     fn send_control(&self, _generation: u64, _action: input::Action) -> bool { false }
+    /// Native capture must be installed before a receiver can advertise multitouch.
+    fn native_touch_capture_ready(&self, _ready: bool) {}
+    /// True only for a current generation using the advertised two-slot descriptor.
+    fn multitouch_active(&self, _generation: u64) -> bool { false }
+    fn send_multitouch(&self, _generation: u64, _report: [u8; 12]) -> bool { false }
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
     /// Read PCM only for the supplied epoch. Epoch-tracked implementations
@@ -161,6 +166,9 @@ pub mod ui;
 
 #[cfg(any(test, all(feature = "desktop", windows)))]
 pub mod win_pointer;
+
+#[cfg(any(test, all(feature = "desktop", windows)))]
+pub mod multitouch;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
