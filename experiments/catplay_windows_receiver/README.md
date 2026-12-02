@@ -99,3 +99,22 @@ timestamp span, mean popped-frame residence and lifetime peak. They distinguish
 actual queuing delay from configured capacity; popped frames include packets
 subsequently rejected by timestamp validation. These diagnostics do not change
 frame pacing or queue admission.
+
+
+### Remembered phone selection
+
+Existing-LAN mode with `--state-dir` remembers the explicitly selected Classic
+Bluetooth address in a separate state file. Startup re-enumerates paired Classic
+devices and verifies the address and current pairing before using it, without
+printing the address or opening the picker. If no saved peer is available, an
+interactive selection is required; another phone is never silently substituted.
+
+The picker and `--list-paired-peers` default to phone-class devices reported by
+Windows. This is a Bluetooth class heuristic, not proof of CarPlay compatibility.
+For misclassified phones, use `--all-paired-peers` (or
+`--list-paired-peers --all-paired-peers`). Use `--choose-phone` to select a different
+phone; cancelling keeps the old selection. `--forget-phone` with live startup
+forgets the selection and requests a new one; `--forget-phone --state-dir DIR`
+alone only forgets the selection, leaving pairing credentials intact.
+The PowerShell launcher accepts `-ChoosePhone`, `-ForgetPhone`, and
+`-AllPairedPeers`. Without a state directory no peer selection is persisted.

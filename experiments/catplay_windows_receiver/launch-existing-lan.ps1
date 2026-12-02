@@ -5,6 +5,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Ssid,
     [Parameter(Mandatory=$true)][string]$MfiDirectory,
     [Parameter(Mandatory=$true)][string]$StateDirectory,
+    [switch]$ChoosePhone,
+    [switch]$ForgetPhone,
+    [switch]$AllPairedPeers,
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -107,7 +110,11 @@ try {
     $env:CATPLAY_BT_DIAGNOSTICS = "1"
     $env:CATPLAY_LAN_WIFI_PASSWORD = $password
     $password = $null
-    & $Receiver --live default $Interface $Ssid --local-mfi-dir $MfiDirectory --state-dir $StateDirectory --existing-lan
+    $peerOptions = @()
+    if ($ChoosePhone) { $peerOptions += '--choose-phone' }
+    if ($ForgetPhone) { $peerOptions += '--forget-phone' }
+    if ($AllPairedPeers) { $peerOptions += '--all-paired-peers' }
+    & $Receiver --live default $Interface $Ssid --local-mfi-dir $MfiDirectory --state-dir $StateDirectory --existing-lan @peerOptions
     Write-Host "Receiver exit: $LASTEXITCODE"
 } finally {
     Remove-Item Env:CATPLAY_BT_DIAGNOSTICS -ErrorAction SilentlyContinue
