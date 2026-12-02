@@ -753,10 +753,10 @@ fn lab_protocol_details(info: &InfoMessageResponse) -> catplay_desktop::lab::Pro
 }
 
 impl PresentationSource for Desktop {
-    fn lab_session(&self) -> Option<catplay_desktop::lab::Session> {
+    fn lab_observation(&self) -> Option<catplay_desktop::lab::Observation> {
         let s = self.0.try_lock().ok()?;
         let audio = |a: &Option<Audio>| a.as_ref().map(|a| (a.format.sample_rate, a.format.channels_per_frame as u16, a.playing));
-        Some(catplay_desktop::lab::Session {
+        let session=catplay_desktop::lab::Session {
             connected: s.session.is_some(),
             screen_owned: s.visible,
             screen_configured: s.configured,
@@ -770,13 +770,10 @@ impl PresentationSource for Desktop {
             generation: s.video_generation,
             reconnect_required: s.reconnect_required,
             input: s.lab_input_caps,
+        };
+        Some(catplay_desktop::lab::Observation {
+            session, protocol:s.lab_protocol.clone(), events:s.lab_events.iter().copied().collect()
         })
-    }
-    fn lab_protocol(&self) -> Option<Arc<catplay_desktop::lab::ProtocolDetails>> {
-        self.0.try_lock().ok()?.lab_protocol.clone()
-    }
-    fn lab_events(&self) -> Option<Vec<catplay_desktop::lab::ProtocolEvent>> {
-        Some(self.0.try_lock().ok()?.lab_events.iter().copied().collect())
     }
     fn lab_command(&self, cmd: catplay_desktop::lab::Command, generation: u64) -> Option<catplay_desktop::lab::Receipt> {
         use catplay_carplay::{msg::{Command, CommandSetNightMode, CommandSetLimitedUI}, rtsp_frame::HttpStatus};
@@ -1959,7 +1956,7 @@ mod tests {
             let mut s = d.0.lock().unwrap();
             for _ in 0..100 { s.lab_event("Test"); }
         }
-        let events = d.lab_events().unwrap();
+        let events = d.lab_observation().unwrap().events;
         assert_eq!(events.len(),64);
         assert_eq!(events[0].sequence,37);
         assert_eq!(events[63].sequence,100);

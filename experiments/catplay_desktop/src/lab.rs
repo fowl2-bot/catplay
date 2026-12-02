@@ -186,6 +186,7 @@ impl Receipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Click {
     Navigate(i32),
+    Page(usize),
     Scroll(i32),
     Close,
     Export,
@@ -210,17 +211,22 @@ impl Layout {
         if width < 280 || height < 220 {
             return None;
         }
-        let scale = (width / 440).clamp(1, 4).min((height / 260).max(1));
+        let scale = (width / 440).clamp(1, 4).min((height / 300).max(1));
         let m = 12 * scale;
         let line = 15 * scale;
         Some(Self {
             scale,
             m,
             line,
-            y0: m + line * 2 + scale * 4,
+            y0: m + line * 3 + scale * 4,
             footer: height.saturating_sub(line * 2),
             width,
         })
+    }
+    fn tab(&self, i: usize) -> (usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        let n = Page::ALL.len();
+        (self.m + i * span / n, self.m + (i + 1) * span / n)
     }
     fn nav(&self, i: usize) -> (usize, usize) {
         let span = self.width.saturating_sub(self.m * 2);
@@ -262,6 +268,14 @@ pub struct Session {
     pub input: InputCapabilities,
 }
 
+/// One coherent observation of the receiver session, advertisement and
+/// event ring. Missing means the receiver lock was unavailable.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub session: Session,
+    pub protocol: Option<std::sync::Arc<ProtocolDetails>>,
+    pub events: Vec<ProtocolEvent>,
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sample {
     pub elapsed_ms: u64,
@@ -329,6 +343,7 @@ pub struct Lab {
     last_keyframe_ms: Option<u64>,
     protocol: Option<std::sync::Arc<ProtocolDetails>>,
     protocol_events: Vec<ProtocolEvent>,
+    protocol_current: bool,
     armed: Option<(Command, u64)>,
     last_command_ms: Option<u64>,
     pending: Option<(Command, u64, u64, Receipt)>,
@@ -348,6 +363,7 @@ impl Default for Lab {
             last_keyframe_ms: None,
             protocol: None,
             protocol_events: Vec::new(),
+            protocol_current: false,
             armed: None,
             last_command_ms: None,
             pending: None,
@@ -419,20 +435,30 @@ impl Lab {
         self.events.push_back(Event { elapsed_ms, kind });
     }
     pub fn toggle(&mut self) {
-        self.armed = None;
+        if self.armed.take().is_some() {
+            self.status.clear();
+        }
         self.visible = !self.visible;
         self.offset = 0;
         self.changed();
     }
     pub fn navigate(&mut self, direction: i32) {
-        self.armed = None;
-        self.changed();
-        self.page = (self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize;
+        self.select_page((self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize);
+    }
+    pub fn select_page(&mut self, page: usize) {
+        if page >= Page::ALL.len() || self.page == page {
+            return;
+        }
+        if self.armed.take().is_some() {
+            self.status.clear();
+        }
+        self.page = page;
         self.offset = 0;
+        self.changed();
     }
     pub fn scroll(&mut self, direction: i32) {
         self.changed();
-        self.offset = (self.offset as i32 + direction).clamp(0, 255) as usize;
+        self.offset = (self.offset as i32 + direction).clamp(0, 65535) as usize;
     }
     pub fn controls_page(&self) -> bool {
         Page::ALL[self.page] == Page::Controls
@@ -473,15 +499,18 @@ impl Lab {
             self.status = "Keyframe unavailable: no current owned screen or busy".into();
         }
     }
-    pub fn observe_protocol(&mut self, details: Option<std::sync::Arc<ProtocolDetails>>, events: Option<Vec<ProtocolEvent>>) {
-        self.protocol = details;
-        if let Some(mut events) = events {
-            if events.len() > EVENTS {
-                events.drain(..events.len() - EVENTS);
+    pub fn observe(&mut self, observation: Option<Observation>) -> Option<Session> {
+        self.protocol_current = observation.is_some();
+        let session = observation.map(|mut o| {
+            self.protocol = o.protocol;
+            if o.events.len() > EVENTS {
+                o.events.drain(..o.events.len() - EVENTS);
             }
-            self.protocol_events = events;
-        }
+            self.protocol_events = o.events;
+            o.session
+        });
         self.changed();
+        session
     }
     pub fn arm_command(&mut self, command: Command) {
         let allowed_page = match command {
@@ -579,8 +608,7 @@ impl Lab {
                 .history
                 .back()
                 .and_then(|s| s.session)
-                .and_then(|s| s.generation)
-                .is_some_and(|g| g != *generation);
+                .is_some_and(|s| s.generation != Some(*generation) || !s.connected || !s.screen_owned);
             if outcome != Outcome::Pending || stale || now_ms.saturating_sub(*started) > 11000 {
                 let detail = if stale {
                     "Session changed"
@@ -612,6 +640,14 @@ impl Lab {
         }
         let l = Layout::new(width, height)?;
         if y >= l.m + l.line && y < l.m + 2 * l.line {
+            for i in 0..Page::ALL.len() {
+                let (a, b) = l.tab(i);
+                if x >= a && x < b {
+                    return Some(Click::Page(i));
+                }
+            }
+        }
+        if y >= l.m + 2 * l.line && y < l.m + 3 * l.line {
             for (i, c) in [
                 Click::Navigate(-1),
                 Click::Navigate(1),
@@ -669,6 +705,7 @@ impl Lab {
     pub fn click(&mut self, hit: Click, now_ms: u64, source: &dyn crate::PresentationSource, dir: Option<&Path>) {
         match hit {
             Click::Navigate(d) => self.navigate(d),
+            Click::Page(i) => self.select_page(i),
             Click::Scroll(d) => self.scroll(d),
             Click::Close => self.toggle(),
             Click::Export => self.export(dir),
@@ -715,6 +752,7 @@ impl Lab {
     pub fn export_json(&self) -> Value {
         json!({"schema": 2, "sample_interval": "approximately 1 second",
             "events_are_sampled_changes": true,
+            "protocol_capabilities_current":self.protocol_current,
             "protocol_capabilities":self.protocol.as_ref().map(|p| &p.rows),
             "protocol_events_clock":"receiver lifetime monotonic milliseconds",
             "protocol_events":self.protocol_events.iter().map(|e|json!({"sequence":e.sequence,"elapsed_ms":e.elapsed_ms,"kind":e.kind})).collect::<Vec<_>>(),
@@ -739,6 +777,31 @@ fn sample_json(s: &Sample) -> Value {
                 "audio_latency_rows":a.audio_latency_rows}))}))})
 }
 
+/// Split a diagnostic value on character boundaries, preferring whitespace
+/// and separators. Every character stays inspectable; no hidden suffix.
+fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = (start + width).min(chars.len());
+        let split = if end < chars.len() {
+            (start + 1..end)
+                .rev()
+                .find(|&i| chars[i - 1].is_whitespace() || matches!(chars[i - 1], ',' | '|' | '/'))
+                .unwrap_or(end)
+        } else {
+            end
+        };
+        out.push(chars[start..split].iter().collect::<String>());
+        start = split;
+    }
+    out
+}
 #[cfg(feature = "desktop")]
 mod render {
     use super::*;
@@ -776,7 +839,7 @@ mod render {
             .unwrap_or_else(|| "No stream".into())
     }
     impl Lab {
-        pub fn render(&self, b: &mut [u32], w: usize, h: usize) {
+        pub fn render(&mut self, b: &mut [u32], w: usize, h: usize) {
             if w.checked_mul(h) != Some(b.len()) {
                 return;
             }
@@ -799,13 +862,39 @@ mod render {
                 scale,
                 ACCENT,
             );
+            for (i, label) in ["HOME", "VIDEO", "AUDIO", "CAPS", "EVENT", "INPUT", "CTRL"]
+                .into_iter()
+                .enumerate()
+            {
+                let (a, z) = l.tab(i);
+                rect(
+                    b,
+                    w,
+                    h,
+                    a,
+                    m + line,
+                    z - a - 1,
+                    line - 2,
+                    if i == self.page { 0x365a50 } else { CARD },
+                );
+                text(
+                    b,
+                    w,
+                    h,
+                    a + scale,
+                    m + line + scale * 3,
+                    label,
+                    scale,
+                    if i == self.page { ACCENT } else { TEXT },
+                );
+            }
             for (i, label) in ["< PREV", "NEXT >", "UP", "DOWN", "CLOSE"]
                 .into_iter()
                 .enumerate()
             {
                 let (a, z) = l.nav(i);
-                rect(b, w, h, a, m + line, z - a - 1, line - 2, CARD);
-                text(b, w, h, a + scale, m + line + scale * 3, label, scale, TEXT);
+                rect(b, w, h, a, m + 2 * line, z - a - 1, line - 2, CARD);
+                text(b, w, h, a + scale, m + 2 * line + scale * 3, label, scale, TEXT);
             }
             let s = self.history.back().copied().unwrap_or_default();
             let x = s.session.unwrap_or_default();
@@ -908,6 +997,9 @@ mod render {
                         row("Audio latency rows", a.audio_latency_rows.to_string());
                     } else {
                         row("Capabilities", "Not observed".into());
+                    }
+                    if !self.protocol_current {
+                        row("Snapshot", "Unavailable; retained fields are historical".into());
                     }
                     if let Some(details) = &self.protocol {
                         for (label, value) in &details.rows {
@@ -1076,19 +1168,32 @@ mod render {
                 );
                 return;
             }
-            let y0 = m + line * 2 + scale * 4;
-            let footer = h.saturating_sub(line * 2);
+            let y0 = l.y0;
+            let footer = l.footer;
             let graph_h = if page == Page::Overview && h >= 400 { h / 5 } else { 0 };
             let available = footer.saturating_sub(y0 + graph_h);
             let shown_rows = (available / line).max(1);
-            let skip = self.offset.min(rows.len().saturating_sub(shown_rows));
-            for (i, (label, value)) in rows.iter().skip(skip).take(shown_rows).enumerate() {
+            let x_label = m + scale * 3;
+            let x_value = w * 2 / 5;
+            let label_chars = x_value.saturating_sub(x_label + scale) / (6 * scale);
+            let value_chars = w.saturating_sub(x_value + m) / (6 * scale);
+            let mut lines = Vec::new();
+            for (label, value) in rows {
+                let labels = wrap_text(&label, label_chars);
+                let values = wrap_text(&value, value_chars);
+                for i in 0..labels.len().max(values.len()) {
+                    lines.push((
+                        labels.get(i).cloned().unwrap_or_default(),
+                        values.get(i).cloned().unwrap_or_default(),
+                    ));
+                }
+            }
+            self.offset = self.offset.min(lines.len().saturating_sub(shown_rows));
+            for (i, (label, value)) in lines.iter().skip(self.offset).take(shown_rows).enumerate() {
                 let y = y0 + i * line;
                 rect(b, w, h, m, y, w.saturating_sub(2 * m), line - scale * 2, CARD);
-                let label_chars = (w / 2).saturating_sub(m + scale * 4) / (6 * scale);
-                let bounded: String = label.chars().take(label_chars).collect();
-                text(b, w, h, m + scale * 3, y + scale * 3, &bounded, scale, MUTED);
-                text(b, w, h, w / 2, y + scale * 3, value, scale, TEXT);
+                text(b, w, h, x_label, y + scale * 3, label, scale, MUTED);
+                text(b, w, h, x_value, y + scale * 3, value, scale, TEXT);
             }
             if graph_h > 0 {
                 let y = footer - graph_h;
@@ -1230,6 +1335,57 @@ mod tests {
         assert!(lab.armed.is_none());
         assert_eq!(InputAction::RotateLeft.pulse(), InputPulse::Knob([0, 0, 0, 255], [0; 4]));
         assert_eq!(InputAction::Next.pulse(), InputPulse::Media([4], [0]));
+    }
+    #[test]
+    fn observation_is_coherent_and_missing_is_explicit() {
+        let mut lab = Lab::default();
+        let protocol = std::sync::Arc::new(ProtocolDetails {
+            rows: vec![("field".into(), "value".into())],
+        });
+        assert!(
+            lab.observe(Some(Observation {
+                session: Session {
+                    connected: true,
+                    ..Default::default()
+                },
+                protocol: Some(protocol),
+                events: vec![]
+            }))
+            .unwrap()
+            .connected
+        );
+        assert!(
+            lab.export_json()["protocol_capabilities_current"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(lab.observe(None).is_none());
+        assert!(
+            !lab.export_json()["protocol_capabilities_current"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(lab.export_json()["protocol_capabilities"][0][1], "value");
+        lab.observe(Some(Observation {
+            session: Session::default(),
+            protocol: None,
+            events: vec![],
+        }));
+        assert!(lab.export_json()["protocol_capabilities"].is_null());
+    }
+    #[test]
+    fn wrapping_preserves_complete_values_and_tabs_are_direct() {
+        let v = "PCM_48000_STEREO | OPUS_24000_MONO / test";
+        let parts = wrap_text(v, 9);
+        assert_eq!(parts.concat(), v);
+        assert!(parts.iter().all(|p| p.chars().count() <= 9));
+        let mut lab = Lab::default();
+        lab.toggle();
+        let l = Layout::new(800, 480).unwrap();
+        let (a, b) = l.tab(5);
+        assert_eq!(lab.hit(800, 480, (a + b) / 2, l.m + l.line + 1), Some(Click::Page(5)));
+        lab.select_page(5);
+        assert!(lab.inputs_page());
     }
     #[test]
     fn missing_snapshot_does_not_invent_disconnect() {

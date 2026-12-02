@@ -877,6 +877,11 @@ fn run_source_combined(
                     }
                 }
             }
+            if lab.visible && window.is_active() {
+                if let Some((_,dy))=window.get_scroll_wheel() {
+                    if dy.is_finite() && dy!=0. { lab.scroll((-dy.round() as i32).clamp(-12,12)); }
+                }
+            }
             lab_mouse_down=mouse_down;
             lab.tick(now_ms,window.is_active(),&*source);
             let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
@@ -1299,14 +1304,14 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
-                lab.observe_protocol(source.lab_protocol(), source.lab_events());
+                let lab_session=lab.observe(source.lab_observation());
                 lab.sample(crate::lab::Sample {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     backend: decoder.backend(),
                     presented_fps: fps, decoded_fps: decode_fps,
                     mean_decode_ms: decode_mean_ms, max_decode_ms: decode_max_us as f64 / 1000.,
                     max_late_ms: late_us as f64 / 1000., raster: last_raster, codec_errors: stats.codec_errors,
-                    source: source.diagnostics(), session: source.lab_session(),
+                    source: source.diagnostics(), session: lab_session,
                     desired: ui.as_deref().map(|p| { let d=p.settings().negotiated_display(); (d.width,d.height,u32::from(d.fps)) }),
                 });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));

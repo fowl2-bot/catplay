@@ -251,3 +251,10 @@ those controls are unavailable. The single-touch test likewise refuses
 to send a single-contact report to a different or multitouch descriptor.
 These checks distinguish advertisement from confirmed phone behavior.
 Text keyboard input and multi-contact synthesis remain separate work.
+
+The lab has direct page tabs, mouse-wheel scrolling and wrapped diagnostic
+values. Session state, protocol details and receiver events are sampled
+together under one nonblocking receiver lock. If the lock is unavailable,
+retained details are explicitly marked historical until the next complete
+snapshot; disconnection clears the current advertisement. A known
+generation change or disconnection invalidates a pending command status.

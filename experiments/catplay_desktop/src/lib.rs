@@ -57,10 +57,8 @@ pub struct SourceDiagnostics {
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
-    fn lab_session(&self) -> Option<lab::Session> { None }
+    fn lab_observation(&self) -> Option<lab::Observation> { None }
     fn lab_request_keyframe(&self) -> bool { false }
-    fn lab_protocol(&self) -> Option<std::sync::Arc<lab::ProtocolDetails>> { None }
-    fn lab_events(&self) -> Option<Vec<lab::ProtocolEvent>> { None }
     fn lab_command(&self, _cmd: lab::Command, _generation: u64) -> Option<lab::Receipt> { None }
     fn lab_touch(&self, _generation: u64, _point: (u16, u16), _down: bool) -> bool { false }
     fn lab_input(&self, _generation: u64, _action: lab::InputAction) -> bool { false }
