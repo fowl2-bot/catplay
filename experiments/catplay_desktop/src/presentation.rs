@@ -776,6 +776,15 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
     let mut last_trace = Instant::now();
+    let mut last_presented = 0u64;
+    let mut presented = 0u64;
+    let mut last_submissions = 0u64;
+    let mut decode_attempts = 0u64;
+    let mut decoded = 0u64;
+    let mut decode_us = 0u64;
+    let mut decode_max_us = 0u64;
+    let mut late_us = 0u64;
+    let mut last_source = source.diagnostics().map(|s| (last_trace, s));
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
@@ -863,11 +872,21 @@ fn run_source_combined(
                 }
                 stats.ownership_clears += 1;
             }
+            let mut fresh_frame = false;
             if pending.is_none() {
                 if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
-                        match decoder.decode(&packet) {
-                            Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => pending = Some((deadline, f)),
+                        let started = Instant::now();
+                        let result = decoder.decode(&packet);
+                        let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        decode_attempts += 1;
+                        decode_us = decode_us.saturating_add(elapsed_us);
+                        decode_max_us = decode_max_us.max(elapsed_us);
+                        match result {
+                            Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => {
+                                decoded += 1;
+                                pending = Some((deadline, f));
+                            }
                             Ok(Some(_)) => {
                                 stats.codec_errors += 1;
                                 decoder.reset()?;
@@ -887,7 +906,7 @@ fn run_source_combined(
                 .as_ref()
                 .is_some_and(|(deadline, _)| *deadline <= Instant::now())
             {
-                let (_, frame) = pending.take().unwrap();
+                let (deadline, frame) = pending.take().unwrap();
                 if source.is_current(frame.generation) {
                     if shown
                         .as_ref()
@@ -906,6 +925,8 @@ fn run_source_combined(
                         }
                     }
                     shown = Some(frame);
+                    fresh_frame = true;
+                    late_us = late_us.max(Instant::now().saturating_duration_since(deadline).as_micros().min(u128::from(u64::MAX)) as u64);
                     stats.frames += 1;
                 }
             }
@@ -1075,7 +1096,46 @@ fn run_source_combined(
                 stats.black_no_frame += 1;
                 stats.submissions += 1;
             }
-            if last_trace.elapsed() >= Duration::from_secs(5) {
+            if fresh_frame && source_frame.is_some() {
+                presented += 1;
+            }
+            let now = Instant::now();
+            let elapsed = now.duration_since(last_trace);
+            if elapsed >= Duration::from_secs(1) {
+                let seconds = elapsed.as_secs_f64();
+                let fps = presented.saturating_sub(last_presented) as f64 / seconds;
+                let decode_fps = decoded as f64 / seconds;
+                let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
+                let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
+                let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                let title_suffix = requested_fps.map_or_else(
+                    || format!("{fps:.1} FPS"),
+                    |requested| format!("{fps:.1}/{requested} FPS"),
+                );
+                window.set_title(&format!("{title} | {title_suffix}"));
+                eprintln!("playback: fps={fps:.1} decode_fps={decode_fps:.1} submissions_per_s={submission_rate:.1} decode_attempts={decode_attempts} decode_mean_ms={decode_mean_ms:.2} decode_max_ms={:.2} late_max_ms={:.2}", decode_max_us as f64 / 1000.0, late_us as f64 / 1000.0);
+                if let Some(current) = source.diagnostics() {
+                    if let Some((previous_at, previous)) = last_source {
+                        let source_seconds = now.duration_since(previous_at).as_secs_f64();
+                        eprintln!("source: received_per_s={:.1} accepted_per_s={:.1} queue_depth={} overflows={} awaiting_keyframe={} main_pcm_short_frames={} alt_pcm_short_frames={} pcm_lock_misses={} interval_s={source_seconds:.3}",
+                            current.video_received.saturating_sub(previous.video_received) as f64 / source_seconds,
+                            current.video_accepted.saturating_sub(previous.video_accepted) as f64 / source_seconds,
+                            current.video_queue_depth,
+                            current.video_overflows.saturating_sub(previous.video_overflows),
+                            current.video_awaiting_keyframe.saturating_sub(previous.video_awaiting_keyframe),
+                            current.main_pcm_short_frames.saturating_sub(previous.main_pcm_short_frames),
+                            current.alt_pcm_short_frames.saturating_sub(previous.alt_pcm_short_frames),
+                            current.pcm_lock_misses.saturating_sub(previous.pcm_lock_misses));
+                    }
+                    last_source = Some((now, current));
+                }
+                last_presented = presented;
+                last_submissions = stats.submissions;
+                decode_attempts = 0;
+                decoded = 0;
+                decode_us = 0;
+                decode_max_us = 0;
+                late_us = 0;
                 eprintln!(
                     "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
                     stats.frames,
@@ -1088,7 +1148,7 @@ fn run_source_combined(
                     stats.generation_changes,
                     stats.ownership_clears
                 );
-                last_trace = Instant::now();
+                last_trace = now;
             }
         }
         Ok(())

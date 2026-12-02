@@ -29,3 +29,19 @@ Opt in to microphone capture with `--microphone` only when needed.
 
 Existing numeric loopback signer addresses remain supported in place of
 `--local-mfi-dir DIR`. The direct local mode opens no signer listener.
+
+### Live playback diagnostics
+
+The window title reports newly displayed decoded frames per elapsed second
+(and the negotiated FPS when available), not redraws. Once per second stderr
+reports decoded frames, window submissions, mean/max decode duration and
+maximum presentation-deadline lateness before native submission. These are
+application-level measurements, not monitor refresh or end-to-end latency.
+
+The receiver also reports valid visible input frames and accepted queue frames
+per second, queue depth, overflow and keyframe-wait deltas, and main/alternate
+PCM short-read frames and callback lock misses per measurement interval.
+Short reads count missing source PCM frames, not measured device underruns;
+alternate/prompt streams may legitimately be idle. A busy source snapshot is
+skipped rather than blocking audio, and the next successful sample covers the
+actual elapsed interval. No media payload or credentials are logged.

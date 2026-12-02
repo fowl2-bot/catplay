@@ -27,9 +27,24 @@ pub mod audio;
 pub mod audio_pulse;
 pub mod audio_session;
 
+/// Cumulative source counters; snapshots contain no media or identifying data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceDiagnostics {
+    pub video_received: u64,
+    pub video_accepted: u64,
+    pub video_overflows: u64,
+    pub video_awaiting_keyframe: u64,
+    pub video_queue_depth: usize,
+    pub main_pcm_short_frames: u64,
+    pub alt_pcm_short_frames: u64,
+    pub pcm_lock_misses: u64,
+}
+
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
+    /// Optional nonblocking snapshot; diagnostic reads must not stall audio.
+    fn diagnostics(&self) -> Option<SourceDiagnostics> { None }
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;
     /// True when screen ownership is still held for the same ownership epoch,
@@ -176,6 +191,7 @@ impl VideoQueue {
             stats: VideoQueueStats::default(),
         }
     }
+    pub fn depth(&self) -> usize { self.frames.len() }
     pub fn stats(&self) -> VideoQueueStats {
         self.stats
     }

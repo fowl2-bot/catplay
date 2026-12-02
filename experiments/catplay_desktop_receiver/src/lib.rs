@@ -15,7 +15,7 @@ use catplay_carplay::{
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
 };
-use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, VideoQueue, VideoQueueStats};
+use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, SourceDiagnostics, VideoQueue, VideoQueueStats};
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
 use catplay_hid::TouchScreenSingleReport;
 use catplay_desktop_mic::{MicrophoneCapture, MicrophoneConfig, MicrophoneLease, MicrophonePermission, MicrophoneSource};
@@ -110,6 +110,9 @@ pub struct DesktopTelemetry {
     pub mode_changes: u64,
     pub codec_errors: u64,
     pub invalid_timestamps: u64,
+    pub video_received: u64,
+    pub main_pcm_short_frames: u64,
+    pub alt_pcm_short_frames: u64,
 }
 
 type MicrophoneFactory = Arc<dyn Fn(Arc<MicrophoneLease>) -> AudioRecorderBox<i16> + Send + Sync>;
@@ -293,7 +296,7 @@ impl State {
 }
 
 #[derive(Clone)]
-pub struct Desktop(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicU64>);
+pub struct Desktop(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicU64>);
 impl Default for Desktop {
     fn default() -> Self {
         Self::new()
@@ -336,7 +339,7 @@ impl Desktop {
             microphone_factory: None,
             microphone: Weak::new(),
             audio_epoch: epoch.clone(),
-        })), epoch)
+        })), epoch, Arc::new(std::sync::atomic::AtomicU64::new(0)))
     }
 
     /// Construct a live desktop from launcher settings. `microphone_opt_in`
@@ -529,6 +532,7 @@ impl Desktop {
     fn read_pcm_epoch_locked(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         };
         if s.output_audio_id != id || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
@@ -540,6 +544,8 @@ impl Desktop {
         }
         let total_frames = out.len() / dc;
         let mut offset_frames = 0usize;
+        let mut main_short = 0u64;
+        let mut alt_short = 0u64;
         while offset_frames < total_frames {
             let chunk_frames = (total_frames - offset_frames).min(MIX_FRAMES);
             let out_chunk = &mut out[offset_frames * dc..(offset_frames + chunk_frames) * dc];
@@ -579,6 +585,7 @@ impl Desktop {
                                     scratch.fill(0);
                                 }
                             }
+                            alt_short += src_n.saturating_sub(got_ring_samples / sc) as u64;
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
@@ -631,6 +638,7 @@ impl Desktop {
                                     scratch.fill(0);
                                 }
                             }
+                            main_short += src_n.saturating_sub(got_ring_samples / sc) as u64;
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
@@ -654,11 +662,27 @@ impl Desktop {
 
             offset_frames += chunk_frames;
         }
+        s.telemetry.main_pcm_short_frames = s.telemetry.main_pcm_short_frames.saturating_add(main_short);
+        s.telemetry.alt_pcm_short_frames = s.telemetry.alt_pcm_short_frames.saturating_add(alt_short);
         true
     }
 }
 
 impl PresentationSource for Desktop {
+    fn diagnostics(&self) -> Option<SourceDiagnostics> {
+        let s = self.0.try_lock().ok()?;
+        let t = s.telemetry_snapshot();
+        Some(SourceDiagnostics {
+            video_received: t.video_received,
+            video_accepted: t.queue.accepted,
+            video_overflows: t.queue.overflows,
+            video_awaiting_keyframe: t.queue.awaiting_keyframe,
+            video_queue_depth: s.queue.depth(),
+            main_pcm_short_frames: t.main_pcm_short_frames,
+            alt_pcm_short_frames: t.alt_pcm_short_frames,
+            pcm_lock_misses: self.2.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
     fn pop_video(&self) -> Option<(Instant, Frame)> {
         Desktop::pop_video(self)
     }
@@ -1031,6 +1055,7 @@ impl ScreenReceiverSink for Screen {
             .min(u64::MAX as u128) as u64;
         let generation = s.video_generation.ok_or(RtspError::Closed)?;
         let ownership_epoch = s.ownership_epoch;
+        s.telemetry.video_received = s.telemetry.video_received.saturating_add(1);
         match s.queue.push(Frame {
             ownership_epoch,
             generation,
@@ -1299,6 +1324,35 @@ mod tests {
         assert!(d.audio_format().is_none());
         d.read_pcm(out_id, &mut out);
         assert_eq!(out, [0; 4]);
+    }
+
+    #[test]
+    fn diagnostics_distinguish_pcm_short_reads_and_contention_from_idle() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, out_id, mut player, mut producer) = open_player(
+            &d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 16,
+        );
+        let mut out = [0; 4];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(d.diagnostics().unwrap().main_pcm_short_frames, 0);
+        player.on_event(AudioPlayerEvent::Start);
+        producer.write(&[1, 2, 3, 4]);
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(d.diagnostics().unwrap().main_pcm_short_frames, 0);
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [0; 4]);
+        assert_eq!(d.diagnostics().unwrap().main_pcm_short_frames, 2);
+        {
+            let _guard = d.0.lock().unwrap();
+            assert!(d.diagnostics().is_none());
+            d.read_pcm(out_id, &mut out);
+        }
+        let snapshot = d.diagnostics().unwrap();
+        assert_eq!(snapshot.pcm_lock_misses, 1);
+        assert_eq!(snapshot.main_pcm_short_frames, 2);
+        assert_eq!(snapshot.alt_pcm_short_frames, 0);
     }
 
     #[test]
