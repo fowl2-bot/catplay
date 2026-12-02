@@ -28,6 +28,9 @@ impl PresentationSource for VolumeSource {
     fn is_projection_active(&self) -> bool { self.inner.is_projection_active() }
     fn decoder_failed(&self, generation: u64) { self.inner.decoder_failed(generation); }
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool { self.inner.send_touch(generation, report) }
+    fn native_touch_capture_ready(&self, ready: bool) { self.inner.native_touch_capture_ready(ready); }
+    fn multitouch_active(&self, generation: u64) -> bool { self.inner.multitouch_active(generation) }
+    fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool { self.inner.send_multitouch(generation, report) }
     fn audio_format(&self) -> Option<PcmFormat> { self.inner.audio_format() }
     fn read_pcm(&self, id: u64, out: &mut [i16]) { self.inner.read_pcm(id, out); }
     fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool { self.inner.read_pcm_epoch(id, epoch, out) }
@@ -775,6 +778,12 @@ fn run_source_combined(
     let mut win_active_touch: Option<u32> = None;
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
+    #[cfg(target_os = "windows")]
+    let mut multi_touch = crate::multitouch::MultiTouch::default();
+    #[cfg(target_os = "windows")]
+    let mut multi_generation = None;
+    #[cfg(target_os = "windows")]
+    source.native_touch_capture_ready(win_capture.as_ref().is_some_and(|cap| cap.supports_multitouch()));
     let mut last_trace = Instant::now();
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -950,82 +959,115 @@ fn run_source_combined(
                 if let Some(cap) = win_capture.as_ref() {
                     let (reset, mut events) = cap.drain();
                     let generation = shown.as_ref().filter(|_| active).map(|f| f.generation);
-                    if generation != win_generation {
-                        // Messages already queued may belong to the previous projection.
-                        // A new generation/focus epoch requires a fresh native Down.
+                    let next_multi = generation.filter(|g| source.multitouch_active(*g));
+                    if next_multi != multi_generation {
+                        if let (Some(old), Some(report)) = (multi_generation, multi_touch.cancel()) {
+                            source.send_multitouch(old, report);
+                            pointer_handled = true;
+                        }
+                        multi_touch = crate::multitouch::MultiTouch::default();
+                        // Never replay queued physical contacts into another generation.
                         events.clear();
-                        if win_active_touch.take().is_some() {
-                            if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
-                                source.send_touch(f.generation, report);
+                        multi_generation = next_multi;
+                    }
+                    if let Some(g) = next_multi {
+                        if reset {
+                            if let Some(report) = multi_touch.cancel() { source.send_multitouch(g, report); }
+                            pointer_handled = true;
+                        }
+                        for ev in events {
+                            if ev.phase == crate::win_pointer::PointerPhase::Down && !multi_touch.active() {
+                                // Release mouse fallback before a native contact takes over.
+                                if let Some(report) = touch.cancel() { source.send_touch(g, report); }
+                            }
+                            if let Some(report) = multi_touch.event(viewport, ev) {
+                                source.send_multitouch(g, report);
                             }
                             pointer_handled = true;
                         }
-                        win_generation = generation;
-                    }
-                    if reset {
-                        if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
-                            source.send_touch(f.generation, report);
+                        pointer_handled |= multi_touch.active();
+                        if pointer_handled {
+                            // Remember physical mouse state without initiating a new contact.
+                            let _ = touch.update(viewport, window.get_mouse_down(MouseButton::Left), None, false);
                         }
-                        touch = Touch::default();
-                        win_active_touch = None;
-                        pointer_handled = true;
-                    }
-                    for ev in events {
-                        match ev.kind {
-                            crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {}
-                            _ => continue,
-                        }
-                        if let Some(id) = win_active_touch {
-                            if ev.id != id {
-                                continue;
+                    } else {
+                        if generation != win_generation {
+                            // Messages already queued may belong to the previous projection.
+                            // A new generation/focus epoch requires a fresh native Down.
+                            events.clear();
+                            if win_active_touch.take().is_some() {
+                                if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                                    source.send_touch(f.generation, report);
+                                }
+                                pointer_handled = true;
                             }
+                            win_generation = generation;
                         }
-                        let is_down_or_update = matches!(
-                            ev.phase,
-                            crate::win_pointer::PointerPhase::Down | crate::win_pointer::PointerPhase::Update
-                        );
-                        if win_active_touch.is_none() && ev.phase != crate::win_pointer::PointerPhase::Down {
-                            continue;
-                        }
-                        if win_active_touch.is_none() && ev.phase == crate::win_pointer::PointerPhase::Down {
-                            if !active {
-                                continue;
-                            }
-                            // A real native Down is a fresh contact, including after
-                            // cancellation or a previously held mouse fallback.
+                        if reset {
                             if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
                                 source.send_touch(f.generation, report);
                             }
                             touch = Touch::default();
-                            win_active_touch = Some(ev.id);
-                        }
-                        let pos = Some((ev.x, ev.y));
-                        let report = if matches!(ev.phase, crate::win_pointer::PointerPhase::Cancel) {
-                            touch.cancel()
-                        } else {
-                            touch.update(viewport, is_down_or_update, pos, active)
-                        };
-                        if let Some(report) = report {
-                            if let Some(f) = shown.as_ref() {
-                                source.send_touch(f.generation, report);
-                            }
-                        }
-                        pointer_handled = true;
-                        if matches!(ev.phase, crate::win_pointer::PointerPhase::Up | crate::win_pointer::PointerPhase::Cancel) {
                             win_active_touch = None;
+                            pointer_handled = true;
                         }
-                    }
-                    if !active && win_active_touch.is_some() {
-                        if let Some(report) = touch.cancel() {
-                            if let Some(f) = shown.as_ref() {
-                                source.send_touch(f.generation, report);
+                        for ev in events {
+                            match ev.kind {
+                                crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {}
+                                _ => continue,
+                            }
+                            if let Some(id) = win_active_touch {
+                                if ev.id != id {
+                                    continue;
+                                }
+                            }
+                            let is_down_or_update = matches!(
+                                ev.phase,
+                                crate::win_pointer::PointerPhase::Down | crate::win_pointer::PointerPhase::Update
+                            );
+                            if win_active_touch.is_none() && ev.phase != crate::win_pointer::PointerPhase::Down {
+                                continue;
+                            }
+                            if win_active_touch.is_none() && ev.phase == crate::win_pointer::PointerPhase::Down {
+                                if !active {
+                                    continue;
+                                }
+                                // A real native Down is a fresh contact, including after
+                                // cancellation or a previously held mouse fallback.
+                                if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                                    source.send_touch(f.generation, report);
+                                }
+                                touch = Touch::default();
+                                win_active_touch = Some(ev.id);
+                            }
+                            let pos = Some((ev.x, ev.y));
+                            let report = if matches!(ev.phase, crate::win_pointer::PointerPhase::Cancel) {
+                                touch.cancel()
+                            } else {
+                                touch.update(viewport, is_down_or_update, pos, active)
+                            };
+                            if let Some(report) = report {
+                                if let Some(f) = shown.as_ref() {
+                                    source.send_touch(f.generation, report);
+                                }
+                            }
+                            pointer_handled = true;
+                            if matches!(ev.phase, crate::win_pointer::PointerPhase::Up | crate::win_pointer::PointerPhase::Cancel) {
+                                win_active_touch = None;
                             }
                         }
-                        win_active_touch = None;
-                        pointer_handled = true;
-                    } else if win_active_touch.is_some() {
-                        // Keep minifb mouse fallback suppressed while a native touch contact is active.
-                        pointer_handled = true;
+                        if !active && win_active_touch.is_some() {
+                            if let Some(report) = touch.cancel() {
+                                if let Some(f) = shown.as_ref() {
+                                    source.send_touch(f.generation, report);
+                                }
+                            }
+                            win_active_touch = None;
+                            pointer_handled = true;
+                        } else if win_active_touch.is_some() {
+                            // Keep minifb mouse fallback suppressed while a native touch contact is active.
+                            pointer_handled = true;
+                        }
                     }
                 }
             }
@@ -1095,6 +1137,13 @@ fn run_source_combined(
     })();
     if let Some(inhibitor) = inhibitor.as_ref() {
         inhibitor.release_if_active();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(g), Some(report)) = (multi_generation, multi_touch.cancel()) {
+            source.send_multitouch(g, report);
+        }
+        source.native_touch_capture_ready(false);
     }
     if let (Some(f), Some(report)) = (shown, touch.cancel()) {
         source.send_touch(f.generation, report);

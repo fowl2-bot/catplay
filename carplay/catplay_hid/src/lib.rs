@@ -6,6 +6,7 @@ mod media_buttons;
 mod proximity;
 mod telephony;
 mod touch_single;
+mod touch_multi;
 mod touchpad;
 
 pub use knob::*;
@@ -13,6 +14,7 @@ pub use media_buttons::*;
 pub use proximity::*;
 pub use telephony::*;
 pub use touch_single::*;
+pub use touch_multi::*;
 pub use touchpad::*;
 
 #[cfg(test)]

@@ -10,14 +10,14 @@ use catplay_carplay::{
     audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::{AirPlayModeState, EntityEnum},
-    msg::{AudioFormat, AudioType, Display, HidDevice, InfoMessageResponse, StreamType},
+    msg::{AudioFormat, AudioType, Display, DisplayFeature, HidDevice, InfoMessageResponse, PrimaryInputDevice, StreamType},
     rtsp_frame::{RtspError, RtspResult},
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
 };
 use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, VideoQueue, VideoQueueStats};
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
-use catplay_hid::TouchScreenSingleReport;
+use catplay_hid::{TouchScreenSingleReport, TouchScreenMultiReport, TouchContact};
 use catplay_desktop_mic::{MicrophoneCapture, MicrophoneConfig, MicrophoneLease, MicrophonePermission, MicrophoneSource};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 use std::{
@@ -30,6 +30,7 @@ const MAX_FRAMES: usize = 8;
 const MAX_PRESENT_FUTURE: Duration = Duration::from_millis(500);
 const DISPLAY_UUID: &str = "eaa2a2f5-3d46-4e51-9d87-c78bf2d86a67";
 const HID_UUID: &str = "7a6b0001-10ee-44d7-bd34-6c2b3dd89d4b";
+const MULTI_HID_UUID: &str = "7a6b0002-10ee-44d7-bd34-6c2b3dd89d4b";
 /// Stable desktop mixed-output format. Streams are normalized here.
 const OUTPUT_RATE: u32 = 48_000;
 const OUTPUT_CHANNELS: u16 = 2;
@@ -159,14 +160,24 @@ impl Default for DisplayConfig {
     }
 }
 
-fn hid_for_display(display: &DisplayConfig) -> HidDevice {
+fn hid_for_display(display: &DisplayConfig, multi: bool) -> HidDevice {
     HidDevice {
-        uuid: HID_UUID.into(),
+        uuid: if multi { MULTI_HID_UUID } else { HID_UUID }.into(),
         display_uuid: DISPLAY_UUID.into(),
         name: "CatPlay desktop touch".into(),
-        hid_descriptor: TouchScreenSingleReport::descriptor(display.width, display.height).into(),
+        hid_descriptor: if multi {
+            TouchScreenMultiReport::descriptor(display.width, display.height).to_vec().into()
+        } else {
+            TouchScreenSingleReport::descriptor(display.width, display.height).into()
+        },
         ..Default::default()
     }
+}
+
+#[derive(Clone, Copy)]
+enum LastTouch {
+    Single([u8; 5]),
+    Multi([u8; 12]),
 }
 
 struct State {
@@ -180,7 +191,11 @@ struct State {
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
     reconnect_required: bool,
-    last_touch: Option<[u8; 5]>,
+    last_touch: Option<LastTouch>,
+    multi_requested: bool,
+    capture_ready: bool,
+    info_sent: bool,
+    multi_advertised: bool,
     visible: bool,
     configured: bool,
     main_audio_visible: bool,
@@ -214,8 +229,17 @@ impl State {
     }
     fn release_touch(&mut self) {
         if let (Some(mut report), Some(handle)) = (self.last_touch.take(), self.handle.as_ref()) {
-            report[0] = 0;
-            handle.send_hid_report(Instant::now(), &self.hid, &report);
+            match &mut report {
+                LastTouch::Single(bytes) => {
+                    bytes[0] = 0;
+                    handle.send_hid_report(Instant::now(), &self.hid, bytes);
+                }
+                LastTouch::Multi(bytes) => {
+                    bytes[1] = 0;
+                    bytes[7] = 0;
+                    handle.send_hid_report(Instant::now(), &self.hid, bytes);
+                }
+            }
         }
     }
     fn bump_epoch(&mut self) {
@@ -229,6 +253,7 @@ impl State {
         self.telemetry.ownership_revocations += 1;
     }
     fn reset_video(&mut self) {
+        self.release_touch();
         let generation = self.next();
         self.video_generation = Some(generation);
         self.queue.start(generation);
@@ -259,8 +284,10 @@ impl State {
         self.output_audio_id = self.next();
         if let Some(next) = self.pending_display.take() {
             self.display = next;
-            self.hid = hid_for_display(&self.display);
         }
+        self.info_sent = false;
+        self.multi_advertised = false;
+        self.hid = hid_for_display(&self.display, false);
         self.reconnect_required = false;
     }
     fn close(&mut self) {
@@ -318,11 +345,15 @@ impl Desktop {
             screen: None,
             video_generation: None,
             handle: None,
-            hid: hid_for_display(&display),
+            hid: hid_for_display(&display, false),
             display,
             pending_display: None,
             reconnect_required: false,
             last_touch: None,
+            multi_requested: false,
+            capture_ready: false,
+            info_sent: false,
+            multi_advertised: false,
             visible: false,
             configured: false,
             main_audio_visible: false,
@@ -356,6 +387,12 @@ impl Desktop {
             return Err("microphone requested but this build has no cpal-capture feature");
         }
         Ok(Self::with_display_config(display.width, display.height, u32::from(display.fps)))
+    }
+
+    /// Explicit experimental opt-in. Mode is frozen on the first /info response
+    /// of each session; changing this request cannot change its HID format.
+    pub fn request_multitouch(&self, enabled: bool) {
+        self.0.lock().unwrap().multi_requested = enabled;
     }
 
     pub fn telemetry(&self) -> DesktopTelemetry {
@@ -417,7 +454,7 @@ impl Desktop {
             true
         } else {
             s.display = next.clone();
-            s.hid = hid_for_display(&next);
+            s.hid = hid_for_display(&next, false);
             s.pending_display = None;
             s.reconnect_required = false;
             false
@@ -506,10 +543,36 @@ impl Desktop {
         let Some(handle) = s.handle.as_ref() else {
             return false;
         };
-        handle.send_hid_report(Instant::now(), &s.hid, &report);
-        s.last_touch = (report[0] == 1).then_some(report);
+        if s.multi_advertised {
+            // Mouse fallback uses slot zero in the already-advertised format.
+            let bytes = TouchScreenMultiReport([
+                TouchContact { down: report[0] == 1, x, y },
+                TouchContact::default(),
+            ]).to_bytes();
+            handle.send_hid_report(Instant::now(), &s.hid, &bytes);
+            s.last_touch = (report[0] == 1).then_some(LastTouch::Multi(bytes));
+        } else {
+            handle.send_hid_report(Instant::now(), &s.hid, &report);
+            s.last_touch = (report[0] == 1).then_some(LastTouch::Single(report));
+        }
         true
     }
+
+    pub fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if !s.visible || !s.configured || s.screen.is_none()
+            || s.video_generation != Some(generation)
+            || !s.multi_advertised || !s.capture_ready
+            || !valid_multi_report(&report, s.display.width, s.display.height)
+        {
+            return false;
+        }
+        let Some(handle) = s.handle.as_ref() else { return false; };
+        handle.send_hid_report(Instant::now(), &s.hid, &report);
+        s.last_touch = (report[1] != 0 || report[7] != 0).then_some(LastTouch::Multi(report));
+        true
+    }
+
     /// Stable mixed output format. A single active or negotiated main/alt stream
     /// is normalized to this output; multiple streams are mixed into it.
     pub fn audio_format(&self) -> Option<(u64, AudioStreamBasicDescription)> {
@@ -658,6 +721,14 @@ impl Desktop {
     }
 }
 
+fn valid_multi_report(report: &[u8; 12], width: u16, height: u16) -> bool {
+    report.chunks_exact(6).enumerate().all(|(id, slot)| {
+        slot[0] == id as u8 && slot[1] <= 1
+            && u16::from_le_bytes([slot[2], slot[3]]) <= width
+            && u16::from_le_bytes([slot[4], slot[5]]) <= height
+    })
+}
+
 impl PresentationSource for Desktop {
     fn pop_video(&self) -> Option<(Instant, Frame)> {
         Desktop::pop_video(self)
@@ -676,6 +747,19 @@ impl PresentationSource for Desktop {
     }
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool {
         Desktop::send_touch(self, generation, report)
+    }
+    fn native_touch_capture_ready(&self, ready: bool) {
+        let mut s = self.0.lock().unwrap();
+        if !ready && s.capture_ready { s.release_touch(); }
+        s.capture_ready = ready;
+    }
+    fn multitouch_active(&self, generation: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.multi_advertised && s.capture_ready && s.visible && s.configured
+            && s.screen.is_some() && s.video_generation == Some(generation)
+    }
+    fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool {
+        Desktop::send_multitouch(self, generation, report)
     }
     fn audio_format(&self) -> Option<PcmFormat> {
         let (id, format) = Desktop::audio_format(self)?;
@@ -758,11 +842,23 @@ impl AirPlayReceiverSink for Receiver {
         Ok(())
     }
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
-        let s = self.desktop.0.lock().unwrap();
+        let mut s = self.desktop.0.lock().unwrap();
         if s.session != self.id || self.id.is_none() {
             return;
         }
+        if !s.info_sent {
+            // Never switch HID format after a screen has been opened. If capture
+            // wasn't ready at the first /info, retain single-touch until reconnect.
+            s.multi_advertised = s.multi_requested && s.capture_ready && s.screen.is_none();
+            if s.multi_requested {
+                eprintln!("desktop touch: {}", if s.multi_advertised { "experimental two-contact HID advertised" } else { "single-contact fallback (native multitouch not ready before /info)" });
+            }
+            s.hid = hid_for_display(&s.display, s.multi_advertised);
+            s.info_sent = true;
+        }
         info.displays.push(Display {
+            features: if s.multi_advertised { DisplayFeature::HIGHFI_TOUCH } else { DisplayFeature::default() },
+            primary_input_device: s.multi_advertised.then_some(PrimaryInputDevice::TouchScreen),
             uuid: DISPLAY_UUID.into(),
             width_pixels: u32::from(s.display.width),
             height_pixels: u32::from(s.display.height),
@@ -1226,6 +1322,78 @@ mod tests {
         };
         drop(a);
         assert_eq!(d.0.lock().unwrap().screen, Some(new));
+    }
+
+    #[test]
+    fn multitouch_opt_in_requires_capture_before_info_and_is_session_frozen() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        d.request_multitouch(true);
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert_eq!(info.hid_devices.last().unwrap().hid_descriptor.as_ref(), &TouchScreenSingleReport::descriptor(800, 480));
+        assert!(!info.displays.last().unwrap().features.contains(DisplayFeature::HIGHFI_TOUCH));
+
+        d.native_touch_capture_ready(true);
+        let mut repeated = InfoMessageResponse::default();
+        block_on(r.on_info(&mut repeated));
+        assert_eq!(repeated.hid_devices.last().unwrap().uuid, HID_UUID);
+        assert!(!d.multitouch_active(0));
+        r.stop();
+
+        d.set_negotiated_display(1280, 720, 60);
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        let hid = info.hid_devices.last().unwrap();
+        assert_eq!(hid.uuid, MULTI_HID_UUID);
+        assert_eq!(hid.display_uuid, info.displays.last().unwrap().uuid);
+        assert_eq!(hid.hid_descriptor.as_ref(), &TouchScreenMultiReport::descriptor(1280, 720));
+        assert!(info.displays.last().unwrap().features.contains(DisplayFeature::HIGHFI_TOUCH));
+        let generation = {
+            let mut s = d.0.lock().unwrap();
+            let screen = s.next();
+            s.screen = Some(screen);
+            s.configured = true;
+            s.reset_video();
+            s.video_generation.unwrap()
+        };
+        assert!(d.multitouch_active(generation));
+        assert!(!d.multitouch_active(generation - 1));
+        d.request_multitouch(false);
+        assert!(d.multitouch_active(generation), "mode cannot change in a live session");
+        assert!(d.set_negotiated_display(800, 480, 30));
+        let mut repeated = InfoMessageResponse::default();
+        block_on(r.on_info(&mut repeated));
+        assert_eq!(repeated.hid_devices.last().unwrap().hid_descriptor.as_ref(), &TouchScreenMultiReport::descriptor(1280, 720));
+        d.native_touch_capture_ready(false);
+        assert!(!d.multitouch_active(generation));
+        r.stop();
+
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        d.native_touch_capture_ready(true);
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert_eq!(info.hid_devices.last().unwrap().uuid, HID_UUID);
+    }
+
+    #[test]
+    fn multitouch_rejects_invalid_ids_bits_and_coordinates() {
+        let good = TouchScreenMultiReport([
+            TouchContact { down: true, x: 800, y: 480 },
+            TouchContact { down: false, x: 0, y: 0 },
+        ]).to_bytes();
+        assert!(valid_multi_report(&good, 800, 480));
+        for (offset, byte) in [(0, 1), (6, 0), (1, 2), (7, 2), (3, 4), (11, 2)] {
+            let mut bad = good;
+            bad[offset] = byte;
+            assert!(!valid_multi_report(&bad, 800, 480));
+        }
+        assert!(!Desktop::new().send_multitouch(0, good));
     }
 
     #[test]
