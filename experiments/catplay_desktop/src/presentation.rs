@@ -776,6 +776,11 @@ fn run_source_combined(
         Err(e) => return Err(e.into()),
     };
     let mut input_gate = crate::input::InputGate::default();
+    // Opt-in control diagnostics: counts and mapped actions only, never raw keys.
+    let trace_controls = std::env::var("CATPLAY_DESKTOP_CONTROL_TRACE").as_deref() == Ok("1");
+    if trace_controls {
+        eprintln!("control_trace: enabled supports_controls={}", source.supports_controls());
+    }
     let mut audio = AudioController::new();
     let gain = Arc::new(AtomicU8::new(100));
     let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
@@ -1026,15 +1031,13 @@ fn run_source_combined(
                 window: (ww as u32, wh as u32),
                 display: (dw, dh),
             };
-            let active = window.is_active()
-                && source.display_size() == (dw, dh)
-                && !ui_visible
-                && shown
-                    .as_ref()
-                    .is_some_and(|f| source.is_current(f.generation));
-
+            let focused = window.is_active();
+            let geometry_matches = source.display_size() == (dw, dh);
+            let current_frame = shown.as_ref().is_some_and(|f| source.is_current(f.generation));
+            let active = focused && geometry_matches && !ui_visible && current_frame;
+            let supports_controls = source.supports_controls();
             let control_generation = shown.as_ref()
-                .filter(|_| active && !panel_was_visible && source.supports_controls())
+                .filter(|_| active && !panel_was_visible && supports_controls)
                 .map(|f| f.generation);
             let stable_controls = input_gate.update(control_generation);
             #[cfg(target_os = "windows")]
@@ -1046,21 +1049,19 @@ fn run_source_combined(
             // projection commands. UI keys are consumed by the settings panel.
             let modified = [Key::LeftAlt, Key::RightAlt, Key::LeftCtrl, Key::RightCtrl,
                 Key::LeftSuper, Key::RightSuper, Key::LeftShift, Key::RightShift].iter().any(|key| window.is_key_down(*key));
-            if stable_controls && !focus_reset && !modified {
-                if let Some(generation) = control_generation {
-                    for key in &keys {
-                        if let Some(action) = keymap.get(&format!("{key:?}")) {
-                            source.send_control(generation, action);
-                        }
-                    }
+            for action in keys.iter().filter_map(|key| keymap.get(&format!("{key:?}"))) {
+                let eligible = stable_controls && !focus_reset && !modified;
+                let accepted = eligible && control_generation.is_some_and(|g| source.send_control(g, action));
+                if trace_controls {
+                    eprintln!("control_trace: origin=keyboard action={action:?} focused={focused} geometry_matches={geometry_matches} current_frame={current_frame} overlay={} supports_controls={supports_controls} stable={stable_controls} focus_reset={focus_reset} modified={modified} eligible={eligible} locally_accepted={accepted}", ui_visible || panel_was_visible);
                 }
             }
             #[cfg(target_os = "windows")]
-            if stable_controls && !focus_reset {
-                if let Some(generation) = control_generation {
-                    for action in native_actions {
-                        source.send_control(generation, action);
-                    }
+            for action in native_actions {
+                let eligible = stable_controls && !focus_reset;
+                let accepted = eligible && control_generation.is_some_and(|g| source.send_control(g, action));
+                if trace_controls {
+                    eprintln!("control_trace: origin=native action={action:?} eligible={eligible} locally_accepted={accepted}");
                 }
             }
 
