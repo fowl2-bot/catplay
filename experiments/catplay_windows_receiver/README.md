@@ -118,3 +118,18 @@ forgets the selection and requests a new one; `--forget-phone --state-dir DIR`
 alone only forgets the selection, leaving pairing credentials intact.
 The PowerShell launcher accepts `-ChoosePhone`, `-ForgetPhone`, and
 `-AllPairedPeers`. Without a state directory no peer selection is persisted.
+
+
+### Native persistent diagnostics
+
+Live invocations automatically supervise the receiver in the same executable,
+teeing its stdout/stderr to the console and local logs. stdin remains inherited
+for explicit phone selection. Logs live in `STATE_DIR/logs` or
+`%LOCALAPPDATA%/CatPlay/logs` (without a state directory). Eight 16 MiB files
+are retained; locked/unavailable files may temporarily exceed retention. Lines
+are labelled with Unix epoch milliseconds and their stream. The log contains
+emitted text (not packet/media capture), with exact supplied WLAN passphrases
+redacted. Review device/network identifiers before sharing. Oversize lines
+are omitted. Disk failure falls back to console output. `--no-file-log`
+disables supervision/logging. The supervisor and actual receiver have separate
+PIDs; use the logged receiver PID for process-specific diagnostics.

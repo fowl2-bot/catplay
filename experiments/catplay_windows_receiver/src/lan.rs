@@ -156,7 +156,7 @@ pub fn pick_paired_peer(
     state: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
     options: PeerOptions,
 ) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
-    use std::io::{self, IsTerminal, Write};
+    use std::io::{self, IsTerminal};
     if options.forget {
         state.ok_or("--forget-phone requires --state-dir")?.forget_selected_peer()?;
     }
@@ -196,8 +196,7 @@ pub fn pick_paired_peer(
     if !options.all_paired {
         println!("Other paired devices hidden; --all-paired-peers shows them.");
     }
-    print!("Device number (Enter to cancel): ");
-    io::stdout().flush()?;
+    println!("Device number (Enter to cancel):");
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
     let index = choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
