@@ -73,10 +73,10 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, lan::PeerOptions), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--choose-phone | --forget-phone] [--all-paired-peers]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -89,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
     let mut microphone = false;
     let mut network_mode = NetworkMode::Hotspot;
+    let mut peer_options = lan::PeerOptions::default();
     let (signer, consumed) = parse_signer(&args[4..])?;
     let mut i = 4 + consumed;
     while i < args.len() {
@@ -99,6 +100,9 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
                 state_dir = Some(PathBuf::from(dir));
             }
             "--existing-lan" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::ExistingLan,
+            "--choose-phone" if !peer_options.choose && !peer_options.forget => peer_options.choose = true,
+            "--forget-phone" if !peer_options.choose && !peer_options.forget => peer_options.forget = true,
+            "--all-paired-peers" => peer_options.all_paired = true,
             "--microphone" => {
                 if !cfg!(feature = "desktop-mic") {
                     return Err("--microphone requires a build with the desktop-mic feature".into());
@@ -109,7 +113,14 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode))
+    if peer_options.all_paired && !peer_options.forget { peer_options.choose = true; }
+    if network_mode != NetworkMode::ExistingLan && peer_options != lan::PeerOptions::default() {
+        return Err("Phone selection options require --existing-lan".into());
+    }
+    if peer_options.forget && state_dir.is_none() {
+        return Err("--forget-phone requires --state-dir".into());
+    }
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode, peer_options))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -159,7 +170,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode) = parse_args(&args)?;
+    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, peer_options) = parse_args(&args)?;
     // Validate credentials before creating persistent identity or starting radio work.
     let mfi = open_signer(&signer)?;
     if mfi.read_certificate()?.is_empty() {
@@ -174,8 +185,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         NetworkMode::Hotspot => None,
     };
+    let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
     let allowed_peer = match network_mode {
-        NetworkMode::ExistingLan => Some(lan::pick_paired_peer()?),
+        NetworkMode::ExistingLan => Some(lan::pick_paired_peer(state.as_ref(), peer_options)?),
         NetworkMode::Hotspot => None,
     };
     let password = match network_mode {
@@ -185,7 +197,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         NetworkMode::Hotspot => resolve_password(state_dir.as_ref())?,
     };
 
-    let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
     let homekit = match &state {
         Some(paths) => {
             paths.ensure_private_dir()?;
@@ -380,7 +391,18 @@ fn main() {
     // Bluetooth, the presentation loop, or a signing listener.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = if args.as_slice() == ["--list-paired-peers"] {
-        lan::list_paired_peers()
+        lan::list_paired_peers(false)
+    } else if args.as_slice() == ["--list-paired-peers", "--all-paired-peers"] {
+        lan::list_paired_peers(true)
+    } else if args.first().map(String::as_str) == Some("--forget-phone") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() != 3 || args[1] != "--state-dir" {
+                return Err("usage: --forget-phone --state-dir DIR").into());
+            }
+            WirelessIdentityPaths::new(PathBuf::from(&args[2])).forget_selected_peer()?;
+            println!("Remembered phone forgotten; pairing identity unchanged");
+            Ok(())
+        })()
     } else if args.first().map(String::as_str) == Some("--check-existing-lan") {
         (|| -> Result<(), Box<dyn Error>> {
             if args.len() != 3 {
@@ -422,7 +444,7 @@ mod signer_tests {
 
     #[test]
     fn local_signer_with_spaces_and_following_options() {
-        let (_, _, _, signer, state, _, mode) = parse_args(&args(&[
+        let (_, _, _, signer, state, _, mode, _) = parse_args(&args(&[
             "--live", "adapter", "WiFi", "Lab", "--local-mfi-dir",
             "C:/a directory", "--state-dir", "C:/state",
         ])).unwrap();
@@ -432,8 +454,27 @@ mod signer_tests {
     }
 
     #[test]
+    fn remembered_peer_options_are_explicit_and_order_independent() {
+        let base = ["--live", "default", "WiFi", "Lab", "127.0.0.1:19002", "--existing-lan", "--state-dir", "state"];
+        for extra in [["--choose-phone", "--all-paired-peers"], ["--all-paired-peers", "--choose-phone"]] {
+            let mut v = args(&base);
+            v.extend(args(&extra));
+            let options = parse_args(&v).unwrap().7;
+            assert!(options.choose && options.all_paired && !options.forget);
+        }
+        let mut v = args(&base);
+        v.extend(args(&["--forget-phone", "--all-paired-peers"]));
+        let options = parse_args(&v).unwrap().7;
+        assert!(options.forget && options.all_paired && !options.choose);
+        let mut v = args(&base);
+        v.extend(args(&["--forget-phone", "--choose-phone"]));
+        assert!(parse_args(&v).is_err());
+        assert!(parse_args(&args(&["--live", "default", "WiFi", "Lab", "127.0.0.1:19002", "--choose-phone"])).is_err());
+    }
+
+    #[test]
     fn explicit_existing_lan_mode() {
-        let (_, _, _, _, _, _, mode) = parse_args(&args(&[
+        let (_, _, _, _, _, _, mode, _) = parse_args(&args(&[
             "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan"
         ])).unwrap();
         assert_eq!(mode, NetworkMode::ExistingLan);

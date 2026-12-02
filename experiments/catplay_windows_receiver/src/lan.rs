@@ -71,34 +71,55 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
-fn paired_peers() -> Result<Vec<(String, windows::core::HSTRING)>, Box<dyn Error>> {
-    use windows::Devices::{Bluetooth::BluetoothDevice, Enumeration::DeviceInformation};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerOptions {
+    pub choose: bool,
+    pub forget: bool,
+    pub all_paired: bool,
+}
 
+#[cfg(windows)]
+struct Peer {
+    name: String,
+    id: windows::core::HSTRING,
+    address: u64,
+    phone: bool,
+}
+
+#[cfg(windows)]
+fn paired_peers() -> Result<Vec<Peer>, Box<dyn Error>> {
+    use windows::Devices::{Bluetooth::{BluetoothDevice, BluetoothMajorClass}, Enumeration::DeviceInformation};
     let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true)?;
     let paired = await_query(DeviceInformation::FindAllAsyncAqsFilter(&selector)?)?;
-    let mut devices = Vec::new();
-    // Enumerate paired Classic devices, never BLE random addresses or discovery results.
+    let mut devices: Vec<Peer> = Vec::new();
     for entry in paired {
         let id = entry.Id()?;
-        // The enumeration projection can report IsPaired=false even for a
-        // paired Classic endpoint. Resolve it and check the device's own
-        // DeviceInformation before offering it (and again after selection).
-        let Ok(device) = BluetoothDevice::FromIdAsync(&id).and_then(await_query) else {
-            continue;
-        };
+        let Ok(device) = BluetoothDevice::FromIdAsync(&id).and_then(await_query) else { continue };
         if !device.DeviceInformation().and_then(|info| info.Pairing())
-            .and_then(|pairing| pairing.IsPaired()).unwrap_or(false) {
-            continue;
-        }
-        let name = entry.Name()?.to_string();
-        devices.push((name, id));
+            .and_then(|pairing| pairing.IsPaired()).unwrap_or(false) { continue; }
+        let Ok(address) = device.BluetoothAddress() else { continue };
+        if !valid_address(address) || devices.iter().any(|p| p.address == address) { continue; }
+        let phone = device.ClassOfDevice().and_then(|c| c.MajorClass()).ok() == Some(BluetoothMajorClass::Phone);
+        devices.push(Peer {name: entry.Name()?.to_string(), id, address, phone});
     }
-    if devices.is_empty() {
-        return Err("No paired Bluetooth Classic devices. Pair your iPhone in Windows Settings first.".into());
-    }
-    devices.sort_by(|a,b| a.0.cmp(&b.0));
+    devices.sort_by(|a,b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
     Ok(devices)
+}
+
+fn valid_address(raw: u64) -> bool {
+    raw != 0 && raw >> 48 == 0 && raw.to_be_bytes()[2] & 1 == 0
+}
+
+#[cfg(windows)]
+fn verify_peer(peer: &Peer) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    use windows::Devices::Bluetooth::BluetoothDevice;
+    let device = await_query(BluetoothDevice::FromIdAsync(&peer.id)?)?;
+    let raw = device.BluetoothAddress()?;
+    if !device.DeviceInformation()?.Pairing()?.IsPaired()? || raw != peer.address || !valid_address(raw) {
+        return Err("Selected peer is no longer paired with the same Classic identity".into());
+    }
+    let b = raw.to_be_bytes();
+    Ok(macaddr::MacAddr6::new(b[2],b[3],b[4],b[5],b[6],b[7]))
 }
 
 #[cfg(windows)]
@@ -118,51 +139,79 @@ fn await_query<T: windows::core::RuntimeType + 'static>(
 }
 
 #[cfg(windows)]
-pub fn list_paired_peers() -> Result<(), Box<dyn Error>> {
-    for (name, _) in paired_peers()? {
-        println!("{}", name.chars().filter(|c| !c.is_control()).collect::<String>());
+pub fn list_paired_peers(all: bool) -> Result<(), Box<dyn Error>> {
+    for peer in paired_peers()?.iter().filter(|p| all || p.phone) {
+        println!("{}", peer.name.chars().filter(|c| !c.is_control()).collect::<String>());
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn list_paired_peers() -> Result<(), Box<dyn Error>> {
+pub fn list_paired_peers(_: bool) -> Result<(), Box<dyn Error>> {
     Err("Paired-device selection is currently Windows-only".into())
 }
 
 #[cfg(windows)]
-pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+pub fn pick_paired_peer(
+    state: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
+    options: PeerOptions,
+) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
     use std::io::{self, IsTerminal, Write};
-    use windows::Devices::Bluetooth::BluetoothDevice;
-    if !io::stdin().is_terminal() {
-        return Err("Existing LAN requires an interactive console to select a paired Bluetooth device".into());
+    if options.forget {
+        state.ok_or("--forget-phone requires --state-dir")?.forget_selected_peer()?;
     }
     let devices = paired_peers()?;
+    if !options.choose && !options.forget {
+        if let Some(state) = state {
+            match state.load_selected_peer() {
+                Ok(Some(raw)) => {
+                    if let Some(peer) = devices.iter().find(|p| p.address == raw) {
+                        if let Ok(address) = verify_peer(peer) {
+                            println!("Using remembered paired phone");
+                            return Ok(address);
+                        }
+                    }
+                    eprintln!("Remembered peer no longer available; explicit selection required");
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!("Invalid remembered peer; explicit selection required");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    if !io::stdin().is_terminal() {
+        return Err("Explicit peer selection requires an interactive console".into());
+    }
+    let candidates: Vec<&Peer> = devices.iter().filter(|p| options.all_paired || p.phone).collect();
+    if candidates.is_empty() {
+        return Err("No paired Classic phone-class devices. Pair your iPhone, or use --all-paired-peers if its class is reported incorrectly.".into());
+    }
     println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
-    for (index, (name, _)) in devices.iter().enumerate() {
-        // Do not allow device-supplied control characters in the console.
-        let name: String = name.chars().filter(|c| !c.is_control()).collect();
-        println!("  {}. {}", index + 1, name);
+    for (index, peer) in candidates.iter().enumerate() {
+        let name: String = peer.name.chars().filter(|c| !c.is_control()).collect();
+        println!("  {}. {}", index+1, name);
+    }
+    if !options.all_paired {
+        println!("Other paired devices hidden; --all-paired-peers shows them.");
     }
     print!("Device number (Enter to cancel): ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
     let index = choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
-        .filter(|&v| v < devices.len()).ok_or("No valid device selected")?;
-    let device = await_query(BluetoothDevice::FromIdAsync(&devices[index].1)?)?;
-    if !device.DeviceInformation()?.Pairing()?.IsPaired()? {
-        return Err("Selected Bluetooth device is no longer paired".into());
+        .filter(|&v| v < candidates.len()).ok_or("No valid device selected")?;
+    let peer = candidates[index];
+    let address = verify_peer(peer)?;
+    if let Some(state) = state {
+        state.save_selected_peer(peer.address)?;
+        println!("Selected phone remembered for future launches");
     }
-    let raw = device.BluetoothAddress()?;
-    let b = raw.to_be_bytes();
-    if raw >> 48 != 0 || raw == 0 || b[2] & 1 != 0 {
-        return Err("Selected Bluetooth device has an invalid Classic address".into());
-    }
-    Ok(macaddr::MacAddr6::new(b[2], b[3], b[4], b[5], b[6], b[7]))
+    Ok(address)
 }
 
 #[cfg(not(windows))]
-pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+pub fn pick_paired_peer(_: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>, _: PeerOptions) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
     Err("Paired-device selection is currently Windows-only".into())
 }

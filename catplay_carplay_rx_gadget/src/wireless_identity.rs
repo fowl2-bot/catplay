@@ -34,6 +34,46 @@ impl WirelessIdentityPaths {
         self.dir.join("bt_last_connect")
     }
 
+    fn selected_peer(&self) -> PathBuf {
+        self.dir.join("selected_classic_peer")
+    }
+
+    /// Only an explicitly selected peer belongs here; never use the last
+    /// inbound connection or the automatic Bluetooth connection cache.
+    pub fn load_selected_peer(&self) -> io::Result<Option<u64>> {
+        self.ensure_private_dir()?;
+        match read_private_file(&self.selected_peer()) {
+            Ok(bytes) => {
+                let bytes: [u8; 8] = bytes.try_into().map_err(|_| io::Error::new(
+                    io::ErrorKind::InvalidData, "invalid saved peer identity"))?;
+                let raw = u64::from_be_bytes(bytes);
+                validate_classic_peer(raw)?;
+                Ok(Some(raw))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn save_selected_peer(&self, raw: u64) -> io::Result<()> {
+        validate_classic_peer(raw)?;
+        self.ensure_private_dir()?;
+        write_private_file(&self.selected_peer(), &raw.to_be_bytes())
+    }
+
+    pub fn forget_selected_peer(&self) -> io::Result<()> {
+        self.ensure_private_dir()?;
+        match fs::symlink_metadata(self.selected_peer()) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                fs::remove_file(self.selected_peer())?;
+                sync_dir(&self.dir)
+            }
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "saved peer must be a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn ensure_private_dir(&self) -> io::Result<()> {
         ensure_private_dir_path(&self.dir)
     }
@@ -87,7 +127,7 @@ impl WirelessIdentityPaths {
     /// revocation/reset; it does not touch BlueZ adapter state.
     pub fn reset(&self) -> io::Result<()> {
         self.ensure_private_dir()?;
-        for path in [self.homekit_db(), self.wifi_secret(), self.bt_last_connect()] {
+        for path in [self.homekit_db(), self.wifi_secret(), self.bt_last_connect(), self.selected_peer()] {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     fs::remove_file(&path)?;
@@ -107,6 +147,13 @@ impl WirelessIdentityPaths {
         }
         Ok(())
     }
+}
+
+fn validate_classic_peer(raw: u64) -> io::Result<()> {
+    if raw == 0 || raw >> 48 != 0 || raw.to_be_bytes()[2] & 1 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Classic peer address"));
+    }
+    Ok(())
 }
 
 pub fn validate_wpa_passphrase(passphrase: &str) -> io::Result<()> {
@@ -312,6 +359,28 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn explicit_peer_persistence_and_reset_are_separate_from_cache() {
+        let dir = temp_dir();
+        let state = WirelessIdentityPaths::new(&dir);
+        assert_eq!(state.load_selected_peer().unwrap(), None);
+        state.save_selected_peer(0x123456789abc).unwrap();
+        assert_eq!(state.load_selected_peer().unwrap(), Some(0x123456789abc));
+        assert!(!state.bt_last_connect().exists());
+        state.save_selected_peer(0x223456789abc).unwrap();
+        assert_eq!(state.load_selected_peer().unwrap(), Some(0x223456789abc));
+        for invalid in [0, 0x1123456789abc, 0x113456789abc] {
+            assert!(state.save_selected_peer(invalid).is_err());
+        }
+        state.forget_selected_peer().unwrap();
+        assert_eq!(state.load_selected_peer().unwrap(), None);
+        state.save_selected_peer(0x123456789abc).unwrap();
+        state.reset().unwrap();
+        assert_eq!(state.load_selected_peer().unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 
     fn temp_dir() -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
