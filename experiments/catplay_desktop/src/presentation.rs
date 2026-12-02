@@ -781,6 +781,7 @@ fn run_source_combined(
     let mut win_active_touch: Option<u32> = None;
     #[cfg(target_os = "windows")]
     let mut win_generation: Option<u64> = None;
+    let mut lab = crate::lab::Lab::default();
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
     let mut presented = 0u64;
@@ -807,9 +808,27 @@ fn run_source_combined(
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
-            let panel_was_visible = ui.as_deref().is_some_and(|panel| panel.visible());
-            let mut ui_visible = false;
-            if let Some(panel) = ui.as_deref_mut() {
+            let panel_was_visible = lab.visible || ui.as_deref().is_some_and(|panel| panel.visible());
+            if keys.contains(&Key::F2) {
+                if let Some(panel) = ui.as_deref_mut() { if panel.visible() { panel.toggle(); } }
+                lab.toggle();
+            } else if lab.visible && keys.contains(&Key::F1) {
+                lab.toggle();
+                if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
+            } else if lab.visible {
+                for key in &keys {
+                    match key {
+                        Key::Escape => lab.toggle(),
+                        Key::Left => lab.navigate(-1),
+                        Key::Right => lab.navigate(1),
+                        Key::Up => lab.scroll(-1),
+                        Key::Down => lab.scroll(1),
+                        Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
+                        Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
+                        _ => {}
+                    }
+                }
+            } else if let Some(panel) = ui.as_deref_mut() {
                 for key in &keys {
                     let action = panel.handle_key(*key);
                     match action {
@@ -836,8 +855,8 @@ fn run_source_combined(
                         crate::ui::UiAction::CloseRequested | crate::ui::UiAction::None => {}
                     }
                 }
-                ui_visible = panel.visible();
             }
+            let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
             // against the new geometry. minifb accepts new raster dimensions
@@ -1151,7 +1170,8 @@ fn run_source_combined(
                         if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
                         overlay_buf.resize(size.0*size.1,0);
                         overlay_buf.fill(0);
-                        if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf,size.0,size.1); }
+                        if lab.visible { lab.render(&mut overlay_buf,size.0,size.1); }
+                        else if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf,size.0,size.1); }
                         Some(overlay_buf.as_slice())
                     } else { None };
                     let frame = source_frame.and_then(|f| f.gpu.as_ref());
@@ -1182,6 +1202,13 @@ fn run_source_combined(
             }
             if gpu_handled {
                 // Swap-chain submission already handled.
+            } else if lab.visible {
+                let (ow, oh) = window.get_size();
+                if ow > 0 && oh > 0 && ow <= 7680 && oh <= 4320 {
+                    overlay_buf.resize(ow * oh,0);
+                    lab.render(&mut overlay_buf,ow,oh);
+                    window.update_with_buffer(&overlay_buf,ow,oh)?;
+                } else { window.update(); }
             } else if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
                 overlay_buf.clear();
@@ -1237,6 +1264,15 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                lab.sample(crate::lab::Sample {
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    backend: decoder.backend(),
+                    presented_fps: fps, decoded_fps: decode_fps,
+                    mean_decode_ms: decode_mean_ms, max_decode_ms: decode_max_us as f64 / 1000.,
+                    max_late_ms: late_us as f64 / 1000., raster: last_raster, codec_errors: stats.codec_errors,
+                    source: source.diagnostics(), session: source.lab_session(),
+                    desired: ui.as_deref().map(|p| { let d=p.settings().negotiated_display(); (d.width,d.height,u32::from(d.fps)) }),
+                });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
                 let title_suffix = requested_fps.map_or_else(
                     || format!("{fps:.1} FPS"),
