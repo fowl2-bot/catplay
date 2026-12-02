@@ -692,7 +692,7 @@ impl PresentationSource for Desktop {
         self.read_pcm_epoch_locked(id, epoch, out)
     }
     fn audio_valid(&self, id: u64) -> bool {
-        let Ok(s) = self.0.try_lock() else { return true; };
+        let Ok(s) = self.0.try_lock() else { return false; };
         s.output_audio_id == id &&
             ((s.main_audio_visible && s.main_audio.as_ref().is_some_and(Audio::is_ready)) ||
              (s.alt_audio_visible && s.alt_audio.as_ref().is_some_and(Audio::is_ready)))
@@ -785,6 +785,10 @@ impl AirPlayReceiverSink for Receiver {
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
+            eprintln!(
+                "[catplay-audio] on_modes change: visible={} main_audio_visible={} alt_audio_visible={} (screen={:?}, main={:?}, turn_by_turn={:?}, speech={:?})",
+                visible, main_audio_visible, alt_audio_visible, modes.screen.entity(), modes.main_audio.entity(), modes.turn_by_turn, modes.speech.entity
+            );
         }
         if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
@@ -852,16 +856,28 @@ impl AirPlayReceiverSink for Receiver {
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
         let Some(role) = AudioRole::from_stream_type(stream) else {
+            eprintln!("[catplay-audio] open_audio rejected: unsupported stream={:?}", stream);
             return Err(RtspError::NotSupported);
         };
-        if duplex && role != AudioRole::Main { return Err(RtspError::NotSupported); }
+        if duplex && role != AudioRole::Main {
+            eprintln!("[catplay-audio] open_audio rejected: duplex on non-main stream={:?}", stream);
+            return Err(RtspError::NotSupported);
+        }
         if !format.format.is_pcm()
             || format.bits_per_channel != 16
             || !matches!(format.channels_per_frame, 1 | 2)
             || !(MIN_RATE..=MAX_RATE).contains(&format.sample_rate)
         {
+            eprintln!(
+                "[catplay-audio] open_audio rejected: fmt pcm={} bits={} ch={} rate={}",
+                format.format.is_pcm(), format.bits_per_channel, format.channels_per_frame, format.sample_rate
+            );
             return Err(RtspError::NotSupported);
         }
+        eprintln!(
+            "[catplay-audio] open_audio ok: stream={:?} role={:?} rate={} ch={} duplex={}",
+            stream, role, format.sample_rate, format.channels_per_frame, duplex
+        );
         let src = AudioSpec::new(format.sample_rate, format.channels_per_frame as u16);
         let dst = AudioSpec::new(OUTPUT_RATE, OUTPUT_CHANNELS);
         let converter = AudioConverter::new(src, dst).map_err(|_| RtspError::NotSupported)?;
@@ -1093,14 +1109,20 @@ impl AudioPlayer for Player {
             || format.bits_per_channel != 16
             || !format.format.is_pcm()
         {
+            eprintln!(
+                "[catplay-audio] player.init rejected id={} expected_rate={} got_rate={} expected_ch={} got_ch={}",
+                self.id, a.format.sample_rate, format.sample_rate, a.format.channels_per_frame, format.channels_per_frame
+            );
             return Err(RtspError::NotSupported);
         }
         a.ring = Some(ring);
         a.converter.reset();
         s.bump_audio_epoch();
+        eprintln!("[catplay-audio] player.init ok id={}", self.id);
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
+        eprintln!("[catplay-audio] player.on_event id={} event={:?}", self.id, event);
         if event == AudioPlayerEvent::Stop {
             self.stop();
             return;
@@ -1122,9 +1144,8 @@ impl AudioPlayer for Player {
             if playing != a.playing {
                 a.playing = playing;
                 a.converter.reset();
-                // Preserve queued playback across ordinary pause/resume;
-                // ownership revocation, not pause, drains the ring.
                 s.bump_audio_epoch();
+                eprintln!("[catplay-audio] player.playing id={} -> {}", self.id, playing);
             }
         }
     }
