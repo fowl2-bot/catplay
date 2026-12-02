@@ -17,7 +17,8 @@ use catplay_carplay::{
 };
 use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, SourceDiagnostics, VideoQueue, VideoQueueStats};
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
-use catplay_hid::TouchScreenSingleReport;
+use catplay_hid::{TouchScreenSingleReport, KnobReport, MediaButtonsReport};
+use catplay_desktop::input::{Action, Pulse};
 use catplay_desktop_mic::{MicrophoneCapture, MicrophoneConfig, MicrophoneLease, MicrophonePermission, MicrophoneSource};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 use std::{
@@ -173,6 +174,25 @@ fn hid_for_display(display: &DisplayConfig) -> HidDevice {
         hid_descriptor: TouchScreenSingleReport::descriptor(display.width, display.height).into(),
         ..Default::default()
     }
+}
+
+fn control_devices() -> [HidDevice; 2] {
+    [
+        HidDevice {
+            uuid: "7a6b0002-10ee-44d7-bd34-6c2b3dd89d4b".into(),
+            display_uuid: DISPLAY_UUID.into(),
+            name: "CatPlay desktop knob".into(),
+            hid_descriptor: KnobReport::descriptor().into(),
+            ..Default::default()
+        },
+        HidDevice {
+            uuid: "7a6b0003-10ee-44d7-bd34-6c2b3dd89d4b".into(),
+            display_uuid: DISPLAY_UUID.into(),
+            name: "CatPlay desktop media".into(),
+            hid_descriptor: MediaButtonsReport::descriptor().into(),
+            ..Default::default()
+        },
+    ]
 }
 
 struct State {
@@ -516,6 +536,26 @@ impl Desktop {
         s.last_touch = (report[0] == 1).then_some(report);
         true
     }
+    /// Send a complete discrete control pulse while holding the same session
+    /// lock used by touch; neither half can target a replacement session.
+    pub fn send_control(&self, generation: u64, action: Action) -> bool {
+        let s = self.0.lock().unwrap();
+        if !s.visible || !s.configured || s.screen.is_none() || s.session.is_none()
+            || s.video_generation != Some(generation) {
+            return false;
+        }
+        let Some(handle) = s.handle.as_ref() else { return false; };
+        let [knob, media] = control_devices();
+        let pulse = action.pulse();
+        let (device, press, release): (&HidDevice, &[u8], &[u8]) = match &pulse {
+            Pulse::Knob(a, b) => (&knob, a, b),
+            Pulse::Media(a, b) => (&media, a, b),
+        };
+        let now = Instant::now();
+        handle.send_hid_report(now, device, press);
+        handle.send_hid_report(now, device, release);
+        true
+    }
     /// Stable mixed output format. A single active or negotiated main/alt stream
     /// is normalized to this output; multiple streams are mixed into it.
     pub fn audio_format(&self) -> Option<(u64, AudioStreamBasicDescription)> {
@@ -717,6 +757,10 @@ impl PresentationSource for Desktop {
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool {
         Desktop::send_touch(self, generation, report)
     }
+    fn supports_controls(&self) -> bool { true }
+    fn send_control(&self, generation: u64, action: Action) -> bool {
+        Desktop::send_control(self, generation, action)
+    }
     fn audio_format(&self) -> Option<PcmFormat> {
         let (id, format) = Desktop::audio_format(self)?;
         Some(PcmFormat {
@@ -810,6 +854,7 @@ impl AirPlayReceiverSink for Receiver {
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
+        info.hid_devices.extend(control_devices());
     }
     async fn on_modes(&mut self, modes: &AirPlayModeState) {
         let mut s = self.desktop.0.lock().unwrap();
@@ -1254,6 +1299,7 @@ mod tests {
         assert!(d.pop_video().is_none());
         assert!(!d.is_current(0));
         assert!(!d.send_touch(0, [1, 0, 0, 0, 0]));
+        assert!(!d.send_control(0, Action::Select));
         let mut audio = [1; 8];
         d.read_pcm(0, &mut audio);
         assert_eq!(audio, [0; 8]);
@@ -1326,7 +1372,13 @@ mod tests {
         assert_eq!(disp.width_pixels, 1280);
         assert_eq!(disp.height_pixels, 720);
         assert_eq!(disp.max_fps, Some(60));
-        let hid = info.hid_devices.last().unwrap();
+        assert_eq!(info.hid_devices.len(), 3);
+        let [knob, media] = control_devices();
+        assert_eq!(info.hid_devices[1].uuid, knob.uuid);
+        assert_eq!(info.hid_devices[2].uuid, media.uuid);
+        assert_eq!(&info.hid_devices[1].hid_descriptor[..], &KnobReport::descriptor());
+        assert_eq!(&info.hid_devices[2].hid_descriptor[..], &MediaButtonsReport::descriptor());
+        let hid = &info.hid_devices[0];
         assert!(hid.hid_descriptor.windows(2).any(|w| w == 1280u16.to_le_bytes()));
         assert!(hid.hid_descriptor.windows(2).any(|w| w == 720u16.to_le_bytes()));
 
