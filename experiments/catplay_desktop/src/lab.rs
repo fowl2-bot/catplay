@@ -1307,7 +1307,10 @@ mod tests {
         let (x, y, _, _) = l.control(7);
         assert_eq!(lab.hit(800, 480, x + 1, y + 1), Some(Click::Confirm));
         let (x, y, w, h) = l.target_rect();
-        assert_eq!(lab.hit(800, 480, x + w / 2, y + h / 2), Some(Click::Target(500, 500)));
+        assert_eq!(
+            lab.hit(800, 480, x + w / 2, y + h / 2),
+            Some(Click::Target(((w / 2) * 1000 / w) as u16, ((h / 2) * 1000 / h) as u16))
+        );
         lab.toggle();
         assert_eq!(lab.hit(800, 480, x + 1, y + 1), None);
     }
