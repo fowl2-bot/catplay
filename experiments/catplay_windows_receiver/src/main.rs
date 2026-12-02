@@ -208,6 +208,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
     desktop.request_multitouch(multitouch);
+    let automatic = Arc::new(AtomicBool::new(initial.auto_reconnect));
+    let worker_automatic = automatic.clone();
     let mut panel = SettingsPanel::new(initial);
     let reconnect = Arc::new(AtomicBool::new(false));
     let worker_reconnect = reconnect.clone();
@@ -254,6 +256,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 gadget
             };
             let mut receiver = make_receiver();
+            let mut policy = settings::ReconnectPolicy::default();
+            let mut last_blocked = None;
             let mut previous = None;
             let mut last_error: Option<(String, Instant)> = None;
             let mut last_lan_check = Instant::now();
@@ -272,6 +276,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 if worker_reconnect.swap(false, Ordering::AcqRel) {
+                    policy.request(std::time::Instant::now());
+                    last_blocked = None;
                     receiver.shutdown().await;
                     if worker_shutdown.load(Ordering::Acquire) { break; }
                     receiver = make_receiver();
@@ -279,6 +285,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     last_error = None;
                 }
                 let prior_phase = phase(receiver.state());
+                let blocked = policy.invites_blocked(
+                    worker_automatic.load(Ordering::Acquire),
+                    phase(receiver.state()) == "receiving",
+                    std::time::Instant::now(),
+                );
+                if last_blocked != Some(blocked) {
+                    receiver.child_mut().set_invites_blocked(blocked);
+                    last_blocked = Some(blocked);
+                }
                 let _ = receiver.reconcile().await;
                 if let Err(err) = receiver.state() {
                     // Display the typed transport error, not the gadget's Debug
@@ -315,8 +330,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let mut on_action = |action: UiAction, settings: &DesktopSettings| {
+        automatic.store(settings.auto_reconnect, Ordering::Release);
         let needs_reconnect = desktop.apply_desktop_settings(settings);
         match action {
+            UiAction::MicrophoneRequested(enabled) => {
+                match desktop.set_microphone_enabled(enabled) {
+                    Ok(()) => Some(if enabled {
+                        "Microphone enabled; request reconnect to advertise input".into()
+                    } else {
+                        "Microphone disabled; request reconnect to withdraw input".into()
+                    }),
+                    Err(e) => Some(e.into()),
+                }
+            }
             UiAction::ReconnectRequested => {
                 reconnect.store(true, Ordering::Release);
                 Some("Restart requested; waiting for active session confirmation".into())

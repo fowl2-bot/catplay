@@ -9,7 +9,8 @@ publish = false
 [features]
 default = []
 software-video = ["dep:openh264"]
-desktop = ["software-video", "dep:minifb", "dep:cpal", "dep:windows"]
+desktop = ["software-video", "dep:minifb", "dep:cpal", "native-window", "dep:windows"]
+native-window = ["dep:x11-dl"]
 
 [dependencies]
 catplay_hid = { path = "../../carplay/catplay_hid" }
@@ -31,6 +32,7 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = { version = "=2.21.0", optional = true }
 zbus = { version = "5.9.1", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
 
 async-io = "2.6.0"

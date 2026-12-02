@@ -223,6 +223,7 @@ dependencies = [
  "openh264",
  "serde_json",
  "windows 0.58.0",
+ "x11-dl",
  "zbus",
 ]
 

@@ -71,9 +71,9 @@ impl LiveDecoder {
             Self::Software(_) => Ok(None),
         }
     }
-    pub(crate) fn log_stats(&mut self) {
+    pub(crate) fn log_stats(&mut self, enabled: bool) {
         #[cfg(windows)]
-        if let Self::MediaFoundation(d) = self { d.take_stats().log(); }
+        if let Self::MediaFoundation(d) = self { let stats = d.take_stats(); if enabled { stats.log(); } }
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {

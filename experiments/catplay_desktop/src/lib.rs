@@ -54,11 +54,25 @@ pub struct SourceDiagnostics {
     pub pcm_lock_misses: u64,
 }
 
+/// Permission/lease status, including capture gate running (not a signal-quality claim).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicrophoneState {
+    #[default]
+    Unavailable,
+    Off,
+    Enabled,
+    Negotiated,
+    Running,
+    Failed,
+}
+
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
     /// Optional nonblocking snapshot; diagnostic reads must not stall audio.
     fn diagnostics(&self) -> Option<SourceDiagnostics> { None }
+    fn microphone_state(&self) -> MicrophoneState { MicrophoneState::Unavailable }
+
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;
     /// True when screen ownership is still held for the same ownership epoch,
@@ -161,7 +175,8 @@ mod geometry_tests {
 
 #[cfg(feature = "desktop")]
 pub mod presentation;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native-window")]
+mod native_window;
 pub mod ui;
 
 #[cfg(any(test, all(feature = "desktop", windows)))]

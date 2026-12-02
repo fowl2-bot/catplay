@@ -251,8 +251,9 @@ impl Presenter {
         }
     }
 
-    pub fn log_stats(&mut self) {
+    pub fn log_stats(&mut self, enabled: bool) {
         let stats=std::mem::take(&mut self.stats);
+        if !enabled { return; }
         let n=stats.presented.max(1) as f64;
         eprintln!("video_gpu_present: presented={} not_ready={} blit_submit_mean_ms={:.2} present_call_mean_ms={:.2}",
             stats.presented,stats.not_ready,stats.blit_us as f64/n/1000.,stats.present_us as f64/n/1000.);

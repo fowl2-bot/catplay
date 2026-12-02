@@ -166,11 +166,46 @@ Desktop settings are persisted separately from secrets as JSON (default:
 `$XDG_CONFIG_HOME/catplay/desktop-settings.json` or `~/.config/catplay/desktop-settings.json`).
 The synthetic desktop binary accepts `--config <path>` and `--print-settings`.
 
-Runtime settings cover negotiated resolution/FPS/aspect ratio, window mode,
-audio backend/device/volume, trace toggle, auto-reconnect, and status. The
-in-window settings panel is keyboard-driven (F1 toggle, arrows/Enter) and is an
-isolated UI seam; minifb has no native screen-reader integration, so the JSON
-config file is the accessible/external edit path.
+The in-window settings panel (F1, arrows/Enter) exposes all settings, scrolls
+to keep the selected field visible on small screens, and separates requested
+values from the active session and actual audio state.
+
+- Resolution/FPS/aspect: the explicit 16:9, 16:10 and 4:3 ratios derive a
+  bounded, exact-ratio raster from the requested width. Auto and Native
+  preserve the selected raster; the advertised maximum FPS is not measured
+  playback FPS. Reconnect to apply changes; disconnection alone is not an
+  acknowledgement.
+- Window mode/size: Windows uses Win32 monitor/client sizing; Linux X11 uses
+  EWMH fullscreen requests and waits for acknowledgement before restoring the
+  window size. Window managers without EWMH fullscreen support report an
+  error. Settings use the existing native handle, keeping touch hooks and
+  display inhibition intact. Resize manually or select a preset; custom
+  dimensions can be supplied in JSON.
+- Audio: Auto preserves the existing backend policy/environment override;
+  CPAL (JSON `system-default`) uses the default or selected named output,
+  without silently falling back to a different named device. Disabled stops
+  playback. Linux additionally offers Pulse/PipeWire-Pulse and the desktop
+  session helper; those backends follow the desktop's default output. The
+  device list is refreshed off the UI thread when opening the panel. Volume
+  updates live without reopening the output.
+- Auto reconnect: both live launchers gate proactive Bluetooth paging and
+  Bonjour invitations using the existing invite-blocked path. Turning it off
+  does not revoke an established session or stop passive listening. Explicit
+  Request reconnect restarts the receiver and allows invitations for up to 60
+  seconds or until receiving; it never overrides pairing consent.
+- Microphone: Enter on the microphone row explicitly grants or revokes capture
+  for this process; permission is never saved. A build without capture support
+  reports unavailable. Disable immediately revokes the lease; reconnect to
+  update advertised input formats. The row distinguishes enabled/idle,
+  negotiated, capturing and failed/revoked gate state.
+- Trace: toggle periodic categorical presentation counters, not sensitive
+  payloads or essential errors. Save persists settings separately from secrets.
+
+minifb has no native screen-reader integration. The panel logic and renderer
+are tested without native window or audio dependencies. Native window
+behaviour, named-device routing and reconnection must still be exercised on
+real Windows and Linux desktops; compilation alone does not establish those
+behaviours.
 
 Resolution negotiation updates the actual advertised CarPlay display info and
 HID touch mapping in `catplay_desktop_receiver`. Window resizing alone is not

@@ -64,14 +64,14 @@ impl Pacing {
         }
         self.last_submit = Some((generation,deadline,before));
     }
-    pub fn log_and_reset(&mut self) {
-        eprintln!("video_pacing: decode_lead_mean_ms={:.2} decode_lead_max_ms={:.2} decoded_wait_mean_ms={:.2} decoded_wait_max_ms={:.2} submit_late_mean_ms={:.2} submit_late_max_ms={:.2} interval_error_mean_ms={:.2} interval_error_max_ms={:.2} update_call_mean_ms={:.2} update_call_max_ms={:.2} fresh={} late_over_period={} blocked_ticks={} redraws={}",
+    pub fn log_and_reset(&mut self, enabled: bool) {
+        if enabled { eprintln!("video_pacing: decode_lead_mean_ms={:.2} decode_lead_max_ms={:.2} decoded_wait_mean_ms={:.2} decoded_wait_max_ms={:.2} submit_late_mean_ms={:.2} submit_late_max_ms={:.2} interval_error_mean_ms={:.2} interval_error_max_ms={:.2} update_call_mean_ms={:.2} update_call_max_ms={:.2} fresh={} late_over_period={} blocked_ticks={} redraws={}",
             self.decode_lead.mean(),self.decode_lead.max_ms,
             self.decoded_wait.mean(),self.decoded_wait.max_ms,
             self.submit_late.mean(),self.submit_late.max_ms,
             self.interval_error.mean(),self.interval_error.max_ms,
             self.submit_call.mean(),self.submit_call.max_ms,
-            self.submit_late.count,self.late_over_period,self.blocked_ticks,self.redraws);
+            self.submit_late.count,self.late_over_period,self.blocked_ticks,self.redraws); }
         let last = self.last_submit;
         *self = Self::default();
         self.last_submit = last;

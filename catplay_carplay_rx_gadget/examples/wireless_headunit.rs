@@ -319,6 +319,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             None => DesktopSettings::default(),
         };
         let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
+        let automatic = Arc::new(AtomicBool::new(initial.auto_reconnect));
+        let worker_automatic = automatic.clone();
         let mut panel = SettingsPanel::new(initial);
         let reconnect = Arc::new(AtomicBool::new(false));
         let worker_reconnect = reconnect.clone();
@@ -334,9 +336,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                         move || sink_desktop.sink())
                 };
                 let mut receiver = make_receiver();
+                let mut policy = settings::ReconnectPolicy::default();
+                let mut last_blocked = None;
                 let mut previous = None;
                 while !worker_shutdown.load(Ordering::Acquire) {
                     if worker_reconnect.swap(false, Ordering::AcqRel) {
+                        policy.request(std::time::Instant::now());
+                        last_blocked = None;
                         receiver.shutdown().await;
                         if worker_shutdown.load(Ordering::Acquire) { break; }
                         // Preserve consent policy: reconnect must not open a
@@ -344,6 +350,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(local) = pairing.as_mut() { local.clear(); local.last = None; }
                         receiver = make_receiver();
                         previous = None;
+                    }
+                    let blocked = policy.invites_blocked(
+                        worker_automatic.load(Ordering::Acquire),
+                        phase(receiver.state()) == "receiving",
+                        std::time::Instant::now(),
+                    );
+                    if last_blocked != Some(blocked) {
+                        receiver.child_mut().set_invites_blocked(blocked);
+                        last_blocked = Some(blocked);
                     }
                     let _ = receiver.reconcile().await;
                     if previous.as_ref() != Some(receiver.state()) {
@@ -366,8 +381,19 @@ fn run() -> Result<(), Box<dyn Error>> {
             })
         })?;
         let mut on_action = |action: UiAction, settings: &DesktopSettings| {
+            automatic.store(settings.auto_reconnect, Ordering::Release);
             let needs_reconnect = desktop.apply_desktop_settings(settings);
             match action {
+                UiAction::MicrophoneRequested(enabled) => {
+                    match desktop.set_microphone_enabled(enabled) {
+                        Ok(()) => Some(if enabled {
+                            "Microphone enabled; request reconnect to advertise input".into()
+                        } else {
+                            "Microphone disabled; request reconnect to withdraw input".into()
+                        }),
+                        Err(e) => Some(e.into()),
+                    }
+                }
                 UiAction::ReconnectRequested => {
                     reconnect.store(true, Ordering::Release);
                     Some("Restart requested; waiting for active session confirmation".into())
