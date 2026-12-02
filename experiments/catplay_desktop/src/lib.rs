@@ -31,6 +31,13 @@ pub mod audio_session;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceDiagnostics {
     pub video_received: u64,
+    pub video_keyframes: u64,
+    pub video_nals: u64,
+    pub video_bytes: u64,
+    pub video_invalid_timestamps: u64,
+    pub video_oversized: u64,
+    pub video_stale: u64,
+    pub video_generation_changes: u64,
     pub video_accepted: u64,
     pub video_overflows: u64,
     pub video_awaiting_keyframe: u64,

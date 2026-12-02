@@ -784,6 +784,13 @@ fn run_source_combined(
     let mut decode_us = 0u64;
     let mut decode_max_us = 0u64;
     let mut late_us = 0u64;
+    let mut no_output = 0u64;
+    let mut keyframes = 0u64;
+    let mut decode_failure_logged = false;
+    let mut recovery_started: Option<(Instant, u64, u64)> = None;
+    let mut last_raster: Option<(usize, usize)> = None;
+    let mut previous_packet: Option<(u64, u64)> = None;
+    let mut pts_gap_us = 0u64;
     let mut last_source = source.diagnostics().map(|s| (last_trace, s));
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -877,6 +884,13 @@ fn run_source_combined(
                 if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
                         let started = Instant::now();
+                        if let Some((generation, pts)) = previous_packet {
+                            if generation == packet.generation {
+                                pts_gap_us = pts_gap_us.max(packet.pts_us.saturating_sub(pts));
+                            }
+                        }
+                        previous_packet = Some((packet.generation, packet.pts_us));
+                        keyframes += u64::from(packet.keyframe);
                         let result = decoder.decode(&packet);
                         let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                         decode_attempts += 1;
@@ -885,19 +899,34 @@ fn run_source_combined(
                         match result {
                             Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => {
                                 decoded += 1;
+                                last_raster = Some((f.width, f.height));
                                 pending = Some((deadline, f));
                             }
-                            Ok(Some(_)) => {
+                            Ok(Some(f)) => {
                                 stats.codec_errors += 1;
+                                if !decode_failure_logged {
+                                    eprintln!("video_error: kind=incompatible_raster generation={} keyframe={} raster={}x{} expected={}x{} pixels={}", packet.generation, packet.keyframe, f.width, f.height, dw, dh, f.pixels.len());
+                                    decode_failure_logged = true;
+                                }
+                                if recovery_started.is_none_or(|(_, _, epoch)| epoch != packet.ownership_epoch) {
+                                    recovery_started = Some((started, packet.generation, packet.ownership_epoch));
+                                }
                                 decoder.reset()?;
                                 source.decoder_failed(packet.generation);
                             }
-                            Err(_) => {
+                            Err(error) => {
                                 stats.codec_errors += 1;
+                                if !decode_failure_logged {
+                                    eprintln!("video_error: kind=openh264 generation={} keyframe={} bytes={} pts_us={} native_code={} error={error}", packet.generation, packet.keyframe, packet.annex_b.len(), packet.pts_us, error.native_code());
+                                    decode_failure_logged = true;
+                                }
+                                if recovery_started.is_none_or(|(_, _, epoch)| epoch != packet.ownership_epoch) {
+                                    recovery_started = Some((started, packet.generation, packet.ownership_epoch));
+                                }
                                 decoder.reset()?;
                                 source.decoder_failed(packet.generation);
                             }
-                            Ok(None) => {}
+                            Ok(None) => { no_output += 1; }
                         }
                     }
                 }
@@ -1096,8 +1125,18 @@ fn run_source_combined(
                 stats.black_no_frame += 1;
                 stats.submissions += 1;
             }
-            if fresh_frame && source_frame.is_some() {
-                presented += 1;
+            if fresh_frame {
+                if let Some(frame) = source_frame {
+                    presented += 1;
+                    if let Some((started, failed_generation, epoch)) = recovery_started {
+                        if frame.ownership_epoch != epoch {
+                            recovery_started = None;
+                        } else if frame.generation != failed_generation {
+                            eprintln!("video_recovery: failed_generation={failed_generation} recovered_generation={} elapsed_ms={:.1} raster={}x{}", frame.generation, started.elapsed().as_secs_f64() * 1000.0, frame.width, frame.height);
+                            recovery_started = None;
+                        }
+                    }
+                }
             }
             let now = Instant::now();
             let elapsed = now.duration_since(last_trace);
@@ -1114,6 +1153,8 @@ fn run_source_combined(
                 );
                 window.set_title(&format!("{title} | {title_suffix}"));
                 eprintln!("playback: fps={fps:.1} decode_fps={decode_fps:.1} submissions_per_s={submission_rate:.1} decode_attempts={decode_attempts} decode_mean_ms={decode_mean_ms:.2} decode_max_ms={:.2} late_max_ms={:.2}", decode_max_us as f64 / 1000.0, late_us as f64 / 1000.0);
+                let (rw, rh) = last_raster.unwrap_or((0, 0));
+                eprintln!("video_detail: decoded_raster={rw}x{rh} expected_raster={dw}x{dh} keyframes={keyframes} decode_no_output={no_output} pts_gap_max_ms={:.2}", pts_gap_us as f64 / 1000.0);
                 if let Some(current) = source.diagnostics() {
                     if let Some((previous_at, previous)) = last_source {
                         let source_seconds = now.duration_since(previous_at).as_secs_f64();
@@ -1126,6 +1167,14 @@ fn run_source_combined(
                             current.main_pcm_short_frames.saturating_sub(previous.main_pcm_short_frames),
                             current.alt_pcm_short_frames.saturating_sub(previous.alt_pcm_short_frames),
                             current.pcm_lock_misses.saturating_sub(previous.pcm_lock_misses));
+                        eprintln!("video_input: keyframes={} nals={} bytes={} invalid_timestamps={} oversized={} stale={} generation_changes={}",
+                            current.video_keyframes.saturating_sub(previous.video_keyframes),
+                            current.video_nals.saturating_sub(previous.video_nals),
+                            current.video_bytes.saturating_sub(previous.video_bytes),
+                            current.video_invalid_timestamps.saturating_sub(previous.video_invalid_timestamps),
+                            current.video_oversized.saturating_sub(previous.video_oversized),
+                            current.video_stale.saturating_sub(previous.video_stale),
+                            current.video_generation_changes.saturating_sub(previous.video_generation_changes));
                     }
                     last_source = Some((now, current));
                 }
@@ -1136,6 +1185,10 @@ fn run_source_combined(
                 decode_us = 0;
                 decode_max_us = 0;
                 late_us = 0;
+                no_output = 0;
+                keyframes = 0;
+                pts_gap_us = 0;
+                decode_failure_logged = false;
                 eprintln!(
                     "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
                     stats.frames,

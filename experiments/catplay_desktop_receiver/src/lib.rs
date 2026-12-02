@@ -111,6 +111,9 @@ pub struct DesktopTelemetry {
     pub codec_errors: u64,
     pub invalid_timestamps: u64,
     pub video_received: u64,
+    pub video_keyframes: u64,
+    pub video_nals: u64,
+    pub video_bytes: u64,
     pub main_pcm_short_frames: u64,
     pub alt_pcm_short_frames: u64,
 }
@@ -674,6 +677,13 @@ impl PresentationSource for Desktop {
         let t = s.telemetry_snapshot();
         Some(SourceDiagnostics {
             video_received: t.video_received,
+            video_keyframes: t.video_keyframes,
+            video_nals: t.video_nals,
+            video_bytes: t.video_bytes,
+            video_invalid_timestamps: t.invalid_timestamps,
+            video_oversized: t.queue.oversized,
+            video_stale: t.queue.stale,
+            video_generation_changes: t.generation_changes,
             video_accepted: t.queue.accepted,
             video_overflows: t.queue.overflows,
             video_awaiting_keyframe: t.queue.awaiting_keyframe,
@@ -1056,6 +1066,9 @@ impl ScreenReceiverSink for Screen {
         let generation = s.video_generation.ok_or(RtspError::Closed)?;
         let ownership_epoch = s.ownership_epoch;
         s.telemetry.video_received = s.telemetry.video_received.saturating_add(1);
+        s.telemetry.video_keyframes = s.telemetry.video_keyframes.saturating_add(u64::from(key));
+        s.telemetry.video_nals = s.telemetry.video_nals.saturating_add(chunks.len() as u64);
+        s.telemetry.video_bytes = s.telemetry.video_bytes.saturating_add(frame.data.len() as u64);
         match s.queue.push(Frame {
             ownership_epoch,
             generation,
@@ -1869,6 +1882,12 @@ mod tests {
         let t = d.telemetry();
         assert!(t.generation_changes >= 2);
         assert_eq!(t.codec_errors, 1);
+        let diagnostics = d.diagnostics().unwrap();
+        assert_eq!(diagnostics.video_received, 2);
+        assert_eq!(diagnostics.video_keyframes, 2);
+        assert!(diagnostics.video_nals >= 2);
+        assert!(diagnostics.video_bytes > 0);
+        assert_eq!(diagnostics.video_generation_changes, t.generation_changes);
     }
 
     #[test]
