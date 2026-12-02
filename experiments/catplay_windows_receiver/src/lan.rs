@@ -72,46 +72,72 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
-    use std::io::{self, IsTerminal, Write};
-    use windows::{
-        Devices::{Bluetooth::BluetoothDevice, Enumeration::DeviceInformation},
-        Foundation::{AsyncStatus, IAsyncOperation},
-        core::RuntimeType,
-    };
+fn paired_peers() -> Result<Vec<(String, windows::core::HSTRING)>, Box<dyn Error>> {
+    use windows::Devices::{Bluetooth::BluetoothDevice, Enumeration::DeviceInformation};
 
-    // Bound WinRT queries independently of the user's deliberate choice.
-    fn await_query<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> windows::core::Result<T> {
-        let start = std::time::Instant::now();
-        while op.Status()? == AsyncStatus::Started {
-            if start.elapsed() >= std::time::Duration::from_secs(5) {
-                let _ = op.Cancel();
-                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800705B4u32 as i32)));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        op.GetResults()
-    }
-
-    if !io::stdin().is_terminal() {
-        return Err("Existing LAN requires an interactive console to select a paired Bluetooth device".into());
-    }
     let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true)?;
     let paired = await_query(DeviceInformation::FindAllAsyncAqsFilter(&selector)?)?;
     let mut devices = Vec::new();
     // Enumerate paired Classic devices, never BLE random addresses or discovery results.
     for entry in paired {
-        if !entry.Pairing()?.IsPaired()? {
+        let id = entry.Id()?;
+        // The enumeration projection can report IsPaired=false even for a
+        // paired Classic endpoint. Resolve it and check the device's own
+        // DeviceInformation before offering it (and again after selection).
+        let Ok(device) = BluetoothDevice::FromIdAsync(&id).and_then(await_query) else {
+            continue;
+        };
+        if !device.DeviceInformation().and_then(|info| info.Pairing())
+            .and_then(|pairing| pairing.IsPaired()).unwrap_or(false) {
             continue;
         }
         let name = entry.Name()?.to_string();
-        let id = entry.Id()?;
         devices.push((name, id));
     }
     if devices.is_empty() {
         return Err("No paired Bluetooth Classic devices. Pair your iPhone in Windows Settings first.".into());
     }
     devices.sort_by(|a,b| a.0.cmp(&b.0));
+    Ok(devices)
+}
+
+#[cfg(windows)]
+fn await_query<T: windows::core::RuntimeType + 'static>(
+    op: windows::Foundation::IAsyncOperation<T>,
+) -> windows::core::Result<T> {
+    use windows::Foundation::AsyncStatus;
+    let start = std::time::Instant::now();
+    while op.Status()? == AsyncStatus::Started {
+        if start.elapsed() >= std::time::Duration::from_secs(5) {
+            let _ = op.Cancel();
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800705B4u32 as i32)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    op.GetResults()
+}
+
+#[cfg(windows)]
+pub fn list_paired_peers() -> Result<(), Box<dyn Error>> {
+    for (name, _) in paired_peers()? {
+        println!("{}", name.chars().filter(|c| !c.is_control()).collect::<String>());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn list_paired_peers() -> Result<(), Box<dyn Error>> {
+    Err("Paired-device selection is currently Windows-only".into())
+}
+
+#[cfg(windows)]
+pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    use std::io::{self, IsTerminal, Write};
+    use windows::Devices::Bluetooth::BluetoothDevice;
+    if !io::stdin().is_terminal() {
+        return Err("Existing LAN requires an interactive console to select a paired Bluetooth device".into());
+    }
+    let devices = paired_peers()?;
     println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
     for (index, (name, _)) in devices.iter().enumerate() {
         // Do not allow device-supplied control characters in the console.

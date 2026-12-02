@@ -379,7 +379,9 @@ fn main() {
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = if args.first().map(String::as_str) == Some("--check-existing-lan") {
+    let result = if args.as_slice() == ["--list-paired-peers"] {
+        lan::list_paired_peers()
+    } else if args.first().map(String::as_str) == Some("--check-existing-lan") {
         (|| -> Result<(), Box<dyn Error>> {
             if args.len() != 3 {
                 return Err("usage: --check-existing-lan IFACE SSID".into());
