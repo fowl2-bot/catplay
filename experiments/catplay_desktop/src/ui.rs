@@ -336,6 +336,18 @@ impl SettingsPanel {
 
     /// Render a simple overlay into an ARGB/XRGB 0x00RRGGBB buffer.
     pub fn render(&self, buf: &mut [u32], width: usize, height: usize) {
+        self.render_impl(buf, width, height, false);
+    }
+
+    /// Premultiplied BGRA overlay: black at 75% opacity outside the opaque
+    /// panel, matching the software path's quarter-brightness background.
+    #[cfg(any(windows, test))]
+    pub(crate) fn render_overlay(&self, buf: &mut [u32], width: usize, height: usize) {
+        buf.fill(0);
+        self.render_impl(buf, width, height, true);
+    }
+
+    fn render_impl(&self, buf: &mut [u32], width: usize, height: usize, alpha: bool) {
         if !self.visible || width < 280 || height < 240 || width.checked_mul(height).is_none_or(|len| buf.len() < len) {
             return;
         }
@@ -343,7 +355,7 @@ impl SettingsPanel {
         // raster. Use both axes to avoid clipping on ultrawide displays.
         let scale = (width.saturating_mul(1000) / 800)
             .min(height.saturating_mul(1000) / 480).clamp(1000, 8000);
-        let mut canvas = Canvas { buf, width, height, scale };
+        let mut canvas = Canvas { buf, width, height, scale, alpha };
         let width = width.saturating_mul(1000) / scale;
         let height = height.saturating_mul(1000) / scale;
         let panel_w = width.min(720).saturating_sub(40).max(280).min(width);
@@ -352,7 +364,7 @@ impl SettingsPanel {
         let y0 = (height - panel_h) / 2;
         // dim background
         for px in &mut canvas.buf[..canvas.width * canvas.height] {
-            *px = dim(*px, 2);
+            *px = if alpha { 0xbf000000 } else { dim(*px, 2) };
         }
         canvas.fill_rect(x0, y0, panel_w, panel_h, 0x00101820);
         canvas.border_rect(x0, y0, panel_w, panel_h, 0x00A0C0FF);
@@ -437,6 +449,7 @@ struct Canvas<'a> {
     width: usize,
     height: usize,
     scale: usize,
+    alpha: bool,
 }
 
 impl Canvas<'_> {
@@ -449,6 +462,7 @@ impl Canvas<'_> {
         let x1 = self.physical(x.saturating_add(w)).min(self.width);
         let y0 = self.physical(y).min(self.height);
         let y1 = self.physical(y.saturating_add(h)).min(self.height);
+        let color = if self.alpha { color | 0xff000000 } else { color };
         for row in y0..y1 {
             self.buf[row*self.width+x0..row*self.width+x1].fill(color);
         }
@@ -674,6 +688,20 @@ mod tests {
             }
             assert_eq!((bounds.2-bounds.0+1,bounds.3-bounds.1+1),(expected_w,expected_h));
         }
+    }
+
+    #[test]
+    fn gpu_overlay_has_premultiplied_dim_and_opaque_panel() {
+        let mut panel = SettingsPanel::new(DesktopSettings::default());
+        let mut buf = vec![0xabcdef;800*480];
+        panel.render_overlay(&mut buf,800,480);
+        assert!(buf.iter().all(|p| *p == 0));
+        panel.toggle();
+        panel.render_overlay(&mut buf,800,480);
+        assert_eq!(buf[0],0xbf000000);
+        assert_eq!(buf[20*800+60],0xffa0c0ff);
+        assert!(buf.contains(&0xff101820));
+        assert!(buf.iter().all(|p| *p == 0xbf000000 || *p >> 24 == 255));
     }
 
     fn panel_on_save_field() -> SettingsPanel {

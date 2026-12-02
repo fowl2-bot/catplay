@@ -1318,8 +1318,8 @@ fn run_source_combined(
                     let ui_pixels = if ui_visible && size.0 > 0 && size.1 > 0 {
                         if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
                         overlay_buf.resize(size.0*size.1,0);
-                        overlay_buf.fill(0);
-                        if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf,size.0,size.1); }
+                        if let Some(panel) = ui.as_deref_mut() { panel.render_overlay(&mut overlay_buf,size.0,size.1); }
+                        else { overlay_buf.fill(0); }
                         Some(overlay_buf.as_slice())
                     } else { None };
                     let frame = source_frame.and_then(|f| f.gpu.as_ref());
@@ -1336,7 +1336,12 @@ fn run_source_combined(
                                 if shown.is_some() { stats.black_incompatible_retained += 1; }
                                 else { stats.black_no_frame += 1; }
                             }
-                            Content::Settings => {}
+                            Content::Settings => {
+                                if source_frame.is_some() {
+                                    submitted_fresh = last_gpu_serial != Some(stats.frames);
+                                    last_gpu_serial = Some(stats.frames);
+                                }
+                            }
                         }
                     }
                 }

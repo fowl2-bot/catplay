@@ -248,8 +248,9 @@ scaling target a two-buffer DXGI flip-discard swap chain on the existing HWND.
 A frame-latency waitable object gates submissions (maximum latency one);
 unchanged video is not resubmitted. Timestamp deadlines and ownership
 validation are retained. Minifb only pumps input/window events in this mode.
-The settings panel is rendered against a black background and uploaded as a
-UI-only texture while open, rather than reading back video for compositing.
+The settings panel is uploaded as a premultiplied BGRA UI-only bitmap and
+blended over GPU video via Direct2D on the same DXGI backbuffer. No video
+readback is required; the background is dimmed to match the software overlay.
 The `video_gpu_present` trace reports actual present calls, unavailable
 presentation slots, blit submission and present-call times (not scanout).
 This mode is experimental and fails explicitly if required capabilities are

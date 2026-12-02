@@ -5,7 +5,7 @@ use windows::{
     core::Interface,
     Win32::{
         Foundation::{DXGI_STATUS_OCCLUDED, CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        Graphics::{Direct3D11::*, Dxgi::{*, Common::*}},
+        Graphics::{Direct2D::{*, Common::*}, Direct3D11::*, Dxgi::{*, Common::*}},
         Media::MediaFoundation::{IMFDXGIBuffer, IMFSample},
         System::Threading::WaitForSingleObject,
     },
@@ -53,6 +53,52 @@ struct Processor {
     processor: ID3D11VideoProcessor,
 }
 
+/// Direct2D shares the decoder/presenter's D3D11 device. Only the UI
+/// bitmap is uploaded; the video processor output stays in the backbuffer.
+struct Overlay {
+    context: ID2D1DeviceContext,
+    bitmap: ID2D1Bitmap1,
+}
+
+fn bitmap_properties(alpha: D2D1_ALPHA_MODE, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {format:FORMAT,alphaMode:alpha},
+        dpiX:96.,dpiY:96.,bitmapOptions:options,colorContext:ManuallyDrop::new(None),
+    }
+}
+
+impl Overlay {
+    fn new(device: &ID3D11Device, size: (u32,u32)) -> Result<Self> {
+        unsafe {
+            let d2d = D2D1CreateDevice(&device.cast::<IDXGIDevice>()?,None)?;
+            let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            context.SetDpi(96.,96.);
+            context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            let bitmap = context.CreateBitmap(D2D_SIZE_U{width:size.0,height:size.1},
+                None,0,&bitmap_properties(D2D1_ALPHA_MODE_PREMULTIPLIED,D2D1_BITMAP_OPTIONS_NONE))?;
+            Ok(Self{context,bitmap})
+        }
+    }
+
+    fn draw(&self, back: &ID3D11Texture2D, pixels: &[u32], size: (u32,u32)) -> Result<()> {
+        if pixels.len() != size.0 as usize*size.1 as usize { return Err("invalid settings raster".into()); }
+        unsafe {
+            self.bitmap.CopyFromMemory(None,pixels.as_ptr().cast(),size.0*4)?;
+            let surface = back.cast::<IDXGISurface>()?;
+            let target = self.context.CreateBitmapFromDxgiSurface(&surface,Some(&bitmap_properties(
+                D2D1_ALPHA_MODE_IGNORE,D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)))?;
+            self.context.SetTarget(&target);
+            self.context.BeginDraw();
+            self.context.DrawBitmap(&self.bitmap,None,1.,D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,None,None);
+            let result = self.context.EndDraw(None,None);
+            // Never retain the backbuffer across Present or ResizeBuffers.
+            self.context.SetTarget(None::<&ID2D1Image>);
+            result?;
+            Ok(())
+        }
+    }
+}
+
 struct LatencyHandle(HANDLE);
 impl Drop for LatencyHandle {
     fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
@@ -67,7 +113,7 @@ pub(crate) struct Presenter {
     wait: LatencyHandle,
     size: (u32,u32),
     processor: Option<Processor>,
-    ui_upload: Option<ID3D11Texture2D>,
+    overlay: Option<Overlay>,
     // Only track successfully queued content; a missed slot leaves it dirty.
     last: Option<Content>,
     occluded: bool,
@@ -119,7 +165,7 @@ impl Presenter {
             let video_device = device.cast::<ID3D11VideoDevice>()?;
             let video_context = context.cast::<ID3D11VideoContext1>()?;
             Ok(Self { device, context, video_device, video_context, swap, wait,
-                size, processor:None, ui_upload:None, last:None, occluded:false,
+                size, processor:None, overlay:None, last:None, occluded:false,
                 stats:Stats::default() })
         }
     }
@@ -153,7 +199,7 @@ impl Presenter {
                 self.swap.ResizeBuffers(0,size.0,size.1,FORMAT,FLAGS)?;
                 self.size = size;
                 self.processor = None;
-                self.ui_upload = None;
+                self.overlay = None;
                 self.last = None;
             }
             let begin = std::time::Instant::now();
@@ -166,21 +212,18 @@ impl Presenter {
                     self.context.ClearRenderTargetView(&view.ok_or("missing swap-chain render view")?,&[0.,0.,0.,1.]);
                 }
                 Content::Settings => {
-                    let pixels = ui.ok_or("missing settings pixels")?;
-                    if pixels.len() != size.0 as usize*size.1 as usize { return Err("invalid settings raster".into()); }
-                    // Only the settings panel is uploaded from the CPU. No
-                    // decoded video is mapped or copied back to system memory.
-                    if self.ui_upload.is_none() {
-                        let desc = D3D11_TEXTURE2D_DESC{
-                            Width:size.0,Height:size.1,MipLevels:1,ArraySize:1,
-                            Format:FORMAT,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
-                            Usage:D3D11_USAGE_DEFAULT,BindFlags:0,CPUAccessFlags:0,MiscFlags:0,
-                        };
-                        self.device.CreateTexture2D(&desc,None,Some(&mut self.ui_upload))?;
+                    if let Some(frame) = frame {
+                        self.blit(&back,frame)?;
+                    } else {
+                        let mut view = None;
+                        self.device.CreateRenderTargetView(&back,None,Some(&mut view))?;
+                        self.context.ClearRenderTargetView(&view.ok_or("missing swap-chain render view")?,&[0.,0.,0.,1.]);
                     }
-                    let texture = self.ui_upload.as_ref().ok_or("missing UI upload texture")?;
-                    self.context.UpdateSubresource(texture,0,None,pixels.as_ptr().cast(),size.0*4,0);
-                    self.context.CopyResource(&back,texture);
+                    let pixels = ui.ok_or("missing settings pixels")?;
+                    if self.overlay.is_none() {
+                        self.overlay = Some(Overlay::new(&self.device,size)?);
+                    }
+                    self.overlay.as_ref().ok_or("missing GPU overlay")?.draw(&back,pixels,size)?;
                 }
             }
             drop(back);
