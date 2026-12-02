@@ -196,6 +196,10 @@ fn main() {
 
     let mut cc = cc::Build::new();
 
+    // The C++ runtime must follow Cargo's target, not the OS executing this
+    // build script. cc's C++ mode chooses the target compiler and link metadata
+    // (MSVC uses its own CRT; GNU targets use libstdc++).
+    cc.cpp(true);
     cc.warnings(false);
     cc.files(SOURCES);
     cc.define("FDK_FALLTHROUGH", "");
@@ -204,15 +208,5 @@ fn main() {
         cc.include(include);
     }
 
-    cc.compile("libfdk-aac.a");
-
-    println!("cargo:rustc-link-lib=fdk-aac");
-
-    if cfg!(target_os = "linux") {
-        println!("cargo:rustc-link-lib=stdc++");
-    }
-
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=c++");
-    }
+    cc.compile("fdk-aac");
 }
