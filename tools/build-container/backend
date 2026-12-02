@@ -51,15 +51,27 @@ repair_wine_temp() {
   if (( repaired )); then
     wineboot -u
   fi
-  # Check the actual process environment and directory, not just registry
-  # state. Separate checks avoid cmd's trailing-space parsing of SET.
+  # Validate the actual Windows process environment, not only HKCU. Wine's
+  # cmd IF EXIST can reject a valid quoted directory (observed on jLap).
+  # Translate the exact effective value with Wine, then check the mapped
+  # directory as the same unprivileged user running the compiler.
+  local output effective mapped
   for variable in TEMP TMP; do
-    if ! wine cmd /c "if not defined $variable exit /b 1"; then
+    if ! output=$(wine cmd /c "set $variable"); then
       echo "Wine $variable is not defined in the Windows process environment." >&2
       return 1
     fi
-    if ! wine cmd /c "if not exist \"%$variable%\\.\" exit /b 1"; then
-      echo "Wine $variable does not point to an existing directory." >&2
+    effective=$(printf '%s\n' "$output" | tr -d '\r' | awk -v key="$variable" 'toupper(substr($0,1,length(key)+1)) == key "=" {print substr($0,length(key)+2)}')
+    if [[ -z "$effective" || "$effective" == *$'\n'* ]]; then
+      echo "Wine $variable is missing or ambiguous in the Windows process environment." >&2
+      return 1
+    fi
+    if ! mapped=$(winepath -u "$effective"); then
+      echo "Cannot translate Wine $variable to a host directory." >&2
+      return 1
+    fi
+    if [[ "$mapped" != /* || "$mapped" == *$'\n'* || ! -d "$mapped" || ! -w "$mapped" || ! -x "$mapped" ]]; then
+      echo "Wine $variable does not point to a writable directory." >&2
       return 1
     fi
   done

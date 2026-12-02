@@ -40,8 +40,19 @@ class BuildContainerTests(unittest.TestCase):
         self.env["HOME"] = str(self.cache / "home")
         self.env["XWIN_ARCH"] = "x86_64"
         self.env["MSVC_ROOT"] = str(self.cache / "msvc")
-        # Existing Wine settings by default; tests below exercise missing values.
-        write_exe(self.bin / "wine", "#!/bin/bash\nprintf '    TEMP    REG_SZ    C:\\temp\\n    TMP    REG_SZ    C:\\temp\\n'\nexit 0\n")
+        # Existing effective Wine settings by default. The path translator
+        # maps to a real temporary directory owned by this test.
+        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
+        self.env["WINE_TEST_TEMP"] = str(self.cache / "wine/drive_c/windows/temp")
+        write_exe(self.bin / "winepath", '#!/bin/bash\n[[ "$1" == -u && -n "$2" ]] || exit 1\nprintf "%s\\n" "$WINE_TEST_TEMP"\n')
+        write_exe(self.bin / "wine", textwrap.dedent(r"""
+            #!/bin/bash
+            if [[ "$1" == reg ]]; then
+              printf '    TEMP    REG_SZ    C:\temp\n    TMP    REG_SZ    C:\temp\n'
+            elif [[ "$1" == cmd ]]; then
+              printf '%s=C:\temp\r\n' "${3#set }"
+            else exit 1; fi
+        """).lstrip())
 
     def fake_cargo(self, body: str) -> None:
         write_exe(self.bin / "cargo", "#!/bin/bash\nset -euo pipefail\n" + body)
@@ -152,7 +163,7 @@ class BuildContainerTests(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
 
     def test_msvc_repairs_only_missing_windows_temp_values(self):
-        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
+        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True, exist_ok=True)
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         self.env["WINE_TEST_LOG"] = str(self.log)
         write_exe(self.bin / "wine", textwrap.dedent(r"""
@@ -164,7 +175,10 @@ class BuildContainerTests(unittest.TestCase):
               exit 0
             fi
             if [[ "$1" == reg && "$2" == add && "$5" == TMP && "$9" == 'C:\windows\temp' ]]; then exit 0; fi
-            if [[ "$1" == cmd ]]; then exit 0; fi
+            if [[ "$1" == cmd ]]; then
+              printf '%s=C:\windows\temp\r\n' "${3#set }"
+              exit 0
+            fi
             exit 99
         """).lstrip())
         self.fake_cargo("exit 0\n")
@@ -172,8 +186,7 @@ class BuildContainerTests(unittest.TestCase):
         entries = self.log.read_text().splitlines()
         self.assertEqual(sum("reg add " in line for line in entries), 1)
         self.assertIn(r"/v TMP /t REG_SZ /d C:\windows\temp /f", entries[1])
-        self.assertEqual(sum("if not defined" in line for line in entries), 2)
-        self.assertEqual(sum("if not exist" in line for line in entries), 2)
+        self.assertEqual(sum("cmd /c set " in line for line in entries), 2)
 
     def test_msvc_registry_error_never_modifies_values(self):
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
@@ -204,6 +217,14 @@ class BuildContainerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("TEMP is not defined", result.stderr)
 
+    def test_msvc_rejects_invalid_effective_directory(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
+        self.env["WINE_TEST_TEMP"] = str(self.tmpdir / "nonexistent")
+        self.fake_cargo("exit 99\n")
+        result = self.run_backend("msvc", "build", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not point to a writable directory", result.stderr)
+
     def test_msvc_sets_target_specific_cmake_toolchain(self):
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         self.fake_cargo(textwrap.dedent(r"""
@@ -220,7 +241,7 @@ class BuildContainerTests(unittest.TestCase):
         self.run_backend("linux", "build", env={"CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": ""})
 
     def test_msvc_fails_explicitly_on_unexpected_wine_query_error(self):
-        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True)
+        (self.cache / "wine/drive_c/windows/temp").mkdir(parents=True, exist_ok=True)
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         write_exe(self.bin / "wine", textwrap.dedent(r"""
             #!/bin/bash
@@ -234,6 +255,7 @@ class BuildContainerTests(unittest.TestCase):
         self.assertIn("registry access denied", p.stderr)
 
     def test_msvc_fails_when_windows_temp_dir_missing(self):
+        (self.cache / "wine/drive_c/windows/temp").rmdir()
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         write_exe(self.bin / "wine", textwrap.dedent(r"""
             #!/bin/bash
