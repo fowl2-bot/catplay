@@ -397,7 +397,7 @@ fn main() {
     } else if args.first().map(String::as_str) == Some("--forget-phone") {
         (|| -> Result<(), Box<dyn Error>> {
             if args.len() != 3 || args[1] != "--state-dir" {
-                return Err("usage: --forget-phone --state-dir DIR").into());
+                return Err("usage: --forget-phone --state-dir DIR".into());
             }
             WirelessIdentityPaths::new(PathBuf::from(&args[2])).forget_selected_peer()?;
             println!("Remembered phone forgotten; pairing identity unchanged");
