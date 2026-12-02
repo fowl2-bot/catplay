@@ -4,6 +4,7 @@ use catplay_hid::TouchScreenSingleReport;
 use std::{collections::VecDeque, time::Instant};
 
 pub mod settings;
+pub mod input;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -71,6 +72,8 @@ pub trait PresentationSource: Send + Sync + 'static {
     }
     fn decoder_failed(&self, generation: u64);
     fn send_touch(&self, generation: u64, report: [u8; 5]) -> bool;
+    fn supports_controls(&self) -> bool { false }
+    fn send_control(&self, _generation: u64, _action: input::Action) -> bool { false }
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
     /// Read PCM only for the supplied epoch. Epoch-tracked implementations
