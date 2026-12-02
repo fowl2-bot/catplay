@@ -1,7 +1,7 @@
 //! Offline desktop presentation primitives. No transport, radio, authentication
 //! or hardware side effects. The receiver adapter must own the session generation.
 use catplay_hid::TouchScreenSingleReport;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 pub mod settings;
 
@@ -42,6 +42,12 @@ pub struct SourceDiagnostics {
     pub video_overflows: u64,
     pub video_awaiting_keyframe: u64,
     pub video_queue_depth: usize,
+    pub video_queue_bytes: usize,
+    pub video_queue_oldest_us: u64,
+    pub video_queue_pts_span_us: u64,
+    pub video_queue_popped: u64,
+    pub video_queue_residence_us: u64,
+    pub video_queue_residence_max_us: u64,
     pub main_pcm_short_frames: u64,
     pub alt_pcm_short_frames: u64,
     pub pcm_lock_misses: u64,
@@ -169,12 +175,20 @@ pub struct VideoQueueStats {
     pub overflows: u64,
     pub invalid_timestamps: u64,
     pub oversized: u64,
+    pub popped: u64,
+    pub residence_us: u64,
+    /// Lifetime peak (including previous generations).
+    pub residence_max_us: u64,
+}
+
+fn micros(d: std::time::Duration) -> u64 {
+    d.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
 /// A bounded encoded access-unit queue. Overflow loses the decoding chain,
 /// not just a frame. The consumer must reset its decoder when reset is returned.
 pub struct VideoQueue {
-    frames: VecDeque<Frame>,
+    frames: VecDeque<(Instant, Frame)>,
     bytes: usize,
     max_frames: usize,
     max_bytes: usize,
@@ -199,6 +213,16 @@ impl VideoQueue {
         }
     }
     pub fn depth(&self) -> usize { self.frames.len() }
+    pub fn queued_bytes(&self) -> usize { self.bytes }
+    pub fn oldest_age_us(&self, now: Instant) -> u64 {
+        self.frames.front().map_or(0, |(enqueued, _)| micros(now.saturating_duration_since(*enqueued)))
+    }
+    pub fn pts_span_us(&self) -> u64 {
+        match (self.frames.front(), self.frames.back()) {
+            (Some((_, first)), Some((_, last))) => last.pts_us.saturating_sub(first.pts_us),
+            _ => 0,
+        }
+    }
     pub fn stats(&self) -> VideoQueueStats {
         self.stats
     }
@@ -218,6 +242,9 @@ impl VideoQueue {
         self.awaiting_keyframe = true;
     }
     pub fn push(&mut self, frame: Frame) -> Admission {
+        self.push_at(frame, Instant::now())
+    }
+    fn push_at(&mut self, frame: Frame, enqueued: Instant) -> Admission {
         if self.generation != Some(frame.generation) {
             self.stats.stale += 1;
             return Admission::Stale;
@@ -244,13 +271,20 @@ impl VideoQueue {
         self.awaiting_keyframe = false;
         self.last_pts = Some(frame.pts_us);
         self.bytes += frame.annex_b.len();
-        self.frames.push_back(frame);
+        self.frames.push_back((enqueued, frame));
         self.stats.accepted += 1;
         Admission::Accepted
     }
     pub fn pop(&mut self) -> Option<Frame> {
-        let f = self.frames.pop_front()?;
+        self.pop_at(Instant::now())
+    }
+    fn pop_at(&mut self, now: Instant) -> Option<Frame> {
+        let (enqueued, f) = self.frames.pop_front()?;
         self.bytes -= f.annex_b.len();
+        let age = micros(now.saturating_duration_since(enqueued));
+        self.stats.popped = self.stats.popped.saturating_add(1);
+        self.stats.residence_us = self.stats.residence_us.saturating_add(age);
+        self.stats.residence_max_us = self.stats.residence_max_us.max(age);
         Some(f)
     }
 }
@@ -387,6 +421,28 @@ mod tests {
             annex_b: vec![1, 2],
         }
     }
+    #[test]
+    fn queue_residence_and_timestamp_span_are_independent() {
+        use std::time::Duration;
+        let mut q = VideoQueue::new(3, 6);
+        q.start(7);
+        let t = Instant::now();
+        assert_eq!(q.push_at(f(7, 0, true), t), Admission::Accepted);
+        assert_eq!(q.push_at(f(7, 33_333, false), t + Duration::from_millis(5)), Admission::Accepted);
+        assert_eq!(q.queued_bytes(), 4);
+        assert_eq!(q.pts_span_us(), 33_333);
+        assert_eq!(q.oldest_age_us(t + Duration::from_millis(10)), 10_000);
+        q.pop_at(t + Duration::from_millis(10)).unwrap();
+        q.pop_at(t + Duration::from_millis(25)).unwrap();
+        assert_eq!(q.stats().popped, 2);
+        assert_eq!(q.stats().residence_us, 30_000);
+        assert_eq!(q.stats().residence_max_us, 20_000);
+        assert_eq!(q.queued_bytes(), 0);
+        assert_eq!(q.oldest_age_us(t), 0);
+        q.start(8);
+        assert_eq!(q.stats().residence_max_us, 20_000);
+    }
+
     #[test]
     fn queue_overflow_requires_new_keyframe() {
         let mut q = VideoQueue::new(2, 4);
@@ -544,3 +600,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(test, feature = "desktop"))]
+mod pacing_diagnostics;

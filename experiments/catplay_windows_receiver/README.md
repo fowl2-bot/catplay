@@ -45,3 +45,15 @@ Short reads count missing source PCM frames, not measured device underruns;
 alternate/prompt streams may legitimately be idle. A busy source snapshot is
 skipped rather than blocking audio, and the next successful sample covers the
 actual elapsed interval. No media payload or credentials are logged.
+
+Additional frame pacing diagnostics (`video_pacing` and `video_queue`) measure
+signed presentation deadline lead at decoder submission, decoded-frame hold
+time, application submission lateness, deviation from successive scheduled
+presentation intervals, redraws and waiting ticks. The update-call duration
+includes the window library's frame-rate limiter and is not display scanout
+latency. The late-over-period count uses the most recently sampled negotiated
+frame rate. Queue statistics report current encoded bytes, oldest residence,
+timestamp span, mean popped-frame residence and lifetime peak. They distinguish
+actual queuing delay from configured capacity; popped frames include packets
+subsequently rejected by timestamp validation. These diagnostics do not change
+frame pacing or queue admission.

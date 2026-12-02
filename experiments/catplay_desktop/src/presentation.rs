@@ -792,6 +792,9 @@ fn run_source_combined(
     let mut previous_packet: Option<(u64, u64)> = None;
     let mut pts_gap_us = 0u64;
     let mut last_source = source.diagnostics().map(|s| (last_trace, s));
+    let mut pacing = crate::pacing_diagnostics::Pacing::default();
+    let mut decoded_at = None;
+    let mut frame_period_ms = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
@@ -880,10 +883,15 @@ fn run_source_combined(
                 stats.ownership_clears += 1;
             }
             let mut fresh_frame = false;
+            let mut fresh_deadline = None;
+            if pending.as_ref().is_some_and(|(deadline, _)| *deadline > Instant::now()) {
+                pacing.blocked();
+            }
             if pending.is_none() {
                 if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
                         let started = Instant::now();
+                        pacing.decode(started, deadline);
                         if let Some((generation, pts)) = previous_packet {
                             if generation == packet.generation {
                                 pts_gap_us = pts_gap_us.max(packet.pts_us.saturating_sub(pts));
@@ -900,6 +908,7 @@ fn run_source_combined(
                             Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => {
                                 decoded += 1;
                                 last_raster = Some((f.width, f.height));
+                                decoded_at = Some(Instant::now());
                                 pending = Some((deadline, f));
                             }
                             Ok(Some(f)) => {
@@ -953,8 +962,10 @@ fn run_source_combined(
                             touch.cancel();
                         }
                     }
+                    if let Some(at) = decoded_at.take() { pacing.promoted(at, Instant::now()); }
                     shown = Some(frame);
                     fresh_frame = true;
+                    fresh_deadline = Some(deadline);
                     late_us = late_us.max(Instant::now().saturating_duration_since(deadline).as_micros().min(u128::from(u64::MAX)) as u64);
                     stats.frames += 1;
                 }
@@ -1102,6 +1113,7 @@ fn run_source_combined(
                 .filter(|_| source.display_size() == (dw, dh))
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
                 .filter(|f| geometry.accepts_raster(f.width, f.height, f.pixels.len()));
+            let submit_started = Instant::now();
             if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
                 overlay_buf.clear();
@@ -1125,6 +1137,8 @@ fn run_source_combined(
                 stats.black_no_frame += 1;
                 stats.submissions += 1;
             }
+            pacing.submission(submit_started, Instant::now(),
+                fresh_deadline.zip(source_frame).map(|(due, f)| (f.generation, due)), frame_period_ms);
             if fresh_frame {
                 if let Some(frame) = source_frame {
                     presented += 1;
@@ -1147,6 +1161,8 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
+                pacing.log_and_reset();
                 let title_suffix = requested_fps.map_or_else(
                     || format!("{fps:.1} FPS"),
                     |requested| format!("{fps:.1}/{requested} FPS"),
@@ -1167,6 +1183,14 @@ fn run_source_combined(
                             current.main_pcm_short_frames.saturating_sub(previous.main_pcm_short_frames),
                             current.alt_pcm_short_frames.saturating_sub(previous.alt_pcm_short_frames),
                             current.pcm_lock_misses.saturating_sub(previous.pcm_lock_misses));
+                        let popped = current.video_queue_popped.saturating_sub(previous.video_queue_popped);
+                        let age_us = current.video_queue_residence_us.saturating_sub(previous.video_queue_residence_us);
+                        eprintln!("video_queue: depth={} bytes={} oldest_ms={:.2} pts_span_ms={:.2} popped={} residence_mean_ms={:.2} residence_lifetime_max_ms={:.2}",
+                            current.video_queue_depth, current.video_queue_bytes,
+                            current.video_queue_oldest_us as f64 / 1000.0,
+                            current.video_queue_pts_span_us as f64 / 1000.0,
+                            popped, age_us as f64 / popped.max(1) as f64 / 1000.0,
+                            current.video_queue_residence_max_us as f64 / 1000.0);
                         eprintln!("video_input: keyframes={} nals={} bytes={} invalid_timestamps={} oversized={} stale={} generation_changes={}",
                             current.video_keyframes.saturating_sub(previous.video_keyframes),
                             current.video_nals.saturating_sub(previous.video_nals),
