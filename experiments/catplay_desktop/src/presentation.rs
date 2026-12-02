@@ -1585,27 +1585,33 @@ mod audio_controller_tests {
         let mut c = AudioController::new();
         c.open = offline_fake_open;
         // inject a blocked in-flight opener (never sends); tagged at epoch 5
-        let (p, _tx) = pending(f, 5);
+        let (p, tx) = pending(f, 5);
+        let original_cancel = p.cancel.clone();
         c.audio_format = Some(f);
         c.epoch_seen = 5;
         c.pending = Some(p);
-        // rapid epoch change while still valid (source epoch moved to 6)...
-        c.poll(&src, Some(f), true, Instant::now());
-        // ...and retains it (not dropped) awaiting ack; max one in-flight
-        assert!(c.pending.is_some());
-        assert!(c.pending.as_ref().unwrap().cancelling);
-        // start_async is a no-op while one in-flight
-        c.start_async(&src, f);
-        assert!(c.pending.is_some());
-        // cancelled worker acks
-        if let Some(p) = c.pending.take() { p.cancel.store(true, Ordering::SeqCst); }
-        let (p2, tx2) = pending(f, 5);
-        p2.cancel.store(true, Ordering::SeqCst);
-        let mut p2 = p2; p2.cancelling = true;
-        c.pending = Some(p2);
-        tx2.send(AudioOpenMsg::Cancelled).unwrap();
-        c.poll(&src, Some(f), true, Instant::now());
-        assert!(!c.pending.as_ref().map(|x| x.cancelling).unwrap_or(true) || true);
+        let now = Instant::now();
+        // Ownership changes while the original startup is still blocked.
+        c.poll(&src, Some(f), true, now);
+        for _ in 0..3 {
+            c.start_async(&src, f);
+            c.poll(&src, Some(f), true, now);
+            let pending = c.pending.as_ref().expect("must retain original startup until acknowledgement");
+            assert!(Arc::ptr_eq(&pending.cancel, &original_cancel));
+            assert!(pending.cancelling);
+            assert!(original_cancel.load(Ordering::Acquire));
+            assert_eq!(pending.tag_epoch, 5);
+        }
+        // Acknowledge via the ORIGINAL worker's channel, not a replacement.
+        tx.send(AudioOpenMsg::Cancelled).unwrap();
+        c.poll(&src, Some(f), true, now);
+        let replacement = c.pending.as_ref().expect("must restart after acknowledgement");
+        assert!(!Arc::ptr_eq(&replacement.cancel, &original_cancel));
+        assert!(!replacement.cancelling);
+        assert!(!replacement.cancel.load(Ordering::Acquire));
+        assert_eq!(replacement.tag_epoch, 6);
+        assert!(c.output.is_none());
+        c.shutdown();
     }
 
     #[test]
