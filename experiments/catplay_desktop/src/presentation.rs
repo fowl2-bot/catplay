@@ -761,6 +761,10 @@ fn run_source_combined(
     }
     let mut decoder = LiveDecoder::new((dw, dh))?;
     eprintln!("video_backend: {}", decoder.backend());
+    #[cfg(windows)]
+    let mut gpu_presenter = decoder.presenter(windows::Win32::Foundation::HWND(window.get_window_handle()), window.get_size())?;
+    #[cfg(windows)]
+    if gpu_presenter.is_some() { eprintln!("video_backend: flip-discard GPU presentation; maximum frame latency=1"); }
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
     let mut blank = vec![0; w * h];
@@ -868,7 +872,7 @@ fn run_source_combined(
             if pending.is_none() {
                 if let Some((deadline, f)) = decoder.pop_ready() {
                     if source.is_current(f.generation) {
-                        if geometry.accepts_raster(f.width, f.height, f.pixels.len()) {
+                        if geometry.accepts_raster(f.width, f.height, f.raster_len()) {
                             pending = Some((deadline, f));
                         } else {
                             stats.codec_errors += 1;
@@ -879,7 +883,7 @@ fn run_source_combined(
                 } else if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
                         match decoder.decode(deadline, &packet) {
-                            Ok(Some((due, f))) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => pending = Some((due, f)),
+                            Ok(Some((due, f))) if geometry.accepts_raster(f.width, f.height, f.raster_len()) => pending = Some((due, f)),
                             Ok(Some(_)) => {
                                 stats.codec_errors += 1;
                                 decoder.reset()?;
@@ -1064,8 +1068,41 @@ fn run_source_combined(
             let source_frame = shown.as_ref()
                 .filter(|_| source.display_size() == (dw, dh))
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
-                .filter(|f| geometry.accepts_raster(f.width, f.height, f.pixels.len()));
-            if ui_visible {
+                .filter(|f| geometry.accepts_raster(f.width, f.height, f.raster_len()));
+            let mut gpu_handled = false;
+            #[cfg(windows)]
+            if let Some(presenter) = gpu_presenter.as_mut() {
+                use crate::gpu_present::Content;
+                let size = window.get_size();
+                let content = if ui_visible { Content::Settings }
+                    else if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
+                    else { Content::Black };
+                if presenter.needs_redraw(content,size) {
+                    let ui_pixels = if ui_visible && size.0 > 0 && size.1 > 0 {
+                        if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
+                        overlay_buf.resize(size.0*size.1,0);
+                        overlay_buf.fill(0);
+                        if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf,size.0,size.1); }
+                        Some(overlay_buf.as_slice())
+                    } else { None };
+                    let frame = source_frame.and_then(|f| f.gpu.as_ref());
+                    if presenter.present(size,content,frame,ui_pixels)? {
+                        stats.submissions += 1;
+                        if content == Content::Black {
+                            stats.black_submissions += 1;
+                            if shown.is_some() { stats.black_incompatible_retained += 1; }
+                            else { stats.black_no_frame += 1; }
+                        }
+                    }
+                }
+                // In this mode never give minifb a CPU video buffer: it only
+                // pumps the HWND and input events.
+                window.update();
+                gpu_handled = true;
+            }
+            if gpu_handled {
+                // Swap-chain presentation handled above.
+            } else if ui_visible {
                 let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
                 overlay_buf.clear();
                 overlay_buf.extend_from_slice(pixels);
@@ -1090,6 +1127,8 @@ fn run_source_combined(
             }
             if last_trace.elapsed() >= Duration::from_secs(5) {
                 decoder.log_stats();
+                #[cfg(windows)]
+                if let Some(presenter) = gpu_presenter.as_mut() { presenter.log_stats(); }
                 eprintln!(
                     "presentation trace: frames={} submissions={} black={} black_no_frame={} black_incompatible={} retained={} codec_errors={} generation_changes={} ownership_clears={}",
                     stats.frames,
@@ -1520,6 +1559,8 @@ mod flicker_tests {
             width: 800,
             height: 480,
             pixels: vec![0; 800 * 480],
+            #[cfg(all(windows, feature = "desktop"))]
+            gpu: None,
         }
     }
 

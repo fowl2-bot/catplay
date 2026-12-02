@@ -16,8 +16,8 @@ use windows::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) struct Device {
     pub manager: IMFDXGIDeviceManager,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
 }
 

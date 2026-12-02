@@ -38,9 +38,9 @@ impl LiveDecoder {
         let requested = std::env::var("CATPLAY_VIDEO_DECODER").unwrap_or_else(|_| "auto".into());
         match requested.as_str() {
             "openh264" => Ok(Self::Software(H264Decoder::new()?)),
-            "auto" | "media-foundation" | "media-foundation-d3d11" => {
+            "auto" | "media-foundation" | "media-foundation-d3d11" | "media-foundation-d3d11-present" => {
                 #[cfg(windows)]
-                match crate::media_foundation::Decoder::new(_dimensions, requested == "media-foundation-d3d11") {
+                match crate::media_foundation::Decoder::new(_dimensions, requested.starts_with("media-foundation-d3d11"), requested == "media-foundation-d3d11-present") {
                     Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
                     Err(error) if requested == "auto" => {
                         eprintln!("video_backend: Media Foundation unavailable: {error}; using OpenH264");
@@ -52,7 +52,7 @@ impl LiveDecoder {
                 }
                 Ok(Self::Software(H264Decoder::new()?))
             }
-            _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation, media-foundation-d3d11 or openh264".into()),
+            _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation, media-foundation-d3d11, media-foundation-d3d11-present or openh264".into()),
         }
     }
 
@@ -64,6 +64,13 @@ impl LiveDecoder {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn presenter(&self, hwnd: windows::Win32::Foundation::HWND, size: (usize,usize)) -> Result<Option<crate::gpu_present::Presenter>> {
+        match self {
+            Self::MediaFoundation(d) => d.presenter(hwnd,size),
+            Self::Software(_) => Ok(None),
+        }
+    }
     pub(crate) fn log_stats(&mut self) {
         #[cfg(windows)]
         if let Self::MediaFoundation(d) = self { d.take_stats().log(); }

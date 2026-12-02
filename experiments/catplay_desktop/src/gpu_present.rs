@@ -1,0 +1,273 @@
+//! Windows GPU-only video presentation. Keep the MF sample alive until its
+//! surface has been submitted; the decoder's pool may otherwise reuse it.
+use std::{error::Error, ffi::c_void, mem::ManuallyDrop};
+use windows::{
+    core::Interface,
+    Win32::{
+        Foundation::{DXGI_STATUS_OCCLUDED, CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Graphics::{Direct3D11::*, Dxgi::{*, Common::*}},
+        Media::MediaFoundation::{IMFDXGIBuffer, IMFSample},
+        System::Threading::WaitForSingleObject,
+    },
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+pub(crate) struct GpuFrame {
+    // Holding only an ID3D11Texture2D reference does not lease a decoder pool slot.
+    _sample: IMFSample,
+    texture: ID3D11Texture2D,
+    slice: u32,
+    width: u32,
+    height: u32,
+}
+impl GpuFrame {
+    pub fn new(sample: IMFSample, width: usize, height: usize) -> Result<Self> {
+        unsafe {
+            let buffer = sample.GetBufferByIndex(0)?;
+            let surface = buffer.cast::<IMFDXGIBuffer>()?;
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            surface.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            if raw.is_null() { return Err("DXGI sample has no texture".into()); }
+            let texture = ID3D11Texture2D::from_raw(raw);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let slice = surface.GetSubresourceIndex()?;
+            if width == 0 || height == 0 || width > 1920 || height > 1080 ||
+                width % 2 != 0 || height % 2 != 0 || desc.Format != DXGI_FORMAT_NV12 ||
+                desc.Width < width as u32 || desc.Height < height as u32 ||
+                desc.Width > 2048 || desc.Height > 1152 || desc.MipLevels != 1 ||
+                slice >= desc.ArraySize || desc.SampleDesc.Count != 1 {
+                return Err("unsupported DXGI decoder texture".into());
+            }
+            Ok(Self { _sample: sample, texture, slice, width: width as u32, height: height as u32 })
+        }
+    }
+}
+
+struct Processor {
+    dims: (u32,u32,u32,u32),
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
+struct LatencyHandle(HANDLE);
+impl Drop for LatencyHandle {
+    fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+}
+
+pub(crate) struct Presenter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext1,
+    swap: IDXGISwapChain2,
+    wait: LatencyHandle,
+    size: (u32,u32),
+    processor: Option<Processor>,
+    ui_upload: Option<ID3D11Texture2D>,
+    // Only track successfully queued content; a missed slot leaves it dirty.
+    last: Option<Content>,
+    occluded: bool,
+    stats: Stats,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    Black,
+    Video { generation: u64, serial: u64 },
+    Settings,
+}
+#[derive(Default)]
+struct Stats { presented: u64, not_ready: u64, blit_us: u64, present_us: u64 }
+
+fn checked_size(size: (usize,usize)) -> Result<Option<(u32,u32)>> {
+    if size.0 == 0 || size.1 == 0 { return Ok(None); }
+    if size.0 > 7680 || size.1 > 4320 { return Err("unsupported swap-chain dimensions".into()); }
+    Ok(Some((size.0 as u32,size.1 as u32)))
+}
+
+fn destination(input: (u32,u32), output: (u32,u32)) -> RECT {
+    let (iw,ih) = (u64::from(input.0),u64::from(input.1));
+    let (ow,oh) = (u64::from(output.0),u64::from(output.1));
+    let (w,h) = if ow*ih <= oh*iw { (ow,(ow*ih/iw).max(1)) }
+        else { ((oh*iw/ih).max(1),oh) };
+    RECT {left:((ow-w)/2) as i32,top:((oh-h)/2) as i32,
+        right:((ow-w)/2+w) as i32,bottom:((oh-h)/2+h) as i32}
+}
+impl Presenter {
+    pub fn new(device: ID3D11Device, context: ID3D11DeviceContext, hwnd: HWND,
+        size: (usize,usize)) -> Result<Self> {
+        let size = checked_size(size)?.ok_or("zero swap-chain size")?;
+        unsafe {
+            let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width:size.0,Height:size.1,Format:FORMAT,Stereo:false.into(),
+                SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                BufferUsage:DXGI_USAGE_RENDER_TARGET_OUTPUT,BufferCount:2,
+                Scaling:DXGI_SCALING_STRETCH,SwapEffect:DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode:DXGI_ALPHA_MODE_IGNORE,Flags:FLAGS.0 as u32,
+            };
+            let swap = factory.CreateSwapChainForHwnd(&device,hwnd,&desc,None,None)?.cast::<IDXGISwapChain2>()?;
+            factory.MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER)?;
+            swap.SetMaximumFrameLatency(1)?;
+            let handle = swap.GetFrameLatencyWaitableObject();
+            if handle.is_invalid() { return Err("swap-chain latency handle unavailable".into()); }
+            let wait = LatencyHandle(handle);
+            let video_device = device.cast::<ID3D11VideoDevice>()?;
+            let video_context = context.cast::<ID3D11VideoContext1>()?;
+            Ok(Self { device, context, video_device, video_context, swap, wait,
+                size, processor:None, ui_upload:None, last:None, occluded:false,
+                stats:Stats::default() })
+        }
+    }
+
+    pub fn needs_redraw(&self, content: Content, size: (usize,usize)) -> bool {
+        self.last != Some(content) || self.size != (size.0 as u32,size.1 as u32) ||
+            content == Content::Settings || self.occluded
+    }
+
+    pub fn present(&mut self, size: (usize,usize), content: Content,
+        frame: Option<&GpuFrame>, ui: Option<&[u32]>) -> Result<bool> {
+        let Some(size) = checked_size(size)? else { self.last=None; return Ok(false); };
+        if !self.needs_redraw(content,(size.0 as usize,size.1 as usize)) { return Ok(false); }
+        unsafe {
+            if self.occluded {
+                let status = self.swap.Present(0,DXGI_PRESENT_TEST);
+                if status == DXGI_STATUS_OCCLUDED { return Ok(false); }
+                status.ok()?;
+                self.occluded = false;
+                self.last = None;
+            }
+            match WaitForSingleObject(self.wait.0,0) {
+                WAIT_OBJECT_0 => {},
+                WAIT_TIMEOUT => { self.stats.not_ready += 1; return Ok(false); },
+                _ => return Err("swap-chain latency wait failed".into()),
+            }
+            if size != self.size {
+                // No swap-chain buffer or view is held across calls.
+                self.context.ClearState();
+                self.context.Flush();
+                self.swap.ResizeBuffers(0,size.0,size.1,FORMAT,FLAGS)?;
+                self.size = size;
+                self.processor = None;
+                self.ui_upload = None;
+                self.last = None;
+            }
+            let begin = std::time::Instant::now();
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            match content {
+                Content::Video{..} => self.blit(&back,frame.ok_or("missing GPU frame")?)?,
+                Content::Black => {
+                    let mut view = None;
+                    self.device.CreateRenderTargetView(&back,None,Some(&mut view))?;
+                    self.context.ClearRenderTargetView(&view.ok_or("missing swap-chain render view")?,&[0.,0.,0.,1.]);
+                }
+                Content::Settings => {
+                    let pixels = ui.ok_or("missing settings pixels")?;
+                    if pixels.len() != size.0 as usize*size.1 as usize { return Err("invalid settings raster".into()); }
+                    // Only the settings panel is uploaded from the CPU. No
+                    // decoded video is mapped or copied back to system memory.
+                    if self.ui_upload.is_none() {
+                        let desc = D3D11_TEXTURE2D_DESC{
+                            Width:size.0,Height:size.1,MipLevels:1,ArraySize:1,
+                            Format:FORMAT,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                            Usage:D3D11_USAGE_DEFAULT,BindFlags:0,CPUAccessFlags:0,MiscFlags:0,
+                        };
+                        self.device.CreateTexture2D(&desc,None,Some(&mut self.ui_upload))?;
+                    }
+                    let texture = self.ui_upload.as_ref().ok_or("missing UI upload texture")?;
+                    self.context.UpdateSubresource(texture,0,None,pixels.as_ptr().cast(),size.0*4,0);
+                    self.context.CopyResource(&back,texture);
+                }
+            }
+            drop(back);
+            let before = std::time::Instant::now();
+            let hr = self.swap.Present(1,DXGI_PRESENT(0));
+            if hr == DXGI_STATUS_OCCLUDED {
+                self.occluded = true; self.last = None; return Ok(false);
+            }
+            hr.ok()?;
+            self.stats.blit_us += before.duration_since(begin).as_micros() as u64;
+            self.stats.present_us += before.elapsed().as_micros() as u64;
+            self.stats.presented += 1;
+            self.last = Some(content);
+            Ok(true)
+        }
+    }
+
+    unsafe fn blit(&mut self, back: &ID3D11Texture2D, frame: &GpuFrame) -> Result<()> {
+        unsafe {
+            let dims = (frame.width,frame.height,self.size.0,self.size.1);
+            if self.processor.as_ref().is_none_or(|p| p.dims != dims) {
+                let rate = DXGI_RATIONAL {Numerator:60,Denominator:1};
+                let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC{
+                    InputFrameFormat:D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate:rate,InputWidth:frame.width,InputHeight:frame.height,
+                    OutputFrameRate:rate,OutputWidth:self.size.0,OutputHeight:self.size.1,
+                    Usage:D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                };
+                let en = self.video_device.CreateVideoProcessorEnumerator(&desc)?;
+                if en.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 ||
+                    en.CheckVideoProcessorFormat(FORMAT)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0 {
+                    return Err("NV12 to BGRA video processor unsupported".into());
+                }
+                let processor = self.video_device.CreateVideoProcessor(&en,0)?;
+                self.video_context.VideoProcessorSetStreamFrameFormat(&processor,0,D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                self.video_context.VideoProcessorSetStreamAutoProcessingMode(&processor,0,false);
+                // Preserve existing limited-range BT.601 conversion convention.
+                self.video_context.VideoProcessorSetStreamColorSpace1(&processor,0,DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+                self.video_context.VideoProcessorSetOutputColorSpace1(&processor,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                self.video_context.VideoProcessorSetOutputBackgroundColor(&processor,false,&D3D11_VIDEO_COLOR{
+                    Anonymous:D3D11_VIDEO_COLOR_0{RGBA:D3D11_VIDEO_COLOR_RGBA{R:0.,G:0.,B:0.,A:1.}}});
+                let src = RECT{left:0,top:0,right:frame.width as i32,bottom:frame.height as i32};
+                let dst = destination((frame.width,frame.height),self.size);
+                let full = RECT{left:0,top:0,right:self.size.0 as i32,bottom:self.size.1 as i32};
+                self.video_context.VideoProcessorSetStreamSourceRect(&processor,0,true,Some(&src));
+                self.video_context.VideoProcessorSetStreamDestRect(&processor,0,true,Some(&dst));
+                self.video_context.VideoProcessorSetOutputTargetRect(&processor,true,Some(&full));
+                self.processor=Some(Processor{dims,enumerator:en,processor});
+            }
+            let p=self.processor.as_ref().ok_or("missing video processor")?;
+            let in_desc=D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC{
+                FourCC:0,ViewDimension:D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous:D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0{Texture2D:D3D11_TEX2D_VPIV{MipSlice:0,ArraySlice:frame.slice}}};
+            let out_desc=D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC{
+                ViewDimension:D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous:D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0{Texture2D:D3D11_TEX2D_VPOV{MipSlice:0}}};
+            let mut input=None;let mut output=None;
+            self.video_device.CreateVideoProcessorInputView(&frame.texture,&p.enumerator,&in_desc,Some(&mut input))?;
+            self.video_device.CreateVideoProcessorOutputView(back,&p.enumerator,&out_desc,Some(&mut output))?;
+            let output=output.ok_or("missing video output view")?;
+            let mut stream=D3D11_VIDEO_PROCESSOR_STREAM::default();
+            stream.Enable=true.into();
+            stream.pInputSurface=ManuallyDrop::new(Some(input.ok_or("missing video input view")?));
+            let result=self.video_context.VideoProcessorBlt(&p.processor,&output,0,std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result?;
+            Ok(())
+        }
+    }
+
+    pub fn log_stats(&mut self) {
+        let stats=std::mem::take(&mut self.stats);
+        let n=stats.presented.max(1) as f64;
+        eprintln!("video_gpu_present: presented={} not_ready={} blit_submit_mean_ms={:.2} present_call_mean_ms={:.2}",
+            stats.presented,stats.not_ready,stats.blit_us as f64/n/1000.,stats.present_us as f64/n/1000.);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn letterbox_matches_viewport() {
+        let r=destination((1280,720),(1000,1000));
+        assert_eq!((r.left,r.top,r.right,r.bottom),(0,219,1000,781));
+        let r=destination((800,480),(1920,720));
+        assert_eq!((r.left,r.top,r.right,r.bottom),(360,0,1560,720));
+        assert_eq!(checked_size((0,720)).unwrap(),None);
+    }
+}

@@ -529,3 +529,6 @@ mod media_foundation;
 
 #[cfg(all(windows, feature = "desktop"))]
 mod mf_d3d11;
+
+#[cfg(all(windows, feature = "desktop"))]
+mod gpu_present;

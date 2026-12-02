@@ -32,11 +32,21 @@ pub struct DecodedFrame {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) gpu: Option<crate::gpu_present::GpuFrame>,
 }
 
 /// Software fallback for offline testing, shared by synthetic and receiver
 /// consumers. The caller owns generation admission and requests an IDR on
 /// decode failure; only the current decoding chain may be used.
+impl DecodedFrame {
+    pub(crate) fn raster_len(&self) -> usize {
+        #[cfg(all(windows, feature = "desktop"))]
+        if self.gpu.is_some() { return self.width.saturating_mul(self.height); }
+        self.pixels.len()
+    }
+}
+
 pub struct H264Decoder {
     decoder: Decoder,
     generation: Option<u64>,
@@ -83,6 +93,8 @@ impl H264Decoder {
             pts_us: packet.pts_us,
             width: w,
             height: h,
+            #[cfg(all(windows, feature = "desktop"))]
+            gpu: None,
             pixels: rgb
                 .chunks_exact(3)
                 .map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))

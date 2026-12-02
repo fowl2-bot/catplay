@@ -172,3 +172,18 @@ input-to-output time and readback/conversion time. Positive GPU surface counts
 confirm the negotiated surface path, not independent measurement of video
 engine utilization. The system-memory mode remains the default until the
 D3D11 path has been validated on hardware.
+
+The opt-in `CATPLAY_VIDEO_DECODER=media-foundation-d3d11-present` mode
+keeps the Media Foundation sample leased until its NV12 texture is consumed
+by the D3D11 video processor. GPU color conversion and aspect-ratio-preserving
+scaling target a two-buffer DXGI flip-discard swap chain on the existing HWND.
+A frame-latency waitable object gates submissions (maximum latency one);
+unchanged video is not resubmitted. Timestamp deadlines and ownership
+validation are retained. Minifb only pumps input/window events in this mode.
+The settings panel is rendered against a black background and uploaded as a
+UI-only texture while open, rather than reading back video for compositing.
+The `video_gpu_present` trace reports actual present calls, unavailable
+presentation slots, blit submission and present-call times (not scanout).
+This mode is experimental and fails explicitly if required capabilities are
+missing. Use the existing `media-foundation-d3d11` or system-memory
+`media-foundation` mode for comparison or rollback.

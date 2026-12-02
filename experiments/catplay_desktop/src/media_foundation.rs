@@ -65,6 +65,7 @@ pub(crate) struct Decoder {
     generation: Option<u64>,
     dimensions: (u16, u16),
     gpu: Option<crate::mf_d3d11::Device>,
+    direct_present: bool,
     stats: crate::video_decoder::DecoderStats,
     _runtime: Runtime,
 }
@@ -190,11 +191,11 @@ fn sample_from_packet(packet: &Frame) -> Result<IMFSample> {
 }
 
 impl Decoder {
-    pub(crate) fn new(dimensions: (u16, u16), d3d11: bool) -> Result<Self> {
+    pub(crate) fn new(dimensions: (u16, u16), d3d11: bool, direct_present: bool) -> Result<Self> {
         let runtime = Runtime::new()?;
         let gpu = if d3d11 { Some(crate::mf_d3d11::Device::new()?) } else { None };
         let (transform, layout) = make_transform(dimensions, gpu.as_ref())?;
-        Ok(Self {transform, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, stats:Default::default(), _runtime:runtime})
+        Ok(Self {transform, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pending.clear();
@@ -211,7 +212,12 @@ impl Decoder {
         self.reset()
     }
     pub(crate) fn backend(&self) -> &'static str {
-        if self.gpu.is_some() { "media-foundation-d3d11" } else { "media-foundation" }
+        if self.direct_present { "media-foundation-d3d11-present" } else if self.gpu.is_some() { "media-foundation-d3d11" } else { "media-foundation" }
+    }
+    pub(crate) fn presenter(&self, hwnd: windows::Win32::Foundation::HWND, size: (usize,usize)) -> Result<Option<crate::gpu_present::Presenter>> {
+        if !self.direct_present { return Ok(None); }
+        let gpu = self.gpu.as_ref().ok_or("GPU presentation requires D3D11 decoding")?;
+        Ok(Some(crate::gpu_present::Presenter::new(gpu.device.clone(),gpu.context.clone(),hwnd,size)?))
     }
     pub(crate) fn take_stats(&mut self) -> crate::video_decoder::DecoderStats {
         let mut stats = std::mem::take(&mut self.stats);
@@ -287,7 +293,12 @@ impl Decoder {
             // Only a fresh exact matching input timestamp can transfer ownership.
             let copy_start = Instant::now();
             let wait_us = copy_start.saturating_duration_since(meta.submitted).as_micros() as u64;
-            let pixels = if let Some(gpu) = self.gpu.as_mut() {
+            let mut surface_frame = None;
+            let pixels = if self.direct_present {
+                surface_frame = Some(crate::gpu_present::GpuFrame::new(sample, self.layout.width, self.layout.height)?);
+                self.stats.gpu_surfaces += 1;
+                Vec::new()
+            } else if let Some(gpu) = self.gpu.as_mut() {
                 let buffer = unsafe { sample.GetBufferByIndex(0)? };
                 let surface = buffer.cast::<IMFDXGIBuffer>().map_err(|_| "D3D11 mode returned a non-DXGI sample")?;
                 let layout = self.layout;
@@ -303,7 +314,7 @@ impl Decoder {
             self.stats.decode_max_us = self.stats.decode_max_us.max(wait_us);
             self.stats.copy_us += copy_us;
             self.stats.copy_max_us = self.stats.copy_max_us.max(copy_us);
-            self.ready.push_back((meta.deadline, DecodedFrame {ownership_epoch:meta.ownership_epoch, generation:meta.generation, pts_us:meta.pts_us,width:self.layout.width,height:self.layout.height,pixels}));
+            self.ready.push_back((meta.deadline, DecodedFrame {ownership_epoch:meta.ownership_epoch, generation:meta.generation, pts_us:meta.pts_us,width:self.layout.width,height:self.layout.height,pixels,gpu:surface_frame}));
         }
         Err("MF output drain did not reach need-more-input".into())
     }
@@ -341,7 +352,7 @@ mod tests {
     fn native_mft_decodes_synthetic_annex_b_and_resets_generation() {
         use crate::software::{SyntheticEncoder, WIDTH, HEIGHT};
         let mut encoder = SyntheticEncoder::new().unwrap();
-        let mut decoder = Decoder::new((WIDTH as u16, HEIGHT as u16), false).unwrap();
+        let mut decoder = Decoder::new((WIDTH as u16, HEIGHT as u16), false, false).unwrap();
         let mut count = 0;
         for generation in [1, 2] {
             encoder.request_keyframe();
