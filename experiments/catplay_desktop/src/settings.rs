@@ -542,7 +542,17 @@ fn verify_no_symlink_components(dir: &Path) -> io::Result<()> {
     let mut acc = PathBuf::new();
     for comp in dir.components() {
         match comp {
-            Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+            Component::Prefix(prefix) => {
+                // A Windows drive/UNC prefix alone is not a filesystem entry.
+                // In particular, symlink_metadata(r"\\?\C:") fails with
+                // ERROR_INVALID_FUNCTION. Validate the rooted path instead.
+                if !dir.is_absolute() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "drive-relative settings path is not supported"));
+                }
+                acc.push(prefix.as_os_str());
+                continue;
+            }
             Component::RootDir => acc.push(comp.as_os_str()),
             Component::CurDir => {}
             // `..` inside a verified tree can escape it; resolve lexically then
@@ -719,6 +729,20 @@ pub fn settings_summary(settings: &DesktopSettings) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_canonical_config_save_and_replace() {
+        let path = temp_path("windows-canonical");
+        let mut settings = DesktopSettings::default();
+        save_settings(&path, &settings).unwrap();
+        let canonical = fs::canonicalize(path.parent().unwrap()).unwrap().join(path.file_name().unwrap());
+        settings.volume_percent = 73;
+        save_settings(&canonical, &settings).unwrap();
+        assert_eq!(load_settings(&canonical).unwrap(), settings);
+        fs::remove_file(&canonical).unwrap();
+        fs::remove_dir(canonical.parent().unwrap()).unwrap();
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         // Settings are only persisted into verified private directories:
