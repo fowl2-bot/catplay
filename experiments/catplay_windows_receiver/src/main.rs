@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use catplay_carplay::carplay_rx::sink::AirPlayServerShared;
 use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetState, WirelessIdentityPaths};
@@ -218,14 +218,29 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
             let mut receiver = make_receiver();
             let mut previous = None;
+            let mut last_error: Option<(String, Instant)> = None;
             while !worker_shutdown.load(Ordering::Acquire) {
                 if worker_reconnect.swap(false, Ordering::AcqRel) {
                     receiver.shutdown().await;
                     if worker_shutdown.load(Ordering::Acquire) { break; }
                     receiver = make_receiver();
                     previous = None;
+                    last_error = None;
                 }
+                let prior_phase = phase(receiver.state());
                 let _ = receiver.reconcile().await;
+                if let Err(err) = receiver.state() {
+                    // Display the typed transport error, not the gadget's Debug
+                    // representation (which could contain network credentials).
+                    let message = format!("RECEIVER_ERROR after={prior_phase}: {err}");
+                    let now = Instant::now();
+                    if last_error.as_ref().is_none_or(|(last, at)| {
+                        last != &message || now.duration_since(*at) >= Duration::from_secs(5)
+                    }) {
+                        eprintln!("{message}");
+                        last_error = Some((message, now));
+                    }
+                }
                 if previous.as_ref() != Some(receiver.state()) {
                     eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
                     previous = Some(receiver.state().clone());
