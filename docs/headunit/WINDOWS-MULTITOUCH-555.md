@@ -88,9 +88,13 @@ release if the transport has already failed.
   pinch, stable slots, out-of-order release, third-finger rejection,
   letterbox exclusion, pointer queue and overflow.
 - Actual Win32 capture module type-checked as MSVC-target Rust metadata.
-- Full receiver tests blocked on DawnHA by missing OpenSSL development
-  headers. Added receiver tests for session gating, descriptor freeze,
-  reconnect, geometry and invalid reports; these still require execution.
+- Full desktop receiver tests passed 28/28 on jLap in the existing CatPlay
+  Linux build container (`catplay-build linux test --locked --offline
+  --manifest-path experiments/catplay_desktop_receiver/Cargo.toml`), including
+  session gating, descriptor freeze, reconnect and invalid reports. This
+  resolves the DawnHA missing OpenSSL development headers without modifying
+  the host. Tested source: 524592fe323e04cf065d709852b4b4d7a3aa9c21;
+  Orch operation op-1966-q72xaa.
 - Full integrated desktop-feature MSVC build/link and independent review
   pending. No live device changes.
 
