@@ -24,6 +24,14 @@ use catplay_hap::HomekitStorageFile;
 use catplay_mfi::{MfiDeficeRef, MfiDeviceLocal, server::MfiDeviceRemoteClient};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
+mod lan;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkMode {
+    Hotspot,
+    ExistingLan,
+}
+
 fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
     let addr: SocketAddr = value
         .parse()
@@ -65,20 +73,22 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
              --local-mfi-dir DIR: read authorised certificate.p7b and identity.pk8 locally; no listener.\n\
-             CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for Wi-Fi passphrase."
+             --existing-lan: select a paired Bluetooth device by name; use an already-connected WLAN; explicit CATPLAY_LAN_WIFI_PASSWORD required (never persisted).\n\
+             Otherwise CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for hotspot passphrase."
                 .into(),
         );
     }
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
     let mut microphone = false;
+    let mut network_mode = NetworkMode::Hotspot;
     let (signer, consumed) = parse_signer(&args[4..])?;
     let mut i = 4 + consumed;
     while i < args.len() {
@@ -88,6 +98,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
                 let dir = args.get(i).ok_or("--state-dir requires a value")?;
                 state_dir = Some(PathBuf::from(dir));
             }
+            "--existing-lan" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::ExistingLan,
             "--microphone" => {
                 if !cfg!(feature = "desktop-mic") {
                     return Err("--microphone requires a build with the desktop-mic feature".into());
@@ -98,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -148,14 +159,31 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, signer, state_dir, microphone) = parse_args(&args)?;
+    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode) = parse_args(&args)?;
     // Validate credentials before creating persistent identity or starting radio work.
     let mfi = open_signer(&signer)?;
     if mfi.read_certificate()?.is_empty() {
         return Err("MFi backend returned empty certificate".into());
     }
     eprintln!("MFi certificate available (not logged)");
-    let password = resolve_password(state_dir.as_ref())?;
+    let lan_snapshot = match network_mode {
+        NetworkMode::ExistingLan => {
+            let snapshot = lan::snapshot(&iface, &ssid)?;
+            eprintln!("Existing LAN preflight passed; no network configuration changes");
+            Some(snapshot)
+        }
+        NetworkMode::Hotspot => None,
+    };
+    let allowed_peer = match network_mode {
+        NetworkMode::ExistingLan => Some(lan::pick_paired_peer()?),
+        NetworkMode::Hotspot => None,
+    };
+    let password = match network_mode {
+        NetworkMode::ExistingLan => lan::validate_password(
+            std::env::var("CATPLAY_LAN_WIFI_PASSWORD").ok()
+        )?,
+        NetworkMode::Hotspot => resolve_password(state_dir.as_ref())?,
+    };
 
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
     let homekit = match &state {
@@ -166,9 +194,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         None => HomekitStorageFile::memory(),
     };
-    let bt_cache = state
-        .as_ref()
-        .map(|p| p.bt_last_connect().to_string_lossy().into_owned());
+    let bt_cache = match network_mode {
+        NetworkMode::ExistingLan => None,
+        NetworkMode::Hotspot => state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned()),
+    };
 
     let config_path = settings::default_settings_path();
     let initial = match &config_path {
@@ -201,7 +230,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // completed shutdown. Keep the same pairing identity and cache.
             let make_receiver = || {
                 let sink_desktop = sink_desktop.clone();
-                CarPlayWirelessGadget::new(
+                let mut gadget = CarPlayWirelessGadget::new(
                 homekit.clone(),
                 Some(mfi.clone()),
                 AirPlayServerShared::new(),
@@ -214,12 +243,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                 None,
                 bt_cache.as_deref(),
                 move || sink_desktop.sink(),
-                )
+                );
+                #[cfg(windows)]
+                if let Some(peer) = allowed_peer {
+                    gadget.child_mut().set_allowed_peer(peer);
+                }
+                gadget
             };
             let mut receiver = make_receiver();
             let mut previous = None;
             let mut last_error: Option<(String, Instant)> = None;
+            let mut last_lan_check = Instant::now();
+            let mut lan_failure = None;
             while !worker_shutdown.load(Ordering::Acquire) {
+                if let Some(initial) = &lan_snapshot {
+                    if last_lan_check.elapsed() >= Duration::from_secs(2) {
+                        last_lan_check = Instant::now();
+                        match lan::snapshot(&iface, &ssid) {
+                            Ok(current) if &current == initial => {}
+                            _ => {
+                                lan_failure = Some("Existing LAN profile or scoped addresses changed; restart explicitly".to_owned());
+                                break;
+                            }
+                        }
+                    }
+                }
                 if worker_reconnect.swap(false, Ordering::AcqRel) {
                     receiver.shutdown().await;
                     if worker_shutdown.load(Ordering::Acquire) { break; }
@@ -251,7 +299,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             receiver.shutdown().await;
-            Ok::<(), String>(())
+            lan_failure.map_or(Ok(()), Err)
         })
     }) {
         Ok(worker) => worker,
@@ -331,7 +379,18 @@ fn main() {
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = if args.first().map(String::as_str) == Some("--check-local-mfi-dir") {
+    let result = if args.as_slice() == ["--list-paired-peers"] {
+        lan::list_paired_peers()
+    } else if args.first().map(String::as_str) == Some("--check-existing-lan") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() != 3 {
+                return Err("usage: --check-existing-lan IFACE SSID".into());
+            }
+            lan::snapshot(&args[1], &args[2])?;
+            println!("Existing LAN preflight passed (no radio actions)");
+            Ok(())
+        })()
+    } else if args.first().map(String::as_str) == Some("--check-local-mfi-dir") {
         (|| -> Result<(), Box<dyn Error>> {
             if args.len() != 2 || args[1].is_empty() || args[1].starts_with("--") {
                 return Err("usage: --check-local-mfi-dir DIR".into());
@@ -363,12 +422,21 @@ mod signer_tests {
 
     #[test]
     fn local_signer_with_spaces_and_following_options() {
-        let (_, _, _, signer, state, _) = parse_args(&args(&[
+        let (_, _, _, signer, state, _, mode) = parse_args(&args(&[
             "--live", "adapter", "WiFi", "Lab", "--local-mfi-dir",
             "C:/a directory", "--state-dir", "C:/state",
         ])).unwrap();
         assert_eq!(signer, Signer::LocalDir(PathBuf::from("C:/a directory")));
         assert_eq!(state, Some(PathBuf::from("C:/state")));
+        assert_eq!(mode, NetworkMode::Hotspot);
+    }
+
+    #[test]
+    fn explicit_existing_lan_mode() {
+        let (_, _, _, _, _, _, mode) = parse_args(&args(&[
+            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan"
+        ])).unwrap();
+        assert_eq!(mode, NetworkMode::ExistingLan);
     }
 
     #[test]

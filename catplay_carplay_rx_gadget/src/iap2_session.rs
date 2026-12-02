@@ -7,6 +7,13 @@ use catplay_util::mpsc;
 use log::{debug, info, warn};
 use macaddr::MacAddr6;
 
+// Fixed handshake events only, never packet debug representations.
+fn handshake_trace(stage: &str) {
+    if std::env::var_os("CATPLAY_BT_DIAGNOSTICS").is_some_and(|v| v == "1") {
+        eprintln!("IAP2_PHASE={stage}");
+    }
+}
+
 use catplay_csm::{
     decoder::{CsmFlag, CsmPacketBox, CsmPacketId},
     msg::*,
@@ -465,6 +472,7 @@ impl CsmSession for CarPlayServerSession {
         }
 
         if packet.cast::<AuthenticationSucceeded>().is_some() {
+            handshake_trace("authentication_succeeded");
             // _handle.send(&StartPowerUpdates {
             //     maximum_current_drawn_from_accessory: CsmFlag::Yes,
             //     device_battery_will_charge_if_power_is_present: CsmFlag::Yes,
@@ -490,13 +498,14 @@ impl CsmSession for CarPlayServerSession {
 
         if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &self.id).await? {
             debug!("Handled id");
-            // if accepted {}
+            if accepted { handshake_trace("identification_accepted"); }
             return Ok(());
         }
 
         if let Some(wifi) = self.wifi.as_ref()
             && ClientSessionHelper::handle_wifi(&packet, _handle.clone(), &mut responded_to_wifi, wifi).await?
         {
+            if responded_to_wifi { handshake_trace("wifi_configuration_sent"); }
             debug!("Handled wifi");
             return Ok(());
         }
