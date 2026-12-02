@@ -29,7 +29,7 @@ mod lan;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetworkMode {
     Hotspot,
-    ExistingLan(macaddr::MacAddr6),
+    ExistingLan,
 }
 
 fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
@@ -76,12 +76,12 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
 fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan PEER_BT_MAC]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
              --local-mfi-dir DIR: read authorised certificate.p7b and identity.pk8 locally; no listener.\n\
-             --existing-lan PEER_BT_MAC: use an already-connected infrastructure WLAN; explicit CATPLAY_LAN_WIFI_PASSWORD required (never persisted).\n\
+             --existing-lan: select a paired Bluetooth device by name; use an already-connected WLAN; explicit CATPLAY_LAN_WIFI_PASSWORD required (never persisted).\n\
              Otherwise CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for hotspot passphrase."
                 .into(),
         );
@@ -98,16 +98,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
                 let dir = args.get(i).ok_or("--state-dir requires a value")?;
                 state_dir = Some(PathBuf::from(dir));
             }
-            "--existing-lan" if network_mode == NetworkMode::Hotspot => {
-                i += 1;
-                let peer: macaddr::MacAddr6 = args.get(i)
-                    .ok_or("--existing-lan requires an explicit Bluetooth peer MAC")?
-                    .parse().map_err(|_| "Invalid Bluetooth peer MAC")?;
-                if peer == macaddr::MacAddr6::nil() || peer.as_bytes()[0] & 1 != 0 {
-                    return Err("Expected a nonzero unicast Bluetooth peer MAC".into());
-                }
-                network_mode = NetworkMode::ExistingLan(peer);
-            }
+            "--existing-lan" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::ExistingLan,
             "--microphone" => {
                 if !cfg!(feature = "desktop-mic") {
                     return Err("--microphone requires a build with the desktop-mic feature".into());
@@ -176,15 +167,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     eprintln!("MFi certificate available (not logged)");
     let lan_snapshot = match network_mode {
-        NetworkMode::ExistingLan(_) => {
+        NetworkMode::ExistingLan => {
             let snapshot = lan::snapshot(&iface, &ssid)?;
             eprintln!("Existing LAN preflight passed; no network configuration changes");
             Some(snapshot)
         }
         NetworkMode::Hotspot => None,
     };
+    let allowed_peer = match network_mode {
+        NetworkMode::ExistingLan => Some(lan::pick_paired_peer()?),
+        NetworkMode::Hotspot => None,
+    };
     let password = match network_mode {
-        NetworkMode::ExistingLan(_) => lan::validate_password(
+        NetworkMode::ExistingLan => lan::validate_password(
             std::env::var("CATPLAY_LAN_WIFI_PASSWORD").ok()
         )?,
         NetworkMode::Hotspot => resolve_password(state_dir.as_ref())?,
@@ -200,7 +195,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => HomekitStorageFile::memory(),
     };
     let bt_cache = match network_mode {
-        NetworkMode::ExistingLan(_) => None,
+        NetworkMode::ExistingLan => None,
         NetworkMode::Hotspot => state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned()),
     };
 
@@ -250,8 +245,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 move || sink_desktop.sink(),
                 );
                 #[cfg(windows)]
-                if let NetworkMode::ExistingLan(peer) = network_mode {
-                    gadget.set_allowed_peer(peer);
+                if let Some(peer) = allowed_peer {
+                    gadget.child_mut().set_allowed_peer(peer);
                 }
                 gadget
             };
@@ -437,9 +432,9 @@ mod signer_tests {
     #[test]
     fn explicit_existing_lan_mode() {
         let (_, _, _, _, _, _, mode) = parse_args(&args(&[
-            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan", "02:00:00:00:00:01"
+            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan"
         ])).unwrap();
-        assert_eq!(mode, NetworkMode::ExistingLan("02:00:00:00:00:01".parse().unwrap()));
+        assert_eq!(mode, NetworkMode::ExistingLan);
     }
 
     #[test]

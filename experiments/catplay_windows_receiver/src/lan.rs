@@ -70,3 +70,73 @@ mod tests {
         assert!(validate_password(Some("synthetic-fixture".into())).is_ok());
     }
 }
+
+#[cfg(windows)]
+pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    use std::io::{self, IsTerminal, Write};
+    use windows::{
+        Devices::{Bluetooth::BluetoothDevice, Enumeration::DeviceInformation},
+        Foundation::{AsyncStatus, IAsyncOperation},
+        core::RuntimeType,
+    };
+
+    // Bound WinRT queries independently of the user's deliberate choice.
+    fn await_query<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> windows::core::Result<T> {
+        let start = std::time::Instant::now();
+        while op.Status()? == AsyncStatus::Started {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = op.Cancel();
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800705B4u32 as i32)));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        op.GetResults()
+    }
+
+    if !io::stdin().is_terminal() {
+        return Err("Existing LAN requires an interactive console to select a paired Bluetooth device".into());
+    }
+    let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true)?;
+    let paired = await_query(DeviceInformation::FindAllAsyncAqsFilter(&selector)?)?;
+    let mut devices = Vec::new();
+    // Enumerate paired Classic devices, never BLE random addresses or discovery results.
+    for entry in paired {
+        if !entry.Pairing()?.IsPaired()? {
+            continue;
+        }
+        let name = entry.Name()?.to_string();
+        let id = entry.Id()?;
+        devices.push((name, id));
+    }
+    if devices.is_empty() {
+        return Err("No paired Bluetooth Classic devices. Pair your iPhone in Windows Settings first.".into());
+    }
+    devices.sort_by(|a,b| a.0.cmp(&b.0));
+    println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
+    for (index, (name, _)) in devices.iter().enumerate() {
+        // Do not allow device-supplied control characters in the console.
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        println!("  {}. {}", index + 1, name);
+    }
+    print!("Device number (Enter to cancel): ");
+    io::stdout().flush()?;
+    let mut choice = String::new();
+    io::stdin().read_line(&mut choice)?;
+    let index = choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
+        .filter(|&v| v < devices.len()).ok_or("No valid device selected")?;
+    let device = await_query(BluetoothDevice::FromIdAsync(&devices[index].1)?)?;
+    if !device.DeviceInformation()?.Pairing()?.IsPaired()? {
+        return Err("Selected Bluetooth device is no longer paired".into());
+    }
+    let raw = device.BluetoothAddress()?;
+    let b = raw.to_be_bytes();
+    if raw >> 48 != 0 || raw == 0 || b[2] & 1 != 0 {
+        return Err("Selected Bluetooth device has an invalid Classic address".into());
+    }
+    Ok(macaddr::MacAddr6::new(b[2], b[3], b[4], b[5], b[6], b[7]))
+}
+
+#[cfg(not(windows))]
+pub fn pick_paired_peer() -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    Err("Paired-device selection is currently Windows-only".into())
+}
