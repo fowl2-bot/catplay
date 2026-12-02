@@ -104,11 +104,13 @@ try {
         $secret = Read-Host 'Current WLAN WPA passphrase' -AsSecureString
         $password = [System.Net.NetworkCredential]::new('', $secret).Password
     }
+    $env:CATPLAY_BT_DIAGNOSTICS = "1"
     $env:CATPLAY_LAN_WIFI_PASSWORD = $password
     $password = $null
     & $Receiver --live default $Interface $Ssid --local-mfi-dir $MfiDirectory --state-dir $StateDirectory --existing-lan
     Write-Host "Receiver exit: $LASTEXITCODE"
 } finally {
+    Remove-Item Env:CATPLAY_BT_DIAGNOSTICS -ErrorAction SilentlyContinue
     Remove-Item Env:CATPLAY_LAN_WIFI_PASSWORD -ErrorAction SilentlyContinue
     $password = $null
     if ($null -ne $secret) { $secret.Dispose() }
