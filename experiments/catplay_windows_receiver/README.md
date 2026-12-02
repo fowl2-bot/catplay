@@ -47,7 +47,7 @@ device; no manual MAC entry is required. This mode accepts that peer only over
 the existing authenticated/encrypted RFCOMM service, and never reuses an
 unrelated cached peer. Supply the matching WLAN passphrase in
 `CATPLAY_LAN_WIFI_PASSWORD` locally for this launch; the receiver does not
-generate, retrieve from Windows, or save this password. The password is sent
+generate or save this password. The optional `launch-existing-lan.ps1` helper retrieves the exact connected WPA2/WPA3 personal profile through the Windows WLAN API when permitted, otherwise prompts locally after verifying profile security. It does not export the profile or print the key. The current iAP2 Wi-Fi configuration uses the existing WPA2/WPA3 transition enum; it cannot upgrade an AP or force SAE. The password is sent
 to the selected phone as part of normal iAP2 Wi-Fi configuration. Do not put
 the password on the command line, in a log, or in source control.
 
