@@ -90,3 +90,17 @@ forgets the selection and requests a new one; `--forget-phone --state-dir DIR`
 alone only forgets the selection, leaving pairing credentials intact.
 The PowerShell launcher accepts `-ChoosePhone`, `-ForgetPhone`, and
 `-AllPairedPeers`. Without a state directory no peer selection is persisted.
+
+
+### Persistent receiver diagnostics (Windows launcher)
+
+The existing-LAN PowerShell launcher captures the receiver's stdout and stderr
+while retaining interactive console input. Logs are stored locally under
+`STATE_DIR\logs\catplay-receiver-*.log`; each line includes its receipt timestamp
+and output stream. Up to eight 16 MiB files are retained (deletion failures, e.g.
+an open file, may temporarily exceed this limit). The launcher redacts exact
+occurrences of the supplied WLAN passphrase, never writes profile XML or the
+environment, and captures only emitted diagnostic text, not media or packet
+payloads. Logs can still include device/network identifiers; review before
+sharing. If disk writing fails during projection, the console remains available.
+`-NoFileLog` disables disk logging. Direct executable invocation is unaffected.
