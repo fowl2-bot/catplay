@@ -7,11 +7,12 @@
 //! so tests can inject a mock without touching the desktop session.
 //!
 //! Boundedness policy (reviews #181/#198/#201/#205):
-//! - every backend acquire/release completes within a bounded timeout (the
-//!   Linux D-Bus path runs on a helper thread and is abandoned, with the
-//!   connection dropped, when the deadline passes);
-//! - external helper processes (xdg-screensaver, xdotool) are killed and
-//!   reaped after a bounded deadline;
+//! - presentation never waits for platform calls. One reconciliation worker
+//!   retains cleanup ownership, including on cancellation and failed release;
+//! - Linux D-Bus connect and method futures are cancelled at their deadline,
+//!   and uncertain holds are closed explicitly before another acquisition;
+//! - external X11 helper processes are cancelled at a deadline and owned
+//!   through kill/reap; the renderer never waits on those operations;
 //! - backend calls never panic on poisoned locks and never panic from `Drop`.
 
 use std::error::Error;
@@ -212,6 +213,7 @@ impl<B: IdleInhibitorBackend + ?Sized> Drop for DisplayInhibitor<B> {
 pub struct AsyncDisplayInhibitor {
     state: Arc<std::sync::atomic::AtomicU64>,
     wake: std::sync::mpsc::SyncSender<()>,
+    done: std::sync::mpsc::Receiver<()>,
 }
 
 impl AsyncDisplayInhibitor {
@@ -223,23 +225,37 @@ impl AsyncDisplayInhibitor {
         let state = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (wake, rx) = std::sync::mpsc::sync_channel(1);
         let worker_state = state.clone();
+        let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("catplay-display-inhibitor".into()).spawn(move || {
             Self::run(backend, worker_state, rx);
+            let _ = done_tx.send(());
         })?;
-        Ok(Self { state, wake })
+        Ok(Self { state, wake, done })
     }
 
     fn update(&self, flags: u64) {
-        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        if self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             if old & Self::STOP != 0 || old & 3 == flags { None }
             else { Some((old & !3).wrapping_add(4) | flags) }
-        });
-        // Capacity one is deliberate: the atomic state is authoritative.
-        let _ = self.wake.try_send(());
+        }).is_ok() {
+            // Capacity one is deliberate: the atomic state is authoritative.
+            let _ = self.wake.try_send(());
+        }
     }
 
     pub fn sync(&self, active: bool) { self.update(if active { Self::ACTIVE } else { 0 }); }
     pub fn release_if_active(&self) { self.sync(false); }
+
+    /// Outside the render loop, wait a bounded time for confirmed cleanup.
+    /// On timeout the single worker retains ownership and keeps retrying.
+    pub fn finish(self, timeout: Duration) -> std::io::Result<()> {
+        self.update(Self::STOP);
+        match self.done.recv_timeout(timeout) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "display inhibitor cleanup unconfirmed; worker retains ownership")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("display inhibitor worker exited without cleanup confirmation")),
+        }
+    }
 
     fn run(backend: Arc<dyn IdleInhibitorBackend>, state: Arc<std::sync::atomic::AtomicU64>, rx: std::sync::mpsc::Receiver<()>) {
         let mut owned: Option<u64> = None;
@@ -344,26 +360,26 @@ pub mod linux {
     use std::error::Error;
     use std::fmt;
     use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use zbus::blocking::Connection;
+    use zbus::Connection;
+    use zbus::connection::Builder;
+    use futures_lite::future::{block_on, race};
 
     type DynError = Box<dyn Error + Send + Sync>;
 
-    /// How long acquiring (session connect + Inhibit call) may take before the
-    /// attempt is abandoned. The helper thread drops the connection when it
-    /// eventually finishes, which releases any cookie it obtained.
+    /// Deadline for session connect plus Inhibit; the future is cancelled,
+    /// not abandoned on a detached blocking thread.
     pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
-    /// How long the UnInhibit call may take. The connection is dropped after
-    /// this regardless, which ends inhibition for spec-compliant daemons.
+    /// Deadline for UnInhibit or explicit connection closure.
     pub const DEFAULT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
-    /// Bounded deadline for external helper processes (xdg-screensaver, xdotool).
+    /// Deadline for xdg-screensaver commands.
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
 
     /// Session-bus connection factory, injectable for tests (private-bus
     /// integration tests connect to an in-process fake ScreenSaver service).
-    pub(crate) struct Connector(Arc<dyn Fn() -> Result<Connection, DynError> + Send + Sync>);
+    pub(crate) struct Connector(Arc<dyn Fn() -> Result<Builder<'static>, DynError> + Send + Sync>);
 
     impl fmt::Debug for Connector {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -373,13 +389,13 @@ pub mod linux {
 
     impl Connector {
         fn session() -> Self {
-            Self(Arc::new(|| Ok(Connection::session()?)))
+            Self(Arc::new(|| Ok(Builder::session()?)))
         }
     }
 
     struct DbusHold {
         conn: Connection,
-        cookie: u32,
+        cookie: Option<u32>,
     }
 
     impl fmt::Debug for DbusHold {
@@ -395,14 +411,14 @@ pub mod linux {
     /// wire protocol). The inhibit cookie is tied to the session connection,
     /// which is held by this backend until release; dropping the connection
     /// ends the inhibition even if the daemon never replies to UnInhibit.
-    /// No persistent system settings are changed. All D-Bus work runs on a
-    /// helper thread bounded by [`DEFAULT_ACQUIRE_TIMEOUT`]/[`DEFAULT_RELEASE_TIMEOUT`].
+    /// No persistent system settings are changed. Async D-Bus futures are
+    /// bounded by deadlines and run on the presentation's single owner.
     #[derive(Debug)]
     pub struct LinuxInhibitor {
         app_name: String,
         reason: String,
-        window_title: Mutex<Option<String>>,
         window_id: Mutex<Option<String>>,
+        xdg_program: std::path::PathBuf,
         dbus_hold: Mutex<Option<DbusHold>>,
         /// Window id currently suspended via xdg-screensaver, if any.
         xdg_suspended: Mutex<Option<String>>,
@@ -416,8 +432,8 @@ pub mod linux {
             Self {
                 app_name: app_name.into(),
                 reason: reason.into(),
-                window_title: Mutex::new(None),
                 window_id: Mutex::new(None),
+                xdg_program: "xdg-screensaver".into(),
                 dbus_hold: Mutex::new(None),
                 xdg_suspended: Mutex::new(None),
                 acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
@@ -426,14 +442,13 @@ pub mod linux {
             }
         }
 
-        /// Set an X11 window id (decimal or 0x...) for xdg-screensaver suspend.
+        /// Accept only the actual X11 window id, not a title search result.
         pub fn set_window_id(&self, window_id: Option<String>) {
-            *self.lock(&self.window_id) = window_id.filter(|s| !s.is_empty());
-        }
-
-        /// Best-effort hint for locating an X11 window when no explicit id is set.
-        pub fn set_window_title(&self, title: Option<String>) {
-            *self.lock(&self.window_title) = title.filter(|s| !s.is_empty());
+            *self.lock(&self.window_id) = window_id.and_then(|s| {
+                let id = if let Some(hex) = s.strip_prefix("0x") { u32::from_str_radix(hex, 16).ok() }
+                         else { s.parse::<u32>().ok() }?;
+                (id != 0).then(|| format!("0x{id:x}"))
+            });
         }
 
         fn lock<'a, T>(&self, m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
@@ -450,8 +465,8 @@ pub mod linux {
             Self {
                 app_name: app_name.into(),
                 reason: reason.into(),
-                window_title: Mutex::new(None),
                 window_id: Mutex::new(None),
+                xdg_program: "xdg-screensaver".into(),
                 dbus_hold: Mutex::new(None),
                 xdg_suspended: Mutex::new(None),
                 acquire_timeout,
@@ -460,189 +475,117 @@ pub mod linux {
             }
         }
 
-        /// Run the Inhibit call on a helper thread, bounded by
-        /// `acquire_timeout`. On timeout the receiver is dropped; when the
-        /// helper eventually completes, its result (including the connection)
-        /// is dropped too, releasing any cookie it obtained.
-        fn dbus_acquire_bounded(&self) -> Result<DbusHold, DynError> {
-            let (tx, rx) = mpsc::channel();
-            let connector = self.connector.0.clone();
-            let app = self.app_name.clone();
-            let reason = self.reason.clone();
-            std::thread::Builder::new()
-                .name("catplay-dbus-inhibit".into())
-                .spawn(move || {
-                    let result = (|| -> Result<(Connection, u32), DynError> {
-                        let conn = connector()?;
-                        let cookie = inhibit_on(&conn, &app, &reason)?;
-                        Ok((conn, cookie))
-                    })();
-                    // If the caller timed out, `tx.send` fails and the tuple
-                    // (connection included) is dropped here: cookie released.
-                    let _ = tx.send(result);
-                })
-                .map_err(|e| format!("spawn dbus inhibit helper: {e}"))?;
-            match rx.recv_timeout(self.acquire_timeout) {
-                Ok(Ok((conn, cookie))) => Ok(DbusHold { conn, cookie }),
-                Ok(Err(err)) => Err(format!("dbus screensaver inhibit failed: {err}").into()),
-                Err(_) => Err(format!(
-                    "dbus screensaver inhibit timed out after {:?}",
-                    self.acquire_timeout
-                )
-                .into()),
+        fn dbus_acquire_bounded(&self, cancelled: &dyn Fn() -> bool) -> Result<u32, DynError> {
+            let deadline = Instant::now() + self.acquire_timeout;
+            let conn = block_on(bounded(async {
+                Ok((self.connector.0)()?.build().await?)
+            }, deadline, cancelled))?;
+            // Record the connection before asking for a cookie: cancellation
+            // can occur after the server granted it but before we saw a reply.
+            let result = block_on(bounded(inhibit_on(&conn, &self.app_name, &self.reason), deadline, cancelled));
+            match result {
+                Ok(cookie) => {
+                    *self.lock(&self.dbus_hold) = Some(DbusHold { conn, cookie: Some(cookie) });
+                    Ok(cookie)
+                }
+                Err(err) => {
+                    *self.lock(&self.dbus_hold) = Some(DbusHold { conn, cookie: None });
+                    self.dbus_release()?;
+                    Err(format!("dbus screensaver inhibit failed: {err}").into())
+                }
             }
         }
 
-        /// Release the held D-Bus inhibition. Always ends the inhibition: the
-        /// UnInhibit call is attempted within `release_timeout`, and the
-        /// session connection is dropped afterwards regardless of the reply.
-        fn dbus_release(&self) {
-            let hold = self.lock(&self.dbus_hold).take();
-            let Some(hold) = hold else {
-                return;
-            };
-            let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("catplay-dbus-uninhibit".into())
-                .spawn(move || {
-                    let result = uninhibit_on(&hold.conn, hold.cookie);
-                    let _ = tx.send(result);
-                    // `hold.conn` is dropped here: inhibition ends on disconnect.
-                })
-                .map_err(|e| format!("spawn dbus release helper: {e}"))
-                .err()
-                .map(|err| eprintln!("display inhibitor release helper failed: {err}"));
-            match rx.recv_timeout(self.release_timeout) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => eprintln!(
-                    "display inhibitor dbus UnInhibit failed (connection dropped, inhibition ends): {err}"
-                ),
-                Err(_) => eprintln!(
-                    "display inhibitor dbus UnInhibit timed out after {:?} (connection dropped, inhibition ends)",
-                    self.release_timeout
-                ),
+        /// Release explicitly, then close the dedicated connection. If neither
+        /// succeeds, preserve the connection and cookie for a subsequent retry.
+        fn dbus_release(&self) -> Result<(), DynError> {
+            let Some(hold) = self.lock(&self.dbus_hold).take() else { return Ok(()); };
+            let released = hold.cookie.is_some_and(|cookie| {
+                block_on(bounded(uninhibit_on(&hold.conn, cookie), Instant::now() + self.release_timeout, &|| false)).is_ok()
+            });
+            let closed = block_on(bounded(async {
+                hold.conn.clone().close().await?;
+                Ok(())
+            }, Instant::now() + self.release_timeout, &|| false));
+            match closed {
+                Ok(()) => Ok(()),
+                Err(_) if released => Ok(()),
+                Err(err) => {
+                    *self.lock(&self.dbus_hold) = Some(hold);
+                    Err(format!("cannot confirm dbus inhibitor release: {err}").into())
+                }
             }
         }
     }
 
-    /// Call org.freedesktop.ScreenSaver.Inhibit over `conn` and return the cookie.
-    fn inhibit_on(conn: &Connection, app: &str, reason: &str) -> Result<u32, DynError> {
-        let proxy = zbus::blocking::Proxy::new(
-            conn,
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-        )?;
-        let body = (app, reason);
-        let cookie: u32 = proxy.call("Inhibit", &body)?;
-        Ok(cookie)
+    /// Race the actual asynchronous operation, not a receiver waiting for a
+    /// blocking thread. Dropping the losing future cancels its pending work.
+    async fn bounded<T>(future: impl std::future::Future<Output = Result<T, DynError>>, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<T, DynError> {
+        if cancelled() { return Err("idle inhibition cancelled".into()); }
+        if Instant::now() >= deadline { return Err("dbus operation timed out".into()); }
+        race(future, async {
+            loop {
+                if cancelled() { return Err("idle inhibition cancelled".into()); }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { return Err("dbus operation timed out".into()); }
+                async_io::Timer::after(remaining.min(Duration::from_millis(20))).await;
+            }
+        }).await
     }
 
-    /// Call org.freedesktop.ScreenSaver.UnInhibit over `conn`.
-    fn uninhibit_on(conn: &Connection, cookie: u32) -> Result<(), DynError> {
-        let proxy = zbus::blocking::Proxy::new(
-            conn,
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-        )?;
-        proxy.call::<_, _, ()>("UnInhibit", &cookie)?;
+    async fn inhibit_on(conn: &Connection, app: &str, reason: &str) -> Result<u32, DynError> {
+        let proxy = zbus::Proxy::new(conn, "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver").await?;
+        Ok(proxy.call("Inhibit", &(app, reason)).await?)
+    }
+
+    async fn uninhibit_on(conn: &Connection, cookie: u32) -> Result<(), DynError> {
+        let proxy = zbus::Proxy::new(conn, "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver").await?;
+        proxy.call::<_, _, ()>("UnInhibit", &cookie).await?;
         Ok(())
     }
 
-    /// Run a helper command with a bounded deadline; kill and reap on timeout.
-    /// Returns `Ok(None)` when the command timed out, `Ok(Some(status))` when
-    /// it exited. The child is always reaped (no zombies).
-    fn run_bounded(cmd: &mut Command) -> Result<Option<std::process::ExitStatus>, DynError> {
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", cmd.get_program().to_string_lossy()))?;
+    /// Cancel the helper process group at the deadline. The owner retains
+    /// the child through reap even if the OS takes longer to acknowledge kill.
+    fn run_bounded(cmd: &mut Command, started: impl FnOnce(), cancelled: &dyn Fn() -> bool) -> Result<Option<std::process::ExitStatus>, DynError> {
+        use std::os::unix::process::CommandExt;
+        if cancelled() { return Err("idle inhibition cancelled".into()); }
+        let mut child = cmd.process_group(0)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|e| format!("spawn {}: {e}", cmd.get_program().to_string_lossy()))?;
+        started();
         let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
         loop {
-            match child.try_wait()? {
-                Some(status) => return Ok(Some(status)),
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(None);
+            let error = match child.try_wait() {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) if !cancelled() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
-                None => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => None,
+                Err(err) => Some(err),
+            };
+            // process_group(0) isolates the child and its helper descendants.
+            // The child is not yet reaped, so this process ID cannot be reused.
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                unsafe { libc::kill(-pgid, libc::SIGKILL); }
             }
+            let _ = child.kill();
+            child.wait()?;
+            return match error { Some(err) => Err(err.into()), None => Ok(None) };
         }
     }
 
     impl LinuxInhibitor {
-        fn resolve_window_id(&self) -> Option<String> {
-            if let Some(id) = self.lock(&self.window_id).clone() {
-                return Some(id);
-            }
-            let title = self.lock(&self.window_title).clone()?;
-            // Best-effort X11 lookup; no persistent changes. Failures are ignored.
-            self.resolve_window_id_captured(&title)
-        }
-
-        fn resolve_window_id_captured(&self, title: &str) -> Option<String> {
-            let mut cmd = Command::new("xdotool");
-            cmd.arg("search")
-                .arg("--name")
-                .arg("--onlyvisible")
-                .arg(title);
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()
-                .ok()?;
-            let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
-            let text = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            return None;
-                        }
-                        break String::from_utf8_lossy(
-                            &child.stdout.take().map(|mut s| {
-                                use std::io::Read;
-                                let mut buf = Vec::new();
-                                let _ = s.read_to_end(&mut buf);
-                                buf
-                            })
-                            .unwrap_or_default(),
-                        )
-                        .into_owned();
-                    }
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                    Err(_) => return None,
-                }
-            };
-            let id = text.lines().next()?.trim();
-            if id.is_empty() { None } else { Some(id.to_string()) }
-        }
-
-        fn xdg_suspend(&self) -> Result<bool, DynError> {
-            let Some(window_id) = self.resolve_window_id() else {
+        fn xdg_suspend(&self, cancelled: &dyn Fn() -> bool) -> Result<bool, DynError> {
+            let Some(window_id) = self.lock(&self.window_id).clone() else {
                 return Ok(false);
             };
-            let mut cmd = Command::new("xdg-screensaver");
+            let mut cmd = Command::new(&self.xdg_program);
             cmd.arg("suspend").arg(&window_id);
-            match run_bounded(&mut cmd)? {
-                Some(status) if status.success() => {
-                    *self.lock(&self.xdg_suspended) = Some(window_id);
-                    Ok(true)
-                }
-                Some(_) => Ok(false),
-                None => {
-                    eprintln!("display inhibitor xdg-screensaver suspend timed out");
-                    Ok(false)
-                }
+            match run_bounded(&mut cmd, || { *self.lock(&self.xdg_suspended) = Some(window_id); }, cancelled)? {
+                Some(status) if status.success() => Ok(true),
+                Some(status) => Err(format!("xdg-screensaver suspend failed: {status}").into()),
+                None => Err("xdg-screensaver suspend timed out".into()),
             }
         }
 
@@ -653,9 +596,9 @@ pub mod linux {
             let Some(window_id) = window_id else {
                 return Ok(());
             };
-            let mut cmd = Command::new("xdg-screensaver");
+            let mut cmd = Command::new(&self.xdg_program);
             cmd.arg("resume").arg(&window_id);
-            match run_bounded(&mut cmd)? {
+            match run_bounded(&mut cmd, || {}, &|| false)? {
                 Some(status) if status.success() => {
                     *self.lock(&self.xdg_suspended) = None;
                     Ok(())
@@ -674,67 +617,43 @@ pub mod linux {
 
     impl Drop for LinuxInhibitor {
         fn drop(&mut self) {
-            if let Err(err) = self.xdg_resume() {
-                eprintln!("display inhibitor xdg resume on drop failed: {err}");
+            if let Err(err) = self.release() {
+                eprintln!("display inhibitor release on drop failed: {err}");
             }
-            self.dbus_release();
         }
     }
 
     impl IdleInhibitorBackend for LinuxInhibitor {
-        fn acquire(&self) -> Result<String, DynError> {
-            // Idempotent at backend level: an existing hold is reused.
+        fn acquire(&self) -> Result<String, DynError> { self.acquire_cancellable(&|| false) }
+
+        fn acquire_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<String, DynError> {
+            if cancelled() { return Err("idle inhibition cancelled".into()); }
             if let Some(hold) = self.lock(&self.dbus_hold).as_ref() {
-                return Ok(format!("dbus-screensaver(held) cookie={}", hold.cookie));
+                return hold.cookie.map(|cookie| format!("dbus-screensaver(held) cookie={cookie}"))
+                    .ok_or_else(|| "previous dbus acquisition requires cleanup".into());
             }
-            if let Err(err) = self.xdg_resume() {
-                eprintln!("display inhibitor stale xdg resume failed: {err}");
-            }
-            let mut status = Vec::new();
-            let mut dbus_err: Option<DynError> = None;
-            match self.dbus_acquire_bounded() {
-                Ok(hold) => {
-                    let cookie = hold.cookie;
-                    *self.lock(&self.dbus_hold) = Some(hold);
-                    status.push(format!("dbus-screensaver cookie={cookie}"));
-                }
+            self.xdg_resume()?;
+            match self.dbus_acquire_bounded(cancelled) {
+                Ok(cookie) => Ok(format!("dbus-screensaver cookie={cookie}")),
                 Err(err) => {
-                    // Do not fail hard if D-Bus is unavailable; try xdg-screensaver.
-                    status.push("dbus-unavailable".to_string());
-                    eprintln!("display inhibitor dbus acquire failed: {err}");
-                    dbus_err = Some(err);
+                    // A failed close is still owned; do not acquire a fallback
+                    // or another D-Bus connection until cleanup succeeds.
+                    if cancelled() || self.lock(&self.dbus_hold).is_some() { return Err(err); }
+                    if self.xdg_suspend(cancelled)? { Ok("xdg-screensaver".into()) }
+                    else { Err(format!("no linux idle inhibitor available: {err}").into()) }
                 }
             }
-            match self.xdg_suspend() {
-                Ok(true) => status.push("xdg-screensaver".to_string()),
-                Ok(false) => {}
-                Err(err) => eprintln!("display inhibitor xdg suspend failed: {err}"),
-            }
-            let dbus_ok = status.first().is_some_and(|s| s.starts_with("dbus-screensaver"));
-            if !dbus_ok && status.as_slice() == ["dbus-unavailable"] {
-                // Neither mechanism worked; report the primary (D-Bus) cause so
-                // callers and reviews can see the exact failure.
-                return Err(match dbus_err {
-                    Some(err) => format!("no linux idle inhibitor available: {err}").into(),
-                    None => "no linux idle inhibitor available".into(),
-                });
-            }
-            Ok(status.join("+"))
         }
 
         fn release(&self) -> Result<(), DynError> {
-            if let Err(err) = self.xdg_resume() {
-                eprintln!("display inhibitor xdg resume failed: {err}");
-            }
-            self.dbus_release();
-            Ok(())
+            // Both paths must be attempted, and either error requires retry.
+            let xdg = self.xdg_resume();
+            let dbus = self.dbus_release();
+            xdg.and(dbus)
         }
 
-        fn set_window_hint(&self, title: &str, window_id: Option<&str>) {
-            self.set_window_title(Some(title.to_string()));
-            if let Some(id) = window_id {
-                self.set_window_id(Some(id.to_string()));
-            }
+        fn set_window_hint(&self, _title: &str, window_id: Option<&str>) {
+            self.set_window_id(window_id.map(str::to_owned));
         }
     }
 
@@ -765,6 +684,7 @@ pub mod linux {
             inhibit_calls: std::sync::atomic::AtomicUsize,
             un_inhibit_calls: std::sync::atomic::AtomicUsize,
             fail_inhibit: AtomicBool,
+            disconnected: AtomicBool,
             delayed_inhibit: std::sync::Mutex<Option<Duration>>,
             next_cookie: AtomicU32,
         }
@@ -775,14 +695,13 @@ pub mod linux {
 
         #[zbus::interface(name = "org.freedesktop.ScreenSaver")]
         impl FakeScreensaver {
-            fn inhibit(&self, _app_name: String, _reason: String) -> zbus::fdo::Result<u32> {
+            async fn inhibit(&self, _app_name: String, _reason: String) -> zbus::fdo::Result<u32> {
                 self.state.inhibit_calls.fetch_add(1, AtomicOrdering::AcqRel);
                 if self.state.fail_inhibit.load(AtomicOrdering::Acquire) {
                     return Err(zbus::fdo::Error::Failed("synthetic inhibit failure".into()));
                 }
-                if let Some(delay) = *self.state.delayed_inhibit.lock().unwrap() {
-                    std::thread::sleep(delay);
-                }
+                let delay = *self.state.delayed_inhibit.lock().unwrap();
+                if let Some(delay) = delay { async_io::Timer::after(delay).await; }
                 Ok(self.state.next_cookie.fetch_add(1, AtomicOrdering::AcqRel) + 100)
             }
 
@@ -824,14 +743,12 @@ pub mod linux {
                             .unwrap()
                             .serve_at(
                                 "/org/freedesktop/ScreenSaver",
-                                FakeScreensaver { state: server_state },
+                                FakeScreensaver { state: server_state.clone() },
                             )
                             .unwrap();
-                        let _server = futures_lite::future::block_on(builder.build()).unwrap();
-                        // Internal executor keeps serving; park this thread.
-                        loop {
-                            std::thread::sleep(Duration::from_secs(3600));
-                        }
+                        let server = futures_lite::future::block_on(builder.build()).unwrap();
+                        futures_lite::future::block_on(server.closed());
+                        server_state.disconnected.store(true, AtomicOrdering::Release);
                     })
                     .unwrap();
                 // Wait for the socket to appear.
@@ -848,10 +765,7 @@ pub mod linux {
                 let path = self.path.clone();
                 Connector(Arc::new(move || {
                     let stream = UnixStream::connect(&path)?;
-                    let conn = zbus::blocking::connection::Builder::async_io_unix_stream(stream)
-                        .p2p()
-                        .build()?;
-                    Ok(conn)
+                    Ok(Builder::async_io_unix_stream(stream).p2p())
                 }))
             }
         }
@@ -919,6 +833,48 @@ pub mod linux {
             let elapsed = start.elapsed();
             assert!(err.contains("timed out"), "{err}");
             assert!(elapsed < Duration::from_secs(5), "acquire not bounded: {elapsed:?}");
+        }
+
+        #[test]
+        fn xdg_resume_failure_retains_exact_window_for_retry() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("catplay-xdg-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("xdg-test");
+            std::fs::write(&script, "#!/bin/sh\n[ \"$2\" = 0x123 ] || exit 4\n[ \"$1\" != resume ] || [ -f \"$0.ready\" ]\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut inh = LinuxInhibitor::new("test", "test");
+            inh.xdg_program = script.clone();
+            inh.set_window_id(Some("291".into()));
+            assert!(inh.xdg_suspend(&|| false).unwrap());
+            assert!(inh.release().is_err());
+            assert_eq!(inh.lock(&inh.xdg_suspended).as_deref(), Some("0x123"));
+            std::fs::write(dir.join("xdg-test.ready"), "").unwrap();
+            inh.release().unwrap();
+            assert!(inh.lock(&inh.xdg_suspended).is_none());
+            drop(inh);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn cancellation_closes_connection_without_waiting_for_inhibit_reply() {
+            let bus = FakeBus::start();
+            *bus.state.delayed_inhibit.lock().unwrap() = Some(Duration::from_secs(30));
+            let inh = Arc::new(testing::inhibitor_with_connector("catplay-test", "test projection", bus.connector(), Duration::from_secs(10)));
+            let worker = super::super::AsyncDisplayInhibitor::new(inh.clone()).unwrap();
+            worker.sync(true);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while bus.state.inhibit_calls.load(AtomicOrdering::Acquire) == 0 {
+                assert!(Instant::now() < deadline, "fake Inhibit never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            worker.finish(Duration::from_secs(3)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !bus.state.disconnected.load(AtomicOrdering::Acquire) {
+                assert!(Instant::now() < deadline, "cancelled call left a live connection");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(inh.lock(&inh.dbus_hold).is_none());
         }
 
         #[test]
@@ -1094,6 +1050,72 @@ pub fn default_backend(app_name: &str, reason: &str) -> Option<Arc<dyn IdleInhib
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn wait_for(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "worker state transition timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn async_worker_retains_failed_release_before_reacquiring() {
+        let mock = Arc::new(MockInhibitor::default());
+        let worker = AsyncDisplayInhibitor::new(mock.clone()).unwrap();
+        worker.sync(true);
+        wait_for(|| mock.held.load(Ordering::Acquire));
+        mock.fail_release.store(true, Ordering::Release);
+        worker.sync(false);
+        wait_for(|| mock.release_calls.load(Ordering::Acquire) >= 1);
+        worker.sync(true);
+        wait_for(|| mock.release_calls.load(Ordering::Acquire) >= 2);
+        assert_eq!(mock.acquire_calls.load(Ordering::Acquire), 1);
+        assert!(mock.held.load(Ordering::Acquire));
+        mock.fail_release.store(false, Ordering::Release);
+        wait_for(|| mock.acquire_calls.load(Ordering::Acquire) >= 2);
+        worker.finish(Duration::from_secs(3)).unwrap();
+        assert!(!mock.held.load(Ordering::Acquire));
+    }
+
+    #[derive(Debug)]
+    struct LateAcquire {
+        started: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        held: AtomicBool,
+        released: AtomicBool,
+    }
+    impl IdleInhibitorBackend for LateAcquire {
+        fn acquire(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
+            self.started.send(())?;
+            self.proceed.lock().unwrap().recv_timeout(Duration::from_secs(3))?;
+            self.held.store(true, Ordering::Release);
+            Ok("late success".into())
+        }
+        fn release(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.held.store(false, Ordering::Release);
+            self.released.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn late_acquire_is_released_after_nonblocking_revoke() {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (proceed, proceed_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(LateAcquire { started: started_tx, proceed: std::sync::Mutex::new(proceed_rx), held: AtomicBool::new(false), released: AtomicBool::new(false) });
+        let worker = AsyncDisplayInhibitor::new(backend.clone()).unwrap();
+        worker.sync(true);
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        // If sync waited for the platform call, the acquire gate would time out.
+        let start = Instant::now();
+        worker.sync(false);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        proceed.send(()).unwrap();
+        worker.finish(Duration::from_secs(3)).unwrap();
+        assert!(backend.released.load(Ordering::Acquire));
+        assert!(!backend.held.load(Ordering::Acquire));
+    }
 
     #[test]
     fn sync_acquires_and_releases_on_projection_changes() {

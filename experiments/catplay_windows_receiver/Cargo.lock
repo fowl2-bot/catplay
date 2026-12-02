@@ -413,8 +413,10 @@ dependencies = [
 name = "catplay_desktop"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "catplay_hid",
  "cpal",
+ "futures-lite",
  "libc",
  "minifb",
  "openh264",
@@ -555,6 +557,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "macaddr",
+ "socket2",
  "windows-sys 0.61.2",
 ]
 

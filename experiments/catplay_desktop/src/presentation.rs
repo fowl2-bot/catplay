@@ -751,6 +751,11 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     let win_capture = unsafe { crate::win_pointer::Capture::install(window.get_window_handle() as isize) };
     if let Some(inhibitor) = inhibitor.as_ref() {
+        // The Linux minifb dependency is explicitly X11-only. Its handle is
+        // the actual XID; do not search for another window by title.
+        #[cfg(target_os = "linux")]
+        inhibitor.set_window_hint(title, Some(&format!("0x{:x}", window.get_window_handle() as usize)));
+        #[cfg(not(target_os = "linux"))]
         inhibitor.set_window_hint(title, None);
     }
     let mut decoder = H264Decoder::new()?;
@@ -1092,7 +1097,10 @@ fn run_source_combined(
         source.send_touch(f.generation, report);
     }
     audio.shutdown();
+    let inhibitor_cleanup = inhibitor.map(|owner| owner.finish(Duration::from_secs(5))).transpose();
+    if let Err(err) = &inhibitor_cleanup { eprintln!("display inhibition cleanup: {err}"); }
     result?;
+    inhibitor_cleanup?;
     Ok(stats)
 }
 
