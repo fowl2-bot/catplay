@@ -779,6 +779,7 @@ fn run_source_combined(
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
+            let panel_was_visible = ui.as_deref().is_some_and(|panel| panel.visible());
             let mut ui_visible = false;
             if let Some(panel) = ui.as_deref_mut() {
                 for key in &keys {
@@ -841,7 +842,9 @@ fn run_source_combined(
                     panel.set_status("Active session confirmed requested display settings");
                 }
             }
-            if !ui_visible && window.is_key_down(Key::Escape) {
+            // Escape closes an open settings panel without also exiting the
+            // application; use the key edge, not its held state.
+            if !panel_was_visible && !ui_visible && keys.contains(&Key::Escape) {
                 break;
             }
             if pending
@@ -1400,46 +1403,42 @@ mod tests {
 
     #[test]
     fn epoch_fence_resets_carry_on_mute_and_reacquire_same_format() {
-        // Review 197: same format/id while muted/ownership lost must not leak FIR carry.
-        let fmt = PcmFormat {
-            id: 1,
-            rate: 48000,
-            channels: 1,
-        };
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
         let src = Arc::new(CountingSource::new(fmt));
-        src.set_epoch(1); // active
+        src.set_epoch(1);
         src.push_samples(&vec![20000i16; 9600]);
         let mut conv = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(44100, 1)).unwrap());
-        let mut epoch = 0u64;
         let mut out = vec![0i16; 441];
-        fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut out);
-        assert!(out.iter().any(|s| *s != 0), "expected audible output before mute");
+        super::fill_i16_output(src.as_ref(), fmt, &mut conv, 1, &mut out);
+        assert!(out.iter().any(|s| *s != 0));
 
-        src.set_epoch(u64::MAX); // inactive/muted, same format/id
-        src.push_samples(&vec![0i16; 9600]);
-        let mut muted_tail = Vec::new();
-        for _ in 0..20 {
-            let mut buf = vec![0i16; 441];
-            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut buf);
-            muted_tail.extend_from_slice(&buf);
-        }
-        let max_muted = muted_tail
-            .iter()
-            .map(|s| s.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        assert_eq!(max_muted, 0, "stale carry leaked during mute: {max_muted}");
+        // Mirror the receiver's revocation: discard old queued PCM and revoke
+        // the epoch. The old callback must neither emit carry nor read source.
+        src.set_epoch(u64::MAX);
+        src.ring.lock().unwrap().clear();
+        let reads = src.read_calls.load(Ordering::Relaxed);
+        super::fill_i16_output(src.as_ref(), fmt, &mut conv, 1, &mut out);
+        assert!(out.iter().all(|s| *s == 0));
+        assert_eq!(src.read_calls.load(Ordering::Relaxed), reads);
 
-        src.set_epoch(2); // reacquire, same format/id
+        // Reacquire the same format and ID with fresh, silent samples. A stale
+        // callback must remain fenced and must not consume the new owner's ring.
+        src.set_epoch(2);
         src.push_samples(&vec![0i16; 9600]);
-        let mut reacq = Vec::new();
-        for _ in 0..20 {
-            let mut buf = vec![0i16; 441];
-            fill_i16_output(src.as_ref(), fmt, &mut conv, &mut epoch, &mut buf);
-            reacq.extend_from_slice(&buf);
+        for _ in 0..4 {
+            out.fill(123);
+            super::fill_i16_output(src.as_ref(), fmt, &mut conv, 1, &mut out);
+            assert!(out.iter().all(|s| *s == 0));
         }
-        let max_reacq = reacq.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        assert_eq!(max_reacq, 0, "stale carry leaked after reacquire: {max_reacq}");
+        assert_eq!(src.read_calls.load(Ordering::Relaxed), reads);
+        assert_eq!(src.ring.lock().unwrap().len(), 9600);
+
+        // The new callback can consume fresh PCM, without any old FIR carry.
+        super::fill_i16_output(src.as_ref(), fmt, &mut conv, 2, &mut out);
+        assert!(out.iter().all(|s| *s == 0));
+        assert!(src.read_calls.load(Ordering::Relaxed) > reads);
+        assert!(src.ring.lock().unwrap().len() < 9600);
+
     }
 }
 
