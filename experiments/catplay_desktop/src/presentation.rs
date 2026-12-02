@@ -527,7 +527,7 @@ impl AudioController {
             match msg {
                 Ok(AudioOpenMsg::Ready(Ok(o))) => {
                     let p = self.pending.take().unwrap();
-                    // no pump until controller accepts matching (format,epoch)
+                    eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen);
                     let still_matches = pending_matches(
                         &p,
                         fmt,
@@ -538,25 +538,30 @@ impl AudioController {
                         self.epoch_seen,
                     );
                     if still_matches {
-                        // Explicit activation AFTER controller matching acceptance
-                        // (review251): no reads/play occurred while dormant;
-                        // activate rechecks matching + immutable original epoch.
                         let mut o = o;
                         match o.activate(source, fmt, p.tag_epoch) {
-                            Ok(()) => self.output = Some(o),
+                            Ok(()) => {
+                                eprintln!("[catplay-audio] activated output for fmt={:?}", fmt);
+                                self.output = Some(o);
+                            }
                             Err(e) => {
-                                drop(o); // kill/flush; not adopted
+                                eprintln!("[catplay-audio] activate failed: {}", e);
+                                drop(o);
                                 self.schedule_retry(now, &e);
                             }
                         }
                     } else {
-                        drop(o); // kill/flush produced helper; not adopted
+                        eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)");
+                        drop(o);
                     }
                 }
                 Ok(AudioOpenMsg::Ready(Err(e))) => {
                     let p = self.pending.take().unwrap();
                     if !p.cancelling {
+                        eprintln!("[catplay-audio] open failed: {} (fmt={:?})", e, p.tag_fmt);
                         self.schedule_retry(now, &e);
+                    } else {
+                        eprintln!("[catplay-audio] open failed but cancelled: {}", e);
                     }
                 }
                 Ok(AudioOpenMsg::Cancelled) => {
@@ -591,6 +596,7 @@ impl AudioController {
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
         let requested = self.requested_backend;
+        eprintln!("[catplay-audio] start_async: fmt={:?} tag_epoch={} requested={:?}", tag_fmt, tag_epoch, requested);
         let open = self.open;
         let spawned = std::thread::Builder::new()
             .name("catplay-audio-open".to_string())
