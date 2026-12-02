@@ -63,6 +63,7 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn lab_events(&self) -> Option<Vec<lab::ProtocolEvent>> { None }
     fn lab_command(&self, _cmd: lab::Command, _generation: u64) -> Option<lab::Receipt> { None }
     fn lab_touch(&self, _generation: u64, _point: (u16, u16), _down: bool) -> bool { false }
+    fn lab_input(&self, _generation: u64, _action: lab::InputAction) -> bool { false }
     /// Optional nonblocking snapshot; diagnostic reads must not stall audio.
     fn diagnostics(&self) -> Option<SourceDiagnostics> { None }
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;

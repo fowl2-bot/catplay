@@ -240,3 +240,14 @@ the actual RTSP acceptance/rejection/timeout/failure, not proof the phone
 changed UI state. HID test reports are still best effort, without an
 application-level acknowledgment. Mouse input is polled; very short clicks
 may be missed by the native backend.
+
+
+The Inputs page provides explicit two-step discrete knob/directional and
+media HID tests. These reuse the shared catplay_hid report encoders and
+target only uniquely matching, already-advertised descriptors belonging
+to the primary display. The lab never registers additional HID devices.
+Without the corresponding keyboard/rotary and media support (#470),
+those controls are unavailable. The single-touch test likewise refuses
+to send a single-contact report to a different or multitouch descriptor.
+These checks distinguish advertisement from confirmed phone behavior.
+Text keyboard input and multi-contact synthesis remain separate work.

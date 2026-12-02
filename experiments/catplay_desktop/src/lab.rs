@@ -39,6 +39,7 @@ pub enum Command {
     LimitUi,
     RestoreUi,
     TouchTest,
+    Input(InputAction),
 }
 impl Command {
     pub fn label(self) -> &'static str {
@@ -48,7 +49,104 @@ impl Command {
             Self::LimitUi => "Limited UI on",
             Self::RestoreUi => "Limited UI off",
             Self::TouchTest => "Test tap",
+            Self::Input(a) => a.label(),
         }
+    }
+}
+
+/// The lab deliberately exposes only complete, discrete HID pulses; no raw
+/// arbitrary report injection or simulated keyboard text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAction {
+    Select,
+    Home,
+    Back,
+    Left,
+    Right,
+    Up,
+    Down,
+    RotateLeft,
+    RotateRight,
+    PlayPause,
+    Next,
+    Previous,
+}
+impl InputAction {
+    pub const ALL: [Self; 12] = [
+        Self::Left,
+        Self::Right,
+        Self::Up,
+        Self::Down,
+        Self::Select,
+        Self::Back,
+        Self::Home,
+        Self::RotateLeft,
+        Self::RotateRight,
+        Self::PlayPause,
+        Self::Previous,
+        Self::Next,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Home => "Home",
+            Self::Back => "Back",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::RotateLeft => "Rotate -1",
+            Self::RotateRight => "Rotate +1",
+            Self::PlayPause => "Play/pause",
+            Self::Next => "Next track",
+            Self::Previous => "Previous track",
+        }
+    }
+    pub fn is_media(self) -> bool {
+        matches!(self, Self::PlayPause | Self::Next | Self::Previous)
+    }
+    pub fn pulse(self) -> InputPulse {
+        use catplay_hid::{KnobReport, MediaButton, MediaButtonsReport};
+        let knob = match self {
+            Self::Select => KnobReport::new(true, false, false, 0, 0, 0),
+            Self::Home => KnobReport::new(false, true, false, 0, 0, 0),
+            Self::Back => KnobReport::new(false, false, true, 0, 0, 0),
+            Self::Left => KnobReport::new(false, false, false, -127, 0, 0),
+            Self::Right => KnobReport::new(false, false, false, 127, 0, 0),
+            Self::Up => KnobReport::new(false, false, false, 0, -127, 0),
+            Self::Down => KnobReport::new(false, false, false, 0, 127, 0),
+            Self::RotateLeft => KnobReport::new(false, false, false, 0, 0, -1),
+            Self::RotateRight => KnobReport::new(false, false, false, 0, 0, 1),
+            Self::PlayPause | Self::Next | Self::Previous => {
+                let button = match self {
+                    Self::PlayPause => MediaButton::PlayPause,
+                    Self::Next => MediaButton::NextTrack,
+                    _ => MediaButton::PrevTrack,
+                };
+                return InputPulse::Media(
+                    MediaButtonsReport::new(button).to_bytes(),
+                    MediaButtonsReport::new(MediaButton::None).to_bytes(),
+                );
+            }
+        };
+        InputPulse::Knob(knob.to_bytes(), KnobReport::new(false, false, false, 0, 0, 0).to_bytes())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPulse {
+    Knob([u8; 4], [u8; 4]),
+    Media([u8; 1], [u8; 1]),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InputCapabilities {
+    pub single_touch: bool,
+    pub knob: bool,
+    pub media: bool,
+}
+impl InputCapabilities {
+    pub fn allows(self, action: InputAction) -> bool {
+        if action.is_media() { self.media } else { self.knob }
     }
 }
 
@@ -134,6 +232,12 @@ impl Layout {
         let span = self.width.saturating_sub(self.m * 2);
         (self.m + col * span / 2, self.y0 + row * self.line, span / 2, self.line)
     }
+    fn input_button(&self, i: usize) -> (usize, usize, usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        let col = i % 3;
+        let row = i / 3;
+        (self.m + col * span / 3, self.y0 + row * self.line, span / 3, self.line)
+    }
     fn target_rect(&self) -> (usize, usize, usize, usize) {
         let top = self.y0 + 5 * self.line;
         (self.m, top, self.width - self.m * 2, self.footer.saturating_sub(top + self.line))
@@ -155,6 +259,7 @@ pub struct Session {
     pub microphone_negotiated: bool,
     pub generation: Option<u64>,
     pub reconnect_required: bool,
+    pub input: InputCapabilities,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -182,15 +287,17 @@ pub enum Page {
     Audio,
     Capabilities,
     Events,
+    Inputs,
     Controls,
 }
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Overview,
         Self::Video,
         Self::Audio,
         Self::Capabilities,
         Self::Events,
+        Self::Inputs,
         Self::Controls,
     ];
     fn name(self) -> &'static str {
@@ -200,6 +307,7 @@ impl Page {
             Self::Audio => "Audio",
             Self::Capabilities => "Capabilities",
             Self::Events => "Events",
+            Self::Inputs => "Inputs",
             Self::Controls => "Controls",
         }
     }
@@ -329,6 +437,22 @@ impl Lab {
     pub fn controls_page(&self) -> bool {
         Page::ALL[self.page] == Page::Controls
     }
+    fn inputs_page(&self) -> bool {
+        Page::ALL[self.page] == Page::Inputs
+    }
+    fn command_page(&self) -> bool {
+        self.controls_page() || self.inputs_page()
+    }
+    fn input_caps(&self) -> InputCapabilities {
+        self.history
+            .back()
+            .and_then(|s| s.session)
+            .map(|s| s.input)
+            .unwrap_or_default()
+    }
+    fn input_available(&self, a: InputAction) -> bool {
+        self.input_caps().allows(a)
+    }
     pub fn keyframe(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
         if !self.visible || !self.controls_page() {
             return;
@@ -360,7 +484,19 @@ impl Lab {
         self.changed();
     }
     pub fn arm_command(&mut self, command: Command) {
-        if self.visible && self.controls_page() {
+        let allowed_page = match command {
+            Command::Input(_) => self.inputs_page(),
+            _ => self.controls_page(),
+        };
+        if self.visible && allowed_page {
+            self.armed = None;
+            if matches!(command,Command::Input(a) if !self.input_available(a))
+                || (command == Command::TouchTest && !self.input_caps().single_touch)
+            {
+                self.status = "Compatible HID descriptor not advertised".into();
+                self.changed();
+                return;
+            }
             self.armed = self
                 .history
                 .back()
@@ -376,7 +512,7 @@ impl Lab {
         }
     }
     pub fn confirm_command(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
-        if !self.visible || !self.controls_page() {
+        if !self.visible || !self.command_page() {
             return;
         }
         let Some((cmd, generation)) = self.armed.take() else {
@@ -402,6 +538,13 @@ impl Lab {
                 self.event(now_ms, "Test touch down");
             } else {
                 self.status = "Touch unavailable".into();
+            }
+        } else if let Command::Input(action) = cmd {
+            if source.lab_input(generation, action) {
+                self.status = format!("{} pulse sent (HID best effort)", action.label());
+                self.event(now_ms, action.label());
+            } else {
+                self.status = "Input unavailable: session or descriptor changed".into();
             }
         } else if let Some(receipt) = source.lab_command(cmd, generation) {
             self.event(now_ms, cmd.label());
@@ -482,6 +625,18 @@ impl Lab {
                 let (a, b) = l.nav(i);
                 if x >= a && x < b {
                     return Some(c);
+                }
+            }
+        }
+        if self.inputs_page() {
+            for i in 0..=InputAction::ALL.len() {
+                let (a, b, w, h) = l.input_button(i);
+                if y >= b && y < b + h && x >= a && x < a + w && b + h <= l.footer {
+                    return Some(if i == InputAction::ALL.len() {
+                        Click::Confirm
+                    } else {
+                        Click::Arm(Command::Input(InputAction::ALL[i]))
+                    });
                 }
             }
         }
@@ -579,7 +734,7 @@ fn sample_json(s: &Sample) -> Value {
         "session":s.session.map(|x|json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
             "active_display":x.active_display,"main":x.main,"alt":x.alt,"main_owned":x.main_owned,"alt_owned":x.alt_owned,
             "microphone_enabled":x.microphone_enabled,"microphone_negotiated":x.microphone_negotiated,"generation":x.generation,
-            "reconnect_required":x.reconnect_required,"advertised":x.advertised.map(|a|json!({"display":a.display,"displays":a.displays,
+            "reconnect_required":x.reconnect_required,"input":{"single_touch":x.input.single_touch,"knob":x.input.knob,"media":x.input.media},"advertised":x.advertised.map(|a|json!({"display":a.display,"displays":a.displays,
                 "hid_devices":a.hid_devices,"audio_input_rows":a.audio_input_rows,"audio_output_rows":a.audio_output_rows,
                 "audio_latency_rows":a.audio_latency_rows}))}))})
 }
@@ -777,6 +932,7 @@ mod render {
                         rows.push(("Events".into(), "No sampled changes".into()));
                     }
                 }
+                Page::Inputs => {}
                 Page::Controls => {
                     row("F6: Request keyframe", "Live / explicit / rate limited".into());
                     row("F3: Day mode", "Select then Enter".into());
@@ -788,6 +944,68 @@ mod render {
                     row("Touch & other inputs", "Projection only; hidden here".into());
                     row("Other protocol commands", "Not implemented".into());
                 }
+            }
+            if page == Page::Inputs {
+                for i in 0..=InputAction::ALL.len() {
+                    let (x, y, bw, bh) = l.input_button(i);
+                    if y + bh > l.footer {
+                        continue;
+                    }
+                    let (label, enabled) = if i == InputAction::ALL.len() {
+                        ("SEND", self.armed.is_some())
+                    } else {
+                        let a = InputAction::ALL[i];
+                        (a.label(), self.input_available(a))
+                    };
+                    let selected = i < InputAction::ALL.len()
+                        && self
+                            .armed
+                            .is_some_and(|(c, _)| c == Command::Input(InputAction::ALL[i]));
+                    rect(b, w, h, x, y, bw - 2, bh - 2, if selected { 0x365a50 } else { CARD });
+                    text(
+                        b,
+                        w,
+                        h,
+                        x + scale * 2,
+                        y + scale * 3,
+                        label,
+                        scale,
+                        if enabled { TEXT } else { MUTED },
+                    );
+                }
+                let caps = self.input_caps();
+                let y = l.y0 + 5 * line;
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    y,
+                    &format!(
+                        "KNOB: {} / MEDIA: {}",
+                        if caps.knob { "ADVERTISED" } else { "UNAVAILABLE" },
+                        if caps.media { "ADVERTISED" } else { "UNAVAILABLE" }
+                    ),
+                    scale,
+                    MUTED,
+                );
+                text(b, w, h, m, y + line, "TEXT KEYBOARD / MULTITOUCH: NOT TESTED HERE", scale, MUTED);
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer,
+                    if self.status.is_empty() {
+                        "Select input then SEND or Enter"
+                    } else {
+                        &self.status
+                    },
+                    scale,
+                    ACCENT,
+                );
+                text(b, w, h, m, l.footer + line, "PARKED BENCH ONLY / NO HID ACK", scale, MUTED);
+                return;
             }
             if page == Page::Controls {
                 for (i, label) in [
@@ -989,6 +1207,31 @@ mod tests {
         assert_eq!(lab.hit(800, 480, x + 1, y + 1), None);
     }
     #[test]
+    fn input_buttons_require_advertisement_and_emit_neutral_pulses() {
+        let mut lab = Lab::default();
+        lab.toggle();
+        lab.navigate(-2);
+        lab.arm_command(Command::Input(InputAction::Select));
+        assert!(lab.armed.is_none());
+        lab.sample(Sample {
+            session: Some(Session {
+                generation: Some(5),
+                input: InputCapabilities {
+                    knob: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        lab.arm_command(Command::Input(InputAction::Select));
+        assert_eq!(lab.armed, Some((Command::Input(InputAction::Select), 5)));
+        lab.arm_command(Command::Input(InputAction::PlayPause));
+        assert!(lab.armed.is_none());
+        assert_eq!(InputAction::RotateLeft.pulse(), InputPulse::Knob([0, 0, 0, 255], [0; 4]));
+        assert_eq!(InputAction::Next.pulse(), InputPulse::Media([4], [0]));
+    }
+    #[test]
     fn missing_snapshot_does_not_invent_disconnect() {
         let mut lab = Lab::default();
         lab.sample(Sample {
@@ -1026,7 +1269,7 @@ mod tests {
         lab.toggle();
         for (w, h) in [(320, 240), (800, 480), (1280, 720)] {
             let mut b = vec![0; w * h];
-            for _ in 0..6 {
+            for _ in 0..Page::ALL.len() {
                 lab.render(&mut b, w, h);
                 assert!(b.iter().any(|&p| p != 0));
                 lab.navigate(1);

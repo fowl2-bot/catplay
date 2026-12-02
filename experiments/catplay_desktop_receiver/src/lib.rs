@@ -187,6 +187,9 @@ struct State {
     pending_display: Option<DisplayConfig>,
     lab_advertised: Option<catplay_desktop::lab::Advertised>,
     lab_protocol: Option<Arc<catplay_desktop::lab::ProtocolDetails>>,
+    lab_input_caps: catplay_desktop::lab::InputCapabilities,
+    lab_knob: Option<HidDevice>,
+    lab_media: Option<HidDevice>,
     lab_events: std::collections::VecDeque<catplay_desktop::lab::ProtocolEvent>,
     lab_started: Instant,
     lab_sequence: u64,
@@ -263,6 +266,9 @@ impl State {
         if self.session.is_some() { self.lab_event("Session closed"); }
         self.lab_advertised = None;
         self.lab_protocol = None;
+        self.lab_input_caps = Default::default();
+        self.lab_knob = None;
+        self.lab_media = None;
         self.revoke_microphone();
         self.release_touch();
         self.queue.close();
@@ -347,6 +353,9 @@ impl Desktop {
             pending_display: None,
             lab_advertised: None,
             lab_protocol: None,
+            lab_input_caps: Default::default(),
+            lab_knob: None,
+            lab_media: None,
             lab_events: std::collections::VecDeque::with_capacity(64),
             lab_started: Instant::now(),
             lab_sequence: 0,
@@ -694,6 +703,14 @@ impl Desktop {
     }
 }
 
+fn lab_matching_hid(info: &InfoMessageResponse, descriptor: &[u8]) -> Option<HidDevice> {
+    let mut matches=info.hid_devices.iter().filter(|d|d.display_uuid==DISPLAY_UUID && d.hid_descriptor.as_ref()==descriptor);
+    let first=matches.next()?;
+    // A duplicate UUID with any descriptor is also ambiguous.
+    if matches.next().is_some() || info.hid_devices.iter().filter(|d|d.uuid==first.uuid).count()!=1 || first.uuid.is_empty() {return None;}
+    Some(first.clone())
+}
+
 fn lab_protocol_details(info: &InfoMessageResponse) -> catplay_desktop::lab::ProtocolDetails {
     let mut rows = Vec::with_capacity(160);
     let mut omitted = 0usize;
@@ -752,6 +769,7 @@ impl PresentationSource for Desktop {
             microphone_negotiated: s.microphone.upgrade().is_some(),
             generation: s.video_generation,
             reconnect_required: s.reconnect_required,
+            input: s.lab_input_caps,
         })
     }
     fn lab_protocol(&self) -> Option<Arc<catplay_desktop::lab::ProtocolDetails>> {
@@ -770,7 +788,7 @@ impl PresentationSource for Desktop {
                 Command::SetNightMode(CommandSetNightMode { night_mode: cmd == LabCommand::NightMode }),
             LabCommand::LimitUi | LabCommand::RestoreUi =>
                 Command::SetLimitedUI(CommandSetLimitedUI { limited_ui: cmd == LabCommand::LimitUi }),
-            LabCommand::TouchTest => return None,
+            LabCommand::TouchTest | LabCommand::Input(_) => return None,
         };
         let h = s.handle.as_ref()?;
         let receipt = Receipt::default();
@@ -792,7 +810,10 @@ impl PresentationSource for Desktop {
         // replacement generation. Ownership reset already releases old touch.
         let mut s = self.0.lock().unwrap();
         if !s.visible || !s.configured || s.screen.is_none() || s.video_generation != Some(generation) { return false; }
-        if point.0 > 1000 || point.1 > 1000 { return false; }
+        if point.0 > 1000 || point.1 > 1000 || !s.lab_input_caps.single_touch ||
+            s.hid.hid_descriptor.as_ref()!=TouchScreenSingleReport::descriptor(s.display.width,s.display.height).as_slice() {
+            return false;
+        }
         let x = (u32::from(s.display.width) * u32::from(point.0) / 1000) as u16;
         let y = (u32::from(s.display.height) * u32::from(point.1) / 1000) as u16;
         let [xl,xh] = x.to_le_bytes();
@@ -804,6 +825,25 @@ impl PresentationSource for Desktop {
         h.send_hid_report(Instant::now(), &s.hid, &report);
         s.last_touch = down.then_some(report);
         s.lab_event(if down {"Lab touch pressed"} else {"Lab touch released"});
+        true
+    }
+    fn lab_input(&self, generation: u64, action: catplay_desktop::lab::InputAction) -> bool {
+        use catplay_desktop::lab::InputPulse;
+        let Ok(mut s)=self.0.try_lock() else {return false;};
+        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured ||
+            s.video_generation != Some(generation) || !s.lab_input_caps.allows(action) {return false;}
+        let Some(handle)=s.handle.as_ref() else {return false;};
+        let pulse=action.pulse();
+        let (device,press,release):(&HidDevice,&[u8],&[u8])=match &pulse {
+            InputPulse::Knob(a,b)=>{let Some(d)=s.lab_knob.as_ref() else {return false;}; (d,a,b)},
+            InputPulse::Media(a,b)=>{let Some(d)=s.lab_media.as_ref() else {return false;}; (d,a,b)},
+        };
+        // Hold the ownership lock for both reports, preventing the neutral
+        // report from ever being sent to a replacement session.
+        let now=Instant::now();
+        handle.send_hid_report(now,device,press);
+        handle.send_hid_report(now,device,release);
+        s.lab_event(action.label());
         true
     }
     fn lab_request_keyframe(&self) -> bool {
@@ -951,6 +991,15 @@ impl AirPlayReceiverSink for Receiver {
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
+        // Keep the lab hook after all HID registrations, including #470/#555
+        // when integrated. The lab does not invent or advertise devices.
+        s.lab_knob = lab_matching_hid(info,&catplay_hid::KnobReport::descriptor());
+        s.lab_media = lab_matching_hid(info,&catplay_hid::MediaButtonsReport::descriptor());
+        let touch=lab_matching_hid(info,&TouchScreenSingleReport::descriptor(s.display.width,s.display.height));
+        s.lab_input_caps=catplay_desktop::lab::InputCapabilities {
+            single_touch:touch.is_some_and(|d|d.uuid==s.hid.uuid),
+            knob:s.lab_knob.is_some(),media:s.lab_media.is_some(),
+        };
         s.lab_protocol = Some(Arc::new(lab_protocol_details(info)));
         s.lab_event("Receiver info advertised");
         s.lab_advertised = Some(catplay_desktop::lab::Advertised {
@@ -1876,6 +1925,24 @@ mod tests {
         assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
     }
 
+    #[test]
+    fn lab_hid_matching_rejects_missing_duplicate_and_foreign_devices() {
+        let mut info=InfoMessageResponse::default();
+        let descriptor=catplay_hid::KnobReport::descriptor();
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+        let mut device=HidDevice{uuid:"test-knob".into(),display_uuid:DISPLAY_UUID.into(),hid_descriptor:descriptor.into(),..Default::default()};
+        info.hid_devices.push(device.clone());
+        assert!(lab_matching_hid(&info,&descriptor).is_some());
+        device.uuid="other-knob".into();
+        info.hid_devices.push(device.clone());
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+        info.hid_devices.pop();
+        device.display_uuid="other-display".into();
+        info.hid_devices.push(device);
+        assert!(lab_matching_hid(&info,&descriptor).is_some());
+        info.hid_devices[1].uuid="test-knob".into();
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+    }
     #[test]
     fn lab_protocol_is_allowlisted_and_event_ring_is_bounded() {
         let mut info = InfoMessageResponse::default();
