@@ -764,6 +764,12 @@ fn run_source_combined(
     let mut blank = vec![0; w * h];
     let mut overlay_buf: Vec<u32> = Vec::new();
     let mut touch = Touch::default();
+    let keymap = match std::env::var("CATPLAY_DESKTOP_KEYMAP") {
+        Ok(spec) => crate::input::Keymap::parse(&spec)?,
+        Err(std::env::VarError::NotPresent) => crate::input::Keymap::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut input_gate = crate::input::InputGate::default();
     let mut audio = AudioController::new();
     let gain = Arc::new(AtomicU8::new(100));
     let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
@@ -943,6 +949,37 @@ fn run_source_combined(
                 && shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
+
+            let control_generation = shown.as_ref()
+                .filter(|_| active && !panel_was_visible && source.supports_controls())
+                .map(|f| f.generation);
+            let stable_controls = input_gate.update(control_generation);
+            #[cfg(target_os = "windows")]
+            let (focus_reset, native_actions) = win_capture.as_ref()
+                .map(|cap| cap.controls(stable_controls)).unwrap_or_default();
+            #[cfg(not(target_os = "windows"))]
+            let focus_reset = false;
+            // Do not turn shortcuts such as Alt+Left or Ctrl+Space into
+            // projection commands. UI keys are consumed by the settings panel.
+            let modified = [Key::LeftAlt, Key::RightAlt, Key::LeftCtrl, Key::RightCtrl,
+                Key::LeftSuper, Key::RightSuper, Key::LeftShift, Key::RightShift].iter().any(|key| window.is_key_down(*key));
+            if stable_controls && !focus_reset && !modified {
+                if let Some(generation) = control_generation {
+                    for key in &keys {
+                        if let Some(action) = keymap.get(&format!("{key:?}")) {
+                            source.send_control(generation, action);
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            if stable_controls && !focus_reset {
+                if let Some(generation) = control_generation {
+                    for action in native_actions {
+                        source.send_control(generation, action);
+                    }
+                }
+            }
 
             let mut pointer_handled = false;
             #[cfg(target_os = "windows")]

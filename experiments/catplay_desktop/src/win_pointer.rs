@@ -148,11 +148,13 @@ unsafe extern "system" {
     unsafe fn RemovePropW(hWnd: HWND, lpString: *const u16) -> isize;
     unsafe fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     unsafe fn GetMessageExtraInfo() -> LPARAM;
+    unsafe fn GetForegroundWindow() -> HWND;
 }
 
 struct State {
     prev_wndproc: isize,
     queue: PointerQueue,
+    controls: crate::input::NativeControls,
 }
 
 static PROP: &[u16] = &[
@@ -182,6 +184,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
         let Ok(guard) = mutex.lock() else { return 0; };
         unsafe { std::mem::transmute::<LONG_PTR, WNDPROC>(guard.prev_wndproc) }
     };
+
+    // The existing window subclass also observes only local consumer/rotary
+    // input. Do not register global hotkeys or raw-input sinks.
+    if let Ok(mut guard) = mutex.lock() {
+        if msg == 0x0008 || (msg == 0x0006 && wparam & 0xffff == 0) {
+            guard.controls.focus_lost();
+        }
+        if guard.controls.enabled() && unsafe { GetForegroundWindow() } == hwnd {
+            use crate::input::{app_command, media_virtual_key};
+            let action = match msg {
+                0x0319 => app_command(((lparam as usize >> 16) & 0x0fff) as u16),
+                // minifb consumes WM_KEYDOWN, so intercept supported media VKs
+                // directly; suppress repeated keydowns and duplicate translation.
+                0x0100 | 0x0104 => {
+                    if let Some(action) = media_virtual_key(wparam) {
+                        if lparam as usize & (1 << 30) != 0 { return 0; }
+                        Some(action)
+                    } else { None }
+                }
+                0x020a if unsafe { GetMessageExtraInfo() } as usize & MI_WP_SIGNATURE_MASK != MI_WP_SIGNATURE => {
+                    guard.controls.wheel(((wparam >> 16) as u16) as i16);
+                    return 0;
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                guard.controls.push(action);
+                return if msg == 0x0319 { 1 } else { 0 };
+            }
+        }
+    }
 
     match msg {
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE => {
@@ -261,6 +294,7 @@ impl Capture {
         let boxed = Box::new(Mutex::new(State {
             prev_wndproc: 0,
             queue: PointerQueue::default(),
+            controls: crate::input::NativeControls::default(),
         }));
         let ptr = Box::into_raw(boxed);
         if unsafe { SetPropW(hwnd, PROP.as_ptr(), ptr as isize) } == 0 {
@@ -278,6 +312,12 @@ impl Capture {
             guard.prev_wndproc = prev;
         }
         Some(Self { hwnd, state, _thread_bound: PhantomData })
+    }
+
+    /// Called on the window thread after focus/overlay/generation checks.
+    pub fn controls(&self, enabled: bool) -> (bool, Vec<crate::input::Action>) {
+        let Ok(mut guard) = self.state.lock() else { return (true, Vec::new()); };
+        guard.controls.drain(enabled)
     }
 
     pub fn drain(&self) -> (bool, Vec<PointerEvent>) {
