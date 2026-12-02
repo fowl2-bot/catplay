@@ -1,4 +1,7 @@
 import os
+import importlib.machinery
+import importlib.util
+import sys
 import signal
 import subprocess
 import tempfile
@@ -14,6 +17,46 @@ BACKEND = ROOT / "backend"
 def write_exe(path: Path, content: str) -> None:
     path.write_text(content)
     path.chmod(0o755)
+
+
+def load_link_adapter():
+    loader = importlib.machinery.SourceFileLoader("catplay_msvc_link", str(ROOT / "msvc-link"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class LinkAdapterTests(unittest.TestCase):
+    def test_response_quoting_round_trip(self):
+        adapter = load_link_adapter()
+        args = ["", "/DEBUG", 'two words', 'C:\\Program Files\\ends\\', 'literal"quote', 'multiple\\\\"slashes', '/LIBPATH:/target/space dir']
+        content = "\r\n".join(subprocess.list2cmdline([arg]) for arg in args)
+        self.assertEqual(adapter.parse_response(content), args)
+
+    def test_long_link_arguments_use_single_response_file(self):
+        adapter = load_link_adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            linker = root / "bin/x64/link"
+            linker.parent.mkdir(parents=True)
+            output = root / "received"
+            write_exe(linker, "#!/bin/sh\n[ $# = 1 ] || exit 3\ncase \"$1\" in @z:*) cat \"${1#@z:}\" > \"$RESPONSE_COPY\";; *) exit 4;; esac\n")
+            args = ["/NOLOGO", "/OUT:/target/output file.exe", "/LIBPATH:/cache/lib"] + [f"/target/{i:04d}/" + "x" * 80 + ".obj" for i in range(500)]
+            self.assertGreater(sum(map(len, args)), 32767)
+            env = dict(os.environ, MSVC_ROOT=d, RESPONSE_COPY=str(output))
+            p = subprocess.run([sys.executable, str(ROOT / "msvc-link"), *args], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            received = adapter.parse_response(output.read_text(encoding="utf-16"))
+            self.assertEqual(received, [adapter.convert(arg) for arg in args])
+            self.assertEqual(received[:3], ["/NOLOGO", "/OUT:z:/target/output file.exe", "/LIBPATH:z:/cache/lib"])
+
+    def test_rustc_response_file_is_expanded_and_translated(self):
+        adapter = load_link_adapter()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "rustc.rsp"
+            p.write_text('"/target/file with spaces.obj"\n/DEBUG\n', encoding="utf-16")
+            self.assertEqual(list(adapter.expand(["@" + str(p)])), ["z:/target/file with spaces.obj", "/DEBUG"])
 
 
 class BuildContainerTests(unittest.TestCase):

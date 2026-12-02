@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Invoke the Wine MSVC linker through a short, UTF-16 response file.
+
+Rustc is hosted on Linux, so its ordinary linker argv can exceed the Windows
+32K command-line limit well before reaching the native linker. Preserve the
+MSVC argv quoting and translate the Linux paths as msvc-wine normally does.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+OPTION_PATH = re.compile(r"^([/-][A-Za-z][A-Za-z0-9_]*:)(/.*)$")
+
+
+def convert(argument: str) -> str:
+    match = OPTION_PATH.match(argument)
+    if match:
+        return match[1] + "z:" + match[2]
+    # MSVC flags begin with '/', but absolute Unix filenames have a directory
+    # component. Do not mistake /NOLOGO or /DEBUG for filenames.
+    if argument.startswith("/") and "/" in argument[1:] and ":" not in argument.split("/", 2)[1]:
+        return "z:" + argument
+    return argument
+
+
+def parse_response(text: str) -> list[str]:
+    """Microsoft argv quoting: backslashes are special only before a quote."""
+    result = []
+    i = 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        arg = []
+        quoted = False
+        while i < len(text) and (quoted or not text[i].isspace()):
+            n = 0
+            while i < len(text) and text[i] == "\\":
+                i += 1
+                n += 1
+            if i < len(text) and text[i] == '"':
+                arg.append("\\" * (n // 2))
+                i += 1
+                if n % 2:
+                    arg.append('"')
+                elif quoted and i < len(text) and text[i] == '"':
+                    arg.append('"')
+                    i += 1
+                else:
+                    quoted = not quoted
+            else:
+                arg.append("\\" * n)
+                if i == len(text) or (not quoted and text[i].isspace()):
+                    break
+                arg.append(text[i])
+                i += 1
+        if quoted:
+            raise ValueError("unterminated quote in linker response file")
+        result.append("".join(arg))
+    return result
+
+
+def expand(arguments: list[str], stack: tuple[Path, ...] = ()):
+    for arg in arguments:
+        if not arg.startswith("@"):
+            yield convert(arg)
+            continue
+        path = Path(arg[1:]).resolve()
+        if path in stack or len(stack) >= 8:
+            raise ValueError("recursive or excessively nested linker response file")
+        data = path.read_bytes()
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            content = data.decode("utf-16")
+        else:
+            content = data.decode("utf-8-sig")
+        yield from expand(parse_response(content), (*stack, path))
+
+
+def main() -> int:
+    linker = Path(os.environ.get("MSVC_ROOT", "/msvc")) / "bin/x64/link"
+    try:
+        arguments = list(expand(sys.argv[1:]))
+        with tempfile.TemporaryDirectory(prefix="catplay-msvc-link-") as directory:
+            rsp = Path(directory) / "link.rsp"
+            # One quoted argument per line, UTF-16LE with BOM as accepted by
+            # MSVC link.exe. Pass only this short filename through Wine.
+            rsp.write_bytes(b"\xff\xfe" + "\r\n".join(subprocess.list2cmdline([arg]) for arg in arguments).encode("utf-16-le"))
+            env = os.environ.copy()
+            env["WINE_MSVC_RAW_STDOUT"] = "1"
+            return subprocess.call([str(linker), "@z:" + str(rsp)], env=env)
+    except (OSError, ValueError) as err:
+        print(f"MSVC response-file adapter: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

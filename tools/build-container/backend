@@ -94,7 +94,11 @@ case "$mode" in
     wineboot -u
     repair_wine_temp
     export PATH="$MSVC_ROOT/bin/x64:$PATH"
-    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$MSVC_ROOT/bin/x64/link"
+    export MSVC_ROOT
+    # Wine cannot launch a native link.exe with Rustc's potentially >32K argv.
+    # The sibling adapter emits a native MSVC response file instead.
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="${CATPLAY_MSVC_LINK_WRAPPER:-$(dirname "$(readlink -f "$0")")/msvc-link}"
+    [[ -x "$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER" ]] || { echo 'MSVC response-file adapter missing.' >&2; exit 2; }
     export CC_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" CXX_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/cl" AR_x86_64_pc_windows_msvc="$MSVC_ROOT/bin/x64/lib"
     # Linux-hosted MSVC cannot use a Visual Studio CMake generator.
     # Target-specific CMake configuration leaves host builds untouched.
