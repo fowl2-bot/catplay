@@ -185,6 +185,7 @@ struct State {
     hid: HidDevice,
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
+    lab_advertised: Option<catplay_desktop::lab::Advertised>,
     reconnect_required: bool,
     last_touch: Option<[u8; 5]>,
     visible: bool,
@@ -245,6 +246,7 @@ impl State {
         self.microphone = Weak::new();
     }
     fn revoke_ownership(&mut self) {
+        self.lab_advertised = None;
         self.revoke_microphone();
         self.release_touch();
         self.queue.close();
@@ -327,6 +329,7 @@ impl Desktop {
             hid: hid_for_display(&display),
             display,
             pending_display: None,
+            lab_advertised: None,
             reconnect_required: false,
             last_touch: None,
             visible: false,
@@ -672,6 +675,30 @@ impl Desktop {
 }
 
 impl PresentationSource for Desktop {
+    fn lab_session(&self) -> Option<catplay_desktop::lab::Session> {
+        let s = self.0.try_lock().ok()?;
+        let audio = |a: &Option<Audio>| a.as_ref().map(|a| (a.format.sample_rate, a.format.channels_per_frame as u16, a.playing));
+        Some(catplay_desktop::lab::Session {
+            connected: s.session.is_some(),
+            screen_owned: s.visible,
+            screen_configured: s.configured,
+            active_display: (s.session.is_some() && s.screen.is_some() && s.configured && s.visible)
+                .then_some((s.display.width,s.display.height,s.display.fps)),
+            advertised: s.lab_advertised,
+            main: audio(&s.main_audio), alt: audio(&s.alt_audio),
+            main_owned: s.main_audio_visible, alt_owned: s.alt_audio_visible,
+            microphone_enabled: s.microphone_factory.is_some(),
+            microphone_negotiated: s.microphone.upgrade().is_some(),
+            generation: s.video_generation,
+            reconnect_required: s.reconnect_required,
+        })
+    }
+    fn lab_request_keyframe(&self) -> bool {
+        let Ok(s) = self.0.try_lock() else { return false; };
+        if s.session.is_none() || s.screen.is_none() || !s.visible { return false; }
+        if let Some(h) = &s.handle { h.request_keyframe(); true } else { false }
+    }
+
     fn diagnostics(&self) -> Option<SourceDiagnostics> {
         let s = self.0.try_lock().ok()?;
         let t = s.telemetry_snapshot();
@@ -798,7 +825,7 @@ impl AirPlayReceiverSink for Receiver {
         Ok(())
     }
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
-        let s = self.desktop.0.lock().unwrap();
+        let mut s = self.desktop.0.lock().unwrap();
         if s.session != self.id || self.id.is_none() {
             return;
         }
@@ -810,6 +837,13 @@ impl AirPlayReceiverSink for Receiver {
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
+        s.lab_advertised = Some(catplay_desktop::lab::Advertised {
+            display: (s.display.width,s.display.height,s.display.fps),
+            displays: info.displays.len(), hid_devices: info.hid_devices.len(),
+            audio_input_rows: info.audio_formats.iter().filter(|a| a.audio_input_formats.is_some()).count(),
+            audio_output_rows: info.audio_formats.iter().filter(|a| a.audio_output_formats.is_some()).count(),
+            audio_latency_rows: info.audio_latencies.len(),
+        });
     }
     async fn on_modes(&mut self, modes: &AirPlayModeState) {
         let mut s = self.desktop.0.lock().unwrap();

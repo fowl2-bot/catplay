@@ -4,6 +4,7 @@ use catplay_hid::TouchScreenSingleReport;
 use std::{collections::VecDeque, time::Instant};
 
 pub mod settings;
+pub mod lab;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -56,6 +57,8 @@ pub struct SourceDiagnostics {
 /// Common presentation interface. Implemented by both synthetic media and the
 /// actual CatPlay receiver adapter; no radio/protocol work in this crate.
 pub trait PresentationSource: Send + Sync + 'static {
+    fn lab_session(&self) -> Option<lab::Session> { None }
+    fn lab_request_keyframe(&self) -> bool { false }
     /// Optional nonblocking snapshot; diagnostic reads must not stall audio.
     fn diagnostics(&self) -> Option<SourceDiagnostics> { None }
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
