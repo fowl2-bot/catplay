@@ -144,3 +144,20 @@ HID touch mapping in `catplay_desktop_receiver`. Window resizing alone is not
 sufficient. When a display negotiation change happens during an active session,
 the receiver marks explicit reconnect required and keeps the active display
 stable until reconnect/close.
+
+### Windows Media Foundation decoder (experimental)
+
+On Windows, the live presenter tries the inbox Media Foundation H.264 MFT
+first; OpenH264 is the fallback if initialization fails. Set
+`CATPLAY_VIDEO_DECODER=media-foundation` to require the MFT or
+`CATPLAY_VIDEO_DECODER=openh264` to compare the software backend. The selected
+backend is logged. Runtime decode failures use the existing keyframe recovery,
+not a silent switch between decoders. Non-Windows and synthetic paths retain
+OpenH264. MF input is Annex B, and output timestamps are matched to bounded
+input metadata, including generation/ownership; format changes renegotiate
+NV12. The first cut copies NV12 into the existing RGB presenter (BT.601
+limited-range conversion); D3D11 zero-copy, colour metadata, display aperture
+handling and GPU-engine verification are not part of this experimental path.
+No hardware-acceleration claim is made until a native GPU bench test.
+
+Windows tests: `cargo test --locked --features desktop --lib media_foundation::tests`.

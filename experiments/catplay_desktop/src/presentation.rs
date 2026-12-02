@@ -4,7 +4,8 @@ use crate::{
     DisplayGeometry, PcmFormat, PresentationSource, Touch, Viewport,
     audio::{AudioConverter, AudioSpec},
     inhibit::{AsyncDisplayInhibitor, IdleInhibitorBackend, default_backend},
-    software::{DecodedFrame, H264Decoder},
+    software::DecodedFrame,
+    video_decoder::LiveDecoder,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
@@ -758,7 +759,8 @@ fn run_source_combined(
         #[cfg(not(target_os = "linux"))]
         inhibitor.set_window_hint(title, None);
     }
-    let mut decoder = H264Decoder::new()?;
+    let mut decoder = LiveDecoder::new((dw, dh))?;
+    eprintln!("video_backend: {}", decoder.backend());
     let mut pending: Option<(Instant, DecodedFrame)> = None;
     let mut shown: Option<DecodedFrame> = None;
     let mut blank = vec![0; w * h];
@@ -822,7 +824,7 @@ fn run_source_combined(
                     if let Some(report) = touch.cancel() { source.send_touch(old.generation, report); }
                 } else { touch.cancel(); }
                 pending = None;
-                decoder.reset()?;
+                decoder.resize((dw, dh))?;
                 geometry = next;
                 (w, h) = (usize::from(dw), usize::from(dh));
                 blank.resize(w * h, 0);
@@ -864,16 +866,27 @@ fn run_source_combined(
                 stats.ownership_clears += 1;
             }
             if pending.is_none() {
-                if let Some((deadline, packet)) = source.pop_video() {
+                if let Some((deadline, f)) = decoder.pop_ready() {
+                    if source.is_current(f.generation) {
+                        if geometry.accepts_raster(f.width, f.height, f.pixels.len()) {
+                            pending = Some((deadline, f));
+                        } else {
+                            stats.codec_errors += 1;
+                            decoder.reset()?;
+                            source.decoder_failed(f.generation);
+                        }
+                    }
+                } else if let Some((deadline, packet)) = source.pop_video() {
                     if source.is_current(packet.generation) {
-                        match decoder.decode(&packet) {
-                            Ok(Some(f)) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => pending = Some((deadline, f)),
+                        match decoder.decode(deadline, &packet) {
+                            Ok(Some((due, f))) if geometry.accepts_raster(f.width, f.height, f.pixels.len()) => pending = Some((due, f)),
                             Ok(Some(_)) => {
                                 stats.codec_errors += 1;
                                 decoder.reset()?;
                                 source.decoder_failed(packet.generation);
                             }
-                            Err(_) => {
+                            Err(error) => {
+                                eprintln!("video_error: backend={} error={error}", decoder.backend());
                                 stats.codec_errors += 1;
                                 decoder.reset()?;
                                 source.decoder_failed(packet.generation);

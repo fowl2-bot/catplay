@@ -521,3 +521,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(feature = "desktop")]
+mod video_decoder;
+#[cfg(all(windows, feature = "desktop"))]
+mod media_foundation;
