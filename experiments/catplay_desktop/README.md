@@ -214,3 +214,15 @@ This is the first diagnostic slice of #556, not a complete protocol
 capability inventory. Additional HID simulation, commands, profiles and
 protocol-level event capture require separate validation. No device
 addresses, credentials, raw packets, PCM or video samples are exported.
+
+
+The capability explorer includes allowlisted feature/status flags, per-display
+geometry and input type, audio format names/masks and latency rows observed at
+the receiver /info hook (not a packet capture; later core modifications are
+not asserted). The receiver also retains 64 actual lifecycle events with its
+own monotonic clock, separately from UI sampled changes. The Controls page
+accepts F3 day mode, F4 night mode, F5 limited UI on, F7 limited UI off, then
+Enter to explicitly dispatch a best-effort command. Commands are generation
+fenced and rate limited; no acknowledgement or active controller state is
+inferred. Use only on a parked bench. Synthetic touch injection remains deferred
+until its target preview and input ownership behavior can be validated.

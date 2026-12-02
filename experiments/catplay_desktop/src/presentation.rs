@@ -824,6 +824,11 @@ fn run_source_combined(
                         Key::Right => lab.navigate(1),
                         Key::Up => lab.scroll(-1),
                         Key::Down => lab.scroll(1),
+                        Key::F3 => lab.arm_command(crate::lab::Command::DayMode),
+                        Key::F4 => lab.arm_command(crate::lab::Command::NightMode),
+                        Key::F5 => lab.arm_command(crate::lab::Command::LimitUi),
+                        Key::F7 => lab.arm_command(crate::lab::Command::RestoreUi),
+                        Key::Enter => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
                         Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
                         Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
                         _ => {}
@@ -1271,6 +1276,7 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                lab.observe_protocol(source.lab_protocol(), source.lab_events());
                 lab.sample(crate::lab::Sample {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     backend: decoder.backend(),

@@ -186,6 +186,10 @@ struct State {
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
     lab_advertised: Option<catplay_desktop::lab::Advertised>,
+    lab_protocol: Option<Arc<catplay_desktop::lab::ProtocolDetails>>,
+    lab_events: std::collections::VecDeque<catplay_desktop::lab::ProtocolEvent>,
+    lab_started: Instant,
+    lab_sequence: u64,
     reconnect_required: bool,
     last_touch: Option<[u8; 5]>,
     visible: bool,
@@ -208,6 +212,16 @@ struct State {
 }
 
 impl State {
+    fn lab_event(&mut self, kind: &'static str) {
+        self.lab_sequence = self.lab_sequence.saturating_add(1);
+        if self.lab_events.len() == 64 { self.lab_events.pop_front(); }
+        self.lab_events.push_back(catplay_desktop::lab::ProtocolEvent {
+            sequence: self.lab_sequence,
+            elapsed_ms: self.lab_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            kind,
+        });
+    }
+
     /// Bump atomic playback validity epoch on any audio ownership change.
     fn bump_audio_epoch(&self) {
         self.audio_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -242,11 +256,13 @@ impl State {
         self.telemetry.generation_changes += 1;
     }
     fn revoke_microphone(&mut self) {
-        if let Some(lease) = self.microphone.upgrade() { lease.revoke(); }
+        if let Some(lease) = self.microphone.upgrade() { lease.revoke(); self.lab_event("Microphone lease revoked"); }
         self.microphone = Weak::new();
     }
     fn revoke_ownership(&mut self) {
+        if self.session.is_some() { self.lab_event("Session closed"); }
         self.lab_advertised = None;
+        self.lab_protocol = None;
         self.revoke_microphone();
         self.release_touch();
         self.queue.close();
@@ -330,6 +346,10 @@ impl Desktop {
             display,
             pending_display: None,
             lab_advertised: None,
+            lab_protocol: None,
+            lab_events: std::collections::VecDeque::with_capacity(64),
+            lab_started: Instant::now(),
+            lab_sequence: 0,
             reconnect_required: false,
             last_touch: None,
             visible: false,
@@ -674,6 +694,47 @@ impl Desktop {
     }
 }
 
+fn lab_protocol_details(info: &InfoMessageResponse) -> catplay_desktop::lab::ProtocolDetails {
+    let mut rows = Vec::with_capacity(160);
+    let mut omitted = 0usize;
+    let mut row = |name: String, value: String| {
+        if rows.len() < 160 { rows.push((name, value.chars().take(256).collect())); } else { omitted += 1; }
+    };
+    row("AirPlay feature mask".into(), format!("0x{:016X}", info.features.bits()));
+    row("AirPlay status mask".into(), format!("0x{:02X}", info.status_flags.bits()));
+    row("Extended features".into(), format!("{:?}", info.extended_features));
+    row("Limited UI elements".into(), format!("{:?}", info.limited_ui_elements));
+    row("HEVC info at sink hook".into(), info.hevc_info.is_some().to_string());
+    row("Low-power keepalive".into(), info.keep_alive_low_power.to_string());
+    row("Keepalive stats body".into(), info.keep_alive_send_stats_as_body.to_string());
+    row("Night mode".into(), format!("{:?}", info.night_mode.as_ref().map(|v| **v)));
+    row("Limited UI".into(), (*info.limited_ui).to_string());
+    row("Right hand drive".into(), (*info.right_hand_drive).to_string());
+    for (i, d) in info.displays.iter().take(8).enumerate() {
+        row(format!("Display {} geometry", i+1), format!("{}x{} / {:?} FPS",d.width_pixels,d.height_pixels,d.max_fps));
+        row(format!("Display {} physical mm", i+1), format!("{}x{}",d.width_physical,d.height_physical));
+        row(format!("Display {} features",i+1),format!("{:?}",d.features));
+        row(format!("Display {} primary input",i+1),format!("{:?}",d.primary_input_device));
+        row(format!("Display {} stream",i+1),format!("{:?}",d.stream_type));
+        row(format!("Display {} view areas",i+1),d.view_areas.as_ref().map_or(0,Vec::len).to_string());
+    }
+    for (i, a) in info.audio_formats.iter().take(24).enumerate() {
+        row(format!("Audio {} stream/type",i+1),format!("{:?} / {:?}",a.stream_type,a.audio_type));
+        row(format!("Audio {} input mask",i+1),a.audio_input_formats.map(|v|format!("0x{:X}",v.bits())).unwrap_or("None".into()));
+        row(format!("Audio {} output mask",i+1),a.audio_output_formats.map(|v|format!("0x{:X}",v.bits())).unwrap_or("None".into()));
+        row(format!("Audio {} input formats",i+1),a.audio_input_formats.map(|v|format!("{v:?}")).unwrap_or("None".into()));
+        row(format!("Audio {} output formats",i+1),a.audio_output_formats.map(|v|format!("{v:?}")).unwrap_or("None".into()));
+    }
+    for (i, a) in info.audio_latencies.iter().take(24).enumerate() {
+        row(format!("Latency {} stream/type",i+1),format!("{:?} / {:?}",a.stream_type,a.audio_type));
+        row(format!("Latency {} in/out us",i+1),format!("{:?} / {:?}",a.input_latency_micros.as_ref().map(|v|**v),a.output_latency_micros.as_ref().map(|v|**v)));
+    }
+    if omitted > 0 || info.displays.len()>8 || info.audio_formats.len()>24 || info.audio_latencies.len()>24 {
+        rows.push(("Detail limit".into(),"Additional rows omitted".into()));
+    }
+    catplay_desktop::lab::ProtocolDetails { rows }
+}
+
 impl PresentationSource for Desktop {
     fn lab_session(&self) -> Option<catplay_desktop::lab::Session> {
         let s = self.0.try_lock().ok()?;
@@ -692,6 +753,28 @@ impl PresentationSource for Desktop {
             generation: s.video_generation,
             reconnect_required: s.reconnect_required,
         })
+    }
+    fn lab_protocol(&self) -> Option<Arc<catplay_desktop::lab::ProtocolDetails>> {
+        self.0.try_lock().ok()?.lab_protocol.clone()
+    }
+    fn lab_events(&self) -> Option<Vec<catplay_desktop::lab::ProtocolEvent>> {
+        Some(self.0.try_lock().ok()?.lab_events.iter().copied().collect())
+    }
+    fn lab_command(&self, cmd: catplay_desktop::lab::Command, generation: u64) -> bool {
+        use catplay_carplay::msg::{Command, CommandSetNightMode, CommandSetLimitedUI};
+        use catplay_desktop::lab::Command as LabCommand;
+        let Ok(mut s) = self.0.try_lock() else { return false; };
+        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured || s.video_generation != Some(generation) { return false; }
+        let command = match cmd {
+            LabCommand::DayMode | LabCommand::NightMode =>
+                Command::SetNightMode(CommandSetNightMode { night_mode: cmd == LabCommand::NightMode }),
+            LabCommand::LimitUi | LabCommand::RestoreUi =>
+                Command::SetLimitedUI(CommandSetLimitedUI { limited_ui: cmd == LabCommand::LimitUi }),
+        };
+        let Some(h) = s.handle.as_ref() else { return false; };
+        h.send_command_and_forget(command);
+        s.lab_event(cmd.label());
+        true
     }
     fn lab_request_keyframe(&self) -> bool {
         let Ok(s) = self.0.try_lock() else { return false; };
@@ -814,6 +897,7 @@ impl AirPlayReceiverSink for Receiver {
         s.close();
         let id = s.next();
         s.session = Some(id);
+        s.lab_event("Session opened");
         self.id = Some(id);
         s.handle = Some(session);
         s.visible = true;
@@ -837,6 +921,8 @@ impl AirPlayReceiverSink for Receiver {
             ..Default::default()
         });
         info.hid_devices.push(s.hid.clone());
+        s.lab_protocol = Some(Arc::new(lab_protocol_details(info)));
+        s.lab_event("Receiver info advertised");
         s.lab_advertised = Some(catplay_desktop::lab::Advertised {
             display: (s.display.width,s.display.height,s.display.fps),
             displays: info.displays.len(), hid_devices: info.hid_devices.len(),
@@ -859,6 +945,7 @@ impl AirPlayReceiverSink for Receiver {
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
+            s.lab_event("Audio/screen ownership changed");
         }
         if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
@@ -907,6 +994,7 @@ impl AirPlayReceiverSink for Receiver {
         }
         let id = s.next();
         s.screen = Some(id);
+        s.lab_event("Screen stream opened");
         s.configured = false;
         s.bump_epoch();
         s.reset_video();
@@ -955,6 +1043,7 @@ impl AirPlayReceiverSink for Receiver {
         }
         let id = s.next();
         let output_audio_id = s.output_audio_id;
+        s.lab_event(if duplex { "Duplex audio opened" } else { "Playback audio opened" });
         *s.audio_slot_mut(role) = Some(Audio {
             id,
             _role: role,
@@ -997,6 +1086,7 @@ impl AirPlayReceiverSink for Receiver {
             }
             let lease = Arc::new(MicrophoneLease::default());
             s.microphone = Arc::downgrade(&lease);
+            s.lab_event("Microphone lease created");
             (factory, lease)
         };
         Ok(factory(lease))
@@ -1013,6 +1103,7 @@ impl Screen {
     fn stop(&mut self) {
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen == Some(self.id) {
+            s.lab_event("Screen stream closed");
             s.release_touch();
             s.screen = None;
             s.configured = false;
@@ -1063,6 +1154,7 @@ impl ScreenReceiverSink for Screen {
         s.bump_epoch();
         s.reset_video();
         s.configured = true;
+        s.lab_event("Video configuration changed");
         self.config = Some(config);
         if let Some(h) = s.handle.as_ref() {
             h.request_keyframe();
@@ -1146,10 +1238,12 @@ impl Player {
         let is_main = s.main_audio.as_ref().is_some_and(|a| a.id == self.id);
         let is_alt = s.alt_audio.as_ref().is_some_and(|a| a.id == self.id);
         if is_main {
+            s.lab_event("Main audio closed");
             s.main_audio = None;
             s.revoke_microphone();
             s.bump_audio_epoch();
         } else if is_alt {
+            s.lab_event("Alt audio closed");
             s.alt_audio = None;
             s.bump_audio_epoch();
         }
@@ -1750,6 +1844,29 @@ mod tests {
         }
         // Correct carry accounting should keep producing through most of these reads.
         assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
+    }
+
+    #[test]
+    fn lab_protocol_is_allowlisted_and_event_ring_is_bounded() {
+        let mut info = InfoMessageResponse::default();
+        info.device_id = "private-device-marker".into();
+        info.bluetooth_ids = vec!["private-bluetooth-marker".into()];
+        info.name = "private-name-marker".into();
+        info.displays.push(Display { uuid:"private-display-marker".into(), width_pixels:1280, height_pixels:720, ..Default::default() });
+        let details = lab_protocol_details(&info);
+        let value = format!("{details:?}");
+        assert!(value.contains("1280x720"));
+        assert!(!value.contains("private-"));
+        let d = Desktop::new();
+        {
+            let mut s = d.0.lock().unwrap();
+            for _ in 0..100 { s.lab_event("Test"); }
+        }
+        let events = d.lab_events().unwrap();
+        assert_eq!(events.len(),64);
+        assert_eq!(events[0].sequence,37);
+        assert_eq!(events[63].sequence,100);
+        assert!(!d.lab_command(catplay_desktop::lab::Command::DayMode, 1));
     }
 
     #[test]

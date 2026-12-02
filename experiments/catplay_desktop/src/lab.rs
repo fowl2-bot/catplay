@@ -18,6 +18,38 @@ pub struct Advertised {
     pub audio_latency_rows: usize,
 }
 
+/// Only receiver-generated, allowlisted protocol fields. Never serialize the
+/// original /info message (it contains device identifiers and other payloads).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtocolDetails {
+    pub rows: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolEvent {
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    DayMode,
+    NightMode,
+    LimitUi,
+    RestoreUi,
+}
+impl Command {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DayMode => "Day mode",
+            Self::NightMode => "Night mode",
+            Self::LimitUi => "Limited UI on",
+            Self::RestoreUi => "Limited UI off",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Session {
     pub connected: bool,
@@ -97,6 +129,10 @@ pub struct Lab {
     events: VecDeque<Event>,
     status: String,
     last_keyframe_ms: Option<u64>,
+    protocol: Option<std::sync::Arc<ProtocolDetails>>,
+    protocol_events: Vec<ProtocolEvent>,
+    armed: Option<(Command, u64)>,
+    last_command_ms: Option<u64>,
 }
 impl Default for Lab {
     fn default() -> Self {
@@ -109,6 +145,10 @@ impl Default for Lab {
             events: VecDeque::with_capacity(EVENTS),
             status: String::new(),
             last_keyframe_ms: None,
+            protocol: None,
+            protocol_events: Vec::new(),
+            armed: None,
+            last_command_ms: None,
         }
     }
 }
@@ -175,18 +215,20 @@ impl Lab {
         self.events.push_back(Event { elapsed_ms, kind });
     }
     pub fn toggle(&mut self) {
+        self.armed = None;
         self.visible = !self.visible;
         self.offset = 0;
         self.changed();
     }
     pub fn navigate(&mut self, direction: i32) {
+        self.armed = None;
         self.changed();
         self.page = (self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize;
         self.offset = 0;
     }
     pub fn scroll(&mut self, direction: i32) {
         self.changed();
-        self.offset = (self.offset as i32 + direction).clamp(0, EVENTS as i32 - 1) as usize;
+        self.offset = (self.offset as i32 + direction).clamp(0, 255) as usize;
     }
     pub fn controls_page(&self) -> bool {
         Page::ALL[self.page] == Page::Controls
@@ -210,6 +252,55 @@ impl Lab {
         } else {
             self.status = "Keyframe unavailable: no current owned screen or busy".into();
         }
+    }
+    pub fn observe_protocol(&mut self, details: Option<std::sync::Arc<ProtocolDetails>>, events: Option<Vec<ProtocolEvent>>) {
+        self.protocol = details;
+        if let Some(mut events) = events {
+            if events.len() > EVENTS {
+                events.drain(..events.len() - EVENTS);
+            }
+            self.protocol_events = events;
+        }
+        self.changed();
+    }
+    pub fn arm_command(&mut self, command: Command) {
+        if self.visible && self.controls_page() {
+            self.armed = self
+                .history
+                .back()
+                .and_then(|s| s.session)
+                .and_then(|s| s.generation)
+                .map(|g| (command, g));
+            self.status = if self.armed.is_some() {
+                format!("{}: Enter to send", command.label())
+            } else {
+                "No confirmed screen generation".into()
+            };
+            self.changed();
+        }
+    }
+    pub fn confirm_command(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
+        if !self.visible || !self.controls_page() {
+            return;
+        }
+        let Some((cmd, generation)) = self.armed.take() else {
+            return;
+        };
+        self.changed();
+        if self
+            .last_command_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < 1000)
+        {
+            self.status = "Command rate limited".into();
+            return;
+        }
+        self.last_command_ms = Some(now_ms);
+        self.status = if source.lab_command(cmd, generation) {
+            self.event(now_ms, cmd.label());
+            format!("{} requested; not acknowledged", cmd.label())
+        } else {
+            "Command unavailable: no current owned screen or busy".into()
+        };
     }
     pub fn export(&mut self, directory: Option<&Path>) {
         self.changed();
@@ -241,8 +332,11 @@ impl Lab {
         Ok(path)
     }
     pub fn export_json(&self) -> Value {
-        json!({"schema": 1, "sample_interval": "approximately 1 second",
+        json!({"schema": 2, "sample_interval": "approximately 1 second",
             "events_are_sampled_changes": true,
+            "protocol_capabilities":self.protocol.as_ref().map(|p| &p.rows),
+            "protocol_events_clock":"receiver lifetime monotonic milliseconds",
+            "protocol_events":self.protocol_events.iter().map(|e|json!({"sequence":e.sequence,"elapsed_ms":e.elapsed_ms,"kind":e.kind})).collect::<Vec<_>>(),
             "samples": self.history.iter().map(sample_json).collect::<Vec<_>>(),
             "events": self.events.iter().map(|e| json!({"elapsed_ms": e.elapsed_ms,"kind": e.kind})).collect::<Vec<_>>()})
     }
@@ -426,6 +520,11 @@ mod render {
                     } else {
                         row("Capabilities", "Not observed".into());
                     }
+                    if let Some(details) = &self.protocol {
+                        for (label, value) in &details.rows {
+                            row(label, value.clone());
+                        }
+                    }
                     row(
                         "Reconnect pending",
                         s.session
@@ -434,8 +533,11 @@ mod render {
                     );
                 }
                 Page::Events => {
-                    for e in self.events.iter().rev().skip(self.offset) {
-                        row(&format!("{:.1}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
+                    for e in self.protocol_events.iter().rev() {
+                        row(&format!("RX {:.2}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
+                    }
+                    for e in self.events.iter().rev() {
+                        row(&format!("UI {:.1}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
                     }
                     if rows.is_empty() {
                         rows.push(("Events".into(), "No sampled changes".into()));
@@ -443,6 +545,10 @@ mod render {
                 }
                 Page::Controls => {
                     row("F6: Request keyframe", "Live / explicit / rate limited".into());
+                    row("F3: Day mode", "Select then Enter".into());
+                    row("F4: Night mode", "Select then Enter".into());
+                    row("F5: Limited UI on", "Select then Enter".into());
+                    row("F7: Limited UI off", "Select then Enter".into());
                     row("F1: Settings", "Display changes require reconnect".into());
                     row("F8: Export JSON", "Local / sanitized".into());
                     row("Touch & other inputs", "Projection only; hidden here".into());
@@ -454,11 +560,7 @@ mod render {
             let graph_h = if page == Page::Overview && h >= 400 { h / 5 } else { 0 };
             let available = footer.saturating_sub(y0 + graph_h);
             let shown_rows = (available / line).max(1);
-            let skip = if page == Page::Events {
-                0
-            } else {
-                self.offset.min(rows.len().saturating_sub(shown_rows))
-            };
+            let skip = self.offset.min(rows.len().saturating_sub(shown_rows));
             for (i, (label, value)) in rows.iter().skip(skip).take(shown_rows).enumerate() {
                 let y = y0 + i * line;
                 rect(b, w, h, m, y, w.saturating_sub(2 * m), line - scale * 2, CARD);
@@ -543,6 +645,27 @@ mod tests {
         assert_eq!(v["events"].as_array().unwrap().len(), EVENTS);
         assert_eq!(v["samples"][0]["elapsed_ms"], 80000);
         assert_eq!(v["events_are_sampled_changes"], true);
+    }
+    #[test]
+    fn commands_require_visible_controls_and_a_generation() {
+        let mut lab = Lab::default();
+        lab.navigate(-1);
+        lab.arm_command(Command::DayMode);
+        assert!(lab.armed.is_none());
+        lab.toggle();
+        lab.arm_command(Command::NightMode);
+        assert!(lab.armed.is_none());
+        lab.sample(Sample {
+            session: Some(Session {
+                generation: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        lab.arm_command(Command::NightMode);
+        assert_eq!(lab.armed, Some((Command::NightMode, 7)));
+        lab.navigate(1);
+        assert!(lab.armed.is_none());
     }
     #[test]
     fn missing_snapshot_does_not_invent_disconnect() {
