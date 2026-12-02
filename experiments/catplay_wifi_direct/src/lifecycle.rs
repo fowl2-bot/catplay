@@ -297,6 +297,24 @@ impl LifecycleSnapshot {
     }
 }
 
+/// Only actual publisher terminal statuses prove radio teardown. A local
+/// Failed state, Created, or an unavailable status is not evidence of Stop.
+#[cfg(any(windows, test))]
+fn confirm_terminal_stop(
+    mut status: impl FnMut() -> Result<PublisherStatus, LifecycleError>,
+    timeout: std::time::Duration,
+) -> Result<PublisherStatus, LifecycleError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match status() {
+            Ok(terminal @ (PublisherStatus::Stopped | PublisherStatus::Aborted)) => return Ok(terminal),
+            _ if std::time::Instant::now() >= deadline => return Err(LifecycleError::new(
+                LifecycleErrorKind::StopUncertain, "stop_confirmation", "publisher terminal status not confirmed; ownership retained")),
+            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
 impl Default for LifecycleState {
     fn default() -> Self {
         Self::Idle
@@ -467,6 +485,8 @@ impl LifecycleStateMachine {
                 LifecycleState::Idle | LifecycleState::Stopped => {
                     inner.snapshot.started = false;
                     inner.snapshot.state = LifecycleState::Stopped;
+                    inner.snapshot.ap_interface_ready = false;
+                    inner.snapshot.observed_channel = ObservedChannel::default();
                     let event = make_event(&inner.snapshot, Some("stop no-op".to_string()));
                     (inner.callbacks.clone(), event, generation)
                 }
@@ -497,6 +517,10 @@ impl LifecycleStateMachine {
                 return false;
             }
             inner.snapshot.status = Some(status);
+            if status != PublisherStatus::Started {
+                inner.snapshot.ap_interface_ready = false;
+                inner.snapshot.observed_channel = ObservedChannel::default();
+            }
             match status {
                 PublisherStatus::Started => {
                     inner.snapshot.started = true;
@@ -553,6 +577,8 @@ impl LifecycleStateMachine {
             }
             inner.snapshot.started = false;
             inner.snapshot.state = LifecycleState::Failed;
+            inner.snapshot.ap_interface_ready = false;
+            inner.snapshot.observed_channel = ObservedChannel::default();
             inner.snapshot.last_error = Some(err);
             let event = make_event(&inner.snapshot, Some("lifecycle failure".to_string()));
             (inner.callbacks.clone(), event)
@@ -791,10 +817,103 @@ mod windows_impl {
         })
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    // One publisher/retirement owner per process. An uncertain stop must not
+    // permit a second AP or accumulate unbounded detached cleanup workers.
+    static PUBLISHER_SLOT: AtomicBool = AtomicBool::new(false);
+    struct PublisherSlot { release_allowed: bool }
+    impl PublisherSlot {
+        fn acquire() -> Result<Self, LifecycleError> {
+            PUBLISHER_SLOT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| Self { release_allowed: true })
+                .map_err(|_| LifecycleError::new(LifecycleErrorKind::StopUncertain, "create_publisher", "previous publisher still owned or retiring"))
+        }
+    }
+    impl Drop for PublisherSlot {
+        fn drop(&mut self) {
+            if self.release_allowed { PUBLISHER_SLOT.store(false, Ordering::Release); }
+        }
+    }
+
+    struct PublisherOwner {
+        publisher: WiFiDirectAdvertisementPublisher,
+        state: LifecycleStateMachine,
+        status_token: Option<i64>,
+        // Set BEFORE calling Start, including uncertain Start failures.
+        needs_stop: bool,
+        slot: PublisherSlot,
+    }
+    impl PublisherOwner {
+        fn confirm_stop(&mut self) -> Result<(), LifecycleError> {
+            if !self.needs_stop { return Ok(()); }
+            let generation = self.state.begin_stop()?;
+            // A Stop HRESULT is not itself proof of success or failure. Poll
+            // actual status, not callbacks or the locally Failed state.
+            let stop_result = self.publisher.Stop();
+            let status = confirm_terminal_stop(|| {
+                self.publisher.Status().map(map_status)
+                    .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "publisher_status", e))
+            }, Duration::from_secs(2)).map_err(|err| {
+                match stop_result {
+                    Ok(()) => err,
+                    Err(e) => winrt_err(LifecycleErrorKind::StopUncertain, "stop_unconfirmed", e),
+                }
+            })?;
+            self.needs_stop = false;
+            self.state.apply_publisher_status_for_generation(generation, status);
+            Ok(())
+        }
+        fn cleanup(&mut self) -> Result<(), LifecycleError> {
+            self.confirm_stop()?;
+            if let Some(token) = self.status_token {
+                self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token })
+                    .map_err(|e| winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e))?;
+                self.status_token = None;
+            }
+            self.slot.release_allowed = true;
+            Ok(())
+        }
+    }
+
+    // Allocate and initialize the supervisor before Start is possible. It
+    // receives the publisher together with its exclusive slot. On Drop it
+    // retries uncertain cleanup rather than discarding the owner.
+    fn retirement_worker() -> Result<mpsc::Sender<PublisherOwner>, LifecycleError> {
+        let (tx, rx) = mpsc::channel::<PublisherOwner>();
+        let (ready, init) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("catplay-wifi-direct-retire".into()).spawn(move || {
+            let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+                .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "retirement_runtime", e));
+            let initialized = result.is_ok();
+            let _ = ready.send(result);
+            if !initialized { return; }
+            if let Ok(mut owner) = rx.recv() {
+                let mut warned = false;
+                loop {
+                    match owner.cleanup() {
+                        Ok(()) => break,
+                        Err(err) => {
+                            if !warned { eprintln!("Wi-Fi Direct cleanup unconfirmed; retaining publisher: {err}"); warned = true; }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                }
+                drop(owner);
+            }
+            unsafe { RoUninitialize(); }
+        }).map_err(|e| LifecycleError::new(LifecycleErrorKind::Cleanup, "retirement_worker", e.to_string()))?;
+        init.recv_timeout(Duration::from_secs(2)).map_err(|_| LifecycleError::new(LifecycleErrorKind::Cleanup, "retirement_worker", "WinRT cleanup owner initialization unconfirmed"))??;
+        Ok(tx)
+    }
+
     pub struct WindowsLegacyApLifecycle {
         state: LifecycleStateMachine,
-        publisher: WiFiDirectAdvertisementPublisher,
-        status_token: Option<i64>,
+        owner: Option<PublisherOwner>,
+        retire: Option<mpsc::Sender<PublisherOwner>>,
         cleaned_up: bool,
     }
 
@@ -809,6 +928,8 @@ mod windows_impl {
     impl WindowsLegacyApLifecycle {
         pub fn new(config: &LegacyApConfig) -> Result<Self, LifecycleError> {
             validate_config(config)?;
+            let slot = PublisherSlot::acquire()?;
+            let retire = retirement_worker()?;
             let adapter = identify_adapter(config)?;
             let state = LifecycleStateMachine::new();
             state.set_adapter(adapter);
@@ -839,14 +960,16 @@ mod windows_impl {
             let effective_passphrase = legacy.Passphrase().ok().and_then(|c| c.Password().ok()).map(|s| s.to_string());
             state.set_effective_credentials(effective_ssid, effective_passphrase);
 
-            Ok(Self { state, publisher, status_token: None, cleaned_up: false })
+            let owner = PublisherOwner { publisher, state: state.clone(), status_token: None, needs_stop: false, slot };
+            Ok(Self { state, owner: Some(owner), retire: Some(retire), cleaned_up: false })
         }
 
         fn register_status_handler_for_generation(&mut self, generation: u64) -> Result<(), LifecycleError> {
+            let owner = self.owner.as_mut().ok_or_else(|| LifecycleError::new(LifecycleErrorKind::Cleanup, "register_status_changed", "publisher no longer owned"))?;
             // Remove previous handler if present (best-effort; keep token on failure).
-            if let Some(token) = self.status_token.take() {
-                if let Err(e) = self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
-                    self.status_token = Some(token);
+            if let Some(token) = owner.status_token.take() {
+                if let Err(e) = owner.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
+                    owner.status_token = Some(token);
                     return Err(winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e));
                 }
             }
@@ -880,11 +1003,11 @@ mod windows_impl {
                 }
                 Ok(())
             });
-            let token = self
-                .publisher
+            let token = owner.publisher
                 .StatusChanged(&handler)
                 .map_err(|e| winrt_err(LifecycleErrorKind::WinRt, "register_status_changed", e))?;
-            self.status_token = Some(token.Value);
+            owner.slot.release_allowed = false;
+            owner.status_token = Some(token.Value);
             Ok(())
         }
 
@@ -906,12 +1029,18 @@ mod windows_impl {
                     "lifecycle was cleaned up; recreate WindowsLegacyApLifecycle before restarting",
                 ));
             }
+            if self.owner.as_ref().is_some_and(|owner| owner.needs_stop) {
+                return Err(LifecycleError::new(LifecycleErrorKind::StopUncertain, "start", "previous Start not terminally stopped"));
+            }
             let generation = self.state.begin_start()?;
             if let Err(err) = self.register_status_handler_for_generation(generation) {
                 let _ = self.state.fail_for_generation(Some(generation), err.clone());
                 return Err(err);
             }
-            if let Err(e) = self.publisher.Start() {
+            let owner = self.owner.as_mut().expect("publisher owned until cleanup");
+            owner.slot.release_allowed = false;
+            owner.needs_stop = true;
+            if let Err(e) = owner.publisher.Start() {
                 let err = winrt_err(LifecycleErrorKind::WinRt, "start", e);
                 let _ = self.state.fail_for_generation(Some(generation), err.clone());
                 return Err(err);
@@ -919,15 +1048,12 @@ mod windows_impl {
             Ok(())
         }
 
-        /// Stops advertisement. Safe to call even if not started.
+        /// Request stop and wait boundedly for actual terminal status.
         pub fn stop(&mut self) -> Result<(), LifecycleError> {
-            let generation = self.state.begin_stop()?;
-            if let Err(e) = self.publisher.Stop() {
-                let err = winrt_err(LifecycleErrorKind::WinRt, "stop", e);
-                let _ = self.state.fail_for_generation(Some(generation), err.clone());
-                return Err(err);
+            match self.owner.as_mut() {
+                Some(owner) => owner.confirm_stop(),
+                None => Ok(()),
             }
-            Ok(())
         }
 
         /// Best-effort observed channel refresh. Does not pin channel.
@@ -937,59 +1063,31 @@ mod windows_impl {
             let _ = self.state.set_observed_channel_for_generation(snap.generation, channel);
         }
 
-        /// Explicit cleanup. Stop is attempted and the StatusChanged token removed.
-        /// If terminal confirmation is not observed, returns StopUncertain and retains
-        /// the handler token for retry. Restart after cleanup is prohibited; recreate
-        /// the lifecycle instead.
+        /// Idempotent explicit cleanup. A failed cleanup retains the publisher
+        /// and registration for retry; Start is prohibited after cleanup begins.
         pub fn cleanup(&mut self) -> Result<(), LifecycleError> {
-            let snap = self.state.snapshot();
-            if matches!(
-                snap.state,
-                LifecycleState::Started | LifecycleState::Starting | LifecycleState::Stopping | LifecycleState::Failed
-            ) {
-                if let Err(e) = self.stop() {
-                    self.cleaned_up = true;
-                    let _ = self.state.fail_for_generation(
-                        Some(snap.generation),
-                        LifecycleError::new(
-                            LifecycleErrorKind::StopUncertain,
-                            "cleanup",
-                            format!("stop failed during cleanup: {e}"),
-                        ),
-                    );
-                    return Err(LifecycleError::new(
-                        LifecycleErrorKind::StopUncertain,
-                        "cleanup",
-                        format!("stop failed during cleanup; handler retained for retry: {e}"),
-                    ));
-                }
-            }
-
-            let snap = self.state.snapshot();
-            if !matches!(snap.state, LifecycleState::Idle | LifecycleState::Stopped) {
-                self.cleaned_up = true;
-                return Err(LifecycleError::new(
-                    LifecycleErrorKind::StopUncertain,
-                    "cleanup",
-                    "stop requested but terminal publisher status not confirmed; handler retained",
-                ));
-            }
-
-            if let Some(token) = self.status_token.take() {
-                if let Err(e) = self.publisher.RemoveStatusChanged(windows::Foundation::EventRegistrationToken { Value: token }) {
-                    self.status_token = Some(token);
-                    self.cleaned_up = true;
-                    return Err(winrt_err(LifecycleErrorKind::Cleanup, "remove_status_changed", e));
-                }
-            }
             self.cleaned_up = true;
+            if let Some(owner) = self.owner.as_mut() { owner.cleanup()?; }
+            self.owner.take();
+            self.retire.take();
             Ok(())
         }
     }
 
     impl Drop for WindowsLegacyApLifecycle {
         fn drop(&mut self) {
-            let _ = self.cleanup();
+            // No radio call or wait from Drop. The initialized, single-slot
+            // owner receives the actual publisher and retries until terminal.
+            if let Some(owner) = self.owner.take() {
+                if let Some(retire) = self.retire.take() {
+                    if let Err(err) = retire.send(owner) {
+                        // Defensive invariant: preserve ownership and fail closed
+                        // if the prestarted cleanup worker unexpectedly died.
+                        eprintln!("Wi-Fi Direct retirement owner unavailable; refusing replacement publisher");
+                        std::mem::forget(err.0);
+                    }
+                }
+            }
         }
     }
 }
@@ -1001,6 +1099,26 @@ pub use windows_impl::WindowsLegacyApLifecycle;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn terminal_stop_waits_through_created_started_and_query_error() {
+        let mut statuses = [Ok(PublisherStatus::Created), Ok(PublisherStatus::Started), Err(LifecycleError::new(LifecycleErrorKind::WinRt, "query", "synthetic")), Ok(PublisherStatus::Stopped)].into_iter();
+        let result = confirm_terminal_stop(|| statuses.next().expect("unexpected poll"), std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(result, PublisherStatus::Stopped);
+    }
+
+    #[test]
+    fn terminal_stop_times_out_without_authoritative_terminal() {
+        for status in [PublisherStatus::Created, PublisherStatus::Started, PublisherStatus::Unknown(99)] {
+            let err = confirm_terminal_stop(|| Ok(status), std::time::Duration::from_millis(15)).unwrap_err();
+            assert_eq!(err.kind, LifecycleErrorKind::StopUncertain);
+        }
+    }
+
+    #[test]
+    fn terminal_stop_accepts_authoritative_aborted() {
+        assert_eq!(confirm_terminal_stop(|| Ok(PublisherStatus::Aborted), std::time::Duration::ZERO).unwrap(), PublisherStatus::Aborted);
+    }
 
     #[test]
     fn validate_config_rejects_empty_ssid() {
