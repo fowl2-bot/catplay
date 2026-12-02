@@ -213,11 +213,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut on_action = |action: UiAction, settings: &DesktopSettings| {
         let needs_reconnect = desktop.apply_desktop_settings(settings);
         match action {
-            UiAction::ReconnectRequested if needs_reconnect => {
+            UiAction::ReconnectRequested => {
                 reconnect.store(true, Ordering::Release);
                 Some("Restart requested; waiting for active session confirmation".into())
             }
-            UiAction::ReconnectRequested => Some("Waiting for controller to confirm negotiated display".into()),
             UiAction::SettingsChanged if needs_reconnect => Some("Display staged; select Request reconnect to apply".into()),
             UiAction::SettingsChanged => Some("Settings updated; save to persist".into()),
             _ => None,

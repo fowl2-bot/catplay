@@ -16,6 +16,8 @@ catplay_bonjour = { path = "../core/catplay_bonjour" }
 catplay_carplay = { path = "../carplay/catplay_carplay" }
 catplay_csm = { path = "../core/catplay_csm" }
 catplay_mfi = { path = "../core/catplay_mfi" }
+catplay_desktop = { path = "../experiments/catplay_desktop", optional = true, features = ["desktop"] }
+catplay_desktop_receiver = { path = "../experiments/catplay_desktop_receiver", optional = true }
 
 async-trait = "0.1.89"
 tokio = { version = "1.48.0", features = ["rt", "signal"] }
@@ -29,3 +31,7 @@ thiserror = "2.0.17"
 # The usb-gadget dependency is not available on riscv32.
 default = []
 usb = ["dep:catplay_iap2_usb", "dep:catplay_iap2_usb_gadget"]
+
+# Optional Linux lab presentation; never enabled by firmware/default builds.
+desktop = ["dep:catplay_desktop", "dep:catplay_desktop_receiver"]
+desktop-mic = ["desktop", "catplay_desktop_receiver/cpal-capture"]

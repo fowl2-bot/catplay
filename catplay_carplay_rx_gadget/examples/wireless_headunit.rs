@@ -1,4 +1,4 @@
-//! Headless wireless receiver bring-up probe. Requires an explicitly approved lab
+//! Wireless receiver bring-up probe, or live presentation with `--features desktop`. Requires an explicitly approved lab
 //! radio configuration and a private, authenticated tunnel to the MFi backend.
 use std::{error::Error, fs, io, net::SocketAddr, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::PathBuf, sync::Arc, time::Duration};
 
@@ -226,6 +226,20 @@ fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Dispatch before reading pairing state, credentials, or opening radios.
+    #[cfg(feature = "desktop")]
+    if let Some(code) = catplay_desktop::audio_session::maybe_dispatch_audio_helper_from_env() {
+        std::process::exit(code);
+    }
+    #[cfg(feature = "desktop")]
+    catplay_desktop::bootstrap::install_shutdown_handlers()?;
+    let result = run();
+    #[cfg(feature = "desktop")]
+    catplay_desktop::bootstrap::mark_shutdown_complete();
+    result
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (hci, iface, ssid, mfi_addr, state_dir) = parse_args(&args)?;
     let addr = signer_address(&mfi_addr)?;
@@ -247,7 +261,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("MFi backend returned empty certificate".into());
     }
     eprintln!("MFi certificate available (not logged)");
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    #[cfg(not(feature = "desktop"))]
+    return tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut receiver = CarPlayWirelessGadget::new(
             homekit, Some(mfi), AirPlayServerShared::new(),
             "CatPlay Laptop Lab", &hci, &iface, &ssid, Some(&password),
@@ -278,7 +293,90 @@ fn main() -> Result<(), Box<dyn Error>> {
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
-    })
+    });
+
+    #[cfg(feature = "desktop")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use catplay_desktop::{bootstrap, presentation::run_source_with_ui_shutdown,
+            settings::{self, DesktopSettings}, ui::{SettingsPanel, UiAction},
+            worker::{spawn_supervised_worker, DEFAULT_WORKER_JOIN_TIMEOUT}};
+        use catplay_desktop_receiver::Desktop;
+
+        let shutdown = bootstrap::shutdown_flag();
+        let config = settings::default_settings_path();
+        let initial = match &config {
+            Some(path) => settings::load_settings_or_default(path)?,
+            None => DesktopSettings::default(),
+        };
+        let display = initial.negotiated_display();
+        let desktop = Arc::new(Desktop::with_display_config(display.width, display.height, u32::from(display.fps)));
+        let mut panel = SettingsPanel::new(initial);
+        let reconnect = Arc::new(AtomicBool::new(false));
+        let worker_reconnect = reconnect.clone();
+        let worker_shutdown = shutdown.clone();
+        let sink_desktop = desktop.clone();
+        let worker = spawn_supervised_worker("catplay-linux-receiver", shutdown.clone(), move || -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+            rt.block_on(async move {
+                let make_receiver = || {
+                    let sink_desktop = sink_desktop.clone();
+                    CarPlayWirelessGadget::new(homekit.clone(), Some(mfi.clone()), AirPlayServerShared::new(),
+                        "CatPlay Laptop Lab", &hci, &iface, &ssid, Some(&password), true, None, bt_cache.as_deref(),
+                        move || sink_desktop.sink())
+                };
+                let mut receiver = make_receiver();
+                let mut previous = None;
+                while !worker_shutdown.load(Ordering::Acquire) {
+                    if worker_reconnect.swap(false, Ordering::AcqRel) {
+                        receiver.shutdown().await;
+                        if worker_shutdown.load(Ordering::Acquire) { break; }
+                        // Preserve consent policy: reconnect must not open a
+                        // new pairing window or accept a stale local response.
+                        if let Some(local) = pairing.as_mut() { local.clear(); local.last = None; }
+                        receiver = make_receiver();
+                        previous = None;
+                    }
+                    let _ = receiver.reconcile().await;
+                    if previous.as_ref() != Some(receiver.state()) {
+                        eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
+                        previous = Some(receiver.state().clone());
+                    }
+                    if let Some(local) = pairing.as_mut() {
+                        if let Err(e) = local.tick(&hci).await {
+                            receiver.shutdown().await;
+                            return Err(e.to_string());
+                        }
+                    }
+                    tokio::select! {
+                        _ = receiver.sleep() => {},
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                    }
+                }
+                receiver.shutdown().await;
+                Ok(())
+            })
+        })?;
+        let mut on_action = |action: UiAction, settings: &DesktopSettings| {
+            let needs_reconnect = desktop.apply_desktop_settings(settings);
+            match action {
+                UiAction::ReconnectRequested => {
+                    reconnect.store(true, Ordering::Release);
+                    Some("Restart requested; waiting for active session confirmation".into())
+                }
+                UiAction::SettingsChanged if needs_reconnect => Some("Display staged; select Request reconnect to apply".into()),
+                UiAction::SettingsChanged => Some("Settings updated; save to persist".into()),
+                _ => None,
+            }
+        };
+        let result = run_source_with_ui_shutdown(desktop.clone(), "CatPlay Laptop Lab (F1 settings, Esc exits)",
+            true, None, Some(&mut panel), config.as_deref(), Some(shutdown.clone()), Some(&mut on_action));
+        shutdown.store(true, Ordering::Release);
+        worker.join_bounded(DEFAULT_WORKER_JOIN_TIMEOUT).into_result().map_err(|e| -> Box<dyn Error> { e.into() })?;
+        let stats = result?;
+        eprintln!("Presentation exited: {} frames, {} native buffer submissions", stats.frames, stats.submissions);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

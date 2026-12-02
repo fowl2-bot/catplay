@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# Standalone desktop experiments retain their own lockfiles.
+exclude = ["experiments/catplay_desktop", "experiments/catplay_desktop_receiver", "experiments/catplay_desktop_mic", "experiments/catplay_wifi_direct"]
 members = [
     "bluetooth/catplay_bt",
     "bluetooth/catplay_iap2_bt",
