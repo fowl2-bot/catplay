@@ -689,8 +689,11 @@ dependencies = [
  "catplay_desktop_receiver",
  "catplay_hap",
  "catplay_mfi",
+ "catplay_netif",
  "catplay_util",
+ "macaddr",
  "tokio",
+ "windows 0.58.0",
 ]
 
 [[package]]

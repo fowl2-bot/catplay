@@ -11,7 +11,7 @@ mod adapter;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{find_mac_address, is_iface_running, is_mdns_v6_stable, local_addresses};
+pub use windows::{adapter_id, find_mac_address, is_iface_running, is_mdns_v6_stable, local_addresses};
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod unsupported {

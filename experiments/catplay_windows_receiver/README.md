@@ -29,3 +29,73 @@ Opt in to microphone capture with `--microphone` only when needed.
 
 Existing numeric loopback signer addresses remain supported in place of
 `--local-mfi-dir DIR`. The direct local mode opens no signer listener.
+
+## Existing LAN (Windows, experimental)
+
+Connect the PC and iPhone to the same trusted WPA personal WLAN beforehand.
+Disable router client isolation for those two clients. No hotspot is required.
+Bluetooth must remain on for the iAP2 bootstrap.
+
+Use `--check-existing-lan IFACE SSID` to check the actual connected WLAN,
+its adapter identity, and its scoped IPv4 / IPv6 link-local addresses, without
+starting Bluetooth or requesting the passphrase.
+
+Pair the iPhone through Windows Bluetooth settings first. Use `--existing-lan`
+on the live command and select the phone by name/number in the interactive
+console. The address is resolved internally from the selected paired Classic
+device; no manual MAC entry is required. This mode accepts that peer only over
+the existing authenticated/encrypted RFCOMM service, and never reuses an
+unrelated cached peer. Supply the matching WLAN passphrase in
+`CATPLAY_LAN_WIFI_PASSWORD` locally for this launch; the receiver does not
+generate or save this password. The optional `launch-existing-lan.ps1` helper retrieves the exact connected WPA2/WPA3 personal profile through the Windows WLAN API when permitted, otherwise prompts locally after verifying profile security. It does not export the profile or print the key. The current iAP2 Wi-Fi configuration uses the existing WPA2/WPA3 transition enum; it cannot upgrade an AP or force SAE. The password is sent
+to the selected phone as part of normal iAP2 Wi-Fi configuration. Do not put
+the password on the command line, in a log, or in source control.
+
+Example (PowerShell, with an already configured local credential directory):
+
+```powershell
+$secret = Read-Host 'Current WLAN WPA passphrase' -AsSecureString
+$env:CATPLAY_LAN_WIFI_PASSWORD = [System.Net.NetworkCredential]::new('', $secret).Password
+try {
+    .\catplay-windows-receiver.exe --live default WiFi 'Your SSID' --local-mfi-dir "$env:USERPROFILE\catplay-certs\mfi" --existing-lan
+} finally {
+    Remove-Item Env:CATPLAY_LAN_WIFI_PASSWORD -ErrorAction SilentlyContinue
+}
+```
+
+Replace the illustrative interface and SSID with your actual values. An optional separate `--state-dir` retains CarPlay pairing identity,
+but the infrastructure passphrase is not saved there. No AP, routes, firewall
+or WLAN association are changed. The receiver stops on detected profile or
+scoped address changes. Requires the selected network to have usable IPv4 and
+IPv6 link-local addresses; this is not a Bluetooth-free bootstrap.
+
+Prior art: DiPlay Existing Wi-Fi / Same LAN (#223, released 2026-10-04):
+https://github.com/shihabal3amri/DiPlay/blob/main/docs/EXISTING_WIFI.md
+
+### Live playback diagnostics
+
+The window title reports newly displayed decoded frames per elapsed second
+(and the negotiated FPS when available), not redraws. Once per second stderr
+reports decoded frames, window submissions, mean/max decode duration and
+maximum presentation-deadline lateness before native submission. These are
+application-level measurements, not monitor refresh or end-to-end latency.
+
+The receiver also reports valid visible input frames and accepted queue frames
+per second, queue depth, overflow and keyframe-wait deltas, and main/alternate
+PCM short-read frames and callback lock misses per measurement interval.
+Short reads count missing source PCM frames, not measured device underruns;
+alternate/prompt streams may legitimately be idle. A busy source snapshot is
+skipped rather than blocking audio, and the next successful sample covers the
+actual elapsed interval. No media payload or credentials are logged.
+
+Additional frame pacing diagnostics (`video_pacing` and `video_queue`) measure
+signed presentation deadline lead at decoder submission, decoded-frame hold
+time, application submission lateness, deviation from successive scheduled
+presentation intervals, redraws and waiting ticks. The update-call duration
+includes the window library's frame-rate limiter and is not display scanout
+latency. The late-over-period count uses the most recently sampled negotiated
+frame rate. Queue statistics report current encoded bytes, oldest residence,
+timestamp span, mean popped-frame residence and lifetime peak. They distinguish
+actual queuing delay from configured capacity; popped frames include packets
+subsequently rejected by timestamp validation. These diagnostics do not change
+frame pacing or queue admission.

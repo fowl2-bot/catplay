@@ -37,6 +37,13 @@ pub type BluetoothResult<T> = Result<T, BluetoothError>;
 
 type ConnectionHandler = Arc<dyn Fn(WindowsRfcommStream) -> bool + Send + Sync>;
 
+// Opt-in, fixed stage labels only. Never emit addresses or packet contents.
+fn bt_trace(stage: &str) {
+    if std::env::var_os("CATPLAY_BT_DIAGNOSTICS").is_some_and(|v| v == "1") {
+        eprintln!("BT_PHASE={stage}");
+    }
+}
+
 fn uuid(value: &str) -> BluetoothResult<GUID> {
     GUID::try_from(value).map_err(|err| {
         BluetoothError::Windows(WindowsBluetoothError::WinRt {
@@ -55,6 +62,7 @@ pub struct BluetoothManager {
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
     registration_live: tokio::sync::watch::Sender<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
+    allowed_peer: Option<MacAddr6>,
     service: Option<WindowsRfcommService>,
     accept_task: Option<tokio::task::JoinHandle<()>>,
     handler: Option<ConnectionHandler>,
@@ -78,6 +86,7 @@ impl BluetoothManager {
             last_connect: Default::default(),
             registration_live: tokio::sync::watch::channel(false).0,
             admission: Arc::new(|| true),
+            allowed_peer: None,
             service: None,
             accept_task: None,
             handler: None,
@@ -137,14 +146,18 @@ impl BluetoothManager {
         self.registration_live = tokio::sync::watch::channel(true).0;
         let registration = self.registration_live.subscribe();
 
+        bt_trace("checking_adapter_and_radio");
         let mac = windows_bluetooth_address(&self.adapter).await?;
+        bt_trace("adapter_radio_ready");
         self.mac_addr = Some(mac.to_string());
 
         let service_uuid = if self.server { IAP_CLIENT_UUID } else { IAP_SERVER_UUID };
+        bt_trace("registering_rfcomm");
         let (service, mut incoming) = WindowsRfcommService::start(&self.adapter, uuid(service_uuid)?).await?;
         let service_registration = service.registration();
         self.service = Some(service);
         self.enabled = true;
+        bt_trace("rfcomm_registered");
 
         let handler = self.make_handler();
         self.handler = Some(handler.clone());
@@ -165,6 +178,7 @@ impl BluetoothManager {
                         }
                         stream = incoming.recv() => {
                             let Some(stream) = stream else { return; };
+                            bt_trace("incoming_rfcomm");
                             if !registration_admitted(&accept_registration, admission.as_ref()) {
                                 drop(stream);
                                 continue;
@@ -185,6 +199,7 @@ impl BluetoothManager {
         let registration = self.registration_live.subscribe();
         let admission = self.admission.clone();
         let csm = self.csm.clone();
+        let allowed_peer = self.allowed_peer;
         let server = self.server;
         let handle = tokio::runtime::Handle::current();
         let last_connect = self.last_connect.clone();
@@ -207,6 +222,12 @@ impl BluetoothManager {
             if !registration_admitted(&registration, admission.as_ref()) {
                 return false;
             }
+            if allowed_peer.is_some_and(|allowed| allowed != peer) {
+                bt_trace("peer_rejected");
+                warn!("Rejected RFCOMM peer outside explicit LAN peer allowlist");
+                return false;
+            }
+            bt_trace("peer_admitted");
             info!("New Bluetooth iAP2 conn from peer: {}", peer);
             last_connect.lock().unwrap().replace(peer);
 
@@ -223,12 +244,14 @@ impl BluetoothManager {
                 let session = (csm)();
                 let task = AsyncClient::new(server, CsmRemote::bluetooth(peer, local), session);
                 let mut t = AsyncClientStream::new(task.0, task.1, app);
+                bt_trace("iap2_session_started");
                 while_registration_live(registration, async {
                     loop {
                         if !admission() {
                             return;
                         }
                         if let Err(err) = t.reconcile().await {
+                            bt_trace("iap2_session_ended_or_error");
                             warn!("Reached final/error state for Bluetooth iAP2 session with {}: {}", peer, err);
                             return;
                         }
@@ -236,6 +259,7 @@ impl BluetoothManager {
                     }
                 })
                 .await;
+                bt_trace("rfcomm_session_closing");
                 bridge.abort();
                 match bridge.await {
                     Ok(Ok(())) => {}
@@ -259,6 +283,7 @@ impl BluetoothManager {
         }
         Some(BluetoothPager {
             adapter: self.adapter.clone(),
+            allowed_peer: self.allowed_peer,
             registration: self.registration_live.subscribe(),
             admission: self.admission.clone(),
             handler: Some(handler),
@@ -274,6 +299,11 @@ impl BluetoothManager {
         }
         self.service.take();
         self.enabled = false;
+    }
+
+    /// Must be set before starting registration; handlers snapshot the pin.
+    pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
+        self.allowed_peer = Some(peer);
     }
 
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
@@ -294,6 +324,7 @@ impl Drop for BluetoothManager {
 #[derive(Clone)]
 pub struct BluetoothPager {
     adapter: String,
+    allowed_peer: Option<MacAddr6>,
     registration: tokio::sync::watch::Receiver<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     handler: Option<ConnectionHandler>,
@@ -306,11 +337,16 @@ impl BluetoothPager {
         }
         let peer = MacAddr6::from_str(addr)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Bluetooth peer address"))?;
+        if self.allowed_peer.is_some_and(|allowed| allowed != peer) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth peer is outside explicit LAN peer allowlist").into());
+        }
         if !registration_admitted(&self.registration, self.admission.as_ref()) || !admit() {
             return Err(BluetoothError::ProfileLost);
         }
         let handler = self.handler.clone().ok_or(BluetoothError::ProfileLost)?;
+        bt_trace("outbound_rfcomm_connecting");
         let stream = WindowsRfcommStream::connect(peer, uuid(IAP_CLIENT_UUID)?).await?;
+        bt_trace("outbound_rfcomm_connected");
         if !registration_admitted(&self.registration, self.admission.as_ref()) || !admit() {
             return Err(BluetoothError::ProfileLost);
         }
