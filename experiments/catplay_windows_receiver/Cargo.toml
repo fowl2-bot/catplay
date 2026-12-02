@@ -9,6 +9,7 @@ publish = false
 [features]
 default = ["desktop"]
 desktop = ["catplay_desktop/desktop"]
+desktop-mic = ["desktop", "catplay_desktop_receiver/cpal-capture"]
 
 [dependencies]
 catplay_carplay_rx_gadget = { path = "../../catplay_carplay_rx_gadget" }

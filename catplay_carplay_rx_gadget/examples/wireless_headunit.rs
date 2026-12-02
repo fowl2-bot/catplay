@@ -188,13 +188,14 @@ impl ScreenReceiverSink for FrameProbe {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>, bool), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: wireless_headunit --live HCI IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR]; set CATPLAY_LAB_WIFI_PASSWORD or use --state-dir".into(),
+            "usage: wireless_headunit --live HCI IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR] [--microphone]; set CATPLAY_LAB_WIFI_PASSWORD or use --state-dir".into(),
         );
     }
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
+    let mut microphone = false;
     let mut i = 5;
     while i < args.len() {
         match args[i].as_str() {
@@ -203,11 +204,17 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option
                 let dir = args.get(i).ok_or("--state-dir requires a value")?;
                 state_dir = Some(PathBuf::from(dir));
             }
+            "--microphone" => {
+                if !cfg!(feature = "desktop-mic") {
+                    return Err("--microphone requires a build with the desktop-mic feature".into());
+                }
+                microphone = true;
+            }
             unknown => return Err(format!("unknown argument: {unknown}").into()),
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir, microphone))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -241,7 +248,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (hci, iface, ssid, mfi_addr, state_dir) = parse_args(&args)?;
+    let (hci, iface, ssid, mfi_addr, state_dir, microphone) = parse_args(&args)?;
     let addr = signer_address(&mfi_addr)?;
     let password = resolve_password(state_dir.as_ref())?;
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
@@ -261,6 +268,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("MFi backend returned empty certificate".into());
     }
     eprintln!("MFi certificate available (not logged)");
+    #[cfg(not(feature = "desktop"))]
+    let _ = microphone;
     #[cfg(not(feature = "desktop"))]
     return tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut receiver = CarPlayWirelessGadget::new(
@@ -309,8 +318,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some(path) => settings::load_settings_or_default(path)?,
             None => DesktopSettings::default(),
         };
-        let display = initial.negotiated_display();
-        let desktop = Arc::new(Desktop::with_display_config(display.width, display.height, u32::from(display.fps)));
+        let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
         let mut panel = SettingsPanel::new(initial);
         let reconnect = Arc::new(AtomicBool::new(false));
         let worker_reconnect = reconnect.clone();
@@ -419,12 +427,21 @@ mod tests {
     }
 
     #[test]
+    fn microphone_flag_requires_capture_feature() {
+        let args = ["--live", "hci0", "wlan0", "ssid", "127.0.0.1:19002", "--microphone"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        if cfg!(feature = "desktop-mic") { assert!(parse_args(&args).unwrap().5); }
+        else { assert!(parse_args(&args).is_err()); }
+    }
+
+    #[test]
     fn parse_args_accepts_optional_state_dir() {
         let args = ["--live", "hci0", "wlan0", "ssid", "127.0.0.1:19002", "--state-dir", "/tmp/state"]
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let (_, _, _, _, state) = parse_args(&args).unwrap();
+        let (_, _, _, _, state, microphone) = parse_args(&args).unwrap();
+        assert!(!microphone);
         assert_eq!(state, Some(PathBuf::from("/tmp/state")));
     }
 }

@@ -34,10 +34,10 @@ fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
     Ok(addr)
 }
 
-fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>), Box<dyn Error>> {
+fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option<PathBuf>, bool), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID LOOPBACK_MFI_ADDR [--state-dir DIR] [--microphone]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -46,6 +46,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option
         );
     }
     let mut state_dir = std::env::var_os("CATPLAY_RECEIVER_STATE_DIR").map(PathBuf::from);
+    let mut microphone = false;
     let mut i = 5;
     while i < args.len() {
         match args[i].as_str() {
@@ -54,11 +55,17 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, String, Option
                 let dir = args.get(i).ok_or("--state-dir requires a value")?;
                 state_dir = Some(PathBuf::from(dir));
             }
+            "--microphone" => {
+                if !cfg!(feature = "desktop-mic") {
+                    return Err("--microphone requires a build with the desktop-mic feature".into());
+                }
+                microphone = true;
+            }
             unknown => return Err(format!("unknown argument: {unknown}").into()),
         }
         i += 1;
     }
-    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir))
+    Ok((args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), state_dir, microphone))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
@@ -108,7 +115,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = bootstrap::shutdown_flag();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, mfi_addr, state_dir) = parse_args(&args)?;
+    let (bt_adapter, iface, ssid, mfi_addr, state_dir, microphone) = parse_args(&args)?;
     let addr = signer_address(&mfi_addr)?;
     let password = resolve_password(state_dir.as_ref())?;
 
@@ -136,8 +143,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(path) => settings::load_settings_or_default(path)?,
         None => DesktopSettings::default(),
     };
-    let display = initial.negotiated_display();
-    let desktop = Arc::new(Desktop::with_display_config(display.width, display.height, u32::from(display.fps)));
+    let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
     let mut panel = SettingsPanel::new(initial);
     let reconnect = Arc::new(AtomicBool::new(false));
     let worker_reconnect = reconnect.clone();

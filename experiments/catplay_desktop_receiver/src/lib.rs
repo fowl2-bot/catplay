@@ -339,6 +339,25 @@ impl Desktop {
         })), epoch)
     }
 
+    /// Construct a live desktop from launcher settings. `microphone_opt_in`
+    /// must reflect explicit operator consent (e.g. --microphone). Constructing
+    /// the factory does not open an input device; negotiated stream ownership
+    /// and recorder Start still gate actual capture.
+    pub fn from_launch_settings(settings: &catplay_desktop::settings::DesktopSettings, microphone_opt_in: bool) -> Result<Self, &'static str> {
+        let display = settings.negotiated_display();
+        if microphone_opt_in {
+            #[cfg(feature = "cpal-capture")]
+            {
+                let desktop = Self::with_cpal_microphone(MicrophonePermission::grant_user_consent(), MicrophoneConfig::default);
+                desktop.set_negotiated_display(display.width, display.height, u32::from(display.fps));
+                return Ok(desktop);
+            }
+            #[cfg(not(feature = "cpal-capture"))]
+            return Err("microphone requested but this build has no cpal-capture feature");
+        }
+        Ok(Self::with_display_config(display.width, display.height, u32::from(display.fps)))
+    }
+
     pub fn telemetry(&self) -> DesktopTelemetry {
         self.0.lock().unwrap().telemetry_snapshot()
     }
@@ -1617,6 +1636,24 @@ mod tests {
         }
         // Correct carry accounting should keep producing through most of these reads.
         assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
+    }
+
+    #[test]
+    fn launcher_microphone_requires_opt_in_and_preserves_display() {
+        let settings = catplay_desktop::settings::DesktopSettings { display_width: 1280, display_height: 720, fps: 60, ..Default::default() };
+        let disabled = Desktop::from_launch_settings(&settings, false).unwrap();
+        assert!(disabled.0.lock().unwrap().microphone_factory.is_none());
+        assert_eq!(disabled.negotiated_display(), (1280, 720, 60));
+        let enabled = Desktop::from_launch_settings(&settings, true);
+        #[cfg(feature = "cpal-capture")]
+        {
+            let enabled = enabled.unwrap();
+            assert!(enabled.0.lock().unwrap().microphone_factory.is_some());
+            assert!(enabled.0.lock().unwrap().microphone.upgrade().is_none());
+            assert_eq!(enabled.negotiated_display(), (1280, 720, 60));
+        }
+        #[cfg(not(feature = "cpal-capture"))]
+        assert!(enabled.is_err());
     }
 
     #[test]
