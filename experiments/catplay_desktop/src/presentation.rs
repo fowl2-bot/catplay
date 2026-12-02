@@ -3,7 +3,7 @@
 use crate::{
     DisplayGeometry, PcmFormat, PresentationSource, Touch, Viewport,
     audio::{AudioConverter, AudioSpec},
-    inhibit::{DisplayInhibitor, IdleInhibitorBackend, default_backend},
+    inhibit::{AsyncDisplayInhibitor, IdleInhibitorBackend, default_backend},
     software::{DecodedFrame, H264Decoder},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -763,7 +763,7 @@ fn run_source_combined(
     let gain = Arc::new(AtomicU8::new(100));
     let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
     let initial_backend = crate::audio_session::requested_backend();
-    let inhibitor = inhibitor.map(DisplayInhibitor::new);
+    let inhibitor = inhibitor.map(AsyncDisplayInhibitor::new).transpose()?;
     let start = Instant::now();
     let mut stats = PresentationStats::default();
     #[cfg(target_os = "windows")]
@@ -922,9 +922,7 @@ fn run_source_combined(
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
             if let Some(inhibitor) = inhibitor.as_ref() {
-                if let Err(err) = inhibitor.sync(active_projection) {
-                    eprintln!("display inhibitor sync failed: {err}");
-                }
+                inhibitor.sync(active_projection);
             }
             let (ww, wh) = window.get_size();
             let viewport = Viewport {

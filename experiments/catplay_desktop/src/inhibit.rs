@@ -33,6 +33,12 @@ pub trait IdleInhibitorBackend: Send + Sync + fmt::Debug {
     /// Acquire inhibition. Returns an opaque handle description for logs/tests;
     /// it must not contain secrets.
     fn acquire(&self) -> Result<String, Box<dyn Error + Send + Sync>>;
+    /// Cancellation is cooperative for synchronous backends. A successful
+    /// acquire that races cancellation must still be released by its owner.
+    fn acquire_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<String, Box<dyn Error + Send + Sync>> {
+        if cancelled() { return Err("idle inhibition cancelled".into()); }
+        self.acquire()
+    }
     /// Release inhibition previously acquired by this backend.
     fn release(&self) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Optional X11/Wayland window hint for window-scoped inhibitors.
@@ -197,6 +203,91 @@ impl<B: IdleInhibitorBackend + ?Sized> Drop for DisplayInhibitor<B> {
     fn drop(&mut self) {
         self.release_if_active();
     }
+}
+
+/// Single-owner presentation adapter. The renderer only updates an atomic
+/// desired generation and posts a coalesced notification. One worker owns
+/// all acquire/release calls, including cleanup after cancellation or Drop.
+/// No new acquisition occurs until any partial/previous hold is released.
+pub struct AsyncDisplayInhibitor {
+    state: Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+impl AsyncDisplayInhibitor {
+    const ACTIVE: u64 = 1;
+    const STOP: u64 = 2;
+    const RETRY_RELEASE: Duration = Duration::from_millis(250);
+
+    pub fn new(backend: Arc<dyn IdleInhibitorBackend>) -> std::io::Result<Self> {
+        let state = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (wake, rx) = std::sync::mpsc::sync_channel(1);
+        let worker_state = state.clone();
+        std::thread::Builder::new().name("catplay-display-inhibitor".into()).spawn(move || {
+            Self::run(backend, worker_state, rx);
+        })?;
+        Ok(Self { state, wake })
+    }
+
+    fn update(&self, flags: u64) {
+        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            if old & Self::STOP != 0 || old & 3 == flags { None }
+            else { Some((old & !3).wrapping_add(4) | flags) }
+        });
+        // Capacity one is deliberate: the atomic state is authoritative.
+        let _ = self.wake.try_send(());
+    }
+
+    pub fn sync(&self, active: bool) { self.update(if active { Self::ACTIVE } else { 0 }); }
+    pub fn release_if_active(&self) { self.sync(false); }
+
+    fn run(backend: Arc<dyn IdleInhibitorBackend>, state: Arc<std::sync::atomic::AtomicU64>, rx: std::sync::mpsc::Receiver<()>) {
+        let mut owned: Option<u64> = None;
+        let mut retry = None::<(u64, Instant)>;
+        loop {
+            let desired = state.load(Ordering::Acquire);
+            // A failed acquire may have partially succeeded. Always clean it
+            // up, even if the UI has already requested another active epoch.
+            if owned.is_some_and(|epoch| epoch != desired || epoch & Self::ACTIVE == 0) {
+                match backend.release() {
+                    Ok(()) => owned = None,
+                    Err(err) => {
+                        eprintln!("display inhibitor release failed; retrying: {err}");
+                        std::thread::sleep(Self::RETRY_RELEASE);
+                        continue;
+                    }
+                }
+            }
+            if desired & Self::STOP != 0 { break; }
+            if desired & Self::ACTIVE != 0 && owned.is_none() {
+                let wait = retry.filter(|(epoch, _)| *epoch == desired)
+                    .map(|(_, at)| at.saturating_duration_since(Instant::now())).unwrap_or_default();
+                if !wait.is_zero() {
+                    let _ = rx.recv_timeout(wait);
+                    continue;
+                }
+                let cancelled = || state.load(Ordering::Acquire) != desired;
+                match backend.acquire_cancellable(&cancelled) {
+                    Ok(_) => { owned = Some(desired); retry = None; }
+                    Err(err) => {
+                        if !cancelled() { eprintln!("display inhibitor acquire failed: {err}"); }
+                        // Mark a cleanup-required sentinel (not an active epoch).
+                        owned = Some(desired & !Self::ACTIVE);
+                        retry = Some((desired, Instant::now() + DEFAULT_ACQUIRE_RETRY_INTERVAL));
+                    }
+                }
+                continue;
+            }
+            // No backend work is needed until desired state changes.
+            if rx.recv().is_err() {
+                // Defensive: Drop normally publishes STOP before sender closes.
+                state.fetch_or(Self::STOP, Ordering::AcqRel);
+            }
+        }
+    }
+}
+impl Drop for AsyncDisplayInhibitor {
+    fn drop(&mut self) { self.update(Self::STOP); }
 }
 
 /// No-op backend for tests or platforms where inhibition is unavailable.
