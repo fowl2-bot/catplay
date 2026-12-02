@@ -8,8 +8,6 @@ param(
     [switch]$ChoosePhone,
     [switch]$ForgetPhone,
     [switch]$AllPairedPeers,
-    [switch]$Multitouch,
-    [switch]$NoFileLog,
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -116,25 +114,8 @@ try {
     if ($ChoosePhone) { $peerOptions += '--choose-phone' }
     if ($ForgetPhone) { $peerOptions += '--forget-phone' }
     if ($AllPairedPeers) { $peerOptions += '--all-paired-peers' }
-    if ($Multitouch) { $peerOptions += '--multitouch' }
-    $receiverArgs = @('--live', 'default', $Interface, $Ssid, '--local-mfi-dir',
-        $MfiDirectory, '--state-dir', $StateDirectory, '--existing-lan') + $peerOptions
-    if ($NoFileLog) {
-        & $Receiver @receiverArgs
-        $receiverExit = $LASTEXITCODE
-        Write-Host "Receiver exit: $receiverExit"
-    } else {
-        if (-not ('ReceiverConsoleLog' -as [type])) {
-            Add-Type -Path (Join-Path $PSScriptRoot 'ReceiverConsoleLog.cs')
-        }
-        $logDirectory = Join-Path $StateDirectory 'logs'
-        Write-Host "Receiver diagnostic logs: $logDirectory"
-        $receiverExit = [ReceiverConsoleLog]::Run(
-            (Resolve-Path -LiteralPath $Receiver).Path, [string[]]$receiverArgs,
-            [IO.Path]::GetFullPath($logDirectory), $env:CATPLAY_LAN_WIFI_PASSWORD,
-            16MB, 8)
-    }
-    $global:LASTEXITCODE = $receiverExit
+    & $Receiver --live default $Interface $Ssid --local-mfi-dir $MfiDirectory --state-dir $StateDirectory --existing-lan @peerOptions
+    Write-Host "Receiver exit: $LASTEXITCODE"
 } finally {
     Remove-Item Env:CATPLAY_BT_DIAGNOSTICS -ErrorAction SilentlyContinue
     Remove-Item Env:CATPLAY_LAN_WIFI_PASSWORD -ErrorAction SilentlyContinue

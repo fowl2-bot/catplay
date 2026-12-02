@@ -25,6 +25,7 @@ use catplay_mfi::{MfiDeficeRef, MfiDeviceLocal, server::MfiDeviceRemoteClient};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
+mod diagnostic_log;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetworkMode {
@@ -76,7 +77,7 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
 fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, lan::PeerOptions), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--choose-phone | --forget-phone] [--all-paired-peers]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--choose-phone | --forget-phone] [--all-paired-peers] [--no-file-log]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -165,12 +166,11 @@ fn report_error(err: &dyn Error) {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     bootstrap::install_shutdown_handlers().map_err(|e| -> Box<dyn Error> { format!("install shutdown handlers: {e}").into() })?;
     let shutdown = bootstrap::shutdown_flag();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, peer_options) = parse_args(&args)?;
+    let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, peer_options) = parse_args(args)?;
     // Validate credentials before creating persistent identity or starting radio work.
     let mfi = open_signer(&signer)?;
     if mfi.read_certificate()?.is_empty() {
@@ -389,7 +389,22 @@ fn run() -> Result<(), Box<dyn Error>> {
 fn main() {
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if diagnostic_log::enabled(&args) {
+        let result = (|| -> Result<i32, Box<dyn Error>> {
+            let state = parse_args(&args)?.4;
+            let root = state.or_else(|| std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("CatPlay")));
+            let root = root.ok_or("No local diagnostic directory; supply --state-dir or --no-file-log")?;
+            let dir = root.join("logs");
+            println!("Receiver diagnostic logs: {}",dir.display());
+            Ok(diagnostic_log::run(&args,&dir)?)
+        })();
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(err) => { report_error(err.as_ref()); std::process::exit(1); }
+        }
+    }
+    if args.first().is_some_and(|a|a=="--live") { args.retain(|a|a!="--no-file-log"); }
     let result = if args.as_slice() == ["--list-paired-peers"] {
         lan::list_paired_peers(false)
     } else if args.as_slice() == ["--list-paired-peers", "--all-paired-peers"] {
@@ -425,7 +440,7 @@ fn main() {
             Ok(())
         })()
     } else {
-        run()
+        run(&args)
     };
     bootstrap::mark_shutdown_complete();
     if let Err(err) = result {
