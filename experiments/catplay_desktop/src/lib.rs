@@ -64,6 +64,7 @@ pub enum MicrophoneState {
     Off,
     Enabled,
     Negotiated,
+    ReconnectRequired,
     Running,
     Failed,
 }
@@ -79,6 +80,7 @@ pub trait PresentationSource: Send + Sync + 'static {
     /// Optional nonblocking snapshot; diagnostic reads must not stall audio.
     fn diagnostics(&self) -> Option<SourceDiagnostics> { None }
     fn microphone_state(&self) -> MicrophoneState { MicrophoneState::Unavailable }
+    fn microphone_peak_percent(&self) -> Option<u8> { None }
 
     fn pop_video(&self) -> Option<(std::time::Instant, Frame)>;
     fn is_current(&self, generation: u64) -> bool;

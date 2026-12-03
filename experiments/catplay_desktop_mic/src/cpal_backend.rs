@@ -72,17 +72,17 @@ impl MicrophoneSource for CpalMicrophoneSource {
                 .default_input_device()
                 .ok_or_else(|| CaptureError::DeviceUnavailable("no default input device".into()))?,
             MicrophoneDevice::Named(name) => {
-                let mut found = None;
-                let devices = host
-                    .input_devices()
-                    .map_err(|e| CaptureError::DeviceUnavailable(e.to_string()))?;
-                for dev in devices {
-                    if dev.name().ok().as_deref() == Some(name.as_str()) {
-                        found = Some(dev);
-                        break;
-                    }
+                let devices = host.input_devices().map_err(|_| {
+                    CaptureError::DeviceUnavailable("input device enumeration failed".into())
+                })?;
+                let mut matching = devices.filter(|device| device.name().is_ok_and(|n| n == *name));
+                let device = matching.next().ok_or_else(|| {
+                    CaptureError::DeviceUnavailable("selected input device is disconnected".into())
+                })?;
+                if matching.next().is_some() {
+                    return Err(CaptureError::DeviceUnavailable("selected input device name is ambiguous".into()));
                 }
-                found.ok_or_else(|| CaptureError::DeviceUnavailable(name.clone()))?
+                device
             }
         };
 
@@ -317,12 +317,14 @@ fn build_stream<T: cpal::SizedSample>(
         config,
         move |data: &[T], _| {
             let Some(guard) = gate.try_running() else { return; };
+            let mut peak = 0;
             let result = (|| -> Result<(), ()> {
                 for chunk in data.chunks(input.len()) {
                     let chunk = &chunk[..chunk.len() / in_channels * in_channels];
                     if chunk.is_empty() { continue; }
                     for (dst, &sample) in input.iter_mut().zip(chunk) {
                         *dst = convert_sample(sample);
+                        peak = peak.max(dst.unsigned_abs());
                     }
                     let mut remaining = &input[..chunk.len()];
                     while !remaining.is_empty() {
@@ -355,7 +357,11 @@ fn build_stream<T: cpal::SizedSample>(
                 stat.written,
                 Ordering::Release,
             );
-            if result.is_err() { gate.fail_from_callback(); }
+            if result.is_err() {
+                gate.fail_from_callback();
+            } else {
+                guard.publish_peak(peak);
+            }
             drop(guard);
         },
         err_cb,

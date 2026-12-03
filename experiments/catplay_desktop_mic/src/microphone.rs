@@ -90,10 +90,18 @@ pub struct CaptureGate {
     phase: Arc<Mutex<GatePhase>>,
     control: AudioRecorderControl,
     committed_boundary: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
 }
 
 pub struct CaptureGuard<'a> {
     _phase: MutexGuard<'a, GatePhase>,
+    peak: &'a AtomicUsize,
+}
+
+impl CaptureGuard<'_> {
+    pub(crate) fn publish_peak(&self, peak: u16) {
+        self.peak.store(usize::from(peak.min(32768)), Ordering::Relaxed);
+    }
 }
 
 impl CaptureGate {
@@ -102,6 +110,7 @@ impl CaptureGate {
             phase: Arc::new(Mutex::new(GatePhase::Paused)),
             control,
             committed_boundary: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -119,7 +128,7 @@ impl CaptureGate {
     /// Hold this guard for every PCM commit. Drop before calling fail().
     pub fn try_running(&self) -> Option<CaptureGuard<'_>> {
         let phase = self.phase.try_lock().ok()?;
-        (*phase == GatePhase::Running && !self.control.is_failed()).then_some(CaptureGuard { _phase: phase })
+        (*phase == GatePhase::Running && !self.control.is_failed()).then_some(CaptureGuard { _phase: phase, peak: &self.peak })
     }
 
     /// Reserve the gate before a driver start/resume call. While reserved,
@@ -129,6 +138,7 @@ impl CaptureGate {
         if *phase != GatePhase::Paused || self.control.is_failed() {
             return false;
         }
+        self.peak.store(0, Ordering::Relaxed);
         *phase = GatePhase::Starting;
         true
     }
@@ -176,6 +186,7 @@ impl CaptureGate {
         let mut phase = self.lock();
         if *phase != GatePhase::Closed {
             *phase = GatePhase::Paused;
+            self.peak.store(0, Ordering::Relaxed);
             let boundary = self.committed_boundary.load(Ordering::Acquire);
             self.control.pause_at_boundary(boundary);
         }
@@ -236,6 +247,15 @@ impl MicrophoneLease {
             else if gate.is_running() { "running" }
             else { "idle" }
         } else { "negotiated" }
+    }
+
+    /// Latest callback peak in percent, available only during authorized capture.
+    pub fn peak_percent(&self) -> Option<u8> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = state.gate.as_ref()?;
+        let peak = gate.peak.load(Ordering::Relaxed);
+        (!state.revoked && gate.is_running() && !gate.failed())
+            .then_some((peak * 100 / 32768) as u8)
     }
 
     pub fn revoke(&self) {
@@ -353,7 +373,9 @@ impl SyntheticMicrophoneSource {
         let Some(state) = self.state.as_mut() else {
             return 0;
         };
-        let Some(_guard) = state.gate.try_running() else { return 0; };
+        let Some(guard) = state.gate.try_running() else { return 0; };
+        let complete_samples = samples.len() / state.channels * state.channels;
+        guard.publish_peak(samples[..complete_samples].iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
         let before = state.ring.stat().written;
         let n = state.handoff.push(&mut state.ring, samples, state.channels);
         let stat = state.ring.stat();
@@ -372,7 +394,8 @@ impl SyntheticMicrophoneSource {
         let Some(state) = self.state.as_mut() else {
             return 0;
         };
-        let Some(_guard) = state.gate.try_running() else { return 0; };
+        let Some(guard) = state.gate.try_running() else { return 0; };
+        guard.publish_peak(0);
         let samples = frames.saturating_mul(state.channels);
         let before = state.ring.stat().written;
         let n = state.handoff.push_silence(&mut state.ring, samples, state.channels);
@@ -816,6 +839,39 @@ mod tests {
         let _ = consumer.read(&mut got);
         assert_eq!(&got[..2], &[1, 2]);
         assert_eq!(&got[2..], &[0, 0]);
+    }
+
+    #[test]
+    fn peak_is_fenced_by_recorder_lifecycle() {
+        let lease = Arc::new(MicrophoneLease::default());
+        let (producer, _consumer) = RingBuffer::spsc(128);
+        let mut recorder = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        ).with_lease(lease.clone());
+        recorder.init(producer, format(1, 24_000), AudioRecorderControl::default()).unwrap();
+        assert_eq!(lease.peak_percent(), None);
+        assert_eq!(recorder.source_mut().push(&[i16::MIN]), 0);
+
+        recorder.on_event(AudioRecorderEvent::Start);
+        assert_eq!(lease.peak_percent(), Some(0));
+        recorder.source_mut().push(&[16_384, -24_576]);
+        assert_eq!(lease.peak_percent(), Some(75));
+        recorder.on_event(AudioRecorderEvent::Pause);
+        assert_eq!(lease.peak_percent(), None);
+        recorder.on_event(AudioRecorderEvent::Start);
+        assert_eq!(lease.peak_percent(), Some(0));
+        recorder.source_mut().push(&[i16::MIN]);
+        assert_eq!(lease.peak_percent(), Some(100));
+
+        let gate = lease.state.lock().unwrap().gate.clone().unwrap();
+        gate.fail_from_callback();
+        assert_eq!(lease.peak_percent(), None);
+        assert_eq!(recorder.source_mut().push(&[16_384]), 0);
+        lease.revoke();
+        assert_eq!(lease.peak_percent(), None);
+        assert_eq!(MicrophoneLease::default().peak_percent(), None);
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub struct DesktopTelemetry {
     pub alt_pcm_short_frames: u64,
 }
 
-type MicrophoneFactory = Arc<dyn Fn(Arc<MicrophoneLease>) -> AudioRecorderBox<i16> + Send + Sync>;
+type MicrophoneFactory = Arc<dyn Fn(Arc<MicrophoneLease>, Option<String>) -> AudioRecorderBox<i16> + Send + Sync>;
 
 struct Audio {
     id: u64,
@@ -244,6 +244,8 @@ struct State {
     output_audio_id: u64,
     telemetry: DesktopTelemetry,
     microphone_factory: Option<MicrophoneFactory>,
+    microphone_device: Option<String>,
+    microphone_reconnect_required: bool,
     microphone: Weak<MicrophoneLease>,
     /// Atomic playback validity epoch, bumped on every audio ownership change.
     audio_epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -329,6 +331,7 @@ impl State {
         self.bump_audio_epoch();
         self.handle = None;
         self.session = None;
+        self.microphone_reconnect_required = false;
         self.visible = false;
         self.configured = false;
         self.main_audio_visible = false;
@@ -427,6 +430,8 @@ impl Desktop {
             output_audio_id: 1,
             telemetry: DesktopTelemetry::default(),
             microphone_factory: None,
+            microphone_device: None,
+            microphone_reconnect_required: false,
             microphone: Weak::new(),
             audio_epoch: epoch.clone(),
         })), epoch, Arc::new(std::sync::atomic::AtomicU64::new(0)))
@@ -438,19 +443,12 @@ impl Desktop {
     /// and recorder Start still gate actual capture.
     pub fn from_launch_settings(settings: &catplay_desktop::settings::DesktopSettings, microphone_opt_in: bool) -> Result<Self, &'static str> {
         let display = settings.negotiated_display();
+        let desktop = Self::with_display_config(display.width, display.height, u32::from(display.fps));
+        desktop.set_microphone_device(settings.microphone_device.as_deref());
         if microphone_opt_in {
-            #[cfg(feature = "cpal-capture")]
-            {
-                let desktop = Self::with_cpal_microphone(MicrophonePermission::grant_user_consent(), MicrophoneConfig::default);
-                desktop.set_negotiated_display(display.width, display.height, u32::from(display.fps));
-                eprintln!("MIC_PERMISSION enabled=true source=launch");
-                return Ok(desktop);
-            }
-            #[cfg(not(feature = "cpal-capture"))]
-            return Err("microphone requested but this build has no cpal-capture feature");
+            desktop.set_microphone_enabled(true)?;
         }
-        eprintln!("MIC_PERMISSION enabled=false source=launch");
-        Ok(Self::with_display_config(display.width, display.height, u32::from(display.fps)))
+        Ok(desktop)
     }
 
     /// Explicit experimental opt-in. Mode is frozen on the first /info response
@@ -472,8 +470,11 @@ impl Desktop {
         #[cfg(feature = "cpal-capture")]
         {
             if s.microphone_factory.is_none() {
-                s.microphone_factory = Some(Arc::new(|lease| {
-                    let config = MicrophoneConfig::default();
+                s.microphone_factory = Some(Arc::new(|lease, device| {
+                    let config = MicrophoneConfig {
+                        device: device.map_or(Default::default(), catplay_desktop_mic::MicrophoneDevice::Named),
+                        ..Default::default()
+                    };
                     let source = catplay_desktop_mic::CpalMicrophoneSource::new(config.clone());
                     Box::new(MicrophoneCapture::new(MicrophonePermission::grant_user_consent(), config, source).with_lease(lease))
                 }));
@@ -483,6 +484,18 @@ impl Desktop {
         }
         #[cfg(not(feature = "cpal-capture"))]
         Err("microphone capture unavailable in this build")
+    }
+
+    /// An endpoint change fences the old recorder and takes effect after reconnect.
+    pub fn set_microphone_device(&self, device: Option<&str>) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if s.microphone_device.as_deref() == device {
+            return false;
+        }
+        s.revoke_microphone();
+        s.microphone_device = device.map(str::to_owned);
+        s.microphone_reconnect_required = s.session.is_some();
+        s.microphone_reconnect_required
     }
 
     pub fn microphone_enabled(&self) -> bool {
@@ -501,7 +514,7 @@ impl Desktop {
         F: Fn() -> (MicrophoneConfig, S) + Send + Sync + 'static,
     {
         let desktop = Self::new();
-        desktop.0.lock().unwrap().microphone_factory = Some(Arc::new(move |lease| {
+        desktop.0.lock().unwrap().microphone_factory = Some(Arc::new(move |lease, _device| {
             let (config, source) = factory();
             Box::new(MicrophoneCapture::new(permission, config, source).with_lease(lease))
         }));
@@ -1033,11 +1046,17 @@ impl PresentationSource for Desktop {
             pcm_lock_misses: self.2.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
+    fn microphone_peak_percent(&self) -> Option<u8> {
+        self.0.lock().unwrap().microphone.upgrade()?.peak_percent()
+    }
+
     fn microphone_state(&self) -> catplay_desktop::MicrophoneState {
         let s = self.0.lock().unwrap();
         if s.microphone_factory.is_none() {
             if cfg!(feature = "cpal-capture") { catplay_desktop::MicrophoneState::Off }
             else { catplay_desktop::MicrophoneState::Unavailable }
+        } else if s.microphone_reconnect_required {
+            catplay_desktop::MicrophoneState::ReconnectRequired
         } else if let Some(lease) = s.microphone.upgrade() {
             match lease.capture_status() {
                 "running" => catplay_desktop::MicrophoneState::Running,
@@ -1389,7 +1408,7 @@ impl AirPlayReceiverSink for Receiver {
     ) -> RtspResult<AudioRecorderBox<i16>> {
         if catplay_desktop::diagnostics::diagnostic() { eprintln!("MIC_SETUP session={:?} stream={stream:?} type={audio_type:?} rate={} channels={} bits={}",
             self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel); }
-        let (factory, lease) = {
+        let (factory, lease, device) = {
             let mut s = self.desktop.0.lock().unwrap();
             if self.id.is_none() || s.session != self.id {
                 eprintln!("MIC_REJECT reason=stale_session");
@@ -1400,6 +1419,9 @@ impl AirPlayReceiverSink for Receiver {
                 || !matches!(format.channels_per_frame, 1 | 2) || format.sample_rate == 0 {
                 eprintln!("MIC_REJECT reason=ownership_or_format main_owned={} duplex_present={}", s.main_audio_visible,
                     s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream)));
+                return Err(RtspError::NotSupported);
+            }
+            if s.microphone_reconnect_required {
                 return Err(RtspError::NotSupported);
             }
             let factory = s.microphone_factory.clone().ok_or_else(|| {
@@ -1413,10 +1435,10 @@ impl AirPlayReceiverSink for Receiver {
             let lease = Arc::new(MicrophoneLease::default());
             s.microphone = Arc::downgrade(&lease);
             s.lab_event("Microphone lease created");
-            (factory, lease)
+            (factory, lease, s.microphone_device.clone())
         };
         if catplay_desktop::diagnostics::diagnostic() { eprintln!("MIC_ACCEPT session={:?} stream={stream:?}", self.id); }
-        Ok(factory(lease))
+        Ok(factory(lease, device))
     }
 
 }
@@ -2340,10 +2362,17 @@ mod tests {
 
     #[test]
     fn launcher_microphone_requires_opt_in_and_preserves_display() {
-        let settings = catplay_desktop::settings::DesktopSettings { display_width: 1280, display_height: 720, fps: 60, ..Default::default() };
+        let settings = catplay_desktop::settings::DesktopSettings {
+            display_width: 1280,
+            display_height: 720,
+            fps: 60,
+            microphone_device: Some("USB Mic".into()),
+            ..Default::default()
+        };
         let disabled = Desktop::from_launch_settings(&settings, false).unwrap();
         assert!(disabled.0.lock().unwrap().microphone_factory.is_none());
         assert_eq!(disabled.negotiated_display(), (1280, 720, 60));
+        assert_eq!(disabled.0.lock().unwrap().microphone_device.as_deref(), Some("USB Mic"));
         let enabled = Desktop::from_launch_settings(&settings, true);
         #[cfg(feature = "cpal-capture")]
         {
@@ -2393,8 +2422,14 @@ mod tests {
             assert!(!control.is_running());
             mic.on_event(AudioRecorderEvent::Start);
             assert!(control.is_running());
-            drop(playback);
+            assert!(d.set_microphone_device(Some("USB Mic")));
             assert!(control.is_failed());
+            assert!(d.microphone_enabled());
+            assert_eq!(d.microphone_state(), catplay_desktop::MicrophoneState::ReconnectRequired);
+            assert!(block_on(receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format)).is_err());
+            drop(playback);
+            d.0.lock().unwrap().revoke_ownership();
+            assert_eq!(d.microphone_state(), catplay_desktop::MicrophoneState::Enabled);
             mic.on_event(AudioRecorderEvent::Start);
             assert!(!control.is_running());
         }

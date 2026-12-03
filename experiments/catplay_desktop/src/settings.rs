@@ -157,6 +157,8 @@ pub struct DesktopSettings {
     pub window_position: Option<(i32,i32)>,
     pub audio_backend: AudioBackend,
     pub audio_device: Option<String>,
+    /// Exact input endpoint name. None follows the system default.
+    pub microphone_device: Option<String>,
     pub volume_percent: u8,
     pub log_level: crate::diagnostics::Level,
     pub auto_reconnect: bool,
@@ -176,6 +178,7 @@ impl Default for DesktopSettings {
             window_position: None,
             audio_backend: AudioBackend::Auto,
             audio_device: None,
+            microphone_device: None,
             volume_percent: 100,
             log_level: crate::diagnostics::Level::Normal,
             auto_reconnect: true,
@@ -299,6 +302,11 @@ impl DesktopSettings {
                 return Err(SettingsError::Invalid("audio_device too long".into()));
             }
         }
+        if self.microphone_device.as_ref().is_some_and(|name| {
+            name.trim().is_empty() || name.len() > 256 || name.contains('\0')
+        }) {
+            return Err(SettingsError::Invalid("invalid microphone endpoint name".into()));
+        }
         Ok(())
     }
 
@@ -384,6 +392,7 @@ impl DesktopSettings {
             "window_position": self.window_position,
             "audio_backend": self.audio_backend.label(),
             "audio_device": self.audio_device,
+            "microphone_device": self.microphone_device,
             "volume_percent": self.volume_percent,
             "log_level": self.log_level.label().to_ascii_lowercase(),
             // Older builds still understand their binary diagnostic toggle.
@@ -430,6 +439,11 @@ impl DesktopSettings {
                 serde_json::Value::String(sv) => Some(sv.clone()),
                 _ => return Err(SettingsError::Invalid("audio_device must be string or null".into())),
             };
+        }
+        if let Some(x) = obj.get("microphone_device").filter(|value| !value.is_null()) {
+            s.microphone_device = Some(x.as_str().ok_or_else(|| {
+                SettingsError::Invalid("microphone_device must be string or null".into())
+            })?.to_owned());
         }
         if let Some(x) = obj.get("volume_percent") { s.volume_percent = json_u8(x, "volume_percent")?; }
         if let Some(x) = obj.get("log_level") {
@@ -893,6 +907,7 @@ mod tests {
         s.log_level = crate::diagnostics::Level::Trace;
         s.auto_reconnect = false;
         s.audio_device = Some("USB DAC".into());
+        s.microphone_device = Some(" USB Microphone ".into());
         save_settings(&path, &s).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, s);

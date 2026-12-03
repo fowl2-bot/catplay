@@ -52,6 +52,7 @@ enum Field {
     AudioBackend,
     AudioDevice,
     Volume,
+    MicrophoneDevice,
     Microphone,
     Trace,
     AutoReconnect,
@@ -62,7 +63,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 16] = [
+    const ALL: [Field; 17] = [
         Field::Resolution,
         Field::Fps,
         Field::Aspect,
@@ -72,6 +73,7 @@ impl Field {
         Field::AudioBackend,
         Field::AudioDevice,
         Field::Volume,
+        Field::MicrophoneDevice,
         Field::Microphone,
         Field::Trace,
         Field::AutoReconnect,
@@ -92,6 +94,7 @@ impl Field {
             Field::AudioBackend => "Audio backend",
             Field::AudioDevice => "Output device",
             Field::Volume => "Volume",
+            Field::MicrophoneDevice => "Input device",
             Field::Microphone => "Microphone (Enter)",
             Field::Trace => "Logging",
             Field::AutoReconnect => "Auto reconnect",
@@ -122,6 +125,8 @@ pub struct SettingsPanel {
     active_display: Option<(u16, u16, u32)>,
     status: String,
     audio_devices: Vec<String>,
+    microphone_devices: Vec<String>,
+    microphone_peak: Option<u8>,
     monitors:Vec<MonitorChoice>,
     audio_status: String,
     microphone_state: crate::MicrophoneState,
@@ -139,6 +144,8 @@ impl SettingsPanel {
             active_display: None,
             status: String::new(),
             audio_devices: Vec::new(),
+            microphone_devices: Vec::new(),
+            microphone_peak: None,
             monitors:Vec::new(),
             audio_status: "waiting".into(),
             microphone_state: crate::MicrophoneState::Unavailable,
@@ -152,6 +159,26 @@ impl SettingsPanel {
         names.sort();
         names.dedup();
         self.audio_devices = names;
+    }
+
+    pub(crate) fn set_microphone_devices(&mut self, mut names: Vec<String>) {
+        names.retain(|name| !name.trim().is_empty() && name.len() <= 256 && !name.contains('\0'));
+        names.sort();
+        let mut names = names.into_iter().peekable();
+        self.microphone_devices.clear();
+        while let Some(name) = names.next() {
+            if names.peek() == Some(&name) {
+                while names.peek() == Some(&name) {
+                    names.next();
+                }
+            } else {
+                self.microphone_devices.push(name);
+            }
+        }
+    }
+
+    pub(crate) fn set_microphone_peak(&mut self, peak: Option<u8>) {
+        self.microphone_peak = peak;
     }
 
     pub(crate) fn set_monitors(&mut self,choices:Vec<MonitorChoice>){self.monitors=choices;}
@@ -300,6 +327,18 @@ impl SettingsPanel {
                 if self.settings.audio_device.is_some() {
                     self.settings.audio_backend = AudioBackend::SystemDefault;
                 }
+            }
+            Field::MicrophoneDevice => {
+                if self.microphone_state == crate::MicrophoneState::Unavailable {
+                    return UiAction::None;
+                }
+                let current = self.settings.microphone_device.as_ref()
+                    .and_then(|name| self.microphone_devices.iter().position(|entry| entry == name))
+                    .map_or(0, |index| index as i32 + 1);
+                let next = (current + dir).rem_euclid(self.microphone_devices.len() as i32 + 1);
+                self.settings.microphone_device = if next == 0 { None } else {
+                    Some(self.microphone_devices[next as usize - 1].clone())
+                };
             }
             Field::Volume => {
                 let v = self.settings.volume_percent as i32 + dir * 5;
@@ -467,13 +506,21 @@ impl SettingsPanel {
                 backend => backend.label().into(),
             },
             Field::AudioDevice => self.settings.audio_device.clone().unwrap_or_else(|| "Default".into()),
+            Field::MicrophoneDevice => match &self.settings.microphone_device {
+                _ if self.microphone_state == crate::MicrophoneState::Unavailable => "Unavailable".into(),
+                None => "System default".into(),
+                Some(name) if self.microphone_devices.contains(name) => name.clone(),
+                Some(name) => format!("{name} (unavailable)"),
+            },
             Field::Volume => format!("{}%", self.settings.volume_percent),
             Field::Microphone => match self.microphone_state {
                 crate::MicrophoneState::Unavailable => "Unavailable".into(),
                 crate::MicrophoneState::Off => "Off".into(),
                 crate::MicrophoneState::Enabled => "Enabled (idle)".into(),
                 crate::MicrophoneState::Negotiated => "Stream negotiated".into(),
-                crate::MicrophoneState::Running => "Capturing".into(),
+                crate::MicrophoneState::ReconnectRequired => "Reconnect required".into(),
+                crate::MicrophoneState::Running => self.microphone_peak
+                    .map_or_else(|| "Capturing".into(), |peak| format!("Capturing | Peak {peak}%")),
                 crate::MicrophoneState::Failed => "Failed / revoked".into(),
             },
             Field::Trace => match crate::diagnostics::override_level() {
@@ -712,6 +759,21 @@ mod tests {
         assert_eq!(panel.handle_key(Key::Enter),UiAction::ControlWindowRequested);
         assert!(!panel.dirty());
         assert!(!panel.reconnect_required());
+    }
+
+    #[test]
+    fn input_endpoint_selection_preserves_permission_and_hides_duplicate_names() {
+        let mut panel = SettingsPanel::new(DesktopSettings::default());
+        panel.toggle();
+        panel.set_microphone_state(crate::MicrophoneState::Off);
+        panel.set_microphone_devices(vec!["USB Mic".into(), "Duplicate".into(), "Duplicate".into()]);
+        panel.selected = Field::ALL.iter().position(|field| *field == Field::MicrophoneDevice).unwrap();
+        assert_eq!(panel.handle_key(UiKey::Right), UiAction::SettingsChanged);
+        assert_eq!(panel.settings().microphone_device.as_deref(), Some("USB Mic"));
+        assert_eq!(panel.handle_key(UiKey::Enter), UiAction::None);
+        assert_eq!(panel.handle_key(UiKey::Right), UiAction::SettingsChanged);
+        assert_eq!(panel.settings().microphone_device, None);
+        assert_eq!(panel.field_value(Field::Microphone), "Off");
     }
 
     #[test]

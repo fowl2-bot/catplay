@@ -32,6 +32,7 @@ impl PresentationSource for VolumeSource {
     fn supports_controls(&self) -> bool { self.inner.supports_controls() }
     fn send_control(&self, generation: u64, action: crate::input::Action) -> bool { self.inner.send_control(generation, action) }
     fn microphone_state(&self) -> crate::MicrophoneState { self.inner.microphone_state() }
+    fn microphone_peak_percent(&self) -> Option<u8> { self.inner.microphone_peak_percent() }
     fn diagnostics(&self) -> Option<crate::SourceDiagnostics> { self.inner.diagnostics() }
     fn lab_observation(&self) -> Option<crate::lab::Observation> { self.inner.lab_observation() }
     fn lab_command(&self,cmd:crate::lab::Command,generation:u64)->Option<crate::lab::Receipt>{self.inner.lab_command(cmd,generation)}
@@ -881,7 +882,7 @@ fn run_source_combined(
     let mut frame_period_ms = None;
     #[cfg(windows)]
     let mut last_gpu_serial = None;
-    let mut device_scan: Option<std::sync::mpsc::Receiver<Vec<String>>> = None;
+    let mut device_scan: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
@@ -913,6 +914,7 @@ fn run_source_combined(
                 }
             } else if let Some(panel) = ui.as_deref_mut() {
                 panel.set_microphone_state(source.microphone_state());
+                panel.set_microphone_peak(panel.visible().then(|| source.microphone_peak_percent()).flatten());
                 for key in &keys {
                     let action = panel.handle_key((*key).into());
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
@@ -955,18 +957,23 @@ fn run_source_combined(
                 if ui_visible && !panel_was_visible && device_scan.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     if std::thread::Builder::new().name("catplay-device-list".into()).spawn(move || {
-                        let names = cpal::default_host().output_devices().map(|devices| {
+                        let host = cpal::default_host();
+                        let outputs = host.output_devices().map(|devices| {
                             devices.take(128).filter_map(|device| device.name().ok()).collect()
                         }).unwrap_or_default();
-                        let _ = tx.send(names);
+                        let inputs = host.input_devices().map(|devices| {
+                            devices.filter_map(|device| device.name().ok()).collect()
+                        }).unwrap_or_default();
+                        let _ = tx.send((outputs, inputs));
                     }).is_ok() {
                         device_scan = Some(rx);
                     }
                 }
                 if let Some(rx) = device_scan.as_ref() {
                     match rx.try_recv() {
-                        Ok(names) => {
-                            panel.set_audio_devices(names);
+                        Ok((outputs, inputs)) => {
+                            panel.set_audio_devices(outputs);
+                            panel.set_microphone_devices(inputs);
                             device_scan = None;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => device_scan = None,

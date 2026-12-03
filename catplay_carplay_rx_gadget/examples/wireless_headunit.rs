@@ -383,6 +383,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let mut on_action = |action: UiAction, settings: &DesktopSettings| {
             automatic.store(settings.auto_reconnect, Ordering::Release);
             let needs_reconnect = desktop.apply_desktop_settings(settings);
+            let input_changed = desktop.set_microphone_device(settings.microphone_device.as_deref());
             match action {
                 UiAction::MicrophoneRequested(enabled) => {
                     match desktop.set_microphone_enabled(enabled) {
@@ -398,6 +399,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     reconnect.store(true, Ordering::Release);
                     Some("Restart requested; waiting for active session confirmation".into())
                 }
+                UiAction::SettingsChanged if input_changed => Some("Input endpoint changed; select Request reconnect to apply".into()),
                 UiAction::SettingsChanged if needs_reconnect => Some("Display staged; select Request reconnect to apply".into()),
                 UiAction::SettingsChanged => Some("Settings updated; save to persist".into()),
                 _ => None,
