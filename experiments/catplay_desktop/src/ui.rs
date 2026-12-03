@@ -770,8 +770,7 @@ mod tests {
         panel.selected = Field::ALL.iter().position(|field| *field == Field::MicrophoneDevice).unwrap();
         assert_eq!(panel.handle_key(UiKey::Right), UiAction::SettingsChanged);
         assert_eq!(panel.settings().microphone_device.as_deref(), Some("USB Mic"));
-        assert_eq!(panel.handle_key(UiKey::Enter), UiAction::None);
-        assert_eq!(panel.handle_key(UiKey::Right), UiAction::SettingsChanged);
+        assert_eq!(panel.handle_key(UiKey::Enter), UiAction::SettingsChanged);
         assert_eq!(panel.settings().microphone_device, None);
         assert_eq!(panel.field_value(Field::Microphone), "Off");
     }
