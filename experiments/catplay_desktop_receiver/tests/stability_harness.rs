@@ -371,12 +371,12 @@ fn synthetic_h264_and_pcm_playback_pipeline_measures_decode_and_queue_latency() 
             decoded_frames += 1;
         }
 
-        if main_prod.stat().free >= scratch_main.len() {
+        if main_prod.capacity() - main_prod.stat().readable >= scratch_main.len() {
             fill_sine_pcm(&mut scratch_main, &mut main_phase, 2, 16);
             main_prod.write(&scratch_main);
         }
         // Inject 4 intermittent nav prompt bursts.
-        if (step / 15) % 2 == 0 && alt_prod.stat().free >= scratch_alt.len() {
+        if (step / 15) % 2 == 0 && alt_prod.capacity() - alt_prod.stat().readable >= scratch_alt.len() {
             fill_sine_pcm(&mut scratch_alt, &mut alt_phase, 1, 8);
             alt_prod.write(&scratch_alt);
         }
@@ -676,11 +676,11 @@ fn bounded_memory_and_queue_soak_across_sustained_load() {
         assert_eq!(produced, 512);
         assert!(conv.input_scratch_capacity_frames() <= initial_scratch_cap);
 
-        if main_prod.stat().free >= main_buf.len() {
+        if main_prod.capacity() - main_prod.stat().readable >= main_buf.len() {
             fill_sine_pcm(&mut main_buf, &mut phase, 2, 16);
             main_prod.write(&main_buf);
         }
-        if chunk % 50 < 10 && alt_prod.stat().free >= alt_buf.len() {
+        if chunk % 50 < 10 && alt_prod.capacity() - alt_prod.stat().readable >= alt_buf.len() {
             fill_sine_pcm(&mut alt_buf, &mut phase, 1, 8);
             alt_prod.write(&alt_buf);
         }
