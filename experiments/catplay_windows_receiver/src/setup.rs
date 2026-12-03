@@ -289,11 +289,15 @@ mod native {
     unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
         match msg {
             win::WM_INITDIALOG => {
-                if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
-                    PHONE_NAMES.with(|names| for name in names.borrow().iter() {
-                        let text=wide(name);
-                        unsafe{win::SendMessageW(list,0x0180,WPARAM(0),LPARAM(text.as_ptr() as isize));}
-                    });
+                let populated=if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
+                    PHONE_NAMES.with(|names| names.borrow().iter().enumerate().all(|(index,name)| {
+                        let text=wide(&format!("{}. {}",index+1,name));
+                        unsafe{win::SendMessageW(list,0x0180,WPARAM(0),LPARAM(text.as_ptr() as isize)).0==index as isize}
+                    }))
+                } else {false};
+                if !populated {
+                    alert(h,"Could not populate the phone list. No device was selected.");
+                    unsafe{let _=win::EndDialog(h,0);}
                 }
                 1
             }

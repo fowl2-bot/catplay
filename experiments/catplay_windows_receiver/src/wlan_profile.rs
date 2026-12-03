@@ -80,3 +80,32 @@ fn parse_xml(xml:&HSTRING,ssid:&str)->Option<String> {
         read("/w:WLANProfile/w:MSM/w:security/w:sharedKey/w:keyType")?!="passPhrase" {return None;}
     read("/w:WLANProfile/w:MSM/w:security/w:sharedKey/w:keyMaterial")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const FIXTURE: &str = r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+      <name>Fixture</name><SSIDConfig><SSID><name>Fixture</name></SSID></SSIDConfig>
+      <MSM><security><authEncryption><authentication>WPA2PSK</authentication></authEncryption>
+      <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>test&amp;fixture</keyMaterial></sharedKey>
+      </security></MSM>
+    </WLANProfile>"#;
+
+    #[test]
+    fn saved_profile_parser_is_exact_and_fails_closed() {
+        assert_eq!(parse_xml(&HSTRING::from(FIXTURE), "Fixture").as_deref(), Some("test&fixture"));
+        assert!(parse_xml(&HSTRING::from(FIXTURE), "Different SSID").is_none());
+        for (old,new) in [
+            ("WPA2PSK","WPA2"),
+            ("<protected>false","<protected>true"),
+            ("passPhrase","networkKey"),
+            ("http://www.microsoft.com/networking/WLAN/profile/v1","urn:wrong"),
+        ] {
+            assert!(parse_xml(&HSTRING::from(FIXTURE.replace(old,new)), "Fixture").is_none());
+        }
+        let sae=FIXTURE.replace("WPA2PSK","WPA3SAE");
+        assert_eq!(parse_xml(&HSTRING::from(sae),"Fixture").as_deref(),Some("test&fixture"));
+        assert!(parse_xml(&HSTRING::from("<malformed>"),"Fixture").is_none());
+        assert!(parse_xml(&HSTRING::from(format!("<!DOCTYPE WLANProfile [<!ENTITY x 'fixture'>]>{FIXTURE}")),"Fixture").is_none());
+    }
+}
