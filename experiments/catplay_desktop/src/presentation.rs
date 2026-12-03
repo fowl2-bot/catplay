@@ -562,7 +562,8 @@ impl AudioController {
             match msg {
                 Ok(AudioOpenMsg::Ready(Ok(o))) => {
                     let p = self.pending.take().unwrap();
-                    eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen);
+                    if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen); }
+                    // No pump until the controller accepts the matching format and epoch.
                     let still_matches = pending_matches(
                         &p,
                         fmt,
@@ -573,30 +574,31 @@ impl AudioController {
                         self.epoch_seen,
                     );
                     if still_matches {
+                        // Activate only after matching acceptance; activation rechecks the epoch.
                         let mut o = o;
                         match o.activate(source, fmt, p.tag_epoch) {
                             Ok(()) => {
-                                eprintln!("[catplay-audio] activated output for fmt={:?}", fmt);
+                                if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] activated output for fmt={:?}", fmt); }
                                 self.output = Some(o);
                             }
                             Err(e) => {
-                                eprintln!("[catplay-audio] activate failed: {}", e);
+                                if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] activate failed: {}", e); }
                                 drop(o);
                                 self.schedule_retry(now, &e);
                             }
                         }
                     } else {
-                        eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)");
+                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)"); }
                         drop(o);
                     }
                 }
                 Ok(AudioOpenMsg::Ready(Err(e))) => {
                     let p = self.pending.take().unwrap();
                     if !p.cancelling {
-                        eprintln!("[catplay-audio] open failed: {} (fmt={:?})", e, p.tag_fmt);
+                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open failed: {} (fmt={:?})", e, p.tag_fmt); }
                         self.schedule_retry(now, &e);
                     } else {
-                        eprintln!("[catplay-audio] open failed but cancelled: {}", e);
+                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open failed but cancelled: {}", e); }
                     }
                 }
                 Ok(AudioOpenMsg::Cancelled) => {
@@ -631,7 +633,7 @@ impl AudioController {
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
         let requested = self.requested_backend;
-        eprintln!("[catplay-audio] start_async: fmt={:?} tag_epoch={} requested={:?}", tag_fmt, tag_epoch, requested);
+        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] start_async: fmt={:?} tag_epoch={} requested={:?}", tag_fmt, tag_epoch, requested); }
         let device = self.requested_device.clone();
         let open = self.open;
         let spawned = std::thread::Builder::new()
