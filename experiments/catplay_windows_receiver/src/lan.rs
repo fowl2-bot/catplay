@@ -3,10 +3,56 @@
 
 use std::{error::Error, net::SocketAddr};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanSnapshot {
     adapter_id: String,
     addresses: Vec<SocketAddr>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Keep,
+    Wait,
+    Resume,
+    AdapterChanged,
+}
+
+/// Only the original adapter is eligible. Callers validate the configured
+/// WLAN on every sample and stop transport while waiting for a stable sample.
+pub struct Recovery {
+    bound: LanSnapshot,
+    waiting: bool,
+    candidate: Option<LanSnapshot>,
+}
+
+impl Recovery {
+    pub fn new(bound: LanSnapshot) -> Self {
+        Self { bound, waiting: false, candidate: None }
+    }
+
+    pub fn observe(&mut self, sample: Option<LanSnapshot>, interrupted: bool) -> RecoveryAction {
+        match sample {
+            Some(sample) if sample.adapter_id != self.bound.adapter_id => RecoveryAction::AdapterChanged,
+            Some(sample) if !interrupted && !self.waiting && sample == self.bound => RecoveryAction::Keep,
+            Some(sample) if !interrupted && self.candidate.as_ref() == Some(&sample) => {
+                self.bound = sample;
+                self.waiting = false;
+                self.candidate = None;
+                RecoveryAction::Resume
+            }
+            sample => {
+                self.waiting = true;
+                self.candidate = sample;
+                RecoveryAction::Wait
+            }
+        }
+    }
+}
+
+impl LanSnapshot {
+    pub fn adapter_id(&self) -> &str {
+        &self.adapter_id
+    }
 }
 
 pub fn validate_password(password: Option<String>) -> Result<String, Box<dyn Error>> {
@@ -25,7 +71,7 @@ pub fn snapshot(iface: &str, expected_ssid: &str) -> Result<LanSnapshot, Box<dyn
         return Err("Expected an explicit 1-32 byte WLAN SSID".into());
     }
     let id = catplay_netif::adapter_id(iface)?;
-    let addresses = catplay_netif::local_addresses(iface, 0)?;
+    let addresses = catplay_netif::local_addresses(&id, 0)?;
     let normalized_id = id.trim_matches(['{', '}']).to_ascii_lowercase();
     let profiles = NetworkInformation::GetConnectionProfiles()
         .map_err(|_| "Cannot enumerate Windows connection profiles")?;
@@ -51,7 +97,7 @@ pub fn snapshot(iface: &str, expected_ssid: &str) -> Result<LanSnapshot, Box<dyn
     if matches != 1 {
         return Err("Expected exactly one active WLAN profile on the selected interface".into());
     }
-    Ok(LanSnapshot { adapter_id: normalized_id, addresses })
+    Ok(LanSnapshot { adapter_id: id, addresses })
 }
 
 #[cfg(not(windows))]
@@ -62,6 +108,36 @@ pub fn snapshot(_: &str, _: &str) -> Result<LanSnapshot, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample(adapter: &str, address: &str) -> LanSnapshot {
+        LanSnapshot { adapter_id: adapter.into(), addresses: vec![address.parse().unwrap()] }
+    }
+
+    #[test]
+    fn renumber_requires_two_matching_samples_and_never_accepts_replacement_adapter() {
+        use RecoveryAction::*;
+        let original = sample("trusted", "192.0.2.1:0");
+        let temporary = sample("trusted", "192.0.2.2:0");
+        let stable = sample("trusted", "192.0.2.3:0");
+        let mut state = Recovery::new(original.clone());
+        assert_eq!(state.observe(Some(original), false), Keep);
+        assert_eq!(state.observe(Some(temporary), false), Wait);
+        assert_eq!(state.observe(Some(stable.clone()), false), Wait);
+        assert_eq!(state.observe(Some(stable.clone()), false), Resume);
+        assert_eq!(state.observe(Some(stable), false), Keep);
+        assert_eq!(state.observe(Some(sample("other", "192.0.2.3:0")), false), AdapterChanged);
+    }
+
+    #[test]
+    fn interruption_and_failed_revalidation_reset_stability() {
+        use RecoveryAction::*;
+        let original = sample("trusted", "192.0.2.1:0");
+        let mut state = Recovery::new(original.clone());
+        assert_eq!(state.observe(Some(original.clone()), true), Wait);
+        assert_eq!(state.observe(None, false), Wait);
+        assert_eq!(state.observe(Some(original.clone()), false), Wait);
+        assert_eq!(state.observe(Some(original), false), Resume);
+    }
+
     #[test]
     fn requires_explicit_password_and_rejects_bad_lengths() {
         assert!(validate_password(None).is_err());

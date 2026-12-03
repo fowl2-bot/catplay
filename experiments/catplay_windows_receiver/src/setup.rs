@@ -189,7 +189,9 @@ mod native {
         fn reconnect(&mut self)->std::io::Result<()> {
             let input=self.input.as_mut().ok_or_else(||std::io::Error::other("Receiver is stopping"))?;
             input.write_all(b"R")?;
-            if let Ok(mut phase)=self.phase.lock(){*phase=Phase::Starting;}
+            if let Ok(mut phase) = self.phase.lock() {
+                if *phase != Phase::WaitingTrustedLan { *phase = Phase::Starting; }
+            }
             Ok(())
         }
     }

@@ -257,6 +257,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         rt.block_on(async move {
             // Recreate the transport only after the previous instance has
             // completed shutdown. Keep the same pairing identity and cache.
+            let bound_iface = lan_snapshot.as_ref().map_or_else(|| iface.clone(), |lan| lan.adapter_id().to_owned());
             let make_receiver = || {
                 let sink_desktop = sink_desktop.clone();
                 let mut gadget = CarPlayWirelessGadget::new(
@@ -265,7 +266,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 AirPlayServerShared::new(),
                 "CatPlay Windows Lab",
                 &bt_adapter,
-                &iface,
+                &bound_iface,
                 &ssid,
                 Some(&password),
                 true,
@@ -279,36 +280,65 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 gadget
             };
-            let mut receiver = make_receiver();
+            let mut receiver = Some(make_receiver());
             let mut policy = settings::ReconnectPolicy::default();
             let mut last_blocked = None;
             let mut previous = None;
             let mut projection_active = false;
             let mut last_error: Option<(String, Instant)> = None;
             let mut last_lan_check = Instant::now();
+            let mut last_iteration = last_lan_check;
+            let mut recovery = lan_snapshot.map(lan::Recovery::new);
             let mut lan_failure = None;
             while !worker_shutdown.load(Ordering::Acquire) {
-                if let Some(initial) = &lan_snapshot {
-                    if last_lan_check.elapsed() >= Duration::from_secs(2) {
-                        last_lan_check = Instant::now();
-                        match lan::snapshot(&iface, &ssid) {
-                            Ok(current) if &current == initial => {}
-                            _ => {
-                                lan_failure = Some("Existing LAN profile or scoped addresses changed; restart explicitly".to_owned());
+                let now = Instant::now();
+                // A long scheduling gap includes suspend/resume. Revalidate
+                // even if the surviving interface reports the same addresses.
+                let interrupted = now.duration_since(last_iteration) >= Duration::from_secs(8);
+                last_iteration = now;
+                if let Some(recovery) = &mut recovery {
+                    if interrupted || now.duration_since(last_lan_check) >= Duration::from_secs(2) {
+                        last_lan_check = now;
+                        match recovery.observe(lan::snapshot(&iface, &ssid).ok(), interrupted) {
+                            lan::RecoveryAction::Keep => {}
+                            lan::RecoveryAction::Wait => {
+                                if let Some(mut active) = receiver.take() {
+                                    projection_active = false;
+                                    eprintln!("RECEIVER_PHASE=waiting_trusted_lan");
+                                    active.shutdown().await;
+                                    last_iteration = Instant::now();
+                                    last_lan_check = last_iteration;
+                                }
+                            }
+                            lan::RecoveryAction::Resume => {
+                                if worker_shutdown.load(Ordering::Acquire) { break; }
+                                receiver = Some(make_receiver());
+                                previous = None;
+                                last_error = None;
+                                last_blocked = None;
+                            }
+                            lan::RecoveryAction::AdapterChanged => {
+                                lan_failure = Some("Selected WLAN adapter changed; verify setup and start again".to_owned());
                                 break;
                             }
                         }
                     }
                 }
+                let Some(receiver_active) = receiver.as_mut() else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                };
                 if worker_reconnect.swap(false, Ordering::AcqRel) {
-                    policy.request(std::time::Instant::now());
+                    policy.request(Instant::now());
                     last_blocked = None;
-                    receiver.shutdown().await;
+                    receiver_active.shutdown().await;
                     if worker_shutdown.load(Ordering::Acquire) { break; }
-                    receiver = make_receiver();
+                    *receiver_active = make_receiver();
                     previous = None;
                     last_error = None;
+                    last_iteration = Instant::now();
                 }
+                let receiver = receiver_active;
                 let prior_phase = phase(receiver.state());
                 let blocked = policy.invites_blocked(
                     worker_automatic.load(Ordering::Acquire),
@@ -349,7 +379,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
             }
-            receiver.shutdown().await;
+            if let Some(mut receiver) = receiver { receiver.shutdown().await; }
             lan_failure.map_or(Ok(()), Err)
         })
     }) {
