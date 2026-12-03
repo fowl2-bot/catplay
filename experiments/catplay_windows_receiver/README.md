@@ -16,8 +16,8 @@ persistent state directory, enter the current WLAN password, and opt in to
 microphone or experimental multitouch if desired. **Save and start** validates
 the credential and WLAN before starting the existing live receiver. Cancel
 does not start networking or change configuration. The iPhone must already be
-paired in Windows Bluetooth settings; the existing explicit phone picker runs
-in the console when necessary.
+paired in Windows Bluetooth settings; a native phone picker appears when necessary. No phone is selected automatically
+except a previously explicitly remembered, still-paired device.
 
 Non-secret launch settings are saved separately from display/audio settings in
 the user configuration directory (`%APPDATA%\catplay\windows-setup.json` by

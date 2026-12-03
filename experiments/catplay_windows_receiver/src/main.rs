@@ -79,7 +79,7 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
 fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, bool, lan::PeerOptions), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch] [--choose-phone | --forget-phone] [--all-paired-peers] [--no-file-log]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch] [--choose-phone | --forget-phone] [--all-paired-peers] [--gui-phone-picker] [--no-file-log]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -107,6 +107,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
             "--choose-phone" if !peer_options.choose && !peer_options.forget => peer_options.choose = true,
             "--forget-phone" if !peer_options.choose && !peer_options.forget => peer_options.forget = true,
             "--all-paired-peers" => peer_options.all_paired = true,
+            "--gui-phone-picker" => peer_options.graphical = true,
             "--microphone" => {
                 if !cfg!(feature = "desktop-mic") {
                     return Err("--microphone requires a build with the desktop-mic feature".into());

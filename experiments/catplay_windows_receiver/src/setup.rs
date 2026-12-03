@@ -12,6 +12,7 @@ struct Config {
     microphone: bool,
     multitouch: bool,
     choose_phone: bool,
+    all_paired: bool,
 }
 
 impl Default for Config {
@@ -23,7 +24,7 @@ impl Default for Config {
             adapter: "default".into(), iface: "WiFi".into(), ssid: String::new(),
             mfi: home.join("catplay-certs").join("mfi").to_string_lossy().into_owned(),
             state: state.to_string_lossy().into_owned(),
-            microphone: false, multitouch: false, choose_phone: false,
+            microphone: false, multitouch: false, choose_phone: false, all_paired: false,
         }
     }
 }
@@ -42,10 +43,11 @@ impl Config {
         }
         let mut args = vec!["--live".into(), self.adapter.clone(), self.iface.clone(), self.ssid.clone(),
             "--local-mfi-dir".into(), self.mfi.clone(), "--state-dir".into(), self.state.clone(),
-            "--existing-lan".into()];
+            "--existing-lan".into(), "--gui-phone-picker".into()];
         if self.microphone { args.push("--microphone".into()); }
         if self.multitouch { args.push("--multitouch".into()); }
         if self.choose_phone { args.push("--choose-phone".into()); }
+        if self.all_paired { args.push("--all-paired-peers".into()); }
         super::parse_args(&args)?;
         Ok(args)
     }
@@ -66,7 +68,7 @@ impl Config {
         };
         Ok(Self { adapter: string("adapter")?, iface: string("iface")?, ssid: string("ssid")?,
             mfi: string("mfi")?, state: string("state")?, microphone: boolean("microphone")?,
-            multitouch: boolean("multitouch")?, choose_phone: false })
+            multitouch: boolean("multitouch")?, choose_phone: false, all_paired: false })
     }
 
     fn save(&self, path: &Path) -> Result<(), Box<dyn Error>> {
@@ -100,6 +102,8 @@ mod native {
     const MULTI: i32 = 107;
     const CHOOSE: i32 = 108;
     const DETECT: i32 = 109;
+    const ALL: i32 = 110;
+    const PHONE_LIST: i32 = 111;
     const START: i32 = 1;
     const CANCEL: i32 = 2;
     const CHILD: u32 = 0x50000000; // WS_CHILD | WS_VISIBLE
@@ -128,7 +132,7 @@ mod native {
         let mut v = Vec::new();
         dword(&mut v, 0x80c800c0 | 0x0800); // popup, caption, sysmenu, modal frame, set font, center
         dword(&mut v, 0);
-        v.extend([0, 0, 0, 365, 245]); // item count filled below
+        v.extend([0, 0, 0, 365, 265]); // item count filled below
         v.extend([0, 0]); v.extend(wide("CatPlay - Receiver setup"));
         v.push(9); v.extend(wide("Segoe UI"));
         let mut count = 0;
@@ -147,10 +151,11 @@ mod native {
         item(DETECT,BUTTON_CLASS,BUTTON,[288,53,67,17],"Detect Wi-Fi");
         item(MIC,BUTTON_CLASS,CHECK | if cfg!(feature="desktop-mic") {0} else {0x08000000},[10,171,165,14],"Enable microphone (calls / Siri)");
         item(MULTI,BUTTON_CLASS,CHECK,[183,171,172,14],"Experimental multitouch");
-        item(CHOOSE,BUTTON_CLASS,CHECK,[10,190,345,14],"Choose a different paired phone (console picker)");
-        item(-1,STATIC,CHILD,[10,207,345,14],"Password is used for this launch only. Pairing and settings are retained.");
-        item(START,BUTTON_CLASS,BUTTON|1,[215,226,87,15],"Save and start");
-        item(CANCEL,BUTTON_CLASS,BUTTON,[307,226,48,15],"Cancel");
+        item(CHOOSE,BUTTON_CLASS,CHECK,[10,190,345,14],"Choose a different paired phone");
+        item(ALL,BUTTON_CLASS,CHECK,[10,207,345,14],"Show all paired devices (if iPhone is not listed)");
+        item(-1,STATIC,CHILD,[10,224,345,14],"Password is used for this launch only. Pairing and settings are retained.");
+        item(START,BUTTON_CLASS,BUTTON|1,[215,246,87,15],"Save and start");
+        item(CANCEL,BUTTON_CLASS,BUTTON,[307,246,48,15],"Cancel");
         drop(item);
         v[4] = count;
         if v.len()%2!=0 {v.push(0);}
@@ -185,7 +190,7 @@ mod native {
     fn collect(h: HWND, path: &Path) -> Result<Launch, Box<dyn Error>> {
         let c=Config{adapter:get(h,ADAPTER)?,iface:get(h,IFACE)?,ssid:get(h,SSID)?,
             mfi:get(h,MFI)?,state:get(h,STATE)?,microphone:checked(h,MIC),
-            multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE)};
+            multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE),all_paired:checked(h,ALL)};
         let args=c.args()?;
         let password=super::super::lan::validate_password(Some(get(h,PASSWORD)?))?;
         let signer=super::super::open_signer(&super::super::Signer::LocalDir(PathBuf::from(&c.mfi)))?;
@@ -247,6 +252,58 @@ mod native {
             _=>0,
         }
     }
+    // The chooser only sees sanitized display names and returns an index.
+    // The caller owns the enumerated identities and re-verifies the selected
+    // peer before saving it. No device is preselected.
+    thread_local! { static PHONE_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+    unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
+        match msg {
+            win::WM_INITDIALOG => {
+                if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
+                    PHONE_NAMES.with(|names| for name in names.borrow().iter() {
+                        let text=wide(name);
+                        unsafe{win::SendMessageW(list,0x0180,WPARAM(0),LPARAM(text.as_ptr() as isize));}
+                    });
+                }
+                1
+            }
+            win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
+                START => {
+                    if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
+                        let index=unsafe{win::SendMessageW(list,0x0188,WPARAM(0),LPARAM(0)).0};
+                        if index>=0 {unsafe{let _=win::EndDialog(h,index+1);}}
+                        else {alert(h,"Select the iPhone explicitly before continuing.");}
+                    }
+                    1
+                },
+                CANCEL => {unsafe{let _=win::EndDialog(h,0);} 1},
+                _=>0,
+            },
+            win::WM_CLOSE => {unsafe{let _=win::EndDialog(h,0);} 1}
+            _=>0,
+        }
+    }
+    pub(super) fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {
+        let mut v=Vec::new();
+        dword(&mut v,0x80c808c0);dword(&mut v,0);
+        v.extend([4,0,0,280,160,0,0]);v.extend(wide("CatPlay - Select paired iPhone"));
+        v.push(9);v.extend(wide("Segoe UI"));
+        control(&mut v,-1,STATIC,CHILD,[10,8,260,22],"Select the paired iPhone. Only this device receives the Wi-Fi configuration.");
+        control(&mut v,PHONE_LIST,0x83,CHILD|TAB|0x00800000|0x00200000|1,[10,32,260,99],"");
+        control(&mut v,START,BUTTON_CLASS,BUTTON|1,[155,139,62,15],"Connect");
+        control(&mut v,CANCEL,BUTTON_CLASS,BUTTON,[222,139,48,15],"Cancel");
+        if v.len()%2!=0{v.push(0);}
+        let t:Vec<u32>=v.chunks_exact(2).map(|w|u32::from(w[0])|(u32::from(w[1])<<16)).collect();
+        PHONE_NAMES.with(|n|*n.borrow_mut()=names.to_vec());
+        let result=unsafe{win::DialogBoxIndirectParamW(windows::Win32::Foundation::HINSTANCE::default(),
+            t.as_ptr().cast::<DLGTEMPLATE>(),HWND::default(),Some(phone_proc),LPARAM(0))};
+        PHONE_NAMES.with(|n|n.borrow_mut().clear());
+        if result<0{return Err(std::io::Error::last_os_error().into());}
+        if result==0{return Ok(None);}
+        let index=(result-1) as usize;
+        if index>=names.len(){return Err("Invalid phone selection".into());}
+        Ok(Some(index))
+    }
     pub(super) fn run()->Result<(),Box<dyn Error>> {
         let path=catplay_desktop::settings::default_config_dir().ok_or("Cannot locate user config directory")?.join("windows-setup.json");
         let config=match Config::load(&path) {
@@ -277,6 +334,9 @@ mod native {
 #[cfg(windows)]
 pub fn run() -> Result<(), Box<dyn Error>> { native::run() }
 
+#[cfg(windows)]
+pub fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {native::choose_phone(names)}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +347,7 @@ mod tests {
         let mut c=Config::default(); c.ssid="Fixture Wi-Fi".into(); c.choose_phone=true;
         c.save(&path).unwrap();
         let text=std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("password")); assert!(!text.contains("choose_phone"));
+        assert!(!text.contains("password")); assert!(!text.contains("choose_phone")); assert!(!text.contains("all_paired"));
         c.choose_phone=false; assert_eq!(Config::load(&path).unwrap(),c);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -302,6 +362,7 @@ mod tests {
         assert!(args.iter().any(|a|a=="--existing-lan"));
         assert!(args.iter().any(|a|a=="--multitouch"));
         assert!(args.iter().any(|a|a=="--choose-phone"));
+        assert!(args.iter().any(|a|a=="--gui-phone-picker"));
         c.ssid="".into(); assert!(c.args().is_err());
     }
 }

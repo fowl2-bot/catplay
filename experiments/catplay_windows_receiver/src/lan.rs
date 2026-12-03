@@ -76,6 +76,7 @@ pub struct PeerOptions {
     pub choose: bool,
     pub forget: bool,
     pub all_paired: bool,
+    pub graphical: bool,
 }
 
 #[cfg(windows)]
@@ -181,26 +182,32 @@ pub fn pick_paired_peer(
             }
         }
     }
-    if !io::stdin().is_terminal() {
+    if !options.graphical && !io::stdin().is_terminal() {
         return Err("Explicit peer selection requires an interactive console".into());
     }
     let candidates: Vec<&Peer> = devices.iter().filter(|p| options.all_paired || p.phone).collect();
     if candidates.is_empty() {
         return Err("No paired Classic phone-class devices. Pair your iPhone, or use --all-paired-peers if its class is reported incorrectly.".into());
     }
-    println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
-    for (index, peer) in candidates.iter().enumerate() {
-        let name: String = peer.name.chars().filter(|c| !c.is_control()).collect();
-        println!("  {}. {}", index+1, name);
-    }
-    if !options.all_paired {
-        println!("Other paired devices hidden; --all-paired-peers shows them.");
-    }
-    println!("Device number (Enter to cancel):");
-    let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
-    let index = choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
-        .filter(|&v| v < candidates.len()).ok_or("No valid device selected")?;
+    let index = if options.graphical {
+        let names: Vec<String> = candidates.iter().map(|p|
+            p.name.chars().filter(|c| !c.is_control()).collect()).collect();
+        crate::setup::choose_phone(&names)?.ok_or("Phone selection cancelled")?
+    } else {
+        println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
+        for (index, peer) in candidates.iter().enumerate() {
+            let name: String = peer.name.chars().filter(|c| !c.is_control()).collect();
+            println!("  {}. {}", index+1, name);
+        }
+        if !options.all_paired {
+            println!("Other paired devices hidden; --all-paired-peers shows them.");
+        }
+        println!("Device number (Enter to cancel):");
+        let mut choice = String::new();
+        io::stdin().read_line(&mut choice)?;
+        choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
+            .filter(|&v| v < candidates.len()).ok_or("No valid device selected")?
+    };
     let peer = candidates[index];
     let address = verify_peer(peer)?;
     if let Some(state) = state {
