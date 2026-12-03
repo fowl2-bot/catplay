@@ -1487,14 +1487,20 @@ fn run_source_combined(
                 window.update_with_buffer(&f.pixels, f.width, f.height)?;
                 stats.submissions += 1;
             } else if idle {
-                let stamp = (w, h, projected_before);
-                if idle_stamp != Some(stamp) {
-                    idle_pixels.resize(w * h, 0);
-                    crate::ui::render_idle(&mut idle_pixels, (w, h), projected_before, ui.is_some());
-                    idle_stamp = Some(stamp);
+                let (width, height) = window.get_size();
+                if width == 0 || height == 0 {
+                    window.update();
+                } else {
+                    if width > 7680 || height > 4320 { return Err("projection window too large".into()); }
+                    let stamp = (width, height, projected_before);
+                    if idle_stamp != Some(stamp) {
+                        idle_pixels.resize(width * height, 0);
+                        crate::ui::render_idle(&mut idle_pixels, (width, height), projected_before, ui.is_some());
+                        idle_stamp = Some(stamp);
+                    }
+                    window.update_with_buffer(&idle_pixels, width, height)?;
+                    stats.submissions += 1;
                 }
-                window.update_with_buffer(&idle_pixels, w, h)?;
-                stats.submissions += 1;
             } else if shown.as_ref().is_some() {
                 // Retained frame is dimensionally incompatible; clear rather than
                 // presenting corrupted geometry.
