@@ -562,7 +562,7 @@ impl AudioController {
             match msg {
                 Ok(AudioOpenMsg::Ready(Ok(o))) => {
                     let p = self.pending.take().unwrap();
-                    if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen); }
+                    if crate::diagnostics::audio() { eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen); }
                     // No pump until the controller accepts the matching format and epoch.
                     let still_matches = pending_matches(
                         &p,
@@ -578,27 +578,27 @@ impl AudioController {
                         let mut o = o;
                         match o.activate(source, fmt, p.tag_epoch) {
                             Ok(()) => {
-                                if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] activated output for fmt={:?}", fmt); }
+                                if crate::diagnostics::audio() { eprintln!("[catplay-audio] activated output for fmt={:?}", fmt); }
                                 self.output = Some(o);
                             }
                             Err(e) => {
-                                if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] activate failed: {}", e); }
+                                if crate::diagnostics::audio() { eprintln!("[catplay-audio] activate failed: {}", e); }
                                 drop(o);
                                 self.schedule_retry(now, &e);
                             }
                         }
                     } else {
-                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)"); }
+                        if crate::diagnostics::audio() { eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)"); }
                         drop(o);
                     }
                 }
                 Ok(AudioOpenMsg::Ready(Err(e))) => {
                     let p = self.pending.take().unwrap();
                     if !p.cancelling {
-                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open failed: {} (fmt={:?})", e, p.tag_fmt); }
+                        if crate::diagnostics::audio() { eprintln!("[catplay-audio] open failed: {} (fmt={:?})", e, p.tag_fmt); }
                         self.schedule_retry(now, &e);
                     } else {
-                        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open failed but cancelled: {}", e); }
+                        if crate::diagnostics::audio() { eprintln!("[catplay-audio] open failed but cancelled: {}", e); }
                     }
                 }
                 Ok(AudioOpenMsg::Cancelled) => {
@@ -633,7 +633,7 @@ impl AudioController {
         let tag_epoch = source.audio_epoch(fmt.id);
         let tag_fmt = fmt;
         let requested = self.requested_backend;
-        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] start_async: fmt={:?} tag_epoch={} requested={:?}", tag_fmt, tag_epoch, requested); }
+        if crate::diagnostics::audio() { eprintln!("[catplay-audio] start_async: fmt={:?} tag_epoch={} requested={:?}", tag_fmt, tag_epoch, requested); }
         let device = self.requested_device.clone();
         let open = self.open;
         let spawned = std::thread::Builder::new()
@@ -779,6 +779,7 @@ fn run_source_combined(
     mut on_action: Option<&mut dyn FnMut(crate::ui::UiAction, &crate::settings::DesktopSettings) -> Option<String>>,
     inhibitor: Option<Arc<dyn IdleInhibitorBackend>>,
 ) -> Result<PresentationStats, Box<dyn Error>> {
+    if let Some(panel) = ui.as_deref() { crate::diagnostics::set_level(panel.settings().log_level); }
     let (dw, dh) = source.display_size();
     let mut geometry = DisplayGeometry::new(dw, dh).ok_or("unsupported display geometry")?;
     let (mut w, mut h) = (usize::from(dw), usize::from(dh));
@@ -834,8 +835,7 @@ fn run_source_combined(
     #[cfg(windows)]
     if let Some(cap) = win_capture.as_ref() { cap.set_keymap(keymap.clone()); }
     let mut input_gate = crate::input::InputGate::default();
-    let trace_controls = std::env::var("CATPLAY_DESKTOP_CONTROL_TRACE").as_deref() == Ok("1");
-    if trace_controls { eprintln!("control_trace: enabled supports_controls={}",source.supports_controls()); }
+    if crate::diagnostics::controls() { eprintln!("control_trace: enabled supports_controls={}",source.supports_controls()); }
     let mut audio = AudioController::new();
     let gain = Arc::new(AtomicU8::new(100));
     let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
@@ -874,7 +874,7 @@ fn run_source_combined(
     let mut previous_packet: Option<(u64, u64)> = None;
     let mut pts_gap_us = 0u64;
     let mut last_source = source.diagnostics().map(|s| (last_trace, s));
-    let force_trace = std::env::var("CATPLAY_VIDEO_TRACE").as_deref() == Ok("1");
+
     let mut pacing = crate::pacing_diagnostics::Pacing::default();
     let mut decoded_at = None;
     let mut shown_deadline = None;
@@ -915,6 +915,7 @@ fn run_source_combined(
                 panel.set_microphone_state(source.microphone_state());
                 for key in &keys {
                     let action = panel.handle_key((*key).into());
+                    if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
                         crate::ui::UiAction::SaveRequested => {
                             if let Some(path) = config_path {
@@ -1219,7 +1220,7 @@ fn run_source_combined(
                     for key in &keys {
                         if let Some(action) = keymap.get(&format!("{key:?}")) {
                             let accepted = source.send_control(generation, action);
-                            if force_trace || trace_controls { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
+                            if crate::diagnostics::video_input() || crate::diagnostics::controls() { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
                         }
                     }
                 }
@@ -1229,7 +1230,7 @@ fn run_source_combined(
                 if let Some(generation) = control_generation {
                     for action in native_actions {
                         let accepted = source.send_control(generation, action);
-                        if force_trace || trace_controls { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
+                        if crate::diagnostics::video_input() || crate::diagnostics::controls() { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
                     }
                 }
             }
@@ -1492,7 +1493,7 @@ fn run_source_combined(
             let now = Instant::now();
             let elapsed = now.duration_since(last_trace);
             if elapsed >= Duration::from_secs(1) {
-                let trace = force_trace || ui.as_deref().is_none_or(|p| p.settings().trace_enabled);
+                let trace = crate::diagnostics::video();
                 decoder.log_stats(trace);
                 #[cfg(windows)]
                 if let Some(presenter) = gpu_presenter.as_mut() { presenter.log_stats(trace); }
@@ -1542,7 +1543,7 @@ fn run_source_combined(
                             current.video_queue_pts_span_us as f64 / 1000.0,
                             popped,age_us as f64 / popped.max(1) as f64 / 1000.0,
                             current.video_queue_residence_max_us as f64 / 1000.0); }
-                        if trace { eprintln!("video_input: keyframes={} nals={} bytes={} invalid_timestamps={} oversized={} stale={} generation_changes={}",
+                        if crate::diagnostics::video_input() { eprintln!("video_input: keyframes={} nals={} bytes={} invalid_timestamps={} oversized={} stale={} generation_changes={}",
                             current.video_keyframes.saturating_sub(previous.video_keyframes),
                             current.video_nals.saturating_sub(previous.video_nals),
                             current.video_bytes.saturating_sub(previous.video_bytes),

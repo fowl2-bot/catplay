@@ -9,14 +9,16 @@ cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments
 ## Native setup (existing LAN)
 
 Open the Windows executable without arguments, or pass `--setup`, to configure
-and start the receiver. Setup is a native Windows dialog, not a PowerShell
-launcher. Select **Detect Wi-Fi** to discover a usable connected WLAN, or enter
+and start the receiver. Setup is a persistent native Windows control window, not a PowerShell
+launcher. It remains open while the receiver runs. Stop requests orderly
+shutdown; Reconnect uses the live transport reconnect path. Closing the
+control window requests shutdown and waits for receiver exit. The status
+distinguishes a ready receiver from an active CarPlay projection. Select **Detect Wi-Fi** to discover a usable connected WLAN, or enter
 the interface and exact SSID. Choose your authorised local MFi directory and
 persistent state directory using Browse, leave the password blank to use the
 Windows saved passphrase (or enter it manually if unavailable), and opt in to
 microphone or experimental multitouch if desired. **Save and start** validates
-the credential and WLAN before starting the existing live receiver. Cancel
-does not start networking or change configuration. The iPhone must already be
+the credential and WLAN before starting the existing live receiver. Closing before Start does not start networking or change configuration. The iPhone must already be
 paired in Windows Bluetooth settings; a native phone picker appears when necessary. No phone is selected automatically
 except a previously explicitly remembered, still-paired device.
 
@@ -157,3 +159,19 @@ redacted. Review device/network identifiers before sharing. Oversize lines
 are omitted. Disk failure falls back to console output. `--no-file-log`
 disables supervision/logging. The supervisor and actual receiver have separate
 PIDs; use the logged receiver PID for process-specific diagnostics.
+
+### Logging presets
+
+The projection settings (F1) include **Logging**: Normal (default, lifecycle,
+warnings and errors), Diagnostic (media negotiation and periodic performance
+statistics), or Trace (additional safe audio/input timing details). Changes
+apply immediately without reconnecting; Save persists the selected preset.
+The Receiver Laboratory still collects its in-process measurements at every
+level. Rotating disk capture remains enabled at every level.
+
+An explicit `CATPLAY_LOG_LEVEL=normal|diagnostic|trace` environment setting
+overrides the saved preset; existing per-channel `CATPLAY_VIDEO_TRACE=1`,
+`CATPLAY_AUDIO_TRACE=1`, `CATPLAY_DESKTOP_CONTROL_TRACE=1`, and
+`CATPLAY_BT_DIAGNOSTICS=1` overrides remain available. Raw upstream protocol
+packet dumps are deliberately not enabled by these presets: they can contain
+personal metadata or authentication/network material.

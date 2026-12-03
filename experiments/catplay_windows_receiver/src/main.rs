@@ -226,6 +226,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Some(path) => settings::load_settings_or_default(path)?,
         None => DesktopSettings::default(),
     };
+    catplay_desktop::diagnostics::set_level(initial.log_level);
+    eprintln!("Logging preset: {}",catplay_desktop::diagnostics::level().label());
     let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
     desktop.request_multitouch(multitouch);
     let automatic = Arc::new(AtomicBool::new(initial.auto_reconnect));

@@ -154,7 +154,7 @@ pub struct DesktopSettings {
     pub audio_backend: AudioBackend,
     pub audio_device: Option<String>,
     pub volume_percent: u8,
-    pub trace_enabled: bool,
+    pub log_level: crate::diagnostics::Level,
     pub auto_reconnect: bool,
 }
 
@@ -171,7 +171,7 @@ impl Default for DesktopSettings {
             audio_backend: AudioBackend::Auto,
             audio_device: None,
             volume_percent: 100,
-            trace_enabled: false,
+            log_level: crate::diagnostics::Level::Normal,
             auto_reconnect: true,
         }
     }
@@ -371,7 +371,9 @@ impl DesktopSettings {
             "audio_backend": self.audio_backend.label(),
             "audio_device": self.audio_device,
             "volume_percent": self.volume_percent,
-            "trace_enabled": self.trace_enabled,
+            "log_level": self.log_level.label().to_ascii_lowercase(),
+            // Older builds still understand their binary diagnostic toggle.
+            "trace_enabled": self.log_level >= crate::diagnostics::Level::Diagnostic,
             "auto_reconnect": self.auto_reconnect,
         })
     }
@@ -404,7 +406,13 @@ impl DesktopSettings {
             };
         }
         if let Some(x) = obj.get("volume_percent") { s.volume_percent = json_u8(x, "volume_percent")?; }
-        if let Some(x) = obj.get("trace_enabled") { s.trace_enabled = json_bool(x, "trace_enabled")?; }
+        if let Some(x) = obj.get("log_level") {
+            let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("log_level must be string".into()))?;
+            s.log_level = crate::diagnostics::Level::parse(raw).ok_or_else(|| SettingsError::Invalid("unknown log_level".into()))?;
+        } else if let Some(x) = obj.get("trace_enabled") {
+            // The old toggle enabled periodic media statistics, not full trace.
+            if json_bool(x, "trace_enabled")? { s.log_level = crate::diagnostics::Level::Diagnostic; }
+        }
         if let Some(x) = obj.get("auto_reconnect") { s.auto_reconnect = json_bool(x, "auto_reconnect")?; }
         s.validate()?;
         Ok(s)
@@ -762,7 +770,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 pub fn settings_summary(settings: &DesktopSettings) -> String {
     format!(
-        "display={}x{}@{} aspect={} window={} audio={} volume={} trace={} auto_reconnect={}",
+        "display={}x{}@{} aspect={} window={} audio={} volume={} logging={} auto_reconnect={}",
         settings.display_width,
         settings.display_height,
         settings.fps,
@@ -770,7 +778,7 @@ pub fn settings_summary(settings: &DesktopSettings) -> String {
         settings.window_mode.label(),
         settings.audio_backend.label(),
         settings.volume_percent,
-        settings.trace_enabled,
+        settings.log_level.label(),
         settings.auto_reconnect,
     )
 }
@@ -814,7 +822,21 @@ mod tests {
         assert_eq!(s.aspect_ratio, AspectRatio::Auto);
         assert_eq!(s.window_mode, WindowMode::Windowed);
         assert_eq!(s.volume_percent, 100);
-        assert!(!s.trace_enabled);
+        assert_eq!(s.log_level, crate::diagnostics::Level::Normal);
+    }
+
+    #[test]
+    fn log_level_migrates_legacy_toggle_and_prefers_new_field() {
+        use crate::diagnostics::Level;
+        for (json,level) in [
+            (serde_json::json!({"trace_enabled":true}),Level::Diagnostic),
+            (serde_json::json!({"trace_enabled":false}),Level::Normal),
+            (serde_json::json!({"trace_enabled":true,"log_level":"normal"}),Level::Normal),
+            (serde_json::json!({"log_level":"trace"}),Level::Trace),
+        ] {
+            assert_eq!(DesktopSettings::from_json_value(&json).unwrap().log_level,level);
+        }
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({"log_level":"unknown"})).is_err());
     }
 
     #[test]
@@ -828,7 +850,7 @@ mod tests {
         s.window_mode = WindowMode::Fullscreen;
         s.audio_backend = AudioBackend::Disabled;
         s.volume_percent = 55;
-        s.trace_enabled = true;
+        s.log_level = crate::diagnostics::Level::Trace;
         s.auto_reconnect = false;
         s.audio_device = Some("USB DAC".into());
         save_settings(&path, &s).unwrap();

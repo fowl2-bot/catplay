@@ -87,7 +87,7 @@ impl Field {
             Field::AudioDevice => "Output device",
             Field::Volume => "Volume",
             Field::Microphone => "Microphone (Enter)",
-            Field::Trace => "Trace",
+            Field::Trace => "Logging",
             Field::AutoReconnect => "Auto reconnect",
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
@@ -272,7 +272,13 @@ impl SettingsPanel {
                 let v = self.settings.volume_percent as i32 + dir * 5;
                 self.settings.volume_percent = v.clamp(0, 100) as u8;
             }
-            Field::Trace => { self.settings.trace_enabled = !self.settings.trace_enabled; }
+            Field::Trace => {
+                if crate::diagnostics::override_level().is_some() {
+                    self.status = "Logging level set by CATPLAY_LOG_LEVEL".into();
+                    return UiAction::None;
+                }
+                self.settings.log_level = self.settings.log_level.step(dir);
+            }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
             Field::Microphone | Field::Save | Field::Reconnect | Field::Close => return UiAction::None,
         }
@@ -424,7 +430,10 @@ impl SettingsPanel {
                 crate::MicrophoneState::Running => "Capturing".into(),
                 crate::MicrophoneState::Failed => "Failed / revoked".into(),
             },
-            Field::Trace => if self.settings.trace_enabled { "on".into() } else { "off".into() },
+            Field::Trace => match crate::diagnostics::override_level() {
+                Some(level) => format!("{} (env override)", level.label()),
+                None => self.settings.log_level.label().into(),
+            },
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
@@ -640,7 +649,7 @@ mod tests {
         assert_eq!(p.settings().audio_backend, AudioBackend::SystemDefault);
         p.selected = Field::ALL.iter().position(|f| *f == Field::Trace).unwrap();
         p.handle_key(Key::Enter);
-        assert!(p.settings().trace_enabled);
+        assert_eq!(p.settings().log_level, crate::diagnostics::Level::Diagnostic);
         p.selected = Field::ALL.iter().position(|f| *f == Field::AutoReconnect).unwrap();
         p.handle_key(Key::Enter);
         assert!(!p.settings().auto_reconnect);

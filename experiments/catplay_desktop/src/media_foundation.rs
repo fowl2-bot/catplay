@@ -133,7 +133,7 @@ fn set_nv12(transform: &IMFTransform) -> Result<Layout> {
                     }
                 }
             }
-            eprintln!("video_mft_layout: coded={width}x{height} stride={stride} aperture={aperture:?}");
+            if crate::diagnostics::diagnostic() { eprintln!("video_mft_layout: coded={width}x{height} stride={stride} aperture={aperture:?}"); }
             return Ok(Layout { width, height, stride: stride as usize, aperture });
         }
     }

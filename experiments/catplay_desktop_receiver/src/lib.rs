@@ -654,7 +654,7 @@ impl Desktop {
     /// Send a complete discrete control pulse while holding the same session
     /// lock used by touch; neither half can target a replacement session.
     pub fn send_control(&self, generation: u64, action: Action) -> bool {
-        let trace = std::env::var("CATPLAY_DESKTOP_CONTROL_TRACE").as_deref() == Ok("1");
+        let trace = catplay_desktop::diagnostics::controls();
         let s = self.0.lock().unwrap();
         if !s.visible || !s.configured || s.screen.is_none() || s.session.is_none()
             || s.video_generation != Some(generation) {
@@ -1206,8 +1206,8 @@ impl AirPlayReceiverSink for Receiver {
             for audio in &mut info.audio_formats { audio.audio_input_formats = None; }
             for latency in &mut info.audio_latencies { latency.input_latency_micros = None; }
         }
-        eprintln!("MIC_ADVERTISE session={:?} enabled={} input_formats={}", s.session, enabled,
-            info.audio_formats.iter().filter(|a| a.audio_input_formats.is_some()).count());
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("MIC_ADVERTISE session={:?} enabled={} input_formats={}", s.session, enabled,
+            info.audio_formats.iter().filter(|a| a.audio_input_formats.is_some()).count()); }
         // Keep the lab hook after all HID registrations, including #470/#555
         // when integrated. The lab does not invent or advertise devices.
         s.lab_knob = lab_matching_hid(info,&catplay_hid::KnobReport::descriptor());
@@ -1241,11 +1241,11 @@ impl AirPlayReceiverSink for Receiver {
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
-            if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!(
+            if catplay_desktop::diagnostics::audio() { eprintln!(
                 "[catplay-audio] on_modes change: visible={} main_audio_visible={} alt_audio_visible={} (screen={:?}, main={:?}, turn_by_turn={:?}, speech={:?})",
                 visible, main_audio_visible, alt_audio_visible, modes.screen.entity(), modes.main_audio.entity(), modes.turn_by_turn, modes.speech.entity
             ); }
-            eprintln!("AUDIO_MODE session={:?} screen={} main={} alt={}", s.session, visible, main_audio_visible, alt_audio_visible);
+            if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_MODE session={:?} screen={} main={} alt={}", s.session, visible, main_audio_visible, alt_audio_visible); }
             s.lab_event("Audio/screen ownership changed");
         }
         if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
@@ -1314,14 +1314,14 @@ impl AirPlayReceiverSink for Receiver {
         format: AudioStreamBasicDescription,
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
-        eprintln!("AUDIO_SETUP session={:?} stream={stream:?} type={_audio_type:?} wire_format={wire_format:?} duplex={duplex} rate={} channels={} bits={} latency_ms={}",
-            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel, latency.as_millis());
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_SETUP session={:?} stream={stream:?} type={_audio_type:?} wire_format={wire_format:?} duplex={duplex} rate={} channels={} bits={} latency_ms={}",
+            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel, latency.as_millis()); }
         let Some(role) = AudioRole::from_stream_type(stream) else {
-            if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open_audio rejected: unsupported stream={:?}", stream); }
+            if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] open_audio rejected: unsupported stream={:?}", stream); }
             return Err(RtspError::NotSupported);
         };
         if duplex && role != AudioRole::Main {
-            if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] open_audio rejected: duplex on non-main stream={:?}", stream); }
+            if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] open_audio rejected: duplex on non-main stream={:?}", stream); }
             return Err(RtspError::NotSupported);
         }
         if !format.format.is_pcm()
@@ -1329,13 +1329,13 @@ impl AirPlayReceiverSink for Receiver {
             || !matches!(format.channels_per_frame, 1 | 2)
             || !(MIN_RATE..=MAX_RATE).contains(&format.sample_rate)
         {
-            if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!(
+            if catplay_desktop::diagnostics::audio() { eprintln!(
                 "[catplay-audio] open_audio rejected: fmt pcm={} bits={} ch={} rate={}",
                 format.format.is_pcm(), format.bits_per_channel, format.channels_per_frame, format.sample_rate
             ); }
             return Err(RtspError::NotSupported);
         }
-        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!(
+        if catplay_desktop::diagnostics::audio() { eprintln!(
             "[catplay-audio] open_audio ok: stream={:?} role={:?} rate={} ch={} duplex={}",
             stream, role, format.sample_rate, format.channels_per_frame, duplex
         ); }
@@ -1373,7 +1373,7 @@ impl AirPlayReceiverSink for Receiver {
             silent_run_chunks: 0,
             duplex_stream: duplex.then_some(stream),
         });
-        eprintln!("AUDIO_ACCEPT session={:?} stream={stream:?} id={id} output_id={output_audio_id}", self.id);
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_ACCEPT session={:?} stream={stream:?} id={id} output_id={output_audio_id}", self.id); }
         s.bump_audio_epoch();
         Ok(Box::new(Player {
             desktop: self.desktop.clone(),
@@ -1387,8 +1387,8 @@ impl AirPlayReceiverSink for Receiver {
         audio_type: AudioType,
         format: AudioStreamBasicDescription,
     ) -> RtspResult<AudioRecorderBox<i16>> {
-        eprintln!("MIC_SETUP session={:?} stream={stream:?} type={audio_type:?} rate={} channels={} bits={}",
-            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel);
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("MIC_SETUP session={:?} stream={stream:?} type={audio_type:?} rate={} channels={} bits={}",
+            self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel); }
         let (factory, lease) = {
             let mut s = self.desktop.0.lock().unwrap();
             if self.id.is_none() || s.session != self.id {
@@ -1415,7 +1415,7 @@ impl AirPlayReceiverSink for Receiver {
             s.lab_event("Microphone lease created");
             (factory, lease)
         };
-        eprintln!("MIC_ACCEPT session={:?} stream={stream:?}", self.id);
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("MIC_ACCEPT session={:?} stream={stream:?}", self.id); }
         Ok(factory(lease))
     }
 
@@ -1599,7 +1599,7 @@ impl AudioPlayer for Player {
             || format.bits_per_channel != 16
             || !format.format.is_pcm()
         {
-            if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!(
+            if catplay_desktop::diagnostics::audio() { eprintln!(
                 "[catplay-audio] player.init rejected id={} expected_rate={} got_rate={} expected_ch={} got_ch={}",
                 self.id, a.format.sample_rate, format.sample_rate, a.format.channels_per_frame, format.channels_per_frame
             ); }
@@ -1608,14 +1608,14 @@ impl AudioPlayer for Player {
         a.ring = Some(ring);
         a.converter.reset();
         s.bump_audio_epoch();
-        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] player.init ok id={}", self.id); }
+        if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] player.init ok id={}", self.id); }
         Ok(())
     }
     fn on_event(&mut self, event: AudioPlayerEvent) {
         if !matches!(event, AudioPlayerEvent::Start | AudioPlayerEvent::Pause | AudioPlayerEvent::Stop) {
             return;
         }
-        if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] player.on_event id={} event={:?}", self.id, event); }
+        if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] player.on_event id={} event={:?}", self.id, event); }
         if event == AudioPlayerEvent::Stop {
             self.stop();
             return;
@@ -1638,7 +1638,7 @@ impl AudioPlayer for Player {
                 a.playing = playing;
                 a.converter.reset();
                 s.bump_audio_epoch();
-                if std::env::var("CATPLAY_AUDIO_TRACE").as_deref() == Ok("1") { eprintln!("[catplay-audio] player.playing id={} -> {}", self.id, playing); }
+                if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] player.playing id={} -> {}", self.id, playing); }
             }
         }
     }
