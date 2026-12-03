@@ -12,7 +12,8 @@ Open the Windows executable without arguments, or pass `--setup`, to configure
 and start the receiver. Setup is a native Windows dialog, not a PowerShell
 launcher. Select **Detect Wi-Fi** to discover a usable connected WLAN, or enter
 the interface and exact SSID. Choose your authorised local MFi directory and
-persistent state directory, enter the current WLAN password, and opt in to
+persistent state directory using Browse, leave the password blank to use the
+Windows saved passphrase (or enter it manually if unavailable), and opt in to
 microphone or experimental multitouch if desired. **Save and start** validates
 the credential and WLAN before starting the existing live receiver. Cancel
 does not start networking or change configuration. The iPhone must already be
@@ -21,7 +22,8 @@ except a previously explicitly remembered, still-paired device.
 
 Non-secret launch settings are saved separately from display/audio settings in
 the user configuration directory (`%APPDATA%\catplay\windows-setup.json` by
-default). The password is masked and passed to the live process only through
+default). The exact active WPA2/WPA3 personal profile is checked before reading its
+saved passphrase. The password is masked and passed to the live process only through
 its environment; it is never stored in this setup file. Receiver pairing and
 logs use the selected state directory. Use an existing state directory to
 retain its pairing identity. Run setup as the ordinary desktop user, not an

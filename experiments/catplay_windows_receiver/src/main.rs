@@ -26,6 +26,8 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
 mod diagnostic_log;
+#[cfg(windows)]
+mod wlan_profile;
 #[cfg(any(windows,test))]
 mod setup;
 

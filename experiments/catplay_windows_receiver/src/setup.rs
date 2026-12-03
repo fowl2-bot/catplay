@@ -104,6 +104,8 @@ mod native {
     const DETECT: i32 = 109;
     const ALL: i32 = 110;
     const PHONE_LIST: i32 = 111;
+    const BROWSE_MFI: i32 = 112;
+    const BROWSE_STATE: i32 = 113;
     const START: i32 = 1;
     const CANCEL: i32 = 2;
     const CHILD: u32 = 0x50000000; // WS_CHILD | WS_VISIBLE
@@ -142,18 +144,20 @@ mod native {
         item(-1, STATIC, CHILD, [10,8,345,16], "Connect your PC and paired iPhone to the same trusted Wi-Fi network.");
         for (i,(id,label)) in [(ADAPTER,"Bluetooth adapter"),(IFACE,"Network interface"),
             (SSID,"Wi-Fi network (SSID)"),(MFI,"MFi credential directory"),
-            (STATE,"Receiver state directory"),(PASSWORD,"Wi-Fi password")].into_iter().enumerate() {
+            (STATE,"Receiver state directory"),(PASSWORD,"Wi-Fi password (optional)")].into_iter().enumerate() {
             let y = 30 + 23*i as u16;
             item(-1, STATIC, CHILD, [10,y+3,102,13], label);
             item(id, EDIT_CLASS, EDIT | if id==PASSWORD { 0x20 } else { 0 },
-                [116,y,if id==IFACE {168} else {239},17], "");
+                [116,y,if [IFACE,MFI,STATE].contains(&id) {168} else {239},17], "");
         }
         item(DETECT,BUTTON_CLASS,BUTTON,[288,53,67,17],"Detect Wi-Fi");
+        item(BROWSE_MFI,BUTTON_CLASS,BUTTON,[288,99,67,17],"Browse...");
+        item(BROWSE_STATE,BUTTON_CLASS,BUTTON,[288,122,67,17],"Browse...");
         item(MIC,BUTTON_CLASS,CHECK | if cfg!(feature="desktop-mic") {0} else {0x08000000},[10,171,165,14],"Enable microphone (calls / Siri)");
         item(MULTI,BUTTON_CLASS,CHECK,[183,171,172,14],"Experimental multitouch");
         item(CHOOSE,BUTTON_CLASS,CHECK,[10,190,345,14],"Choose a different paired phone");
         item(ALL,BUTTON_CLASS,CHECK,[10,207,345,14],"Show all paired devices (if iPhone is not listed)");
-        item(-1,STATIC,CHILD,[10,224,345,14],"Password is used for this launch only. Pairing and settings are retained.");
+        item(-1,STATIC,CHILD,[10,224,345,14],"Leave password blank to use the saved Windows WLAN passphrase.");
         item(START,BUTTON_CLASS,BUTTON|1,[215,246,87,15],"Save and start");
         item(CANCEL,BUTTON_CLASS,BUTTON,[307,246,48,15],"Cancel");
         drop(item);
@@ -192,7 +196,7 @@ mod native {
             mfi:get(h,MFI)?,state:get(h,STATE)?,microphone:checked(h,MIC),
             multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE),all_paired:checked(h,ALL)};
         let args=c.args()?;
-        let password=super::super::lan::validate_password(Some(get(h,PASSWORD)?))?;
+        let password=super::super::wlan_profile::password(&c.iface,&c.ssid,get(h,PASSWORD)?)?;
         let signer=super::super::open_signer(&super::super::Signer::LocalDir(PathBuf::from(&c.mfi)))?;
         if signer.read_certificate()?.is_empty() { return Err("MFi backend returned empty certificate".into()); }
         super::super::lan::snapshot(&c.iface,&c.ssid)?;
@@ -215,6 +219,27 @@ mod native {
         }
         if connected.len()!=1 {return Err("Could not identify exactly one usable connected WLAN. Enter its interface and SSID manually.".into());}
         if let Some((iface,ssid))=connected.pop() {set(h,IFACE,&iface);set(h,SSID,&ssid);}
+        Ok(())
+    }
+    fn browse(h:HWND, field:i32)->Result<(),Box<dyn Error>> {
+        use windows::Win32::{System::Com::{CoInitializeEx,CoUninitialize,CoCreateInstance,CoTaskMemFree,COINIT_APARTMENTTHREADED,CLSCTX_INPROC_SERVER},
+            UI::Shell::{IFileOpenDialog,FileOpenDialog,FOS_PICKFOLDERS,FOS_FORCEFILESYSTEM,SIGDN_FILESYSPATH}};
+        struct Apartment;
+        impl Drop for Apartment {fn drop(&mut self){unsafe{CoUninitialize();}}}
+        unsafe {
+            CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok()?;
+            let _apartment=Apartment;
+            let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()?|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM)?;
+            if let Err(e)=dialog.Show(h) {
+                if e.code().0==0x800704c7u32 as i32 {return Ok(());}
+                return Err(e.into());
+            }
+            let path=dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let result=path.to_string();
+            CoTaskMemFree(Some(path.0.cast()));
+            set(h,field,&result?);
+        }
         Ok(())
     }
     unsafe extern "system" fn proc(h: HWND,msg:u32,w:WPARAM,_l:LPARAM)->isize {
@@ -246,6 +271,11 @@ mod native {
                 }
                 CANCEL => { unsafe {let _=win::EndDialog(h,0);} 1 }
                 DETECT => {if let Err(e)=detect(h){alert(h,&e.to_string());} 1}
+                BROWSE_MFI|BROWSE_STATE => {
+                    let field=if (w.0&0xffff) as i32==BROWSE_MFI {MFI} else {STATE};
+                    if let Err(e)=browse(h,field){alert(h,&e.to_string());}
+                    1
+                }
                 _=>0,
             },
             win::WM_CLOSE => {unsafe {let _=win::EndDialog(h,0);} 1}
