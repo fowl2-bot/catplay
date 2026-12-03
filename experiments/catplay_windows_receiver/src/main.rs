@@ -28,6 +28,8 @@ mod lan;
 mod diagnostic_log;
 mod control;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod wlan_profile;
 #[cfg(any(windows,test))]
 mod setup;

@@ -89,7 +89,7 @@ mod native {
     use std::os::windows::ffi::OsStrExt;
     use std::{cell::RefCell, io::{Read, Write}, process::{Child, ChildStdin, Command, Stdio},
         sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}}, time::{Duration,Instant}};
-    use crate::control::{self,Phase};
+    use crate::{control::{self,Phase}, tray};
     use windows::{core::PCWSTR, Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         UI::WindowsAndMessaging::{self as win, DLGTEMPLATE},
@@ -118,6 +118,10 @@ mod native {
     const LOG_REFRESH: i32 = 120;
     const LOG_FOLDER: i32 = 121;
     const LOG_EXPORT: i32 = 122;
+    const HIDE: i32 = 123;
+    const LOGIN: i32 = 124;
+    const SHOW: i32 = 125;
+    static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     const START: i32 = 1;
     const CANCEL: i32 = 2;
     const CHILD: u32 = 0x50000000; // WS_CHILD | WS_VISIBLE
@@ -193,6 +197,7 @@ mod native {
         config: Config, path: PathBuf, running: Option<Running>, closing: bool,
         preparing: Option<mpsc::Receiver<Result<(Config,Launch),String>>>,
         cancel_prepare:bool,
+        tray_status: Option<&'static str>,
     }
     thread_local! { static CURRENT: RefCell<Option<Dialog>> = const { RefCell::new(None) }; }
 
@@ -209,7 +214,7 @@ mod native {
         let mut v = Vec::new();
         dword(&mut v, 0x80c800c0 | 0x0800); // popup, caption, sysmenu, modal frame, set font, center
         dword(&mut v, 0);
-        v.extend([0, 0, 0, 365, 291]); // item count filled below
+        v.extend([0, 0, 0, 365, 315]); // item count filled below
         v.extend([0, 0]); v.extend(wide("CatPlay - Receiver control"));
         v.push(9); v.extend(wide("Segoe UI"));
         let mut count = 0;
@@ -238,7 +243,9 @@ mod native {
         item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,269,65,15],"Stop");
         item(RECONNECT,BUTTON_CLASS,BUTTON|0x08000000,[170,269,80,15],"Reconnect");
         item(LOGS,BUTTON_CLASS,BUTTON,[254,269,49,15],"Logs");
-        item(CANCEL,BUTTON_CLASS,BUTTON,[307,269,48,15],"Close");
+        item(CANCEL,BUTTON_CLASS,BUTTON,[307,269,48,15],"Quit");
+        item(HIDE,BUTTON_CLASS,BUTTON,[10,290,91,15],"Hide to tray");
+        item(LOGIN,BUTTON_CLASS,CHECK,[110,290,245,15],"Open CatPlay at Windows login");
         drop(item);
         v[4] = count;
         if v.len()%2!=0 {v.push(0);}
@@ -418,26 +425,26 @@ mod native {
         });
         let show=CURRENT.with(|cell|cell.borrow().as_ref().and_then(|d|d.running.as_ref()).is_some_and(|r|r.show_control.swap(false,Ordering::AcqRel)));
         if show {
-            unsafe {
-                let _=win::ShowWindow(h,win::SW_RESTORE);
-                if !win::SetForegroundWindow(h).as_bool() {let _=win::FlashWindow(h,true);}
-            }
+            tray::show(h);
         }
         match action {
             Action::None=>{},
             Action::Cancelled=>{controls(h,false,false);set(h,STATUS,"Start cancelled.");},
-            Action::Status(msg)=>set(h,STATUS,msg),
+            Action::Status(msg)=>receiver_status(h, msg),
             Action::Prepared(result,path)=>{
                 let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|(config,launch)|{
                     // Save only on the UI's accepted completion, never on a cancelled preflight.
                     config.save(&path)?;
-                    Running::spawn(launch)
+                    Ok((config, Running::spawn(launch)?))
                 });
                 match result {
-                    Ok(running)=>{
+                    Ok((config, running))=>{
                         check(h,CHOOSE,false);check(h,ALL,false);
-                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.running=Some(running);});
-                        controls(h,true,false);set(h,STATUS,"Starting receiver...");
+                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){
+                            d.config = config;
+                            d.running=Some(running);
+                        });
+                        controls(h,true,false);receiver_status(h,"Starting receiver...");
                     },
                     Err(e)=>{controls(h,false,false);set(h,STATUS,"Start failed. Correct the setup and retry.");alert(h,&e.to_string());},
                 }
@@ -446,7 +453,7 @@ mod native {
                 if close {unsafe{let _=win::EndDialog(h,0);}}
                 else {
                     controls(h,false,false);
-                    set(h,STATUS,if success {"Stopped. Ready to start."}else{"Receiver exited with an error. Check diagnostic logs, then retry."});
+                    receiver_status(h, if success {"Stopped. Ready to start."}else{"Receiver exited with an error. Check diagnostic logs, then retry."});
                 }
             },
             Action::Failed(close)=>{
@@ -459,7 +466,55 @@ mod native {
             },
         }
     }
-    unsafe extern "system" fn proc(h: HWND,msg:u32,w:WPARAM,_l:LPARAM)->isize {
+    fn receiver_status(h: HWND, status: &'static str) {
+        let changed = CURRENT.with(|cell| cell.borrow_mut().as_mut().is_some_and(|dialog| {
+            dialog.tray_status.replace(status) != Some(status)
+        }));
+        set(h, STATUS, status);
+        if changed {
+            tray::status(h, status);
+        }
+    }
+
+    fn tray_command(h: HWND, command: u32) {
+        use windows::core::w;
+        if command == win::WM_LBUTTONUP || command == win::WM_LBUTTONDBLCLK {
+            tray::show(h);
+        } else if command == win::WM_RBUTTONUP {
+            let (can_start, can_stop) = CURRENT.with(|cell| {
+                cell.borrow().as_ref().map_or((false, false), |d| (
+                    d.running.is_none() && d.preparing.is_none() && !d.closing,
+                    d.running.as_ref().is_some_and(|r| r.stopping.is_none())
+                        || d.preparing.is_some() && !d.cancel_prepare,
+                ))
+            });
+            match tray::menu(h, &[
+                (SHOW, true, w!("Show receiver setup")),
+                (START, can_start, w!("Start receiver")),
+                (STOP, can_stop, w!("Stop receiver")),
+                (CANCEL, true, w!("Quit CatPlay")),
+            ]) {
+                Ok(SHOW) => tray::show(h),
+                Ok(START) => { tray::show(h); start(h); }
+                Ok(STOP) => stop(h, false),
+                Ok(CANCEL) => stop(h, true),
+                _ => {}
+            }
+        }
+    }
+
+    fn install_tray(h: HWND) {
+        let installed = tray::install(h);
+        enable(h, HIDE, installed);
+        if installed {
+            let status = CURRENT.with(|cell| cell.borrow().as_ref().and_then(|d| d.tray_status));
+            if let Some(status) = status { tray::status(h, status); }
+        } else {
+            tray::show(h);
+        }
+    }
+
+    unsafe extern "system" fn proc(h: HWND,msg:u32,w:WPARAM,l:LPARAM)->isize {
         match msg {
             win::WM_INITDIALOG => {
                 CURRENT.with(|cell| if let Some(d)=cell.borrow().as_ref() {
@@ -469,15 +524,34 @@ mod native {
                     check(h,MULTI,c.multitouch);
                     if !cfg!(feature="desktop-mic") {set(h,MIC,"Microphone unavailable in this build");}
                 });
+                install_tray(h);
+                match tray::login_enabled() {
+                    Ok(enabled) => check(h, LOGIN, enabled),
+                    Err(_) => enable(h, LOGIN, false),
+                }
                 if unsafe{win::SetTimer(h,1,250,None)}==0 {
                     alert(h,"Could not create receiver status timer.");
                     unsafe{let _=win::EndDialog(h,0);}
                 }
                 1
             }
+            msg if TASKBAR_CREATED.get().is_some_and(|&registered| registered != 0 && msg == registered) => {
+                install_tray(h);
+                1
+            }
+            tray::MESSAGE => { tray_command(h, l.0 as u32); 1 }
             win::WM_TIMER=>{tick(h);1}
             win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
                 START => {start(h);1}
+                HIDE => { unsafe { let _ = win::ShowWindow(h, win::SW_HIDE); } 1 }
+                LOGIN => {
+                    let enabled = checked(h, LOGIN);
+                    if let Err(e) = tray::set_login_enabled(enabled) {
+                        check(h, LOGIN, tray::login_enabled().unwrap_or(false));
+                        alert(h, &format!("Could not update login startup: {e}"));
+                    }
+                    1
+                }
                 CANCEL => {stop(h,true);1}
                 STOP => {stop(h,false);1}
                 RECONNECT => {
@@ -509,7 +583,7 @@ mod native {
                 _=>0,
             },
             win::WM_CLOSE => {stop(h,true);1}
-            win::WM_DESTROY => {unsafe{let _=win::KillTimer(h,1);}1}
+            win::WM_DESTROY => {tray::remove(h);unsafe{let _=win::KillTimer(h,1);}1}
             _=>0,
         }
     }
@@ -686,6 +760,8 @@ mod native {
         Ok(Some(index))
     }
     pub(super) fn run()->Result<(),Box<dyn Error>> {
+        let Some(_instance) = tray::Instance::acquire()? else { return Ok(()); };
+        TASKBAR_CREATED.get_or_init(|| unsafe { win::RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) });
         let path=catplay_desktop::settings::default_config_dir().ok_or("Cannot locate user config directory")?.join("windows-setup.json");
         let config=match Config::load(&path) {
             Ok(config)=>config,
@@ -694,7 +770,7 @@ mod native {
                 Config::default()
             }
         };
-        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None,cancel_prepare:false}));
+        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None,cancel_prepare:false,tray_status:None}));
         let t=template();
         let result=unsafe {win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(),
