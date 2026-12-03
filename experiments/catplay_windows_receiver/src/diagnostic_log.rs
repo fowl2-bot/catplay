@@ -30,6 +30,132 @@ fn safe_entry(meta: &fs::Metadata) -> bool {
     true
 }
 
+fn log_name(name: &str) -> bool {
+    let Some(body) = name.strip_prefix(PREFIX).and_then(|v| v.strip_suffix(".log")) else {
+        return false;
+    };
+    let mut parts = body.split('-');
+    let (Some(time), Some(pid), Some(sequence), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+    time.len() == 20 && !pid.is_empty() && sequence.len() == 8
+        && [time, pid, sequence].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn validate_log_directory(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || !safe_entry(&meta) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid log directory"));
+    }
+    Ok(())
+}
+
+fn log_entries(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    validate_log_directory(dir)?;
+    let mut logs: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).filter(|entry| {
+        entry.file_name().to_str().is_some_and(log_name)
+            && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file() && safe_entry(&m))
+    }).collect();
+    logs.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+    Ok(logs)
+}
+
+#[cfg(any(windows, test))]
+pub fn recent_text(dir: &Path) -> io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL: u64 = 32 * 1024;
+    let mut logs = log_entries(dir)?;
+    logs.truncate(4);
+    let mut text = String::new();
+    for entry in logs.into_iter().rev() {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)] {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = options.open(entry.path())?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || !safe_entry(&meta) {
+            continue;
+        }
+        let offset = meta.len().saturating_sub(TAIL);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(TAIL).read_to_end(&mut bytes)?;
+        let start = if offset == 0 { 0 } else {
+            bytes.iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |index| index + 1)
+        };
+        let end = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1);
+        if start < end {
+            text.push_str(&String::from_utf8_lossy(&bytes[start..end]));
+        }
+    }
+    Ok(text)
+}
+
+#[cfg(any(windows, test))]
+fn message(line: &str) -> Option<&str> {
+    let (stamp, rest) = line.split_once(' ')?;
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for stream in ["[stdout] ", "[stderr] ", "[launcher] "] {
+        if let Some(value) = rest.strip_prefix(stream) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn filtered_text(snapshot: &str, level: catplay_desktop::diagnostics::Level) -> String {
+    use catplay_desktop::diagnostics::Level;
+    snapshot.lines().filter(|line| {
+        let Some(value) = message(line) else { return level == Level::Trace };
+        let trace = ["video_input:", "input_control:", "[catplay-audio]"];
+        let diagnostic = ["playback:", "source:", "video_detail:", "video_queue:", "MIC_SETUP ", "MIC_ACCEPT "];
+        if trace.iter().any(|prefix| value.starts_with(prefix)) {
+            return level >= Level::Trace;
+        }
+        if diagnostic.iter().any(|prefix| value.starts_with(prefix)) {
+            return level >= Level::Diagnostic;
+        }
+        true
+    }).flat_map(|line| [line, "\r\n"]).collect()
+}
+
+#[cfg(any(windows, test))]
+fn safe_summary(snapshot: &str) -> serde_json::Value {
+    let mut events = std::collections::BTreeMap::new();
+    for value in snapshot.lines().filter_map(message) {
+        let event = match value {
+            "RECEIVER_PHASE=receiving" => "receiver_ready",
+            "RECEIVER_PHASE=inviting" => "inviting",
+            "RECEIVER_PHASE=error" => "receiver_error",
+            "RECEIVER_PROJECTION=active" => "projection_started",
+            "RECEIVER_PROJECTION=inactive" => "projection_stopped",
+            "MIC_PERMISSION enabled=true" => "microphone_enabled",
+            "MIC_PERMISSION enabled=false" => "microphone_disabled",
+            "audio device failed; flushing + bounded retry" => "output_retry",
+            _ => continue,
+        };
+        *events.entry(event).or_insert(0u32) += 1;
+    }
+    serde_json::json!({"schema": 1, "scope": "recent_receiver_events", "events": events})
+}
+
+#[cfg(windows)]
+pub fn export_summary(dir: &Path, snapshot: &str) -> io::Result<PathBuf> {
+    validate_log_directory(dir)?;
+    let path = dir.join(format!("catplay-diagnostics-{}-{}.json", now_ms(), std::process::id()));
+    let bytes = serde_json::to_vec_pretty(&safe_summary(snapshot))?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    file.write_all(&bytes)?;
+    Ok(path)
+}
+
 struct Rotating {
     dir: PathBuf,
     limit: usize,
@@ -68,16 +194,7 @@ impl Rotating {
         }
         self.file = Some(options.open(&path)?);
         self.bytes = 0;
-        let mut logs: Vec<_> = fs::read_dir(&self.dir)?.filter_map(Result::ok).filter(|e| {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { return false };
-            let Some(body) = name.strip_prefix(PREFIX).and_then(|v| v.strip_suffix(".log")) else { return false };
-            let parts: Vec<_> = body.split('-').collect();
-            parts.len()==3 && parts[0].len()==20 && parts[2].len()==8
-                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                && fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file() && safe_entry(&m))
-        }).collect();
-        logs.sort_unstable_by_key(|e| std::cmp::Reverse(e.file_name()));
+        let logs = log_entries(&self.dir)?;
         let mut retained = 1;
         for entry in logs {
             if entry.path() == path { continue; }
@@ -200,6 +317,26 @@ pub fn run(args: &[String], dir: &Path) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_snapshot_and_summary_exclude_untrusted_export_content() {
+        let dir = std::env::temp_dir().join(format!("catplay-export-test-{}-{}", std::process::id(), now_ms()));
+        let mut log = Rotating::new(&dir, LIMIT, KEEP).unwrap();
+        log.line("stderr", "RECEIVER_PHASE=receiving").unwrap();
+        log.line("stderr", "RECEIVER_PHASE=receiving private-suffix").unwrap();
+        log.line("stderr", "network=private-ssid key=private-key lat=-34.9876").unwrap();
+        std::fs::write(dir.join("credentials.txt"), "private-file").unwrap();
+        let snapshot = recent_text(&dir).unwrap();
+        assert!(snapshot.contains("private-key"));
+        assert!(!snapshot.contains("private-file"));
+        let summary = safe_summary(&snapshot);
+        assert_eq!(summary["events"]["receiver_ready"], 1);
+        let exported = summary.to_string();
+        assert!(!exported.contains("private"));
+        assert!(!exported.contains("34.9876"));
+        drop(log);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rotation_redaction_and_long_lines_are_bounded() {
         let dir=std::env::temp_dir().join(format!("catplay-log-test-{}-{}",std::process::id(),now_ms()));

@@ -86,6 +86,7 @@ impl Config {
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
     use std::{cell::RefCell, io::{Read, Write}, process::{Child, ChildStdin, Command, Stdio},
         sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}}, time::{Duration,Instant}};
     use crate::control::{self,Phase};
@@ -111,6 +112,12 @@ mod native {
     const STOP: i32 = 114;
     const RECONNECT: i32 = 115;
     const STATUS: i32 = 116;
+    const LOGS: i32 = 117;
+    const LOG_TEXT: i32 = 118;
+    const LOG_LEVEL: i32 = 119;
+    const LOG_REFRESH: i32 = 120;
+    const LOG_FOLDER: i32 = 121;
+    const LOG_EXPORT: i32 = 122;
     const START: i32 = 1;
     const CANCEL: i32 = 2;
     const CHILD: u32 = 0x50000000; // WS_CHILD | WS_VISIBLE
@@ -230,6 +237,7 @@ mod native {
         item(START,BUTTON_CLASS,BUTTON|1,[10,269,85,15],"Save and start");
         item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,269,65,15],"Stop");
         item(RECONNECT,BUTTON_CLASS,BUTTON|0x08000000,[170,269,80,15],"Reconnect");
+        item(LOGS,BUTTON_CLASS,BUTTON,[254,269,49,15],"Logs");
         item(CANCEL,BUTTON_CLASS,BUTTON,[307,269,48,15],"Close");
         drop(item);
         v[4] = count;
@@ -477,6 +485,21 @@ mod native {
                     if let Some(Err(e))=result{alert(h,&format!("Reconnect request failed: {e}"));}
                     1
                 }
+                LOGS => {
+                    let state = CURRENT.with(|cell| {
+                        let dialog = cell.borrow();
+                        dialog.as_ref().filter(|d| d.running.is_some()).map(|d| d.config.state.clone())
+                    });
+                    let result = state.map_or_else(|| get(h, STATE), Ok).and_then(|state| {
+                        let root = PathBuf::from(state);
+                        if !root.is_absolute() {
+                            return Err("Receiver state directory must be absolute".into());
+                        }
+                        show_logs(h, root.join("logs"))
+                    });
+                    if let Err(e) = result { alert(h, &e.to_string()); }
+                    1
+                }
                 DETECT => {if let Err(e)=detect(h){alert(h,&e.to_string());} 1}
                 BROWSE_MFI|BROWSE_STATE => {
                     let field=if (w.0&0xffff) as i32==BROWSE_MFI {MFI} else {STATE};
@@ -490,6 +513,120 @@ mod native {
             _=>0,
         }
     }
+    struct LogViewer {
+        dir: PathBuf,
+        snapshot: String,
+        level: catplay_desktop::diagnostics::Level,
+    }
+
+    thread_local! { static LOG_VIEWER: RefCell<Option<LogViewer>> = const { RefCell::new(None) }; }
+
+    fn log_template() -> Vec<u32> {
+        let mut words = Vec::new();
+        dword(&mut words, 0x80c808c0);
+        dword(&mut words, 0);
+        words.extend([6, 0, 0, 470, 273, 0, 0]);
+        words.extend(wide("CatPlay - Receiver logs"));
+        words.push(9);
+        words.extend(wide("Segoe UI"));
+        // Multiline, vertical scroll, read-only, and keyboard focus.
+        control(&mut words, LOG_TEXT, EDIT_CLASS, CHILD | TAB | 0x00a00844, [8, 8, 454, 234], "");
+        control(&mut words, LOG_LEVEL, BUTTON_CLASS, BUTTON, [8, 250, 86, 15], "Level: Normal");
+        control(&mut words, LOG_REFRESH, BUTTON_CLASS, BUTTON, [100, 250, 58, 15], "Refresh");
+        control(&mut words, LOG_FOLDER, BUTTON_CLASS, BUTTON, [164, 250, 82, 15], "Open log folder");
+        control(&mut words, LOG_EXPORT, BUTTON_CLASS, BUTTON, [252, 250, 112, 15], "Export safe summary");
+        control(&mut words, CANCEL, BUTTON_CLASS, BUTTON, [405, 250, 57, 15], "Close");
+        if words.len() % 2 != 0 { words.push(0); }
+        words.chunks_exact(2).map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16)).collect()
+    }
+
+    fn show_log_snapshot(h: HWND, viewer: &LogViewer) {
+        let text = crate::diagnostic_log::filtered_text(&viewer.snapshot, viewer.level);
+        set(h, LOG_TEXT, if text.is_empty() { "No recent entries at this level." } else { &text });
+        set(h, LOG_LEVEL, &format!("Level: {}", viewer.level.label()));
+    }
+
+    fn read_log_snapshot(h: HWND, viewer: &mut LogViewer) {
+        match crate::diagnostic_log::recent_text(&viewer.dir) {
+            Ok(snapshot) => {
+                viewer.snapshot = snapshot;
+                show_log_snapshot(h, viewer);
+            }
+            Err(e) => {
+                viewer.snapshot.clear();
+                set(h, LOG_TEXT, &format!("Receiver logs unavailable: {e}"));
+            }
+        }
+    }
+
+    unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, _: LPARAM) -> isize {
+        let command = match msg {
+            win::WM_INITDIALOG => LOG_REFRESH,
+            win::WM_COMMAND if w.0 >> 16 == 0 => (w.0 & 0xffff) as i32,
+            win::WM_CLOSE => CANCEL,
+            _ => return 0,
+        };
+        if command == CANCEL {
+            unsafe { let _ = win::EndDialog(h, 0); }
+            return 1;
+        }
+        // Leave the thread-local borrow before displaying a modal message.
+        let result = LOG_VIEWER.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let viewer = state.as_mut()?;
+            match command {
+                LOG_REFRESH => read_log_snapshot(h, viewer),
+                LOG_LEVEL => {
+                    viewer.level = viewer.level.step(1);
+                    show_log_snapshot(h, viewer);
+                }
+                LOG_FOLDER => {
+                    if let Err(e) = crate::diagnostic_log::validate_log_directory(&viewer.dir) {
+                        return Some(format!("Receiver log folder unavailable: {e}"));
+                    }
+                    let path: Vec<u16> = viewer.dir.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let verb = wide("open");
+                    let result = unsafe { windows::Win32::UI::Shell::ShellExecuteW(
+                        h, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(),
+                        PCWSTR::null(), win::SW_SHOWNORMAL,
+                    ) };
+                    if result.0 as isize <= 32 {
+                        return Some("Could not open the receiver log folder.".into());
+                    }
+                }
+                LOG_EXPORT => {
+                    if viewer.snapshot.is_empty() {
+                        return Some("No receiver log entries are available to export.".into());
+                    }
+                    return Some(match crate::diagnostic_log::export_summary(&viewer.dir, &viewer.snapshot) {
+                        Ok(path) => format!("Saved a summary of event counts to {}", path.display()),
+                        Err(e) => format!("Could not save diagnostics summary: {e}"),
+                    });
+                }
+                _ => return None,
+            }
+            None
+        });
+        if let Some(message) = result { alert(h, &message); }
+        1
+    }
+
+    fn show_logs(parent: HWND, dir: PathBuf) -> Result<(), Box<dyn Error>> {
+        LOG_VIEWER.with(|cell| *cell.borrow_mut() = Some(LogViewer {
+            dir,
+            snapshot: String::new(),
+            level: catplay_desktop::diagnostics::Level::Normal,
+        }));
+        let template = log_template();
+        let result = unsafe { win::DialogBoxIndirectParamW(
+            windows::Win32::Foundation::HINSTANCE::default(), template.as_ptr().cast(),
+            parent, Some(log_proc), LPARAM(0),
+        ) };
+        LOG_VIEWER.with(|cell| { cell.borrow_mut().take(); });
+        if result == -1 { return Err(std::io::Error::last_os_error().into()); }
+        Ok(())
+    }
+
     // The chooser only sees sanitized display names and returns an index.
     // The caller owns the enumerated identities and re-verifies the selected
     // peer before saving it. No device is preselected.
