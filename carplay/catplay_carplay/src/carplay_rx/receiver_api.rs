@@ -76,6 +76,15 @@ pub trait AirPlayReceiverHandle: Send + Sync {
     /// Send a generic command (best-effort).
     fn send_command_and_forget(&self, cmd: Command);
 
+    /// Schedule a command and observe the actual RTSP result on the receiver
+    /// event loop. Implementations without an event queue fail closed.
+    fn send_command_observed(
+        &self, _cmd: Command, _complete: Box<dyn FnOnce(RtspResult<RtspResponse>) + Send + 'static>,
+    ) -> RtspResult<()> {
+        Err(RtspError::NotSupported)
+    }
+
+
     /// Send a HID report (best-effort).
     fn send_hid_report(&self, ts: Instant, device: &HidDevice, report: &[u8]);
 

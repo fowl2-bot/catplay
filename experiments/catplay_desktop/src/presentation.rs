@@ -33,7 +33,10 @@ impl PresentationSource for VolumeSource {
     fn send_control(&self, generation: u64, action: crate::input::Action) -> bool { self.inner.send_control(generation, action) }
     fn microphone_state(&self) -> crate::MicrophoneState { self.inner.microphone_state() }
     fn diagnostics(&self) -> Option<crate::SourceDiagnostics> { self.inner.diagnostics() }
-    fn lab_session(&self) -> Option<crate::lab::Session> { self.inner.lab_session() }
+    fn lab_observation(&self) -> Option<crate::lab::Observation> { self.inner.lab_observation() }
+    fn lab_command(&self,cmd:crate::lab::Command,generation:u64)->Option<crate::lab::Receipt>{self.inner.lab_command(cmd,generation)}
+    fn lab_touch(&self,generation:u64,point:(u16,u16),down:bool)->bool{self.inner.lab_touch(generation,point,down)}
+    fn lab_input(&self,generation:u64,action:crate::lab::InputAction)->bool{self.inner.lab_input(generation,action)}
     fn lab_request_keyframe(&self) -> bool { self.inner.lab_request_keyframe() }
     fn native_touch_capture_ready(&self, ready: bool) { self.inner.native_touch_capture_ready(ready); }
     fn multitouch_active(&self, generation: u64) -> bool { self.inner.multitouch_active(generation) }
@@ -849,6 +852,8 @@ fn run_source_combined(
     #[cfg(target_os = "windows")]
     source.native_touch_capture_ready(win_capture.as_ref().is_some_and(|cap| cap.supports_multitouch()));
     let mut lab = crate::lab::Lab::default();
+    let mut lab_mouse_down = false;
+    let mut projection_mouse_fenced = false;
     let mut lab_cpu_stamp = None;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
@@ -886,13 +891,19 @@ fn run_source_combined(
                 lab.toggle();
                 if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
             } else if lab.visible {
-                for key in &keys {
+                for key in keys.iter().filter(|_| window.is_active()) {
                     match key {
                         Key::Escape => lab.toggle(),
                         Key::Left => lab.navigate(-1),
                         Key::Right => lab.navigate(1),
                         Key::Up => lab.scroll(-1),
                         Key::Down => lab.scroll(1),
+                        Key::F3 => lab.arm_command(crate::lab::Command::DayMode),
+                        Key::F4 => lab.arm_command(crate::lab::Command::NightMode),
+                        Key::F5 => lab.arm_command(crate::lab::Command::LimitUi),
+                        Key::F7 => lab.arm_command(crate::lab::Command::RestoreUi),
+                        Key::F9 => lab.arm_command(crate::lab::Command::TouchTest),
+                        Key::Enter if !keys.iter().any(|k| matches!(k, Key::F3|Key::F4|Key::F5|Key::F7|Key::F9)) => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
                         Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
                         Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
                         _ => {}
@@ -950,7 +961,30 @@ fn run_source_combined(
                     }
                 }
             }
+            let mouse_down = window.get_mouse_down(MouseButton::Left);
+            let now_ms = start.elapsed().as_millis() as u64;
+            if lab.visible && panel_was_visible && window.is_active() && mouse_down && !lab_mouse_down {
+                if let Some((x,y)) = window.get_unscaled_mouse_pos(MouseMode::Discard) {
+                    let (w,h)=window.get_size();
+                    if x>=0. && y>=0. {
+                        if let Some(hit)=lab.hit(w,h,x as usize,y as usize) {
+                            lab.click(hit,now_ms,&*source,config_path.and_then(|p|p.parent()));
+                        }
+                    }
+                }
+            }
+            if lab.visible && window.is_active() {
+                if let Some((_,dy))=window.get_scroll_wheel() {
+                    if dy.is_finite() && dy!=0. { lab.scroll((-dy.round() as i32).clamp(-12,12)); }
+                }
+            }
+            lab_mouse_down=mouse_down;
+            lab.tick(now_ms,window.is_active(),&*source);
             let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
+            // A mouse press that began on a local UI must never become a
+            // projection touch when that UI closes.
+            if ui_visible || panel_was_visible { projection_mouse_fenced = true; }
+            else if !mouse_down { projection_mouse_fenced=false; }
             if !lab.visible { lab_cpu_stamp = None; }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
@@ -1155,6 +1189,8 @@ fn run_source_combined(
             let active = window.is_active()
                 && source.display_size() == (dw, dh)
                 && !ui_visible
+                && !panel_was_visible
+                && !projection_mouse_fenced
                 && shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
@@ -1465,13 +1501,14 @@ fn run_source_combined(
                 let submission_rate = stats.submissions.saturating_sub(last_submissions) as f64 / seconds;
                 let decode_mean_ms = decode_us as f64 / decode_attempts.max(1) as f64 / 1000.0;
                 let requested_fps = source.active_display().map(|(_, _, fps)| fps);
+                let lab_session=lab.observe(source.lab_observation());
                 lab.sample(crate::lab::Sample {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     backend: decoder.backend(),
                     presented_fps: fps, decoded_fps: decode_fps,
                     mean_decode_ms: decode_mean_ms, max_decode_ms: decode_max_us as f64 / 1000.,
                     max_late_ms: late_us as f64 / 1000., raster: last_raster, codec_errors: stats.codec_errors,
-                    source: source.diagnostics(), session: source.lab_session(),
+                    source: source.diagnostics(), session: lab_session,
                     desired: ui.as_deref().map(|p| { let d=p.settings().negotiated_display(); (d.width,d.height,u32::from(d.fps)) }),
                 });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
@@ -1542,6 +1579,7 @@ fn run_source_combined(
         }
         Ok(())
     })();
+    lab.release_test(&*source);
     if let Some(inhibitor) = inhibitor.as_ref() {
         inhibitor.release_if_active();
     }

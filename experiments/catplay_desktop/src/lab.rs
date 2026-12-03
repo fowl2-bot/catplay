@@ -18,6 +18,238 @@ pub struct Advertised {
     pub audio_latency_rows: usize,
 }
 
+/// Only receiver-generated, allowlisted protocol fields. Never serialize the
+/// original /info message (it contains device identifiers and other payloads).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtocolDetails {
+    pub rows: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolEvent {
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    DayMode,
+    NightMode,
+    LimitUi,
+    RestoreUi,
+    TouchTest,
+    Input(InputAction),
+}
+impl Command {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DayMode => "Day mode",
+            Self::NightMode => "Night mode",
+            Self::LimitUi => "Limited UI on",
+            Self::RestoreUi => "Limited UI off",
+            Self::TouchTest => "Test tap",
+            Self::Input(a) => a.label(),
+        }
+    }
+}
+
+/// The lab deliberately exposes only complete, discrete HID pulses; no raw
+/// arbitrary report injection or simulated keyboard text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAction {
+    Select,
+    Home,
+    Back,
+    Left,
+    Right,
+    Up,
+    Down,
+    RotateLeft,
+    RotateRight,
+    PlayPause,
+    Next,
+    Previous,
+}
+impl InputAction {
+    pub const ALL: [Self; 12] = [
+        Self::Left,
+        Self::Right,
+        Self::Up,
+        Self::Down,
+        Self::Select,
+        Self::Back,
+        Self::Home,
+        Self::RotateLeft,
+        Self::RotateRight,
+        Self::PlayPause,
+        Self::Previous,
+        Self::Next,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Home => "Home",
+            Self::Back => "Back",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::RotateLeft => "Rotate -1",
+            Self::RotateRight => "Rotate +1",
+            Self::PlayPause => "Play/pause",
+            Self::Next => "Next track",
+            Self::Previous => "Previous track",
+        }
+    }
+    pub fn is_media(self) -> bool {
+        matches!(self, Self::PlayPause | Self::Next | Self::Previous)
+    }
+    pub fn pulse(self) -> InputPulse {
+        use catplay_hid::{KnobReport, MediaButton, MediaButtonsReport};
+        let knob = match self {
+            Self::Select => KnobReport::new(true, false, false, 0, 0, 0),
+            Self::Home => KnobReport::new(false, true, false, 0, 0, 0),
+            Self::Back => KnobReport::new(false, false, true, 0, 0, 0),
+            Self::Left => KnobReport::new(false, false, false, -127, 0, 0),
+            Self::Right => KnobReport::new(false, false, false, 127, 0, 0),
+            Self::Up => KnobReport::new(false, false, false, 0, -127, 0),
+            Self::Down => KnobReport::new(false, false, false, 0, 127, 0),
+            Self::RotateLeft => KnobReport::new(false, false, false, 0, 0, -1),
+            Self::RotateRight => KnobReport::new(false, false, false, 0, 0, 1),
+            Self::PlayPause | Self::Next | Self::Previous => {
+                let button = match self {
+                    Self::PlayPause => MediaButton::PlayPause,
+                    Self::Next => MediaButton::NextTrack,
+                    _ => MediaButton::PrevTrack,
+                };
+                return InputPulse::Media(
+                    MediaButtonsReport::new(button).to_bytes(),
+                    MediaButtonsReport::new(MediaButton::None).to_bytes(),
+                );
+            }
+        };
+        InputPulse::Knob(knob.to_bytes(), KnobReport::new(false, false, false, 0, 0, 0).to_bytes())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPulse {
+    Knob([u8; 4], [u8; 4]),
+    Media([u8; 1], [u8; 1]),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InputCapabilities {
+    pub single_touch: bool,
+    pub knob: bool,
+    pub media: bool,
+}
+impl InputCapabilities {
+    pub fn allows(self, action: InputAction) -> bool {
+        if action.is_media() { self.media } else { self.knob }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Pending,
+    Accepted,
+    Rejected,
+    TimedOut,
+    Failed,
+}
+#[derive(Debug, Clone, Default)]
+pub struct Receipt(std::sync::Arc<std::sync::atomic::AtomicU8>);
+impl Receipt {
+    pub fn complete(&self, outcome: Outcome) {
+        if outcome != Outcome::Pending {
+            let _ = self.0.compare_exchange(
+                0,
+                outcome as u8,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+    pub fn outcome(&self) -> Outcome {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Outcome::Accepted,
+            2 => Outcome::Rejected,
+            3 => Outcome::TimedOut,
+            4 => Outcome::Failed,
+            _ => Outcome::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    Navigate(i32),
+    Page(usize),
+    Scroll(i32),
+    Close,
+    Export,
+    Keyframe,
+    Arm(Command),
+    Confirm,
+    Target(u16, u16),
+}
+
+/// Shared draw/hit geometry. No dependence on the decoded raster size.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    scale: usize,
+    m: usize,
+    line: usize,
+    y0: usize,
+    footer: usize,
+    width: usize,
+}
+impl Layout {
+    fn new(width: usize, height: usize) -> Option<Self> {
+        if width < 280 || height < 220 {
+            return None;
+        }
+        let scale = (width / 440).clamp(1, 4).min((height / 300).max(1));
+        let m = 12 * scale;
+        let line = 15 * scale;
+        Some(Self {
+            scale,
+            m,
+            line,
+            y0: m + line * 3 + scale * 4,
+            footer: height.saturating_sub(line * 2),
+            width,
+        })
+    }
+    fn tab(&self, i: usize) -> (usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        let n = Page::ALL.len();
+        (self.m + i * span / n, self.m + (i + 1) * span / n)
+    }
+    fn nav(&self, i: usize) -> (usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        (self.m + i * span / 5, self.m + (i + 1) * span / 5)
+    }
+    fn control(&self, i: usize) -> (usize, usize, usize, usize) {
+        let col = i % 2;
+        let row = i / 2;
+        let span = self.width.saturating_sub(self.m * 2);
+        (self.m + col * span / 2, self.y0 + row * self.line, span / 2, self.line)
+    }
+    fn input_button(&self, i: usize) -> (usize, usize, usize, usize) {
+        let span = self.width.saturating_sub(self.m * 2);
+        let col = i % 3;
+        let row = i / 3;
+        (self.m + col * span / 3, self.y0 + row * self.line, span / 3, self.line)
+    }
+    fn target_rect(&self) -> (usize, usize, usize, usize) {
+        let top = self.y0 + 5 * self.line;
+        (self.m, top, self.width - self.m * 2, self.footer.saturating_sub(top + self.line))
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Session {
     pub connected: bool,
@@ -33,8 +265,17 @@ pub struct Session {
     pub microphone_negotiated: bool,
     pub generation: Option<u64>,
     pub reconnect_required: bool,
+    pub input: InputCapabilities,
 }
 
+/// One coherent observation of the receiver session, advertisement and
+/// event ring. Missing means the receiver lock was unavailable.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub session: Session,
+    pub protocol: Option<std::sync::Arc<ProtocolDetails>>,
+    pub events: Vec<ProtocolEvent>,
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sample {
     pub elapsed_ms: u64,
@@ -60,15 +301,17 @@ pub enum Page {
     Audio,
     Capabilities,
     Events,
+    Inputs,
     Controls,
 }
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Overview,
         Self::Video,
         Self::Audio,
         Self::Capabilities,
         Self::Events,
+        Self::Inputs,
         Self::Controls,
     ];
     fn name(self) -> &'static str {
@@ -78,6 +321,7 @@ impl Page {
             Self::Audio => "Audio",
             Self::Capabilities => "Capabilities",
             Self::Events => "Events",
+            Self::Inputs => "Inputs",
             Self::Controls => "Controls",
         }
     }
@@ -97,6 +341,14 @@ pub struct Lab {
     events: VecDeque<Event>,
     status: String,
     last_keyframe_ms: Option<u64>,
+    protocol: Option<std::sync::Arc<ProtocolDetails>>,
+    protocol_events: Vec<ProtocolEvent>,
+    protocol_current: bool,
+    armed: Option<(Command, u64)>,
+    last_command_ms: Option<u64>,
+    pending: Option<(Command, u64, u64, Receipt)>,
+    touch_target: (u16, u16),
+    touch_hold: Option<(u64, (u16, u16), u64)>,
 }
 impl Default for Lab {
     fn default() -> Self {
@@ -109,6 +361,14 @@ impl Default for Lab {
             events: VecDeque::with_capacity(EVENTS),
             status: String::new(),
             last_keyframe_ms: None,
+            protocol: None,
+            protocol_events: Vec::new(),
+            protocol_current: false,
+            armed: None,
+            last_command_ms: None,
+            pending: None,
+            touch_target: (500, 500),
+            touch_hold: None,
         }
     }
 }
@@ -175,21 +435,49 @@ impl Lab {
         self.events.push_back(Event { elapsed_ms, kind });
     }
     pub fn toggle(&mut self) {
+        if self.armed.take().is_some() {
+            self.status.clear();
+        }
         self.visible = !self.visible;
         self.offset = 0;
         self.changed();
     }
     pub fn navigate(&mut self, direction: i32) {
-        self.changed();
-        self.page = (self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize;
+        self.select_page((self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize);
+    }
+    pub fn select_page(&mut self, page: usize) {
+        if page >= Page::ALL.len() || self.page == page {
+            return;
+        }
+        if self.armed.take().is_some() {
+            self.status.clear();
+        }
+        self.page = page;
         self.offset = 0;
+        self.changed();
     }
     pub fn scroll(&mut self, direction: i32) {
         self.changed();
-        self.offset = (self.offset as i32 + direction).clamp(0, EVENTS as i32 - 1) as usize;
+        self.offset = (self.offset as i32 + direction).clamp(0, 65535) as usize;
     }
     pub fn controls_page(&self) -> bool {
         Page::ALL[self.page] == Page::Controls
+    }
+    fn inputs_page(&self) -> bool {
+        Page::ALL[self.page] == Page::Inputs
+    }
+    fn command_page(&self) -> bool {
+        self.controls_page() || self.inputs_page()
+    }
+    fn input_caps(&self) -> InputCapabilities {
+        self.history
+            .back()
+            .and_then(|s| s.session)
+            .map(|s| s.input)
+            .unwrap_or_default()
+    }
+    fn input_available(&self, a: InputAction) -> bool {
+        self.input_caps().allows(a)
     }
     pub fn keyframe(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
         if !self.visible || !self.controls_page() {
@@ -209,6 +497,227 @@ impl Lab {
             self.event(now_ms, "Operator requested keyframe");
         } else {
             self.status = "Keyframe unavailable: no current owned screen or busy".into();
+        }
+    }
+    pub fn observe(&mut self, observation: Option<Observation>) -> Option<Session> {
+        self.protocol_current = observation.is_some();
+        let session = observation.map(|mut o| {
+            self.protocol = o.protocol;
+            if o.events.len() > EVENTS {
+                o.events.drain(..o.events.len() - EVENTS);
+            }
+            self.protocol_events = o.events;
+            o.session
+        });
+        self.changed();
+        session
+    }
+    pub fn arm_command(&mut self, command: Command) {
+        let allowed_page = match command {
+            Command::Input(_) => self.inputs_page(),
+            _ => self.controls_page(),
+        };
+        if self.visible && allowed_page {
+            self.armed = None;
+            if matches!(command,Command::Input(a) if !self.input_available(a))
+                || (command == Command::TouchTest && !self.input_caps().single_touch)
+            {
+                self.status = "Compatible HID descriptor not advertised".into();
+                self.changed();
+                return;
+            }
+            self.armed = self
+                .history
+                .back()
+                .and_then(|s| s.session)
+                .and_then(|s| s.generation)
+                .map(|g| (command, g));
+            self.status = if self.armed.is_some() {
+                format!("{}: Enter to send", command.label())
+            } else {
+                "No confirmed screen generation".into()
+            };
+            self.changed();
+        }
+    }
+    pub fn confirm_command(&mut self, now_ms: u64, source: &dyn crate::PresentationSource) {
+        if !self.visible || !self.command_page() {
+            return;
+        }
+        let Some((cmd, generation)) = self.armed.take() else {
+            return;
+        };
+        self.changed();
+        if self
+            .last_command_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < 1000)
+        {
+            self.status = "Command rate limited".into();
+            return;
+        }
+        self.last_command_ms = Some(now_ms);
+        if self.pending.is_some() || self.touch_hold.is_some() {
+            self.status = "Another test is pending".into();
+            return;
+        }
+        if cmd == Command::TouchTest {
+            if source.lab_touch(generation, self.touch_target, true) {
+                self.touch_hold = Some((generation, self.touch_target, now_ms.saturating_add(120)));
+                self.status = "Test touch down; automatic release".into();
+                self.event(now_ms, "Test touch down");
+            } else {
+                self.status = "Touch unavailable".into();
+            }
+        } else if let Command::Input(action) = cmd {
+            if source.lab_input(generation, action) {
+                self.status = format!("{} pulse sent (HID best effort)", action.label());
+                self.event(now_ms, action.label());
+            } else {
+                self.status = "Input unavailable: session or descriptor changed".into();
+            }
+        } else if let Some(receipt) = source.lab_command(cmd, generation) {
+            self.event(now_ms, cmd.label());
+            self.pending = Some((cmd, generation, now_ms, receipt));
+            self.status = format!("{} awaiting RTSP response", cmd.label());
+        } else {
+            self.status = "Command unavailable: no current owned screen or busy".into();
+        }
+    }
+    pub fn tick(&mut self, now_ms: u64, focused: bool, source: &dyn crate::PresentationSource) {
+        if !focused && self.armed.take().is_some() {
+            self.status = "Command cancelled: focus lost".into();
+            self.changed();
+        }
+        if let Some((generation, point, due)) = self.touch_hold {
+            if now_ms >= due || !self.visible || !focused {
+                let sent = source.lab_touch(generation, point, false);
+                self.touch_hold = None;
+                self.status = if sent {
+                    "Test tap sent (HID best effort)"
+                } else {
+                    "Touch ended or generation revoked"
+                }
+                .into();
+                self.event(now_ms, "Test touch ended");
+                self.changed();
+            }
+        }
+        if let Some((cmd, generation, started, receipt)) = self.pending.as_ref() {
+            let outcome = receipt.outcome();
+            let stale = self
+                .history
+                .back()
+                .and_then(|s| s.session)
+                .is_some_and(|s| s.generation != Some(*generation) || !s.connected || !s.screen_owned);
+            if outcome != Outcome::Pending || stale || now_ms.saturating_sub(*started) > 11000 {
+                let detail = if stale {
+                    "Session changed"
+                } else {
+                    match outcome {
+                        Outcome::Accepted => "RTSP accepted",
+                        Outcome::Rejected => "RTSP rejected",
+                        Outcome::TimedOut => "RTSP timeout",
+                        Outcome::Failed => "RTSP failed",
+                        Outcome::Pending => "Response not observed",
+                    }
+                };
+                self.status = format!("{}: {detail}", cmd.label());
+                self.event(now_ms, detail);
+                self.pending = None;
+                self.changed();
+            }
+        }
+    }
+    pub fn release_test(&mut self, source: &dyn crate::PresentationSource) {
+        if let Some((generation, point, _)) = self.touch_hold.take() {
+            source.lab_touch(generation, point, false);
+        }
+        self.armed = None;
+    }
+    pub fn hit(&self, width: usize, height: usize, x: usize, y: usize) -> Option<Click> {
+        if !self.visible || x >= width || y >= height {
+            return None;
+        }
+        let l = Layout::new(width, height)?;
+        if y >= l.m + l.line && y < l.m + 2 * l.line {
+            for i in 0..Page::ALL.len() {
+                let (a, b) = l.tab(i);
+                if x >= a && x < b {
+                    return Some(Click::Page(i));
+                }
+            }
+        }
+        if y >= l.m + 2 * l.line && y < l.m + 3 * l.line {
+            for (i, c) in [
+                Click::Navigate(-1),
+                Click::Navigate(1),
+                Click::Scroll(-1),
+                Click::Scroll(1),
+                Click::Close,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (a, b) = l.nav(i);
+                if x >= a && x < b {
+                    return Some(c);
+                }
+            }
+        }
+        if self.inputs_page() {
+            for i in 0..=InputAction::ALL.len() {
+                let (a, b, w, h) = l.input_button(i);
+                if y >= b && y < b + h && x >= a && x < a + w && b + h <= l.footer {
+                    return Some(if i == InputAction::ALL.len() {
+                        Click::Confirm
+                    } else {
+                        Click::Arm(Command::Input(InputAction::ALL[i]))
+                    });
+                }
+            }
+        }
+        if self.controls_page() {
+            for (i, c) in [
+                Click::Keyframe,
+                Click::Export,
+                Click::Arm(Command::DayMode),
+                Click::Arm(Command::NightMode),
+                Click::Arm(Command::LimitUi),
+                Click::Arm(Command::RestoreUi),
+                Click::Arm(Command::TouchTest),
+                Click::Confirm,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (a, b, w, h) = l.control(i);
+                if y >= b && y < b + h && x >= a && x < a + w && b + h <= l.footer {
+                    return Some(c);
+                }
+            }
+            let (a, b, w, h) = l.target_rect();
+            if w > 0 && h >= l.scale * 8 && x >= a && x < a + w && y >= b && y < b + h {
+                return Some(Click::Target(((x - a) * 1000 / w) as u16, ((y - b) * 1000 / h) as u16));
+            }
+        }
+        None
+    }
+    pub fn click(&mut self, hit: Click, now_ms: u64, source: &dyn crate::PresentationSource, dir: Option<&Path>) {
+        match hit {
+            Click::Navigate(d) => self.navigate(d),
+            Click::Page(i) => self.select_page(i),
+            Click::Scroll(d) => self.scroll(d),
+            Click::Close => self.toggle(),
+            Click::Export => self.export(dir),
+            Click::Keyframe => self.keyframe(now_ms, source),
+            Click::Arm(c) => self.arm_command(c),
+            Click::Confirm => self.confirm_command(now_ms, source),
+            Click::Target(x, y) => {
+                self.touch_target = (x, y);
+                self.armed = None;
+                self.status = format!("Target {}%, {}%; select Test tap", x / 10, y / 10);
+                self.changed();
+            }
         }
     }
     pub fn export(&mut self, directory: Option<&Path>) {
@@ -241,8 +750,12 @@ impl Lab {
         Ok(path)
     }
     pub fn export_json(&self) -> Value {
-        json!({"schema": 1, "sample_interval": "approximately 1 second",
+        json!({"schema": 2, "sample_interval": "approximately 1 second",
             "events_are_sampled_changes": true,
+            "protocol_capabilities_current":self.protocol_current,
+            "protocol_capabilities":self.protocol.as_ref().map(|p| &p.rows),
+            "protocol_events_clock":"receiver lifetime monotonic milliseconds",
+            "protocol_events":self.protocol_events.iter().map(|e|json!({"sequence":e.sequence,"elapsed_ms":e.elapsed_ms,"kind":e.kind})).collect::<Vec<_>>(),
             "samples": self.history.iter().map(sample_json).collect::<Vec<_>>(),
             "events": self.events.iter().map(|e| json!({"elapsed_ms": e.elapsed_ms,"kind": e.kind})).collect::<Vec<_>>()})
     }
@@ -259,11 +772,36 @@ fn sample_json(s: &Sample) -> Value {
         "session":s.session.map(|x|json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
             "active_display":x.active_display,"main":x.main,"alt":x.alt,"main_owned":x.main_owned,"alt_owned":x.alt_owned,
             "microphone_enabled":x.microphone_enabled,"microphone_negotiated":x.microphone_negotiated,"generation":x.generation,
-            "reconnect_required":x.reconnect_required,"advertised":x.advertised.map(|a|json!({"display":a.display,"displays":a.displays,
+            "reconnect_required":x.reconnect_required,"input":{"single_touch":x.input.single_touch,"knob":x.input.knob,"media":x.input.media},"advertised":x.advertised.map(|a|json!({"display":a.display,"displays":a.displays,
                 "hid_devices":a.hid_devices,"audio_input_rows":a.audio_input_rows,"audio_output_rows":a.audio_output_rows,
                 "audio_latency_rows":a.audio_latency_rows}))}))})
 }
 
+/// Split a diagnostic value on character boundaries, preferring whitespace
+/// and separators. Every character stays inspectable; no hidden suffix.
+fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = (start + width).min(chars.len());
+        let split = if end < chars.len() {
+            (start + 1..end)
+                .rev()
+                .find(|&i| chars[i - 1].is_whitespace() || matches!(chars[i - 1], ',' | '|' | '/'))
+                .unwrap_or(end)
+        } else {
+            end
+        };
+        out.push(chars[start..split].iter().collect::<String>());
+        start = split;
+    }
+    out
+}
 #[cfg(feature = "desktop")]
 mod render {
     use super::*;
@@ -301,7 +839,7 @@ mod render {
             .unwrap_or_else(|| "No stream".into())
     }
     impl Lab {
-        pub fn render(&self, b: &mut [u32], w: usize, h: usize) {
+        pub fn render(&mut self, b: &mut [u32], w: usize, h: usize) {
             if w.checked_mul(h) != Some(b.len()) {
                 return;
             }
@@ -309,21 +847,55 @@ mod render {
             if w < 280 || h < 220 {
                 return;
             }
-            let scale = (w / 440).clamp(1, 4).min((h / 260).max(1));
-            let m = 12 * scale;
-            let line = 15 * scale;
-            text(b, w, h, m, m, "CATPLAY / RECEIVER LAB", scale, ACCENT);
+            let Some(l) = Layout::new(w, h) else {
+                return;
+            };
+            let (scale, m, line) = (l.scale, l.m, l.line);
             let page = Page::ALL[self.page];
             text(
                 b,
                 w,
                 h,
                 m,
-                m + line,
-                &format!("{}/{}  {}  [LEFT / RIGHT]", self.page + 1, Page::ALL.len(), page.name()),
+                m,
+                &format!("RECEIVER LAB / {} ({}/{})", page.name(), self.page + 1, Page::ALL.len()),
                 scale,
-                MUTED,
+                ACCENT,
             );
+            for (i, label) in ["HOME", "VIDEO", "AUDIO", "CAPS", "EVENT", "INPUT", "CTRL"]
+                .into_iter()
+                .enumerate()
+            {
+                let (a, z) = l.tab(i);
+                rect(
+                    b,
+                    w,
+                    h,
+                    a,
+                    m + line,
+                    z - a - 1,
+                    line - 2,
+                    if i == self.page { 0x365a50 } else { CARD },
+                );
+                text(
+                    b,
+                    w,
+                    h,
+                    a + scale,
+                    m + line + scale * 3,
+                    label,
+                    scale,
+                    if i == self.page { ACCENT } else { TEXT },
+                );
+            }
+            for (i, label) in ["< PREV", "NEXT >", "UP", "DOWN", "CLOSE"]
+                .into_iter()
+                .enumerate()
+            {
+                let (a, z) = l.nav(i);
+                rect(b, w, h, a, m + 2 * line, z - a - 1, line - 2, CARD);
+                text(b, w, h, a + scale, m + 2 * line + scale * 3, label, scale, TEXT);
+            }
             let s = self.history.back().copied().unwrap_or_default();
             let x = s.session.unwrap_or_default();
             let d = s.source;
@@ -426,6 +998,14 @@ mod render {
                     } else {
                         row("Capabilities", "Not observed".into());
                     }
+                    if !self.protocol_current {
+                        row("Snapshot", "Unavailable; retained fields are historical".into());
+                    }
+                    if let Some(details) = &self.protocol {
+                        for (label, value) in &details.rows {
+                            row(label, value.clone());
+                        }
+                    }
                     row(
                         "Reconnect pending",
                         s.session
@@ -434,38 +1014,186 @@ mod render {
                     );
                 }
                 Page::Events => {
-                    for e in self.events.iter().rev().skip(self.offset) {
-                        row(&format!("{:.1}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
+                    for e in self.protocol_events.iter().rev() {
+                        row(&format!("RX {:.2}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
+                    }
+                    for e in self.events.iter().rev() {
+                        row(&format!("UI {:.1}s", e.elapsed_ms as f64 / 1000.), e.kind.into());
                     }
                     if rows.is_empty() {
                         rows.push(("Events".into(), "No sampled changes".into()));
                     }
                 }
+                Page::Inputs => {}
                 Page::Controls => {
                     row("F6: Request keyframe", "Live / explicit / rate limited".into());
+                    row("F3: Day mode", "Select then Enter".into());
+                    row("F4: Night mode", "Select then Enter".into());
+                    row("F5: Limited UI on", "Select then Enter".into());
+                    row("F7: Limited UI off", "Select then Enter".into());
                     row("F1: Settings", "Display changes require reconnect".into());
                     row("F8: Export JSON", "Local / sanitized".into());
                     row("Touch & other inputs", "Projection only; hidden here".into());
                     row("Other protocol commands", "Not implemented".into());
                 }
             }
-            let y0 = m + line * 2 + scale * 4;
-            let footer = h.saturating_sub(line * 2);
+            if page == Page::Inputs {
+                for i in 0..=InputAction::ALL.len() {
+                    let (x, y, bw, bh) = l.input_button(i);
+                    if y + bh > l.footer {
+                        continue;
+                    }
+                    let (label, enabled) = if i == InputAction::ALL.len() {
+                        ("SEND", self.armed.is_some())
+                    } else {
+                        let a = InputAction::ALL[i];
+                        (a.label(), self.input_available(a))
+                    };
+                    let selected = i < InputAction::ALL.len()
+                        && self
+                            .armed
+                            .is_some_and(|(c, _)| c == Command::Input(InputAction::ALL[i]));
+                    rect(b, w, h, x, y, bw - 2, bh - 2, if selected { 0x365a50 } else { CARD });
+                    text(
+                        b,
+                        w,
+                        h,
+                        x + scale * 2,
+                        y + scale * 3,
+                        label,
+                        scale,
+                        if enabled { TEXT } else { MUTED },
+                    );
+                }
+                let caps = self.input_caps();
+                let y = l.y0 + 5 * line;
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    y,
+                    &format!(
+                        "KNOB: {} / MEDIA: {}",
+                        if caps.knob { "ADVERTISED" } else { "UNAVAILABLE" },
+                        if caps.media { "ADVERTISED" } else { "UNAVAILABLE" }
+                    ),
+                    scale,
+                    MUTED,
+                );
+                text(b, w, h, m, y + line, "TEXT KEYBOARD / MULTITOUCH: NOT TESTED HERE", scale, MUTED);
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer,
+                    if self.status.is_empty() {
+                        "Select input then SEND or Enter"
+                    } else {
+                        &self.status
+                    },
+                    scale,
+                    ACCENT,
+                );
+                text(b, w, h, m, l.footer + line, "PARKED BENCH ONLY / NO HID ACK", scale, MUTED);
+                return;
+            }
+            if page == Page::Controls {
+                for (i, label) in [
+                    "F6 KEYFRAME",
+                    "F8 EXPORT",
+                    "F3 DAY",
+                    "F4 NIGHT",
+                    "F5 LIMIT UI",
+                    "F7 RESTORE UI",
+                    "F9 TEST TAP",
+                    "ENTER SEND",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (x, y, bw, bh) = l.control(i);
+                    if y + bh > l.footer {
+                        continue;
+                    }
+                    rect(
+                        b,
+                        w,
+                        h,
+                        x,
+                        y,
+                        bw - 2,
+                        bh - 2,
+                        if i == 7 && self.armed.is_some() { 0x365a50 } else { CARD },
+                    );
+                    text(b, w, h, x + scale * 2, y + scale * 3, label, scale, TEXT);
+                }
+                let (x, y, bw, bh) = l.target_rect();
+                if bh >= scale * 8 {
+                    text(b, w, h, m, y - line, "PARKED BENCH / SELECT TAP TARGET", scale, MUTED);
+                    rect(b, w, h, x, y, bw, bh, CARD);
+                    for i in 1..3 {
+                        rect(b, w, h, x + i * bw / 3, y, 1, bh, MUTED);
+                        rect(b, w, h, x, y + i * bh / 3, bw, 1, MUTED);
+                    }
+                    let tx = x + bw * usize::from(self.touch_target.0) / 1000;
+                    let ty = y + bh * usize::from(self.touch_target.1) / 1000;
+                    rect(b, w, h, tx.saturating_sub(scale * 3), ty, scale * 6, scale, ACCENT);
+                    rect(b, w, h, tx, ty.saturating_sub(scale * 3), scale, scale * 6, ACCENT);
+                }
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer,
+                    if self.status.is_empty() {
+                        "Select a command then Enter / send"
+                    } else {
+                        &self.status
+                    },
+                    scale,
+                    ACCENT,
+                );
+                text(
+                    b,
+                    w,
+                    h,
+                    m,
+                    l.footer + line,
+                    "HID target is schematic; check phone UI first",
+                    scale,
+                    MUTED,
+                );
+                return;
+            }
+            let y0 = l.y0;
+            let footer = l.footer;
             let graph_h = if page == Page::Overview && h >= 400 { h / 5 } else { 0 };
             let available = footer.saturating_sub(y0 + graph_h);
             let shown_rows = (available / line).max(1);
-            let skip = if page == Page::Events {
-                0
-            } else {
-                self.offset.min(rows.len().saturating_sub(shown_rows))
-            };
-            for (i, (label, value)) in rows.iter().skip(skip).take(shown_rows).enumerate() {
+            let x_label = m + scale * 3;
+            let x_value = w * 2 / 5;
+            let label_chars = x_value.saturating_sub(x_label + scale) / (6 * scale);
+            let value_chars = w.saturating_sub(x_value + m) / (6 * scale);
+            let mut lines = Vec::new();
+            for (label, value) in rows {
+                let labels = wrap_text(&label, label_chars);
+                let values = wrap_text(&value, value_chars);
+                for i in 0..labels.len().max(values.len()) {
+                    lines.push((
+                        labels.get(i).cloned().unwrap_or_default(),
+                        values.get(i).cloned().unwrap_or_default(),
+                    ));
+                }
+            }
+            self.offset = self.offset.min(lines.len().saturating_sub(shown_rows));
+            for (i, (label, value)) in lines.iter().skip(self.offset).take(shown_rows).enumerate() {
                 let y = y0 + i * line;
                 rect(b, w, h, m, y, w.saturating_sub(2 * m), line - scale * 2, CARD);
-                let label_chars = (w / 2).saturating_sub(m + scale * 4) / (6 * scale);
-                let bounded: String = label.chars().take(label_chars).collect();
-                text(b, w, h, m + scale * 3, y + scale * 3, &bounded, scale, MUTED);
-                text(b, w, h, w / 2, y + scale * 3, value, scale, TEXT);
+                text(b, w, h, x_label, y + scale * 3, label, scale, MUTED);
+                text(b, w, h, x_value, y + scale * 3, value, scale, TEXT);
             }
             if graph_h > 0 {
                 let y = footer - graph_h;
@@ -545,6 +1273,124 @@ mod tests {
         assert_eq!(v["events_are_sampled_changes"], true);
     }
     #[test]
+    fn commands_require_visible_controls_and_a_generation() {
+        let mut lab = Lab::default();
+        lab.navigate(-1);
+        lab.arm_command(Command::DayMode);
+        assert!(lab.armed.is_none());
+        lab.toggle();
+        lab.arm_command(Command::NightMode);
+        assert!(lab.armed.is_none());
+        lab.sample(Sample {
+            session: Some(Session {
+                generation: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        lab.arm_command(Command::NightMode);
+        assert_eq!(lab.armed, Some((Command::NightMode, 7)));
+        lab.navigate(1);
+        assert!(lab.armed.is_none());
+    }
+    #[test]
+    fn receipt_is_terminal_and_mouse_hits_controls() {
+        let r = Receipt::default();
+        assert_eq!(r.outcome(), Outcome::Pending);
+        r.complete(Outcome::Accepted);
+        r.complete(Outcome::Rejected);
+        assert_eq!(r.outcome(), Outcome::Accepted);
+        let mut lab = Lab::default();
+        lab.toggle();
+        lab.navigate(-1);
+        let l = Layout::new(800, 480).unwrap();
+        let (x, y, _, _) = l.control(7);
+        assert_eq!(lab.hit(800, 480, x + 1, y + 1), Some(Click::Confirm));
+        let (x, y, w, h) = l.target_rect();
+        assert_eq!(
+            lab.hit(800, 480, x + w / 2, y + h / 2),
+            Some(Click::Target(((w / 2) * 1000 / w) as u16, ((h / 2) * 1000 / h) as u16))
+        );
+        lab.toggle();
+        assert_eq!(lab.hit(800, 480, x + 1, y + 1), None);
+    }
+    #[test]
+    fn input_buttons_require_advertisement_and_emit_neutral_pulses() {
+        let mut lab = Lab::default();
+        lab.toggle();
+        lab.navigate(-2);
+        lab.arm_command(Command::Input(InputAction::Select));
+        assert!(lab.armed.is_none());
+        lab.sample(Sample {
+            session: Some(Session {
+                generation: Some(5),
+                input: InputCapabilities {
+                    knob: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        lab.arm_command(Command::Input(InputAction::Select));
+        assert_eq!(lab.armed, Some((Command::Input(InputAction::Select), 5)));
+        lab.arm_command(Command::Input(InputAction::PlayPause));
+        assert!(lab.armed.is_none());
+        assert_eq!(InputAction::RotateLeft.pulse(), InputPulse::Knob([0, 0, 0, 255], [0; 4]));
+        assert_eq!(InputAction::Next.pulse(), InputPulse::Media([4], [0]));
+    }
+    #[test]
+    fn observation_is_coherent_and_missing_is_explicit() {
+        let mut lab = Lab::default();
+        let protocol = std::sync::Arc::new(ProtocolDetails {
+            rows: vec![("field".into(), "value".into())],
+        });
+        assert!(
+            lab.observe(Some(Observation {
+                session: Session {
+                    connected: true,
+                    ..Default::default()
+                },
+                protocol: Some(protocol),
+                events: vec![]
+            }))
+            .unwrap()
+            .connected
+        );
+        assert!(
+            lab.export_json()["protocol_capabilities_current"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(lab.observe(None).is_none());
+        assert!(
+            !lab.export_json()["protocol_capabilities_current"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(lab.export_json()["protocol_capabilities"][0][1], "value");
+        lab.observe(Some(Observation {
+            session: Session::default(),
+            protocol: None,
+            events: vec![],
+        }));
+        assert!(lab.export_json()["protocol_capabilities"].is_null());
+    }
+    #[test]
+    fn wrapping_preserves_complete_values_and_tabs_are_direct() {
+        let v = "PCM_48000_STEREO | OPUS_24000_MONO / test";
+        let parts = wrap_text(v, 9);
+        assert_eq!(parts.concat(), v);
+        assert!(parts.iter().all(|p| p.chars().count() <= 9));
+        let mut lab = Lab::default();
+        lab.toggle();
+        let l = Layout::new(800, 480).unwrap();
+        let (a, b) = l.tab(5);
+        assert_eq!(lab.hit(800, 480, (a + b) / 2, l.m + l.line + 1), Some(Click::Page(5)));
+        lab.select_page(5);
+        assert!(lab.inputs_page());
+    }
+    #[test]
     fn missing_snapshot_does_not_invent_disconnect() {
         let mut lab = Lab::default();
         lab.sample(Sample {
@@ -582,7 +1428,7 @@ mod tests {
         lab.toggle();
         for (w, h) in [(320, 240), (800, 480), (1280, 720)] {
             let mut b = vec![0; w * h];
-            for _ in 0..6 {
+            for _ in 0..Page::ALL.len() {
                 lab.render(&mut b, w, h);
                 assert!(b.iter().any(|&p| p != 0));
                 lab.navigate(1);

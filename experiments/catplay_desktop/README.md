@@ -285,3 +285,47 @@ This is the first diagnostic slice of #556, not a complete protocol
 capability inventory. Additional HID simulation, commands, profiles and
 protocol-level event capture require separate validation. No device
 addresses, credentials, raw packets, PCM or video samples are exported.
+
+
+The capability explorer includes allowlisted feature/status flags, per-display
+geometry and input type, audio format names/masks and latency rows observed at
+the receiver /info hook (not a packet capture; later core modifications are
+not asserted). The receiver also retains 64 actual lifecycle events with its
+own monotonic clock, separately from UI sampled changes. The Controls page
+accepts F3 day mode, F4 night mode, F5 limited UI on, F7 limited UI off, then
+Enter to explicitly dispatch a best-effort command. Commands are generation
+fenced and rate limited; no acknowledgement or active controller state is
+inferred. Use only on a parked bench. Synthetic touch injection remains deferred
+until its target preview and input ownership behavior can be validated.
+
+
+Receiver Lab mouse controls: clickable previous/next, scrolling and close
+buttons, command buttons and a separate confirmation button. The Controls
+page includes a schematic normalized touch-target grid (not a phone
+preview); F9 or Test tap, then Enter/Send requests a 120 ms single-touch
+press/release on the current generation. Release is attempted on focus loss,
+lab exit or normal shutdown, with existing receiver ownership revocation
+responsible for releasing stale sessions. Use only on a parked bench;
+inspect the actual phone UI before sending touch. Mode commands now report
+the actual RTSP acceptance/rejection/timeout/failure, not proof the phone
+changed UI state. HID test reports are still best effort, without an
+application-level acknowledgment. Mouse input is polled; very short clicks
+may be missed by the native backend.
+
+
+The Inputs page provides explicit two-step discrete knob/directional and
+media HID tests. These reuse the shared catplay_hid report encoders and
+target only uniquely matching, already-advertised descriptors belonging
+to the primary display. The lab never registers additional HID devices.
+Without the corresponding keyboard/rotary and media support (#470),
+those controls are unavailable. The single-touch test likewise refuses
+to send a single-contact report to a different or multitouch descriptor.
+These checks distinguish advertisement from confirmed phone behavior.
+Text keyboard input and multi-contact synthesis remain separate work.
+
+The lab has direct page tabs, mouse-wheel scrolling and wrapped diagnostic
+values. Session state, protocol details and receiver events are sampled
+together under one nonblocking receiver lock. If the lock is unavailable,
+retained details are explicitly marked historical until the next complete
+snapshot; disconnection clears the current advertisement. A known
+generation change or disconnection invalidates a pending command status.

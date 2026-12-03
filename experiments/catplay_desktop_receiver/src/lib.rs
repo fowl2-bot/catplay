@@ -217,6 +217,13 @@ struct State {
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
     lab_advertised: Option<catplay_desktop::lab::Advertised>,
+    lab_protocol: Option<Arc<catplay_desktop::lab::ProtocolDetails>>,
+    lab_input_caps: catplay_desktop::lab::InputCapabilities,
+    lab_knob: Option<HidDevice>,
+    lab_media: Option<HidDevice>,
+    lab_events: std::collections::VecDeque<catplay_desktop::lab::ProtocolEvent>,
+    lab_started: Instant,
+    lab_sequence: u64,
     reconnect_required: bool,
     last_touch: Option<LastTouch>,
     multi_requested: bool,
@@ -243,6 +250,16 @@ struct State {
 }
 
 impl State {
+    fn lab_event(&mut self, kind: &'static str) {
+        self.lab_sequence = self.lab_sequence.saturating_add(1);
+        if self.lab_events.len() == 64 { self.lab_events.pop_front(); }
+        self.lab_events.push_back(catplay_desktop::lab::ProtocolEvent {
+            sequence: self.lab_sequence,
+            elapsed_ms: self.lab_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            kind,
+        });
+    }
+
     /// Bump atomic playback validity epoch on any audio ownership change.
     fn bump_audio_epoch(&self) {
         self.audio_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -289,12 +306,18 @@ impl State {
     fn revoke_microphone(&mut self) {
         if let Some(lease) = self.microphone.upgrade() {
             lease.revoke();
+            self.lab_event("Microphone lease revoked");
             eprintln!("MIC_LEASE revoked session={:?}", self.session);
         }
         self.microphone = Weak::new();
     }
     fn revoke_ownership(&mut self) {
+        if self.session.is_some() { self.lab_event("Session closed"); }
         self.lab_advertised = None;
+        self.lab_protocol = None;
+        self.lab_input_caps = Default::default();
+        self.lab_knob = None;
+        self.lab_media = None;
         self.revoke_microphone();
         self.release_touch();
         self.queue.close();
@@ -380,6 +403,13 @@ impl Desktop {
             display,
             pending_display: None,
             lab_advertised: None,
+            lab_protocol: None,
+            lab_input_caps: Default::default(),
+            lab_knob: None,
+            lab_media: None,
+            lab_events: std::collections::VecDeque::with_capacity(64),
+            lab_started: Instant::now(),
+            lab_sequence: 0,
             reconnect_required: false,
             last_touch: None,
             multi_requested: false,
@@ -830,11 +860,60 @@ fn valid_multi_report(report: &[u8; 12], width: u16, height: u16) -> bool {
     })
 }
 
+fn lab_matching_hid(info: &InfoMessageResponse, descriptor: &[u8]) -> Option<HidDevice> {
+    let mut matches=info.hid_devices.iter().filter(|d|d.display_uuid==DISPLAY_UUID && d.hid_descriptor.as_ref()==descriptor);
+    let first=matches.next()?;
+    // A duplicate UUID with any descriptor is also ambiguous.
+    if matches.next().is_some() || info.hid_devices.iter().filter(|d|d.uuid==first.uuid).count()!=1 || first.uuid.is_empty() {return None;}
+    Some(first.clone())
+}
+
+fn lab_protocol_details(info: &InfoMessageResponse) -> catplay_desktop::lab::ProtocolDetails {
+    let mut rows = Vec::with_capacity(160);
+    let mut omitted = 0usize;
+    let mut row = |name: String, value: String| {
+        if rows.len() < 160 { rows.push((name, value.chars().take(256).collect())); } else { omitted += 1; }
+    };
+    row("AirPlay feature mask".into(), format!("0x{:016X}", info.features.bits()));
+    row("AirPlay status mask".into(), format!("0x{:02X}", info.status_flags.bits()));
+    row("Extended features".into(), format!("{:?}", info.extended_features));
+    row("Limited UI elements".into(), format!("{:?}", info.limited_ui_elements));
+    row("HEVC info at sink hook".into(), info.hevc_info.is_some().to_string());
+    row("Low-power keepalive".into(), info.keep_alive_low_power.to_string());
+    row("Keepalive stats body".into(), info.keep_alive_send_stats_as_body.to_string());
+    row("Night mode".into(), format!("{:?}", info.night_mode.as_ref().map(|v| **v)));
+    row("Limited UI".into(), (*info.limited_ui).to_string());
+    row("Right hand drive".into(), (*info.right_hand_drive).to_string());
+    for (i, d) in info.displays.iter().take(8).enumerate() {
+        row(format!("Display {} geometry", i+1), format!("{}x{} / {:?} FPS",d.width_pixels,d.height_pixels,d.max_fps));
+        row(format!("Display {} physical mm", i+1), format!("{}x{}",d.width_physical,d.height_physical));
+        row(format!("Display {} features",i+1),format!("{:?}",d.features));
+        row(format!("Display {} primary input",i+1),format!("{:?}",d.primary_input_device));
+        row(format!("Display {} stream",i+1),format!("{:?}",d.stream_type));
+        row(format!("Display {} view areas",i+1),d.view_areas.as_ref().map_or(0,Vec::len).to_string());
+    }
+    for (i, a) in info.audio_formats.iter().take(24).enumerate() {
+        row(format!("Audio {} stream/type",i+1),format!("{:?} / {:?}",a.stream_type,a.audio_type));
+        row(format!("Audio {} input mask",i+1),a.audio_input_formats.map(|v|format!("0x{:X}",v.bits())).unwrap_or("None".into()));
+        row(format!("Audio {} output mask",i+1),a.audio_output_formats.map(|v|format!("0x{:X}",v.bits())).unwrap_or("None".into()));
+        row(format!("Audio {} input formats",i+1),a.audio_input_formats.map(|v|format!("{v:?}")).unwrap_or("None".into()));
+        row(format!("Audio {} output formats",i+1),a.audio_output_formats.map(|v|format!("{v:?}")).unwrap_or("None".into()));
+    }
+    for (i, a) in info.audio_latencies.iter().take(24).enumerate() {
+        row(format!("Latency {} stream/type",i+1),format!("{:?} / {:?}",a.stream_type,a.audio_type));
+        row(format!("Latency {} in/out us",i+1),format!("{:?} / {:?}",a.input_latency_micros.as_ref().map(|v|**v),a.output_latency_micros.as_ref().map(|v|**v)));
+    }
+    if omitted > 0 || info.displays.len()>8 || info.audio_formats.len()>24 || info.audio_latencies.len()>24 {
+        rows.push(("Detail limit".into(),"Additional rows omitted".into()));
+    }
+    catplay_desktop::lab::ProtocolDetails { rows }
+}
+
 impl PresentationSource for Desktop {
-    fn lab_session(&self) -> Option<catplay_desktop::lab::Session> {
+    fn lab_observation(&self) -> Option<catplay_desktop::lab::Observation> {
         let s = self.0.try_lock().ok()?;
         let audio = |a: &Option<Audio>| a.as_ref().map(|a| (a.format.sample_rate, a.format.channels_per_frame as u16, a.playing));
-        Some(catplay_desktop::lab::Session {
+        let session=catplay_desktop::lab::Session {
             connected: s.session.is_some(),
             screen_owned: s.visible,
             screen_configured: s.configured,
@@ -847,7 +926,79 @@ impl PresentationSource for Desktop {
             microphone_negotiated: s.microphone.upgrade().is_some(),
             generation: s.video_generation,
             reconnect_required: s.reconnect_required,
+            input: s.lab_input_caps,
+        };
+        Some(catplay_desktop::lab::Observation {
+            session, protocol:s.lab_protocol.clone(), events:s.lab_events.iter().copied().collect()
         })
+    }
+    fn lab_command(&self, cmd: catplay_desktop::lab::Command, generation: u64) -> Option<catplay_desktop::lab::Receipt> {
+        use catplay_carplay::{msg::{Command, CommandSetNightMode, CommandSetLimitedUI}, rtsp_frame::HttpStatus};
+        use catplay_desktop::lab::{Command as LabCommand, Receipt, Outcome};
+        let mut s = self.0.try_lock().ok()?;
+        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured || s.video_generation != Some(generation) { return None; }
+        let command = match cmd {
+            LabCommand::DayMode | LabCommand::NightMode =>
+                Command::SetNightMode(CommandSetNightMode { night_mode: cmd == LabCommand::NightMode }),
+            LabCommand::LimitUi | LabCommand::RestoreUi =>
+                Command::SetLimitedUI(CommandSetLimitedUI { limited_ui: cmd == LabCommand::LimitUi }),
+            LabCommand::TouchTest | LabCommand::Input(_) => return None,
+        };
+        let h = s.handle.as_ref()?;
+        let receipt = Receipt::default();
+        let result = receipt.clone();
+        h.send_command_observed(command, Box::new(move |response| {
+            result.complete(match response {
+                Ok(r) if r.status == HttpStatus::Ok => Outcome::Accepted,
+                Ok(_) => Outcome::Rejected,
+                Err(RtspError::Timeout) => Outcome::TimedOut,
+                Err(_) => Outcome::Failed,
+            });
+        })).ok()?;
+        s.lab_event(cmd.label());
+        Some(receipt)
+    }
+    fn lab_touch(&self, generation: u64, point: (u16, u16), down: bool) -> bool {
+        // Same ownership lock and HID path as normal touch. Release must not
+        // be lost to transient lock contention; stale releases never target a
+        // replacement generation. Ownership reset already releases old touch.
+        let mut s = self.0.lock().unwrap();
+        if !s.visible || !s.configured || s.screen.is_none() || s.video_generation != Some(generation) { return false; }
+        if point.0 > 1000 || point.1 > 1000 || !s.lab_input_caps.single_touch ||
+            s.hid.hid_descriptor.as_ref()!=TouchScreenSingleReport::descriptor(s.display.width,s.display.height).as_slice() {
+            return false;
+        }
+        let x = (u32::from(s.display.width) * u32::from(point.0) / 1000) as u16;
+        let y = (u32::from(s.display.height) * u32::from(point.1) / 1000) as u16;
+        let [xl,xh] = x.to_le_bytes();
+        let [yl,yh] = y.to_le_bytes();
+        let report = [u8::from(down),xl,xh,yl,yh];
+        if down && s.last_touch.is_some() { return false; }
+        if !down && s.last_touch != Some([1,xl,xh,yl,yh]) { return false; }
+        let Some(h) = s.handle.as_ref() else { return false; };
+        h.send_hid_report(Instant::now(), &s.hid, &report);
+        s.last_touch = down.then_some(report);
+        s.lab_event(if down {"Lab touch pressed"} else {"Lab touch released"});
+        true
+    }
+    fn lab_input(&self, generation: u64, action: catplay_desktop::lab::InputAction) -> bool {
+        use catplay_desktop::lab::InputPulse;
+        let Ok(mut s)=self.0.try_lock() else {return false;};
+        if s.session.is_none() || s.screen.is_none() || !s.visible || !s.configured ||
+            s.video_generation != Some(generation) || !s.lab_input_caps.allows(action) {return false;}
+        let Some(handle)=s.handle.as_ref() else {return false;};
+        let pulse=action.pulse();
+        let (device,press,release):(&HidDevice,&[u8],&[u8])=match &pulse {
+            InputPulse::Knob(a,b)=>{let Some(d)=s.lab_knob.as_ref() else {return false;}; (d,a,b)},
+            InputPulse::Media(a,b)=>{let Some(d)=s.lab_media.as_ref() else {return false;}; (d,a,b)},
+        };
+        // Hold the ownership lock for both reports, preventing the neutral
+        // report from ever being sent to a replacement session.
+        let now=Instant::now();
+        handle.send_hid_report(now,device,press);
+        handle.send_hid_report(now,device,release);
+        s.lab_event(action.label());
+        true
     }
     fn lab_request_keyframe(&self) -> bool {
         let Ok(s) = self.0.try_lock() else { return false; };
@@ -1003,6 +1154,7 @@ impl AirPlayReceiverSink for Receiver {
         s.close();
         let id = s.next();
         s.session = Some(id);
+        s.lab_event("Session opened");
         self.id = Some(id);
         s.handle = Some(session);
         s.visible = true;
@@ -1049,6 +1201,17 @@ impl AirPlayReceiverSink for Receiver {
         }
         eprintln!("MIC_ADVERTISE session={:?} enabled={} input_formats={}", s.session, enabled,
             info.audio_formats.iter().filter(|a| a.audio_input_formats.is_some()).count());
+        // Keep the lab hook after all HID registrations, including #470/#555
+        // when integrated. The lab does not invent or advertise devices.
+        s.lab_knob = lab_matching_hid(info,&catplay_hid::KnobReport::descriptor());
+        s.lab_media = lab_matching_hid(info,&catplay_hid::MediaButtonsReport::descriptor());
+        let touch=lab_matching_hid(info,&TouchScreenSingleReport::descriptor(s.display.width,s.display.height));
+        s.lab_input_caps=catplay_desktop::lab::InputCapabilities {
+            single_touch:touch.is_some_and(|d|d.uuid==s.hid.uuid),
+            knob:s.lab_knob.is_some(),media:s.lab_media.is_some(),
+        };
+        s.lab_protocol = Some(Arc::new(lab_protocol_details(info)));
+        s.lab_event("Receiver info advertised");
         s.lab_advertised = Some(catplay_desktop::lab::Advertised {
             display: (s.display.width,s.display.height,s.display.fps),
             displays: info.displays.len(), hid_devices: info.hid_devices.len(),
@@ -1076,6 +1239,7 @@ impl AirPlayReceiverSink for Receiver {
                 visible, main_audio_visible, alt_audio_visible, modes.screen.entity(), modes.main_audio.entity(), modes.turn_by_turn, modes.speech.entity
             );
             eprintln!("AUDIO_MODE session={:?} screen={} main={} alt={}", s.session, visible, main_audio_visible, alt_audio_visible);
+            s.lab_event("Audio/screen ownership changed");
         }
         if main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible { s.bump_audio_epoch(); }
         if main_audio_visible != s.main_audio_visible {
@@ -1124,6 +1288,7 @@ impl AirPlayReceiverSink for Receiver {
         }
         let id = s.next();
         s.screen = Some(id);
+        s.lab_event("Screen stream opened");
         s.configured = false;
         s.bump_epoch();
         s.reset_video();
@@ -1188,6 +1353,7 @@ impl AirPlayReceiverSink for Receiver {
         }
         let id = s.next();
         let output_audio_id = s.output_audio_id;
+        s.lab_event(if duplex { "Duplex audio opened" } else { "Playback audio opened" });
         *s.audio_slot_mut(role) = Some(Audio {
             id,
             _role: role,
@@ -1239,6 +1405,7 @@ impl AirPlayReceiverSink for Receiver {
             }
             let lease = Arc::new(MicrophoneLease::default());
             s.microphone = Arc::downgrade(&lease);
+            s.lab_event("Microphone lease created");
             (factory, lease)
         };
         eprintln!("MIC_ACCEPT session={:?} stream={stream:?}", self.id);
@@ -1256,6 +1423,7 @@ impl Screen {
     fn stop(&mut self) {
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen == Some(self.id) {
+            s.lab_event("Screen stream closed");
             s.release_touch();
             s.screen = None;
             s.configured = false;
@@ -1306,6 +1474,7 @@ impl ScreenReceiverSink for Screen {
         s.bump_epoch();
         s.reset_video();
         s.configured = true;
+        s.lab_event("Video configuration changed");
         self.config = Some(config);
         if let Some(h) = s.handle.as_ref() {
             h.request_keyframe();
@@ -1389,10 +1558,12 @@ impl Player {
         let is_main = s.main_audio.as_ref().is_some_and(|a| a.id == self.id);
         let is_alt = s.alt_audio.as_ref().is_some_and(|a| a.id == self.id);
         if is_main {
+            s.lab_event("Main audio closed");
             s.main_audio = None;
             s.revoke_microphone();
             s.bump_audio_epoch();
         } else if is_alt {
+            s.lab_event("Alt audio closed");
             s.alt_audio = None;
             s.bump_audio_epoch();
         }
@@ -2104,6 +2275,48 @@ mod tests {
             d.set_microphone_enabled(false).unwrap();
             assert!(!d.microphone_enabled());
         }
+}
+
+    #[test]
+    fn lab_hid_matching_rejects_missing_duplicate_and_foreign_devices() {
+        let mut info=InfoMessageResponse::default();
+        let descriptor=catplay_hid::KnobReport::descriptor();
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+        let mut device=HidDevice{uuid:"test-knob".into(),display_uuid:DISPLAY_UUID.into(),hid_descriptor:descriptor.into(),..Default::default()};
+        info.hid_devices.push(device.clone());
+        assert!(lab_matching_hid(&info,&descriptor).is_some());
+        device.uuid="other-knob".into();
+        info.hid_devices.push(device.clone());
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+        info.hid_devices.pop();
+        device.display_uuid="other-display".into();
+        info.hid_devices.push(device);
+        assert!(lab_matching_hid(&info,&descriptor).is_some());
+        info.hid_devices[1].uuid="test-knob".into();
+        assert!(lab_matching_hid(&info,&descriptor).is_none());
+    }
+    #[test]
+    fn lab_protocol_is_allowlisted_and_event_ring_is_bounded() {
+        let mut info = InfoMessageResponse::default();
+        info.device_id = "private-device-marker".into();
+        info.bluetooth_ids = vec!["private-bluetooth-marker".into()];
+        info.name = "private-name-marker".into();
+        info.displays.push(Display { uuid:"private-display-marker".into(), width_pixels:1280, height_pixels:720, ..Default::default() });
+        let details = lab_protocol_details(&info);
+        let value = format!("{details:?}");
+        assert!(value.contains("1280x720"));
+        assert!(!value.contains("private-"));
+        let d = Desktop::new();
+        {
+            let mut s = d.0.lock().unwrap();
+            for _ in 0..100 { s.lab_event("Test"); }
+        }
+        let events = d.lab_observation().unwrap().events;
+        assert_eq!(events.len(),64);
+        assert_eq!(events[0].sequence,37);
+        assert_eq!(events[63].sequence,100);
+        assert!(d.lab_command(catplay_desktop::lab::Command::DayMode, 1).is_none());
+        assert!(!d.lab_touch(1, (500,500), true));
     }
 
     #[test]
