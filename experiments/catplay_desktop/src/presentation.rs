@@ -784,7 +784,7 @@ fn run_source_combined(
     let mut geometry = DisplayGeometry::new(dw, dh).ok_or("unsupported display geometry")?;
     let (mut w, mut h) = (usize::from(dw), usize::from(dh));
     let initial_window = ui.as_deref().map(|panel| crate::native_window::WindowConfig::from(panel.settings()));
-    let (window_w, window_h) = initial_window.map(|c| (c.width as usize, c.height as usize)).unwrap_or((w,h));
+    let (window_w, window_h) = initial_window.as_ref().map(|c| (c.width as usize, c.height as usize)).unwrap_or((w,h));
     let mut window = Window::new(
         title,
         window_w,
@@ -918,6 +918,12 @@ fn run_source_combined(
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
                         crate::ui::UiAction::SaveRequested => {
+                            if last_window_config.as_ref()==Some(&crate::native_window::WindowConfig::from(panel.settings())) {
+                                if let Some(placement)=native_window.as_ref().and_then(|native|native.placement()) {
+                                    panel.remember_placement(placement);
+                                    last_window_config=Some(crate::native_window::WindowConfig::from(panel.settings()));
+                                }
+                            }
                             if let Some(path) = config_path {
                                 match crate::settings::save_settings(path, panel.settings()) {
                                     Ok(()) => panel.mark_saved(),
@@ -942,6 +948,9 @@ fn run_source_combined(
                     }
                 }
                 let ui_visible = panel.visible();
+                if ui_visible && !panel_was_visible {
+                    if let Some(native)=native_window.as_ref(){panel.set_monitors(native.monitors());}
+                }
                 if ui_visible && !panel_was_visible && device_scan.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     if std::thread::Builder::new().name("catplay-device-list".into()).spawn(move || {
@@ -1141,8 +1150,8 @@ fn run_source_combined(
             }
             if let Some(panel) = ui.as_deref_mut() {
                 let config = crate::native_window::WindowConfig::from(panel.settings());
-                if last_window_config != Some(config) {
-                    last_window_config = Some(config);
+                if last_window_config.as_ref() != Some(&config) {
+                    last_window_config = Some(config.clone());
                     match native_window.as_mut() {
                         Some(native) => {
                             if let Err(e) = native.apply(config) { panel.set_status(format!("Window request: {e}")); }

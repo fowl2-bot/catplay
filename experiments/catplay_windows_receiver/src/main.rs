@@ -435,6 +435,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    catplay_desktop::bootstrap::enable_per_monitor_dpi();
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
     let mut args: Vec<String> = std::env::args().skip(1).collect();

@@ -151,6 +151,10 @@ pub struct DesktopSettings {
     pub window_mode: WindowMode,
     pub window_width: u32,
     pub window_height: u32,
+    /// Explicit physical monitor preference; None follows the nearest monitor.
+    pub monitor: Option<String>,
+    /// Last explicitly saved windowed origin in desktop coordinates.
+    pub window_position: Option<(i32,i32)>,
     pub audio_backend: AudioBackend,
     pub audio_device: Option<String>,
     pub volume_percent: u8,
@@ -168,6 +172,8 @@ impl Default for DesktopSettings {
             window_mode: WindowMode::Windowed,
             window_width: 1280,
             window_height: 720,
+            monitor: None,
+            window_position: None,
             audio_backend: AudioBackend::Auto,
             audio_device: None,
             volume_percent: 100,
@@ -270,6 +276,12 @@ impl DesktopSettings {
         if !(1..=8192).contains(&self.window_width) || !(1..=8192).contains(&self.window_height) {
             return Err(SettingsError::Invalid("window dimensions must be within 1..=8192".into()));
         }
+        if self.monitor.as_ref().is_some_and(|id| id.is_empty() || id.len()>1024 || id.contains('\0')) {
+            return Err(SettingsError::Invalid("invalid monitor identity".into()));
+        }
+        if self.window_position.is_some_and(|(x,y)| !(-100_000..=100_000).contains(&x) || !(-100_000..=100_000).contains(&y)) {
+            return Err(SettingsError::Invalid("invalid window position".into()));
+        }
         if self.volume_percent > 100 {
             return Err(SettingsError::Invalid(format!(
                 "volume_percent {} out of range 0..=100",
@@ -368,6 +380,8 @@ impl DesktopSettings {
             "window_mode": self.window_mode.label(),
             "window_width": self.window_width,
             "window_height": self.window_height,
+            "monitor": self.monitor,
+            "window_position": self.window_position,
             "audio_backend": self.audio_backend.label(),
             "audio_device": self.audio_device,
             "volume_percent": self.volume_percent,
@@ -394,6 +408,18 @@ impl DesktopSettings {
         }
         if let Some(x) = obj.get("window_width") { s.window_width = json_u32(x, "window_width")?; }
         if let Some(x) = obj.get("window_height") { s.window_height = json_u32(x, "window_height")?; }
+        if let Some(x) = obj.get("monitor") {
+            s.monitor = match x {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(id) => Some(id.clone()),
+                _ => return Err(SettingsError::Invalid("monitor must be string or null".into())),
+            };
+        }
+        if let Some(x) = obj.get("window_position").filter(|x| !x.is_null()) {
+            let a=x.as_array().filter(|a| a.len()==2).ok_or_else(||SettingsError::Invalid("window_position must contain two coordinates".into()))?;
+            let coord=|v:&serde_json::Value| v.as_i64().and_then(|n|i32::try_from(n).ok()).ok_or_else(||SettingsError::Invalid("invalid window coordinate".into()));
+            s.window_position=Some((coord(&a[0])?,coord(&a[1])?));
+        }
         if let Some(x) = obj.get("audio_backend") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("audio_backend must be string".into()))?;
             s.audio_backend = AudioBackend::parse(raw).ok_or_else(|| SettingsError::Invalid(format!("unknown audio_backend: {raw}")))?;
@@ -837,6 +863,20 @@ mod tests {
             assert_eq!(DesktopSettings::from_json_value(&json).unwrap().log_level,level);
         }
         assert!(DesktopSettings::from_json_value(&serde_json::json!({"log_level":"unknown"})).is_err());
+    }
+
+    #[test]
+    fn physical_placement_is_not_a_protocol_display_change() {
+        let before=DesktopSettings::default();
+        let mut after=before.clone();
+        after.monitor=Some("fixture-monitor-interface".into());
+        after.window_position=Some((-1500,100));
+        after.window_width=1600;
+        after.window_height=900;
+        assert!(!after.reconnect_required_for(&before));
+        assert_eq!(after.negotiated_display(),before.negotiated_display());
+        assert_eq!(DesktopSettings::from_json_value(&after.to_json_value()).unwrap(),after);
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({"window_position":[1,2,3]})).is_err());
     }
 
     #[test]

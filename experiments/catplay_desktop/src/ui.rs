@@ -47,6 +47,7 @@ enum Field {
     Aspect,
     WindowMode,
     WindowSize,
+    Monitor,
     AudioBackend,
     AudioDevice,
     Volume,
@@ -59,12 +60,13 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 14] = [
+    const ALL: [Field; 15] = [
         Field::Resolution,
         Field::Fps,
         Field::Aspect,
         Field::WindowMode,
         Field::WindowSize,
+        Field::Monitor,
         Field::AudioBackend,
         Field::AudioDevice,
         Field::Volume,
@@ -83,6 +85,7 @@ impl Field {
             Field::Aspect => "Aspect ratio",
             Field::WindowMode => "Window mode",
             Field::WindowSize => "Window size",
+            Field::Monitor => "Physical display",
             Field::AudioBackend => "Audio backend",
             Field::AudioDevice => "Output device",
             Field::Volume => "Volume",
@@ -109,6 +112,7 @@ pub struct SettingsPanel {
     active_display: Option<(u16, u16, u32)>,
     status: String,
     audio_devices: Vec<String>,
+    monitors:Vec<crate::native_window::MonitorChoice>,
     audio_status: String,
     microphone_state: crate::MicrophoneState,
 }
@@ -124,6 +128,7 @@ impl SettingsPanel {
             active_display: None,
             status: String::new(),
             audio_devices: Vec::new(),
+            monitors:Vec::new(),
             audio_status: "waiting".into(),
             microphone_state: crate::MicrophoneState::Unavailable,
         }
@@ -135,6 +140,13 @@ impl SettingsPanel {
         names.sort();
         names.dedup();
         self.audio_devices = names;
+    }
+
+    pub(crate) fn set_monitors(&mut self,choices:Vec<crate::native_window::MonitorChoice>){self.monitors=choices;}
+    pub(crate) fn remember_placement(&mut self,p:crate::native_window::Placement){
+        self.settings.window_position=Some(p.origin);
+        (self.settings.window_width,self.settings.window_height)=p.size;
+        self.dirty=true;
     }
 
     pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
@@ -240,6 +252,13 @@ impl SettingsPanel {
                 let idx = WINDOW_SIZES.iter().position(|r| *r == cur).map(|i| i as i32).unwrap_or(-1);
                 let next = (idx + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize;
                 (self.settings.window_width, self.settings.window_height) = WINDOW_SIZES[next];
+            }
+            Field::Monitor => {
+                if self.monitors.is_empty(){self.status="Physical monitor selection unavailable".into();return UiAction::None;}
+                let index=self.settings.monitor.as_ref().and_then(|id|self.monitors.iter().position(|m|&m.id==id)).map(|n|n+1).unwrap_or(0);
+                let next=(index as i32+dir).rem_euclid(self.monitors.len() as i32+1) as usize;
+                self.settings.monitor=if next==0{None}else{Some(self.monitors[next-1].id.clone())};
+                self.settings.window_position=None;
             }
             Field::AudioBackend => {
                 #[cfg(target_os = "linux")]
@@ -416,6 +435,10 @@ impl SettingsPanel {
             Field::Aspect => self.settings.aspect_ratio.label().into(),
             Field::WindowMode => self.settings.window_mode.label().into(),
             Field::WindowSize => format!("{}x{}", self.settings.window_width, self.settings.window_height),
+            Field::Monitor => match &self.settings.monitor {
+                None=> "Automatic / nearest".into(),
+                Some(id)=>self.monitors.iter().find(|m|&m.id==id).map(|m|m.label.clone()).unwrap_or_else(||"Disconnected (nearest fallback)".into()),
+            },
             Field::AudioBackend => match self.settings.audio_backend {
                 AudioBackend::SystemDefault => "CPAL".into(),
                 backend => backend.label().into(),

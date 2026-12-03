@@ -330,3 +330,13 @@ mod platform {
         Ok(())
     }
 }
+
+/// Called before any native Windows receiver window is created. Windows may
+/// already have an application-defined awareness context; never override it.
+#[cfg(windows)]
+pub fn enable_per_monitor_dpi() {
+    #[link(name="user32")]
+    unsafe extern "system" { fn SetProcessDpiAwarenessContext(context:isize)->i32; }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    unsafe { SetProcessDpiAwarenessContext(-4); }
+}

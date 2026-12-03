@@ -173,6 +173,7 @@ unsafe extern "system" {
     unsafe fn GetForegroundWindow() -> HWND;
     unsafe fn GetKeyState(vk: i32) -> i16;
     unsafe fn SetCapture(hWnd: HWND) -> HWND;
+    unsafe fn SetWindowPos(hWnd:HWND,after:HWND,x:i32,y:i32,cx:i32,cy:i32,flags:u32)->BOOL;
     unsafe fn GetCapture() -> HWND;
     unsafe fn ReleaseCapture() -> BOOL;
 }
@@ -212,6 +213,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
         unsafe { std::mem::transmute::<LONG_PTR, WNDPROC>(guard.prev_wndproc) }
     };
 
+    // WM_DPICHANGED supplies a suggested outer window rectangle in
+    // physical desktop coordinates. Do not translate CarPlay raster size.
+    if msg==0x02e0 && lparam!=0 {
+        #[repr(C)]
+        struct DpiRect {left:i32,top:i32,right:i32,bottom:i32}
+        let r=unsafe{&*(lparam as *const DpiRect)};
+        if r.right>r.left && r.bottom>r.top {
+            // Outside the state lock: SetWindowPos can re-enter this WndProc.
+            unsafe{SetWindowPos(hwnd,0,r.left,r.top,r.right-r.left,r.bottom-r.top,0x0004|0x0010);}
+        }
+        return 0;
+    }
     // The existing window subclass also observes only local consumer/rotary
     // input. Do not register global hotkeys or raw-input sinks.
     if let Ok(mut guard) = mutex.lock() {
