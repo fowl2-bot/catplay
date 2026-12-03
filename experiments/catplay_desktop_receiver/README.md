@@ -40,14 +40,22 @@ CatPlay's protocol dependency graph is still being ported.
 
 ## Verification
 
-Linux offline verification from this directory (requires existing Cargo deps
-and system OpenSSL headers for the transitive catplay_carplay graph):
+Canonical Linux offline verification from the repository root:
 
 ```sh
-CARGO_NET_OFFLINE=true cargo test --offline
+scripts/test-desktop-receiver.sh
 ```
 
-DawnHA: use the existing native-host-env.sh toolchain/sysroot when available.
+The wrapper automatically loads DawnHA's existing
+`/data/workspace/v851se-runtime-tooling/native-host-env.sh` (private native
+compiler, OpenSSL/pkg-config sysroot and Cargo cache). Override the environment
+file with `CATPLAY_NATIVE_HOST_ENV`, or the build cache with `CARGO_TARGET_DIR`.
+On ordinary Linux hosts it uses the system development libraries (including
+OpenSSL, audio and window-system headers); see `Dockerfile.ci` for the complete
+dependency list. The wrapper checks OpenSSL discovery before compiling and
+never installs packages. Arguments are forwarded to the locked offline test
+command. Use the appropriate Orch shared-build reservation for the provisioned
+cache. Do not replace this command with bare cargo on DawnHA.
 The lockfile was derived from the parent CatPlay lock to retain pinned
 dependencies, including yanked spin 0.9.8; fresh lock generation is not
 supported offline until the upstream dependency resolves.
