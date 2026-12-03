@@ -30,11 +30,7 @@ fn fit_window(work:Rect, width:i32, height:i32, position:Option<(i32,i32)>)->Rec
     Rect{left,top,right:left+w,bottom:top+h}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MonitorChoice { pub id:String, pub label:String }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Placement { pub origin:(i32,i32), pub size:(u32,u32) }
+use crate::ui::{MonitorChoice, Placement};
 
 #[cfg(test)]
 mod tests {

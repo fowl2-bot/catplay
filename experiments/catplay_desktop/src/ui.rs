@@ -103,6 +103,12 @@ const RESOLUTIONS: [(u16, u16); 5] = [(800, 480), (1024, 600), (1280, 720), (192
 const WINDOW_SIZES: [(u32, u32); 6] = [(640, 480), (800, 480), (1024, 600), (1280, 720), (1600, 900), (1920, 1080)];
 const FPS_OPTIONS: [u16; 4] = [30, 60, 45, 24];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MonitorChoice { pub id:String, pub label:String }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement { pub origin:(i32,i32), pub size:(u32,u32) }
+
 pub struct SettingsPanel {
     visible: bool,
     selected: usize,
@@ -112,7 +118,7 @@ pub struct SettingsPanel {
     active_display: Option<(u16, u16, u32)>,
     status: String,
     audio_devices: Vec<String>,
-    monitors:Vec<crate::native_window::MonitorChoice>,
+    monitors:Vec<MonitorChoice>,
     audio_status: String,
     microphone_state: crate::MicrophoneState,
 }
@@ -142,8 +148,8 @@ impl SettingsPanel {
         self.audio_devices = names;
     }
 
-    pub(crate) fn set_monitors(&mut self,choices:Vec<crate::native_window::MonitorChoice>){self.monitors=choices;}
-    pub(crate) fn remember_placement(&mut self,p:crate::native_window::Placement){
+    pub(crate) fn set_monitors(&mut self,choices:Vec<MonitorChoice>){self.monitors=choices;}
+    pub(crate) fn remember_placement(&mut self,p:Placement){
         self.settings.window_position=Some(p.origin);
         (self.settings.window_width,self.settings.window_height)=p.size;
         self.dirty=true;

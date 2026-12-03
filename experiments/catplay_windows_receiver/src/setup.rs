@@ -87,7 +87,7 @@ impl Config {
 mod native {
     use super::*;
     use std::{cell::RefCell, io::{Read, Write}, process::{Child, ChildStdin, Command, Stdio},
-        sync::{Arc,Mutex}, time::{Duration,Instant}};
+        sync::{Arc,Mutex,mpsc}, time::{Duration,Instant}};
     use crate::control::{self,Phase};
     use windows::{core::PCWSTR, Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -176,7 +176,10 @@ mod native {
             Ok(())
         }
     }
-    struct Dialog { config: Config, path: PathBuf, running: Option<Running>, closing: bool }
+    struct Dialog {
+        config: Config, path: PathBuf, running: Option<Running>, closing: bool,
+        preparing: Option<mpsc::Receiver<Result<(Config,Launch),String>>>,
+    }
     thread_local! { static CURRENT: RefCell<Option<Dialog>> = const { RefCell::new(None) }; }
 
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
@@ -252,17 +255,24 @@ mod native {
         let msg=wide(msg); let caption=wide("CatPlay setup");
         unsafe { win::MessageBoxW(h,PCWSTR(msg.as_ptr()),PCWSTR(caption.as_ptr()),win::MB_OK|win::MB_ICONWARNING); }
     }
-    fn collect(h: HWND, path: &Path) -> Result<Launch, Box<dyn Error>> {
+    fn collect(h: HWND) -> Result<(Config,String), Box<dyn Error>> {
         let c=Config{adapter:get(h,ADAPTER)?,iface:get(h,IFACE)?,ssid:get(h,SSID)?,
             mfi:get(h,MFI)?,state:get(h,STATE)?,microphone:checked(h,MIC),
             multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE),all_paired:checked(h,ALL)};
+        Ok((c,get(h,PASSWORD)?))
+    }
+    fn prepare(c:Config,manual:String)->Result<(Config,Launch),Box<dyn Error>> {
+        use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
+        struct Apartment;
+        impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
+        unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;}
+        let _apartment=Apartment;
         let args=c.args()?;
-        let password=super::super::wlan_profile::password(&c.iface,&c.ssid,get(h,PASSWORD)?)?;
+        let password=super::super::wlan_profile::password(&c.iface,&c.ssid,manual)?;
         let signer=super::super::open_signer(&super::super::Signer::LocalDir(PathBuf::from(&c.mfi)))?;
         if signer.read_certificate()?.is_empty() { return Err("MFi backend returned empty certificate".into()); }
         super::super::lan::snapshot(&c.iface,&c.ssid)?;
-        c.save(path)?;
-        Ok(Launch{args,password})
+        Ok((c,Launch{args,password}))
     }
     fn detect(h: HWND) -> Result<(),Box<dyn Error>> {
         use windows::Networking::Connectivity::{NetworkInformation,NetworkConnectivityLevel};
@@ -320,6 +330,8 @@ mod native {
         let running=CURRENT.with(|cell| {
             let mut cell=cell.borrow_mut();
             if let Some(d)=cell.as_mut() {
+                // Cancelling preparation discards its result before any save or spawn.
+                if d.preparing.take().is_some(){return false;}
                 d.closing|=close;
                 if let Some(r)=d.running.as_mut(){r.stop();return true;}
             }
@@ -327,30 +339,77 @@ mod native {
         });
         if running {controls(h,true,true);set(h,STATUS,"Stopping receiver...");}
         else if close {unsafe{let _=win::EndDialog(h,0);}}
+        else {controls(h,false,false);set(h,STATUS,"Start cancelled.");}
+    }
+    fn start(h:HWND) {
+        let available=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d|d.running.is_none()&&d.preparing.is_none()&&!d.closing));
+        if !available{return;}
+        match collect(h) {
+            Ok((config,manual))=>{
+                let (tx,rx)=mpsc::sync_channel(1);
+                match std::thread::Builder::new().name("catplay-setup-validation".into()).spawn(move||{
+                    let _=tx.send(prepare(config,manual).map_err(|e|e.to_string()));
+                }) {
+                    Ok(_)=>{
+                        set(h,PASSWORD,"");
+                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.preparing=Some(rx);});
+                        controls(h,true,true);
+                        enable(h,STOP,true);
+                        set(h,STATUS,"Validating network and credentials...");
+                    }
+                    Err(e)=>alert(h,&format!("Cannot start validation: {e}")),
+                }
+            },
+            Err(e)=>alert(h,&e.to_string()),
+        }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Failed}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Prepared(Result<(Config,Launch),String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
+            if let Some(rx)=d.preparing.as_ref(){
+                let result=match rx.try_recv(){
+                    Ok(result)=>result,
+                    Err(mpsc::TryRecvError::Empty)=>return Action::None,
+                    Err(mpsc::TryRecvError::Disconnected)=>Err("Setup validation ended unexpectedly".into()),
+                };
+                d.preparing=None;
+                return Action::Prepared(result,d.path.clone());
+            }
             let Some(r)=d.running.as_mut() else{return Action::None};
             match r.child.try_wait() {
                 Ok(Some(status))=>{d.running=None;Action::Exited(status.success(),d.closing)},
                 Ok(None)=>{
                     if let Some(at)=r.stopping {
                         Action::Status(if at.elapsed()>Duration::from_secs(10) {
-                            "Still stopping. Wait for receiver shutdown; no second instance will start."
+                            "Still stopping. Restart disabled until receiver exits."
                         }else{"Stopping receiver..."})
                     }else {
                         Action::Status(r.phase.lock().map(|p|p.label()).unwrap_or("Receiver running; status unavailable"))
                     }
                 },
-                Err(_)=>Action::Failed,
+                Err(_)=>{r.stop();Action::Failed(d.closing)},
             }
         });
         match action {
             Action::None=>{},
             Action::Status(msg)=>set(h,STATUS,msg),
+            Action::Prepared(result,path)=>{
+                let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|(config,launch)|{
+                    // Save only on the UI's accepted completion, never on a cancelled preflight.
+                    config.save(&path)?;
+                    Running::spawn(launch)
+                });
+                match result {
+                    Ok(running)=>{
+                        check(h,CHOOSE,false);check(h,ALL,false);
+                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.running=Some(running);});
+                        controls(h,true,false);set(h,STATUS,"Starting receiver...");
+                    },
+                    Err(e)=>{controls(h,false,false);set(h,STATUS,"Start failed. Correct the setup and retry.");alert(h,&e.to_string());},
+                }
+            }
             Action::Exited(success,close)=>{
                 if close {unsafe{let _=win::EndDialog(h,0);}}
                 else {
@@ -358,7 +417,14 @@ mod native {
                     set(h,STATUS,if success {"Stopped. Ready to start."}else{"Receiver exited with an error. Check diagnostic logs, then retry."});
                 }
             },
-            Action::Failed=>set(h,STATUS,"Cannot query receiver process. Restart is disabled until it exits."),
+            Action::Failed(close)=>{
+                controls(h,true,true);
+                set(h,STATUS,"Cannot query receiver; stop requested. Restart disabled.");
+                if close {
+                    alert(h,"Cannot confirm receiver exit. The stop pipe is closed; verify the old receiver has exited before launching again.");
+                    unsafe{let _=win::EndDialog(h,0);}
+                }
+            },
         }
     }
     unsafe extern "system" fn proc(h: HWND,msg:u32,w:WPARAM,_l:LPARAM)->isize {
@@ -379,27 +445,7 @@ mod native {
             }
             win::WM_TIMER=>{tick(h);1}
             win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
-                START => {
-                    let path=CURRENT.with(|cell| cell.borrow().as_ref().filter(|d|d.running.is_none()).map(|d| d.path.clone()));
-                    if let Some(path)=path {
-                        match collect(h,&path) {
-                            Ok(launch) => {
-                                match Running::spawn(launch) {
-                                    Ok(running)=>{
-                                        set(h,PASSWORD,"");
-                                        check(h,CHOOSE,false);check(h,ALL,false);
-                                        CURRENT.with(|cell| if let Some(d)=cell.borrow_mut().as_mut(){d.running=Some(running);});
-                                        controls(h,true,false);
-                                        set(h,STATUS,"Starting receiver...");
-                                    },
-                                    Err(e)=>alert(h,&format!("Could not launch receiver: {e}")),
-                                }
-                            },
-                            Err(e)=>alert(h,&e.to_string()),
-                        }
-                    }
-                    1
-                }
+                START => {start(h);1}
                 CANCEL => {stop(h,true);1}
                 STOP => {stop(h,false);1}
                 RECONNECT => {
@@ -487,7 +533,7 @@ mod native {
                 Config::default()
             }
         };
-        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false}));
+        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None}));
         let t=template();
         let result=unsafe {win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(),
