@@ -191,3 +191,13 @@ monitor or automatic nearest-monitor behavior. Save settings remembers the
 current windowed client size and desktop origin; fullscreen/minimized/maximized
 geometry is not saved as a windowed position. Missing displays fall back to
 an available monitor. Mixed-DPI and hotplug behavior requires native validation.
+
+### Physical monitors and auxiliary CarPlay displays
+
+The physical monitor preference moves the desktop receiver's existing projection window. The desktop receiver advertises one display UUID with matching HID descriptors and owns one screen generation, decode queue, and presentation window.
+
+Apple documents navigation metadata for vehicle-rendered guidance and a separate CarPlay-supplied video stream for compatible instrument clusters. CarPlay Ultra extends this to coordinated rendering and vehicle integration across the driver's displays. The CarPlay Dashboard is a layout on the primary CarPlay display. [Apple WWDC23 vehicle systems](https://developer.apple.com/videos/play/wwdc2023/10150/) · [Apple WWDC24 architecture](https://developer.apple.com/videos/play/wwdc2024/10111/)
+
+CatPlay's protocol layer already defines `ControllerFeature::AltScreen`, encodes auxiliary display properties in `Display`, and dispatches an alternate screen setup to `open_alt_screen` with the advertised UUID. The C2A bridge uses that hook to carry a negotiated stream. The desktop sink lacks the independent queue, decoder, display lifetime, and UUID routing required to use it. It leaves auxiliary display advertisement disabled. The UI's monitor selection requires no alternate-stream negotiation.
+
+An end-to-end desktop implementation needs a pinned controller/phone capability trace confirming feature negotiation, both display UUIDs, and alternate setup, frame delivery and teardown. The auxiliary view should start output-only, with primary HID still bound to the primary display. Validation should exercise simultaneous streams and independent alternate teardown before any auxiliary display is advertised.
