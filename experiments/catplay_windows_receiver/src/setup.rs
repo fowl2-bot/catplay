@@ -87,7 +87,7 @@ impl Config {
 mod native {
     use super::*;
     use std::{cell::RefCell, io::{Read, Write}, process::{Child, ChildStdin, Command, Stdio},
-        sync::{Arc,Mutex,mpsc}, time::{Duration,Instant}};
+        sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}}, time::{Duration,Instant}};
     use crate::control::{self,Phase};
     use windows::{core::PCWSTR, Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -126,6 +126,7 @@ mod native {
     struct Running {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
+        show_control: Arc<AtomicBool>,
     }
     impl Running {
         fn spawn(launch: Launch)->Result<Self,Box<dyn Error>> {
@@ -139,6 +140,8 @@ mod native {
             let mut output=child.stdout.take().ok_or("Missing receiver output pipe")?;
             let phase=Arc::new(Mutex::new(Phase::Starting));
             let observed=phase.clone();
+            let show_control=Arc::new(AtomicBool::new(false));
+            let show=show_control.clone();
             // Drain the log supervisor's redacted output continuously.
             // Only fixed status tokens reach the control UI.
             std::thread::spawn(move|| {
@@ -150,6 +153,9 @@ mod native {
                     for &b in &buf[..n] {
                         if b==b'\n' {
                             if !oversized {
+                                if line.strip_suffix(b"\r").unwrap_or(&line)==b"RECEIVER_CONTROL=show" {
+                                    show.store(true,Ordering::Release);
+                                }
                                 if let Ok(mut state)=observed.lock() {
                                     *state=control::phase(&line,*state);
                                 }
@@ -160,7 +166,7 @@ mod native {
                     }
                 }
             });
-            Ok(Self{child,input,phase,stopping:None})
+            Ok(Self{child,input,phase,stopping:None,show_control})
         }
         fn stop(&mut self) {
             if self.stopping.is_none() {
@@ -179,6 +185,7 @@ mod native {
     struct Dialog {
         config: Config, path: PathBuf, running: Option<Running>, closing: bool,
         preparing: Option<mpsc::Receiver<Result<(Config,Launch),String>>>,
+        cancel_prepare:bool,
     }
     thread_local! { static CURRENT: RefCell<Option<Dialog>> = const { RefCell::new(None) }; }
 
@@ -331,13 +338,21 @@ mod native {
             let mut cell=cell.borrow_mut();
             if let Some(d)=cell.as_mut() {
                 // Cancelling preparation discards its result before any save or spawn.
-                if d.preparing.take().is_some(){return false;}
+                if d.preparing.is_some(){
+                    if close {d.preparing.take();return false;}
+                    d.cancel_prepare=true;
+                    return true;
+                }
                 d.closing|=close;
                 if let Some(r)=d.running.as_mut(){r.stop();return true;}
             }
             false
         });
-        if running {controls(h,true,true);set(h,STATUS,"Stopping receiver...");}
+        if running {
+            controls(h,true,true);
+            let preparing=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d|d.preparing.is_some()));
+            set(h,STATUS,if preparing {"Cancelling validation..."}else{"Stopping receiver..."});
+        }
         else if close {unsafe{let _=win::EndDialog(h,0);}}
         else {controls(h,false,false);set(h,STATUS,"Start cancelled.");}
     }
@@ -352,7 +367,7 @@ mod native {
                 }) {
                     Ok(_)=>{
                         set(h,PASSWORD,"");
-                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.preparing=Some(rx);});
+                        CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.preparing=Some(rx);d.cancel_prepare=false;});
                         controls(h,true,true);
                         enable(h,STOP,true);
                         set(h,STATUS,"Validating network and credentials...");
@@ -364,7 +379,7 @@ mod native {
         }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Prepared(Result<(Config,Launch),String>,PathBuf)}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Cancelled,Prepared(Result<(Config,Launch),String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
@@ -375,6 +390,7 @@ mod native {
                     Err(mpsc::TryRecvError::Disconnected)=>Err("Setup validation ended unexpectedly".into()),
                 };
                 d.preparing=None;
+                if d.cancel_prepare {return Action::Cancelled;}
                 return Action::Prepared(result,d.path.clone());
             }
             let Some(r)=d.running.as_mut() else{return Action::None};
@@ -392,8 +408,16 @@ mod native {
                 Err(_)=>{r.stop();Action::Failed(d.closing)},
             }
         });
+        let show=CURRENT.with(|cell|cell.borrow().as_ref().and_then(|d|d.running.as_ref()).is_some_and(|r|r.show_control.swap(false,Ordering::AcqRel)));
+        if show {
+            unsafe {
+                let _=win::ShowWindow(h,win::SW_RESTORE);
+                if !win::SetForegroundWindow(h).as_bool() {let _=win::FlashWindow(h,true);}
+            }
+        }
         match action {
             Action::None=>{},
+            Action::Cancelled=>{controls(h,false,false);set(h,STATUS,"Start cancelled.");},
             Action::Status(msg)=>set(h,STATUS,msg),
             Action::Prepared(result,path)=>{
                 let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|(config,launch)|{
@@ -533,7 +557,7 @@ mod native {
                 Config::default()
             }
         };
-        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None}));
+        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None,cancel_prepare:false}));
         let t=template();
         let result=unsafe {win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(),

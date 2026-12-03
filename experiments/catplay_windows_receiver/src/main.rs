@@ -233,6 +233,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let automatic = Arc::new(AtomicBool::new(initial.auto_reconnect));
     let worker_automatic = automatic.clone();
     let mut panel = SettingsPanel::new(initial);
+    panel.set_control_window_available(std::env::var(control::ENABLED).as_deref()==Ok("1"));
     let worker_reconnect = reconnect.clone();
     let sink_desktop = desktop.clone();
     // Shared flag (same underlying Arc as `shutdown`): used by the worker
@@ -360,6 +361,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
 
     let mut on_action = |action: UiAction, settings: &DesktopSettings| {
+        if action==UiAction::ControlWindowRequested {
+            if std::env::var(control::ENABLED).as_deref()==Ok("1") {
+                eprintln!("RECEIVER_CONTROL=show");
+                return Some("Control window requested; stop there to change connection setup".into());
+            }
+            return Some("Control window unavailable; use --setup".into());
+        }
         automatic.store(settings.auto_reconnect, Ordering::Release);
         let needs_reconnect = desktop.apply_desktop_settings(settings);
         match action {

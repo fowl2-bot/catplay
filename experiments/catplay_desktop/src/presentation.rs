@@ -935,6 +935,7 @@ fn run_source_combined(
                         }
                         crate::ui::UiAction::MicrophoneRequested(_)
                         | crate::ui::UiAction::ReconnectRequested
+                        | crate::ui::UiAction::ControlWindowRequested
                         | crate::ui::UiAction::SettingsChanged => {
                             if let Some(cb) = on_action.as_deref_mut() {
                                 if let Some(msg) = cb(action, panel.settings()) {

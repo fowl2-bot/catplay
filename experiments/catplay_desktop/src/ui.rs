@@ -37,6 +37,7 @@ pub enum UiAction {
     MicrophoneRequested(bool),
     SaveRequested,
     ReconnectRequested,
+    ControlWindowRequested,
     CloseRequested,
 }
 
@@ -56,11 +57,12 @@ enum Field {
     AutoReconnect,
     Save,
     Reconnect,
+    ControlWindow,
     Close,
 }
 
 impl Field {
-    const ALL: [Field; 15] = [
+    const ALL: [Field; 16] = [
         Field::Resolution,
         Field::Fps,
         Field::Aspect,
@@ -75,14 +77,15 @@ impl Field {
         Field::AutoReconnect,
         Field::Save,
         Field::Reconnect,
+        Field::ControlWindow,
         Field::Close,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Field::Resolution => "Resolution",
-            Field::Fps => "FPS",
-            Field::Aspect => "Aspect ratio",
+            Field::Resolution => "Resolution *",
+            Field::Fps => "FPS *",
+            Field::Aspect => "Aspect ratio *",
             Field::WindowMode => "Window mode",
             Field::WindowSize => "Window size",
             Field::Monitor => "Physical display",
@@ -94,6 +97,7 @@ impl Field {
             Field::AutoReconnect => "Auto reconnect",
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
+            Field::ControlWindow => "Receiver setup",
             Field::Close => "Close panel",
         }
     }
@@ -121,6 +125,7 @@ pub struct SettingsPanel {
     monitors:Vec<MonitorChoice>,
     audio_status: String,
     microphone_state: crate::MicrophoneState,
+    control_window_available:bool,
 }
 
 impl SettingsPanel {
@@ -137,6 +142,7 @@ impl SettingsPanel {
             monitors:Vec::new(),
             audio_status: "waiting".into(),
             microphone_state: crate::MicrophoneState::Unavailable,
+            control_window_available:false,
         }
     }
 
@@ -154,6 +160,8 @@ impl SettingsPanel {
         (self.settings.window_width,self.settings.window_height)=p.size;
         self.dirty=true;
     }
+
+    pub fn set_control_window_available(&mut self,available:bool){self.control_window_available=available;}
 
     pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
         self.microphone_state = state;
@@ -305,7 +313,7 @@ impl SettingsPanel {
                 self.settings.log_level = self.settings.log_level.step(dir);
             }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
-            Field::Microphone | Field::Save | Field::Reconnect | Field::Close => return UiAction::None,
+            Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
@@ -342,6 +350,15 @@ impl SettingsPanel {
             Field::Reconnect => {
                 self.status = "Reconnect requested".into();
                 UiAction::ReconnectRequested
+            }
+            Field::ControlWindow => {
+                if self.control_window_available {
+                    self.status="Receiver control window requested; stop there to edit setup".into();
+                    UiAction::ControlWindowRequested
+                } else {
+                    self.status="Launch with --setup to use the receiver control window".into();
+                    UiAction::None
+                }
             }
             Field::Close => {
                 self.visible = false;
@@ -400,7 +417,7 @@ impl SettingsPanel {
         canvas.fill_rect(x0, y0, panel_w, panel_h, 0x00101820);
         canvas.border_rect(x0, y0, panel_w, panel_h, 0x00A0C0FF);
         canvas.draw_text(x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
-        canvas.draw_text(x0 + 12, y0 + 28, "F1 close | Up/Down/Left/Right/Enter", 0x0090A8C0);
+        canvas.draw_text(x0 + 12, y0 + 28, "F1 close | Arrows/Enter | * reconnect", 0x0090A8C0);
         let mut y = y0 + 52;
         let rows = ((panel_h.saturating_sub(112)) / 20).max(1);
         let first = self.selected.saturating_sub(rows - 1).min(Field::ALL.len().saturating_sub(rows));
@@ -466,6 +483,7 @@ impl SettingsPanel {
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
+            Field::ControlWindow => if self.control_window_available {"[Enter to open]".into()}else{"Unavailable (CLI mode)".into()},
             Field::Close => "[Enter]".into(),
         }
     }
@@ -682,6 +700,18 @@ mod tests {
         p.selected = Field::ALL.iter().position(|f| *f == Field::AutoReconnect).unwrap();
         p.handle_key(Key::Enter);
         assert!(!p.settings().auto_reconnect);
+    }
+
+    #[test]
+    fn control_window_request_does_not_mutate_or_reconnect_settings() {
+        let mut panel=SettingsPanel::new(DesktopSettings::default());
+        panel.toggle();
+        panel.selected=Field::ALL.iter().position(|f|*f==Field::ControlWindow).unwrap();
+        assert_eq!(panel.handle_key(Key::Enter),UiAction::None);
+        panel.set_control_window_available(true);
+        assert_eq!(panel.handle_key(Key::Enter),UiAction::ControlWindowRequested);
+        assert!(!panel.dirty());
+        assert!(!panel.reconnect_required());
     }
 
     #[test]

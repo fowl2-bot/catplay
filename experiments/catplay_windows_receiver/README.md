@@ -175,3 +175,19 @@ overrides the saved preset; existing per-channel `CATPLAY_VIDEO_TRACE=1`,
 `CATPLAY_BT_DIAGNOSTICS=1` overrides remain available. Raw upstream protocol
 packet dumps are deliberately not enabled by these presets: they can contain
 personal metadata or authentication/network material.
+
+### Projection and setup controls
+
+F1 opens the live settings overlay. The **Receiver setup** action brings the
+persistent control window forward (or flashes its taskbar entry if Windows
+restricts foreground activation). Stop the receiver there before changing
+connection credentials or pairing choices; no second receiver is launched.
+Resolution, FPS and aspect ratio are marked with an asterisk and require a
+CarPlay reconnect. Physical display, window size and logging are independent
+of that negotiation and apply immediately. F2 opens the Receiver Laboratory.
+
+Select **Physical display** in F1 settings to choose a connected Windows
+monitor or automatic nearest-monitor behavior. Save settings remembers the
+current windowed client size and desktop origin; fullscreen/minimized/maximized
+geometry is not saved as a windowed position. Missing displays fall back to
+an available monitor. Mixed-DPI and hotplug behavior requires native validation.
