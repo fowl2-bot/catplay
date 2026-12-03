@@ -140,6 +140,11 @@ fn await_query<T: windows::core::RuntimeType + 'static>(
 }
 
 #[cfg(windows)]
+pub fn has_paired_phone_candidate(all_paired: bool) -> Result<bool, Box<dyn Error>> {
+    Ok(paired_peers()?.iter().any(|peer| all_paired || peer.phone))
+}
+
+#[cfg(windows)]
 pub fn list_paired_peers(all: bool) -> Result<(), Box<dyn Error>> {
     for peer in paired_peers()?.iter().filter(|p| all || p.phone) {
         println!("{}", peer.name.chars().filter(|c| !c.is_control()).collect::<String>());

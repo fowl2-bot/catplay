@@ -121,6 +121,7 @@ mod native {
     const HIDE: i32 = 123;
     const LOGIN: i32 = 124;
     const SHOW: i32 = 125;
+    const READINESS: i32 = 126;
     static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     const START: i32 = 1;
     const CANCEL: i32 = 2;
@@ -134,6 +135,16 @@ mod native {
     const BUTTON_CLASS: u16 = 0x80;
 
     struct Launch { args: Vec<String>, password: String }
+
+    enum Preflight {
+        Check,
+        Start(String),
+    }
+
+    enum Prepared {
+        Checked,
+        Launch(Config, Launch),
+    }
     struct Running {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
@@ -195,7 +206,7 @@ mod native {
     }
     struct Dialog {
         config: Config, path: PathBuf, running: Option<Running>, closing: bool,
-        preparing: Option<mpsc::Receiver<Result<(Config,Launch),String>>>,
+        preparing: Option<mpsc::Receiver<Result<Prepared,String>>>,
         cancel_prepare:bool,
         tray_status: Option<&'static str>,
     }
@@ -214,7 +225,7 @@ mod native {
         let mut v = Vec::new();
         dword(&mut v, 0x80c800c0 | 0x0800); // popup, caption, sysmenu, modal frame, set font, center
         dword(&mut v, 0);
-        v.extend([0, 0, 0, 365, 315]); // item count filled below
+        v.extend([0, 0, 0, 365, 335]); // item count filled below
         v.extend([0, 0]); v.extend(wide("CatPlay - Receiver control"));
         v.push(9); v.extend(wide("Segoe UI"));
         let mut count = 0;
@@ -246,6 +257,7 @@ mod native {
         item(CANCEL,BUTTON_CLASS,BUTTON,[307,269,48,15],"Quit");
         item(HIDE,BUTTON_CLASS,BUTTON,[10,290,91,15],"Hide to tray");
         item(LOGIN,BUTTON_CLASS,CHECK,[110,290,245,15],"Open CatPlay at Windows login");
+        item(READINESS,BUTTON_CLASS,BUTTON,[10,310,105,15],"Check readiness");
         drop(item);
         v[4] = count;
         if v.len()%2!=0 {v.push(0);}
@@ -277,24 +289,35 @@ mod native {
         let msg=wide(msg); let caption=wide("CatPlay setup");
         unsafe { win::MessageBoxW(h,PCWSTR(msg.as_ptr()),PCWSTR(caption.as_ptr()),win::MB_OK|win::MB_ICONWARNING); }
     }
-    fn collect(h: HWND) -> Result<(Config,String), Box<dyn Error>> {
-        let c=Config{adapter:get(h,ADAPTER)?,iface:get(h,IFACE)?,ssid:get(h,SSID)?,
+    fn collect(h: HWND) -> Result<Config, Box<dyn Error>> {
+        Ok(Config{adapter:get(h,ADAPTER)?,iface:get(h,IFACE)?,ssid:get(h,SSID)?,
             mfi:get(h,MFI)?,state:get(h,STATE)?,microphone:checked(h,MIC),
-            multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE),all_paired:checked(h,ALL)};
-        Ok((c,get(h,PASSWORD)?))
+            multitouch:checked(h,MULTI),choose_phone:checked(h,CHOOSE),all_paired:checked(h,ALL)})
     }
-    fn prepare(c:Config,manual:String)->Result<(Config,Launch),Box<dyn Error>> {
+
+    fn prepare(c: Config, operation: Preflight) -> Result<Prepared, Box<dyn Error>> {
         use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
         struct Apartment;
         impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
         unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;}
         let _apartment=Apartment;
-        let args=c.args()?;
-        let password=super::super::wlan_profile::password(&c.iface,&c.ssid,manual)?;
-        let signer=super::super::open_signer(&super::super::Signer::LocalDir(PathBuf::from(&c.mfi)))?;
-        if signer.read_certificate()?.is_empty() { return Err("MFi backend returned empty certificate".into()); }
-        super::super::lan::snapshot(&c.iface,&c.ssid)?;
-        Ok((c,Launch{args,password}))
+        let args = c.args()?;
+        crate::lan::snapshot(&c.iface, &c.ssid)?;
+        let signer = crate::open_signer(&crate::Signer::LocalDir(PathBuf::from(&c.mfi)))
+            .map_err(|_| "Cannot open local MFi credentials. Check the selected directory and read permissions.")?;
+        if signer.read_certificate().map_err(|_| "Cannot read the local MFi certificate. Check the credential files.")?.is_empty() {
+            return Err("The local MFi certificate is empty. Select a valid credential directory.".into());
+        }
+        let Preflight::Start(manual) = operation else {
+            if !crate::lan::has_paired_phone_candidate(c.all_paired)
+                .map_err(|_| "Cannot query paired devices. Check Bluetooth availability and Windows permissions.")?
+            {
+                return Err("No paired phone candidate. Pair the iPhone in Windows, then retry readiness.".into());
+            }
+            return Ok(Prepared::Checked);
+        };
+        let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
+        Ok(Prepared::Launch(c, Launch { args, password }))
     }
     fn detect(h: HWND) -> Result<(),Box<dyn Error>> {
         use windows::Networking::Connectivity::{NetworkInformation,NetworkConnectivityLevel};
@@ -341,7 +364,7 @@ mod native {
         }
     }
     fn controls(h:HWND,running:bool,stopping:bool) {
-        for id in [ADAPTER,IFACE,SSID,MFI,STATE,PASSWORD,MULTI,CHOOSE,ALL,DETECT,BROWSE_MFI,BROWSE_STATE,START] {
+        for id in [ADAPTER,IFACE,SSID,MFI,STATE,PASSWORD,MULTI,CHOOSE,ALL,DETECT,BROWSE_MFI,BROWSE_STATE,START,READINESS] {
             enable(h,id,!running);
         }
         enable(h,MIC,!running&&cfg!(feature="desktop-mic"));
@@ -371,21 +394,29 @@ mod native {
         else if close {unsafe{let _=win::EndDialog(h,0);}}
         else {controls(h,false,false);set(h,STATUS,"Start cancelled.");}
     }
-    fn start(h:HWND) {
+    fn start(h: HWND) {
+        match get(h, PASSWORD) {
+            Ok(password) => begin_preflight(h, Preflight::Start(password)),
+            Err(e) => alert(h, &e.to_string()),
+        }
+    }
+
+    fn begin_preflight(h: HWND, operation: Preflight) {
         let available=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d|d.running.is_none()&&d.preparing.is_none()&&!d.closing));
         if !available{return;}
+        let checking = matches!(operation, Preflight::Check);
         match collect(h) {
-            Ok((config,manual))=>{
+            Ok(config)=>{
                 let (tx,rx)=mpsc::sync_channel(1);
                 match std::thread::Builder::new().name("catplay-setup-validation".into()).spawn(move||{
-                    let _=tx.send(prepare(config,manual).map_err(|e|e.to_string()));
+                    let _=tx.send(prepare(config,operation).map_err(|e|e.to_string()));
                 }) {
                     Ok(_)=>{
-                        set(h,PASSWORD,"");
+                        if !checking { set(h,PASSWORD,""); }
                         CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.preparing=Some(rx);d.cancel_prepare=false;});
                         controls(h,true,true);
                         enable(h,STOP,true);
-                        set(h,STATUS,"Validating network and credentials...");
+                        receiver_status(h, if checking { "Checking WLAN, signer and paired devices..." } else { "Validating network and credentials..." });
                     }
                     Err(e)=>alert(h,&format!("Cannot start validation: {e}")),
                 }
@@ -394,7 +425,7 @@ mod native {
         }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Cancelled,Prepared(Result<(Config,Launch),String>,PathBuf)}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
@@ -429,10 +460,16 @@ mod native {
         }
         match action {
             Action::None=>{},
-            Action::Cancelled=>{controls(h,false,false);set(h,STATUS,"Start cancelled.");},
+            Action::Cancelled=>{controls(h,false,false);receiver_status(h,"Setup check cancelled.");},
             Action::Status(msg)=>receiver_status(h, msg),
+            Action::Prepared(Ok(Prepared::Checked), _) => {
+                controls(h, false, false);
+                receiver_status(h, "WLAN, signer and paired-device checks passed.");
+                alert(h, "WLAN, local signer and at least one paired-device candidate are available. The receiver is stopped. Start to check the passphrase, select or confirm the phone, and open the live endpoints.");
+            }
             Action::Prepared(result,path)=>{
-                let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|(config,launch)|{
+                let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|prepared| {
+                    let Prepared::Launch(config, launch) = prepared else { unreachable!() };
                     // Save only on the UI's accepted completion, never on a cancelled preflight.
                     config.save(&path)?;
                     Ok((config, Running::spawn(launch)?))
@@ -446,7 +483,7 @@ mod native {
                         });
                         controls(h,true,false);receiver_status(h,"Starting receiver...");
                     },
-                    Err(e)=>{controls(h,false,false);set(h,STATUS,"Start failed. Correct the setup and retry.");alert(h,&e.to_string());},
+                    Err(e)=>{controls(h,false,false);receiver_status(h,"Setup check failed. Correct the setup and retry.");alert(h,&e.to_string());},
                 }
             }
             Action::Exited(success,close)=>{
@@ -546,6 +583,7 @@ mod native {
             win::WM_TIMER=>{tick(h);1}
             win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
                 START => {start(h);1}
+                READINESS => {begin_preflight(h, Preflight::Check);1}
                 HIDE => { unsafe { let _ = win::ShowWindow(h, win::SW_HIDE); } 1 }
                 LOGIN => {
                     let enabled = checked(h, LOGIN);
