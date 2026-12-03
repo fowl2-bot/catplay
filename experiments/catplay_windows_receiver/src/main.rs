@@ -26,6 +26,7 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
 mod diagnostic_log;
+mod control;
 #[cfg(windows)]
 mod wlan_profile;
 #[cfg(any(windows,test))]
@@ -176,6 +177,8 @@ fn report_error(err: &dyn Error) {
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     bootstrap::install_shutdown_handlers().map_err(|e| -> Box<dyn Error> { format!("install shutdown handlers: {e}").into() })?;
     let shutdown = bootstrap::shutdown_flag();
+    let reconnect = Arc::new(AtomicBool::new(false));
+    control::start(shutdown.clone(),reconnect.clone())?;
 
     let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, multitouch, peer_options) = parse_args(args)?;
     // Validate credentials before creating persistent identity or starting radio work.
@@ -197,6 +200,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         NetworkMode::ExistingLan => Some(lan::pick_paired_peer(state.as_ref(), peer_options)?),
         NetworkMode::Hotspot => None,
     };
+    if shutdown.load(Ordering::Acquire) { return Ok(()); }
     let password = match network_mode {
         NetworkMode::ExistingLan => lan::validate_password(
             std::env::var("CATPLAY_LAN_WIFI_PASSWORD").ok()
@@ -227,7 +231,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let automatic = Arc::new(AtomicBool::new(initial.auto_reconnect));
     let worker_automatic = automatic.clone();
     let mut panel = SettingsPanel::new(initial);
-    let reconnect = Arc::new(AtomicBool::new(false));
     let worker_reconnect = reconnect.clone();
     let sink_desktop = desktop.clone();
     // Shared flag (same underlying Arc as `shutdown`): used by the worker
@@ -275,6 +278,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut policy = settings::ReconnectPolicy::default();
             let mut last_blocked = None;
             let mut previous = None;
+            let mut projection_active = false;
             let mut last_error: Option<(String, Instant)> = None;
             let mut last_lan_check = Instant::now();
             let mut lan_failure = None;
@@ -326,6 +330,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 if previous.as_ref() != Some(receiver.state()) {
                     eprintln!("RECEIVER_PHASE={}", phase(receiver.state()));
                     previous = Some(receiver.state().clone());
+                }
+                if std::env::var(control::ENABLED).as_deref()==Ok("1") {
+                    use catplay_desktop::PresentationSource;
+                    let active=sink_desktop.active_display().is_some();
+                    if active!=projection_active {
+                        projection_active=active;
+                        eprintln!("RECEIVER_PROJECTION={}",if active {"active"} else {"inactive"});
+                    }
                 }
                 tokio::select! {
                     _ = receiver.sleep() => {}

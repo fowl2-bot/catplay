@@ -27,7 +27,7 @@ tokio = { version = "1.48.0", features = ["rt", "signal", "time", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 catplay_netif = { path = "../../core/catplay_netif" }
-windows = { version = "0.58", features = ["Foundation_Collections", "Networking_Connectivity", "Devices_Bluetooth", "Devices_Enumeration", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WiFi", "Data_Xml_Dom", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.58", features = ["Foundation_Collections", "Networking_Connectivity", "Devices_Bluetooth", "Devices_Enumeration", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WiFi", "Data_Xml_Dom", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [patch.crates-io]
 fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }
