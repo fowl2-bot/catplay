@@ -22,7 +22,8 @@ py -3 experiments/catplay_windows_receiver/package-portable.py --exe experiments
 ```
 
 The ZIP contains the executable and this README. Identical inputs produce the
-same archive and SHA-256. The package is unsigned. Review third-party notices before redistributing it. Keep authorized MFi files
+same archive and SHA-256. Package validation checks the PE format; use the receiver
+you built from the trusted source checkout. The package is unsigned. Review third-party notices before redistributing it. Keep authorized MFi files
 and receiver state in their own directories outside the extracted package.
 
 Extract the ZIP to a user-owned directory and open the executable to enter
@@ -121,7 +122,7 @@ Replace the illustrative interface and SSID with your actual values. An optional
 but the infrastructure passphrase is not saved there. No AP, routes, firewall
 or WLAN association are changed. The receiver stops the current transport when the configured WLAN fails
 validation or its scoped addresses change. It can resume on the original
-adapter after two matching samples, with a two-minute recovery limit. Requires the selected network to have usable IPv4 and
+adapter after two matching samples, with a two-minute recovery limit (Orch PR #177). Requires the selected network to have usable IPv4 and
 IPv6 link-local addresses; this is not a Bluetooth-free bootstrap.
 
 Prior art: DiPlay Existing Wi-Fi / Same LAN (#223, released 2026-10-04):
