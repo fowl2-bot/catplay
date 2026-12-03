@@ -26,8 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FRAMES: usize = 8;
+const MAX_BYTES: usize = catplay_desktop::settings::VIDEO_QUEUE_BYTES_STANDARD;
+const MAX_FRAMES: usize = catplay_desktop::settings::DEFAULT_VIDEO_QUEUE_FRAMES as usize;
 const MAX_PRESENT_FUTURE: Duration = Duration::from_millis(500);
 const DISPLAY_UUID: &str = "eaa2a2f5-3d46-4e51-9d87-c78bf2d86a67";
 const HID_UUID: &str = "7a6b0001-10ee-44d7-bd34-6c2b3dd89d4b";
@@ -444,6 +444,13 @@ impl Desktop {
     pub fn from_launch_settings(settings: &catplay_desktop::settings::DesktopSettings, microphone_opt_in: bool) -> Result<Self, &'static str> {
         let display = settings.negotiated_display();
         let desktop = Self::with_display_config(display.width, display.height, u32::from(display.fps));
+        {
+            let mut s = desktop.0.lock().unwrap();
+            let _ = s.queue.reconfigure_limits(
+                settings.effective_video_queue_frames(),
+                settings.video_queue_bytes(),
+            );
+        }
         desktop.set_microphone_device(settings.microphone_device.as_deref());
         if microphone_opt_in {
             desktop.set_microphone_enabled(true)?;
@@ -580,9 +587,26 @@ impl Desktop {
         (d.width, d.height, d.fps)
     }
 
+    pub fn video_queue_limits(&self) -> (usize, usize) {
+        let s = self.0.lock().unwrap();
+        (s.queue.max_frames(), s.queue.max_bytes())
+    }
+
     /// Apply desktop settings that affect AirPlay negotiation. Returns true if
     /// an explicit reconnect is required before the controller sees the change.
     pub fn apply_desktop_settings(&self, settings: &catplay_desktop::settings::DesktopSettings) -> bool {
+        let max_frames = settings.effective_video_queue_frames();
+        let max_bytes = settings.video_queue_bytes();
+        {
+            let mut s = self.0.lock().unwrap();
+            if s.queue.reconfigure_limits(max_frames, max_bytes) && s.screen.is_some() {
+                s.release_touch();
+                s.reset_video();
+                if let Some(h) = s.handle.as_ref() {
+                    h.request_keyframe();
+                }
+            }
+        }
         let d = settings.negotiated_display();
         self.set_negotiated_display(d.width, d.height, u32::from(d.fps))
     }
@@ -1486,13 +1510,16 @@ impl ScreenReceiverSink for Screen {
             || config.width > 1920
             || config.height > 1080
             || config.avcc.sps_pps.is_empty()
-            || config.avcc.sps_pps.len() > MAX_BYTES / 4
+            || config.avcc.sps_pps.len() > catplay_desktop::settings::VIDEO_QUEUE_BYTES_HIGH / 4
         {
             return Err(RtspError::NotSupported);
         }
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
+        }
+        if config.avcc.sps_pps.len() > s.queue.max_bytes() / 4 {
+            return Err(RtspError::NotSupported);
         }
         // The phone may repeat identical VideoConfig before IDRs. Treating
         // each repeat as a new screen epoch clears the presented raster and
@@ -1519,7 +1546,7 @@ impl ScreenReceiverSink for Screen {
             .ok_or(RtspError::UnexpectedState("no video config".into()))?;
         if frame.width != config.width
             || frame.height != config.height
-            || frame.data.len() > MAX_BYTES
+            || frame.data.len() > catplay_desktop::settings::VIDEO_QUEUE_BYTES_HIGH
             || frame.config.as_ref().is_some_and(|c| c != config)
         {
             return Err(RtspError::NotSupported);
@@ -1538,6 +1565,9 @@ impl ScreenReceiverSink for Screen {
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
+        }
+        if frame.data.len() > s.queue.max_bytes() {
+            return Err(RtspError::NotSupported);
         }
         if !s.visible {
             return Ok(());
@@ -2705,5 +2735,52 @@ mod tests {
         player.on_event(AudioPlayerEvent::Stop);
         assert!(d.audio_epoch(id) > new);
         assert!(!d.audio_valid(id));
+    }
+
+    #[test]
+    fn preset_launch_and_live_queue_reconfiguration() {
+        use catplay_desktop::settings::{DesktopSettings, PerformancePreset, VIDEO_QUEUE_BYTES_HIGH, VIDEO_QUEUE_BYTES_STANDARD};
+        use futures::executor::block_on;
+
+        for (preset, expected_limits, expected_display) in [
+            (PerformancePreset::LowLatency, (4, VIDEO_QUEUE_BYTES_STANDARD), (800, 480, 60)),
+            (PerformancePreset::Balanced, (8, VIDEO_QUEUE_BYTES_STANDARD), (1280, 720, 30)),
+            (PerformancePreset::HighQuality, (12, VIDEO_QUEUE_BYTES_HIGH), (1920, 1080, 30)),
+        ] {
+            let mut s = DesktopSettings::default();
+            preset.apply(&mut s);
+            let d = Desktop::from_launch_settings(&s, false).unwrap();
+            assert_eq!(d.video_queue_limits(), expected_limits);
+            assert_eq!(d.negotiated_display(), expected_display);
+            assert_eq!(d.display_size(), (expected_display.0, expected_display.1));
+        }
+
+        // Active HighQuality session -> buffer 6 frames -> apply LowLatency live.
+        let mut hq = DesktopSettings::default();
+        PerformancePreset::HighQuality.apply(&mut hq);
+        let d = Desktop::from_launch_settings(&hq, false).unwrap();
+        let (_r, mut screen) = open_configured_screen(&d);
+        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
+        for i in 1..6 {
+            block_on(screen.process_frame(make_encoded_frame(0x41, i * 33_333))).unwrap();
+        }
+        assert_eq!(d.diagnostics().unwrap().video_queue_depth, 6);
+        let prev_gen = d.0.lock().unwrap().video_generation.unwrap();
+
+        let mut low = DesktopSettings::default();
+        PerformancePreset::LowLatency.apply(&mut low);
+        assert!(d.apply_desktop_settings(&low));
+        assert!(d.reconnect_required());
+        assert_eq!(d.video_queue_limits(), (4, VIDEO_QUEUE_BYTES_STANDARD));
+        assert_eq!(d.diagnostics().unwrap().video_queue_depth, 0);
+        assert!(!d.is_current(prev_gen));
+        assert_eq!(d.display_size(), (1920, 1080), "active display must wait for reconnect");
+        assert_eq!(d.negotiated_display(), (800, 480, 60));
+
+        // New keyframe resumes cleanly on the reconfigured generation.
+        block_on(screen.process_frame(make_encoded_frame(0x65, 250_000))).unwrap();
+        let (_, frame) = d.pop_video().unwrap();
+        assert!(frame.keyframe);
+        assert!(d.is_current(frame.generation));
     }
 }

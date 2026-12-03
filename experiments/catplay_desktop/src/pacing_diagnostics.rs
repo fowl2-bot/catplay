@@ -24,8 +24,27 @@ fn signed_ms(a: Instant, b: Instant) -> f64 {
     else { -b.duration_since(a).as_secs_f64()*1000.0 }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PacingSummary {
+    pub decode_samples: u64,
+    pub decode_lead_mean_ms: f64,
+    pub decode_lead_max_ms: f64,
+    pub decoded_wait_mean_ms: f64,
+    pub decoded_wait_max_ms: f64,
+    pub submit_late_mean_ms: f64,
+    pub submit_late_max_ms: f64,
+    pub interval_error_mean_ms: f64,
+    pub interval_error_max_ms: f64,
+    pub update_call_mean_ms: f64,
+    pub update_call_max_ms: f64,
+    pub fresh: u64,
+    pub late_over_period: u64,
+    pub blocked_ticks: u64,
+    pub redraws: u64,
+}
+
 #[derive(Default)]
-pub(crate) struct Pacing {
+pub struct Pacing {
     decode_lead: Samples,
     decoded_wait: Samples,
     submit_late: Samples,
@@ -38,6 +57,26 @@ pub(crate) struct Pacing {
 }
 
 impl Pacing {
+    /// Snapshot current pacing window metrics without resetting counters.
+    pub fn summary(&self) -> PacingSummary {
+        PacingSummary {
+            decode_samples: self.decode_lead.count,
+            decode_lead_mean_ms: self.decode_lead.mean(),
+            decode_lead_max_ms: self.decode_lead.max_ms,
+            decoded_wait_mean_ms: self.decoded_wait.mean(),
+            decoded_wait_max_ms: self.decoded_wait.max_ms,
+            submit_late_mean_ms: self.submit_late.mean(),
+            submit_late_max_ms: self.submit_late.max_ms,
+            interval_error_mean_ms: self.interval_error.mean(),
+            interval_error_max_ms: self.interval_error.max_ms,
+            update_call_mean_ms: self.submit_call.mean(),
+            update_call_max_ms: self.submit_call.max_ms,
+            fresh: self.submit_late.count,
+            late_over_period: self.late_over_period,
+            blocked_ticks: self.blocked_ticks,
+            redraws: self.redraws,
+        }
+    }
     pub fn decode(&mut self, now: Instant, deadline: Instant) {
         self.decode_lead.add(signed_ms(deadline,now));
     }
@@ -65,13 +104,16 @@ impl Pacing {
         self.last_submit = Some((generation,deadline,before));
     }
     pub fn log_and_reset(&mut self, enabled: bool) {
-        if enabled { eprintln!("video_pacing: decode_lead_mean_ms={:.2} decode_lead_max_ms={:.2} decoded_wait_mean_ms={:.2} decoded_wait_max_ms={:.2} submit_late_mean_ms={:.2} submit_late_max_ms={:.2} interval_error_mean_ms={:.2} interval_error_max_ms={:.2} update_call_mean_ms={:.2} update_call_max_ms={:.2} fresh={} late_over_period={} blocked_ticks={} redraws={}",
-            self.decode_lead.mean(),self.decode_lead.max_ms,
-            self.decoded_wait.mean(),self.decoded_wait.max_ms,
-            self.submit_late.mean(),self.submit_late.max_ms,
-            self.interval_error.mean(),self.interval_error.max_ms,
-            self.submit_call.mean(),self.submit_call.max_ms,
-            self.submit_late.count,self.late_over_period,self.blocked_ticks,self.redraws); }
+        if enabled {
+            let s = self.summary();
+            eprintln!("video_pacing: decode_lead_mean_ms={:.2} decode_lead_max_ms={:.2} decoded_wait_mean_ms={:.2} decoded_wait_max_ms={:.2} submit_late_mean_ms={:.2} submit_late_max_ms={:.2} interval_error_mean_ms={:.2} interval_error_max_ms={:.2} update_call_mean_ms={:.2} update_call_max_ms={:.2} fresh={} late_over_period={} blocked_ticks={} redraws={}",
+                s.decode_lead_mean_ms, s.decode_lead_max_ms,
+                s.decoded_wait_mean_ms, s.decoded_wait_max_ms,
+                s.submit_late_mean_ms, s.submit_late_max_ms,
+                s.interval_error_mean_ms, s.interval_error_max_ms,
+                s.update_call_mean_ms, s.update_call_max_ms,
+                s.fresh, s.late_over_period, s.blocked_ticks, s.redraws);
+        }
         let last = self.last_submit;
         *self = Self::default();
         self.last_submit = last;

@@ -1,0 +1,764 @@
+//! Offline synthetic stability and performance preset measurement harness
+//! for `catplay_desktop_receiver`. Uses synthetic OpenH264 frames, deterministic
+//! PCM rings, and local AirPlay trait mocks; no radio, Wi-Fi, Bluetooth, or
+//! hardware I/O.
+
+use bytes::BytesMut;
+use catplay_carplay::{
+    audio::{AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingBuffer, RingProducer},
+    carplay_rx::{AirPlayReceiverSink, sink::AirPlayReceiverHandleImpl},
+    clock::{MediaClockProxy, MediaClockSession},
+    modes::{AirPlayModeState, EntityEnum, ResourceState},
+    msg::{AudioFormat, AudioType, InfoMessageResponse, StreamType},
+    rtsp_frame::{RtspDrain, RtspError, RtspQueue},
+    screen::rx::ScreenReceiverSink,
+    video::{AnnexBConverter, AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalType, Pts},
+};
+use catplay_desktop::{
+    PresentationSource,
+    audio::{AudioConverter, AudioSpec},
+    pacing_diagnostics::Pacing,
+    settings::{
+        DesktopSettings, PerformancePreset, VIDEO_QUEUE_BYTES_HIGH, VIDEO_QUEUE_BYTES_STANDARD,
+    },
+    software::{H264Decoder, HEIGHT as SYNTH_HEIGHT, SyntheticEncoder, WIDTH as SYNTH_WIDTH},
+};
+use catplay_desktop_receiver::Desktop;
+use catplay_hid::{TouchScreenMultiReport, TouchScreenSingleReport};
+use futures::{executor::block_on, future::BoxFuture};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+struct Harness {
+    desktop: Desktop,
+    receiver: catplay_desktop_receiver::Receiver,
+    rtsp_drain: RtspDrain,
+    task_rx: futures::channel::mpsc::UnboundedReceiver<BoxFuture<'static, ()>>,
+    _close_rx: futures::channel::mpsc::Receiver<RtspError>,
+}
+
+impl Harness {
+    fn from_settings(settings: &DesktopSettings) -> Self {
+        let desktop = Desktop::from_launch_settings(settings, false).unwrap();
+        let mut receiver = desktop.sink();
+        let (rtsp_queue, rtsp_drain) = RtspQueue::fifo();
+        let (task_tx, task_rx) = futures::channel::mpsc::unbounded();
+        let (close_tx, close_rx) = futures::channel::mpsc::channel(4);
+        let clock = MediaClockProxy::new(Arc::new(Mutex::new(MediaClockSession::new())));
+        let handle = Arc::new(AirPlayReceiverHandleImpl::new(
+            Some(rtsp_queue),
+            clock,
+            task_tx,
+            "lo",
+            true,
+            close_tx,
+        ));
+        receiver.init(handle).unwrap();
+        Self {
+            desktop,
+            receiver,
+            rtsp_drain,
+            task_rx,
+            _close_rx: close_rx,
+        }
+    }
+
+    fn advertise_info(&mut self) -> InfoMessageResponse {
+        let mut info = InfoMessageResponse::default();
+        block_on(self.receiver.on_info(&mut info));
+        info
+    }
+
+    fn open_screen(
+        &mut self,
+        width: u32,
+        height: u32,
+        sps_pps: Vec<u8>,
+    ) -> Box<dyn ScreenReceiverSink> {
+        let mut screen = block_on(self.receiver.open_screen(Duration::ZERO)).unwrap();
+        block_on(screen.init()).unwrap();
+        let cfg = AvccConfigExtended {
+            hevc: false,
+            width,
+            height,
+            video_latency: Duration::ZERO,
+            respect_timestamps: true,
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps,
+            },
+        };
+        block_on(screen.set_avcc_config(cfg)).unwrap();
+        screen
+    }
+
+    fn open_started_audio(
+        &mut self,
+        stream: StreamType,
+        audio_type: AudioType,
+        wire_format: AudioFormat,
+        rate: u32,
+        channels: u8,
+        ring_samples: usize,
+    ) -> (AudioPlayerBox<i16>, RingProducer<i16>) {
+        let fmt = AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false);
+        let mut player = block_on(self.receiver.open_audio(
+            Duration::from_millis(20),
+            stream,
+            audio_type,
+            wire_format,
+            fmt,
+            false,
+        ))
+        .unwrap();
+        let (producer, consumer) = RingBuffer::<i16>::spsc(ring_samples);
+        player.init(consumer, fmt).unwrap();
+        player.on_event(AudioPlayerEvent::Start);
+        (player, producer)
+    }
+
+    fn drain_rtsp_count(&mut self) -> usize {
+        while let Ok(Some(_fut)) = self.task_rx.try_next() {}
+        self.rtsp_drain.drain().len()
+    }
+}
+
+fn default_sps_pps() -> Vec<u8> {
+    vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce]
+}
+
+fn split_annex_b_for_airplay(annex_b: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
+    let chunks = AnnexBConverter::scan_only(annex_b, 4, false).unwrap();
+    let mut sps_pps = Vec::new();
+    let mut slices = Vec::new();
+    let mut is_key = false;
+    for chunk in chunks {
+        let end = chunk.prefix_start + chunk.prefix_len + chunk.data_size;
+        let nal = &annex_b[chunk.prefix_start..end];
+        let nal_type = annex_b
+            .get(chunk.prefix_start + chunk.prefix_len)
+            .map(|b| NalType::from_byte(*b));
+        match nal_type {
+            Some(NalType::Sps | NalType::Pps) => sps_pps.extend_from_slice(nal),
+            Some(NalType::IdrSlice) => {
+                is_key = true;
+                slices.extend_from_slice(nal);
+            }
+            _ => slices.extend_from_slice(nal),
+        }
+    }
+    (sps_pps, slices, is_key)
+}
+
+fn make_encoded_frame(
+    width: u32,
+    height: u32,
+    nal: u8,
+    payload_len: usize,
+    pts: Instant,
+) -> EncodedVideoFrame {
+    let total = payload_len.max(6);
+    let mut data = BytesMut::with_capacity(total);
+    data.extend_from_slice(&[0, 0, 0, 1, nal]);
+    data.resize(total, 0x80);
+    EncodedVideoFrame {
+        pts: Pts(pts),
+        width,
+        height,
+        data,
+        config: None,
+        nal_offsets: None,
+        is_keyframe: None,
+        header_buf: BytesMut::new(),
+        chacha_tag_buf: BytesMut::new(),
+    }
+}
+
+fn fill_sine_pcm(buf: &mut [i16], phase: &mut usize, channels: usize, freq_div: usize) {
+    for frame in buf.chunks_exact_mut(channels) {
+        let sample = if (*phase / freq_div) % 2 == 0 { 9000 } else { -9000 };
+        for ch in frame {
+            *ch = sample;
+        }
+        *phase = phase.wrapping_add(1);
+    }
+}
+
+#[test]
+fn preset_profiles_measure_real_queue_and_negotiation_tradeoffs() {
+    for preset in PerformancePreset::ALL {
+        let mut settings = DesktopSettings::default();
+        preset.apply(&mut settings);
+        let max_frames = settings.effective_video_queue_frames();
+        let max_bytes = settings.video_queue_bytes();
+
+        let mut h = Harness::from_settings(&settings);
+        let info = h.advertise_info();
+        let disp = info.displays.last().unwrap();
+        let neg = settings.negotiated_display();
+        assert_eq!(disp.width_pixels, u32::from(neg.width));
+        assert_eq!(disp.height_pixels, u32::from(neg.height));
+        assert_eq!(disp.max_fps, Some(u32::from(neg.fps)));
+        assert_eq!(h.desktop.video_queue_limits(), (max_frames, max_bytes));
+
+        let single_desc = TouchScreenSingleReport::descriptor(neg.width, neg.height);
+        let multi_desc = TouchScreenMultiReport::descriptor(neg.width, neg.height);
+        assert!(info.hid_devices.iter().any(|d| {
+            d.hid_descriptor.as_ref() == &single_desc || d.hid_descriptor.as_ref() == &multi_desc
+        }));
+
+        let mut screen = h.open_screen(disp.width_pixels, disp.height_pixels, default_sps_pps());
+        let _ = h.drain_rtsp_count();
+
+        // Feed a 10-frame burst without popping to observe exact overflow threshold.
+        for i in 0..10u64 {
+            let nal = if i == 0 { 0x65 } else { 0x41 };
+            let pts = Instant::now();
+            block_on(screen.process_frame(make_encoded_frame(
+                disp.width_pixels,
+                disp.height_pixels,
+                nal,
+                256,
+                pts,
+            )))
+            .unwrap();
+        }
+        let diag = h.desktop.diagnostics().unwrap();
+        let keyframe_requests = h.drain_rtsp_count();
+        match preset {
+            PerformancePreset::LowLatency => {
+                assert_eq!(max_frames, 4);
+                assert_eq!(max_bytes, VIDEO_QUEUE_BYTES_STANDARD);
+                assert_eq!(diag.video_overflows, 1);
+                assert!(keyframe_requests >= 1);
+            }
+            PerformancePreset::Balanced => {
+                assert_eq!(max_frames, 8);
+                assert_eq!(max_bytes, VIDEO_QUEUE_BYTES_STANDARD);
+                assert_eq!(diag.video_overflows, 1);
+                assert!(keyframe_requests >= 1);
+            }
+            PerformancePreset::HighQuality => {
+                assert_eq!(max_frames, 12);
+                assert_eq!(max_bytes, VIDEO_QUEUE_BYTES_HIGH);
+                assert_eq!(diag.video_overflows, 0);
+                assert_eq!(diag.video_queue_depth, 10);
+            }
+        }
+
+        // Verify byte cap difference directly: 2.5 MiB access unit succeeds only on HighQuality.
+        let big_res = block_on(screen.process_frame(make_encoded_frame(
+            disp.width_pixels,
+            disp.height_pixels,
+            0x65,
+            2_500_000,
+            Instant::now(),
+        )));
+        if preset == PerformancePreset::HighQuality {
+            assert!(big_res.is_ok());
+        } else {
+            assert!(matches!(big_res, Err(RtspError::NotSupported)));
+        }
+
+        // Verify switching to LowLatency live triggers reconnect-required and shrinks queue bounds.
+        let mut low = DesktopSettings::default();
+        PerformancePreset::LowLatency.apply(&mut low);
+        let reconnect_needed = h.desktop.apply_desktop_settings(&low);
+        assert_eq!(reconnect_needed, preset != PerformancePreset::LowLatency);
+        assert_eq!(
+            h.desktop.video_queue_limits(),
+            (4, VIDEO_QUEUE_BYTES_STANDARD)
+        );
+        eprintln!(
+            "STABILITY_METRIC_JSON {{\"test\":\"preset_tradeoffs\",\"preset\":\"{}\",\"negotiated\":\"{}x{}@{}\",\"max_frames\":{},\"max_bytes\":{},\"overflows_on_10f_burst\":{},\"final_depth\":{},\"keyframe_requests\":{},\"accepts_2_5mib_au\":{}}}",
+            preset.label(),
+            neg.width,
+            neg.height,
+            neg.fps,
+            max_frames,
+            max_bytes,
+            diag.video_overflows,
+            diag.video_queue_depth,
+            keyframe_requests,
+            big_res.is_ok()
+        );
+    }
+}
+
+#[test]
+fn synthetic_h264_and_pcm_playback_pipeline_measures_decode_and_queue_latency() {
+    let mut settings = DesktopSettings::default();
+    PerformancePreset::Balanced.apply(&mut settings);
+    let mut h = Harness::from_settings(&settings);
+    let _info = h.advertise_info();
+
+    let mut encoder = SyntheticEncoder::new().unwrap();
+    let mut decoder = H264Decoder::new().unwrap();
+
+    // Prime one keyframe to extract real OpenH264 SPS/PPS for AirPlay AvccConfigExtended.
+    encoder.request_keyframe();
+    let first_packet = encoder.next_packet(1, 1).unwrap().unwrap();
+    let (sps_pps, first_slice, first_key) = split_annex_b_for_airplay(&first_packet.annex_b);
+    assert!(first_key && !sps_pps.is_empty() && !first_slice.is_empty());
+
+    let mut screen = h.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, sps_pps);
+    let (_main_player, mut main_prod) = h.open_started_audio(
+        StreamType::MainAudio,
+        AudioType::Media,
+        AudioFormat::PCM_44100_STEREO,
+        44_100,
+        2,
+        16_384,
+    );
+    let (_alt_player, mut alt_prod) = h.open_started_audio(
+        StreamType::AltAudio,
+        AudioType::Default,
+        AudioFormat::PCM_16000_MONO,
+        16_000,
+        1,
+        8_192,
+    );
+    let mut modes = AirPlayModeState::default();
+    modes.turn_by_turn = EntityEnum::Controller;
+    block_on(h.receiver.on_modes(&modes));
+
+    let (audio_id, audio_fmt) = h.desktop.audio_format().unwrap();
+    assert_eq!((audio_fmt.sample_rate, audio_fmt.channels_per_frame), (48_000, 2));
+
+    let mut decoded_frames = 0u64;
+    let mut decode_sum_us = 0u128;
+    let mut decode_max_us = 0u128;
+    let mut main_phase = 0usize;
+    let mut alt_phase = 0usize;
+    let mut non_zero_audio_chunks = 0u64;
+    let mut scratch_main = vec![0i16; 2048];
+    let mut scratch_alt = vec![0i16; 512];
+    let mut pcm_out = vec![0i16; 512 * 2];
+
+    for step in 0..120u64 {
+        let slice_bytes = if step == 0 {
+            first_slice.clone()
+        } else {
+            let pkt = encoder.next_packet(1, 1).unwrap().unwrap();
+            let (_sp, slice, _k) = split_annex_b_for_airplay(&pkt.annex_b);
+            slice
+        };
+        let encoded = EncodedVideoFrame {
+            pts: Pts(Instant::now()),
+            width: SYNTH_WIDTH as u32,
+            height: SYNTH_HEIGHT as u32,
+            data: BytesMut::from(slice_bytes.as_slice()),
+            config: None,
+            nal_offsets: None,
+            is_keyframe: None,
+            header_buf: BytesMut::new(),
+            chacha_tag_buf: BytesMut::new(),
+        };
+        block_on(screen.process_frame(encoded)).unwrap();
+
+        let (_deadline, queued_frame) = h.desktop.pop_video().unwrap();
+        assert!(h.desktop.is_current(queued_frame.generation));
+        let t0 = Instant::now();
+        let decoded = decoder.decode(&queued_frame).unwrap();
+        let dt_us = t0.elapsed().as_micros();
+        decode_sum_us += dt_us;
+        decode_max_us = decode_max_us.max(dt_us);
+        if let Some(frame) = decoded {
+            assert_eq!((frame.width, frame.height), (SYNTH_WIDTH, SYNTH_HEIGHT));
+            assert!(frame.pixels.iter().any(|&p| p != 0));
+            decoded_frames += 1;
+        }
+
+        if main_prod.stat().free >= scratch_main.len() {
+            fill_sine_pcm(&mut scratch_main, &mut main_phase, 2, 16);
+            main_prod.write(&scratch_main);
+        }
+        // Inject 4 intermittent nav prompt bursts.
+        if (step / 15) % 2 == 0 && alt_prod.stat().free >= scratch_alt.len() {
+            fill_sine_pcm(&mut scratch_alt, &mut alt_phase, 1, 8);
+            alt_prod.write(&scratch_alt);
+        }
+        let epoch = h.desktop.audio_epoch(audio_id);
+        assert!(PresentationSource::read_pcm_epoch(
+            &h.desktop,
+            audio_id,
+            epoch,
+            &mut pcm_out
+        ));
+        if pcm_out.iter().any(|&s| s != 0) {
+            non_zero_audio_chunks += 1;
+        }
+    }
+
+    let telemetry = h.desktop.telemetry();
+    let diag = h.desktop.diagnostics().unwrap();
+    let decode_mean_ms = (decode_sum_us as f64 / 120.0) / 1000.0;
+    let decode_max_ms = (decode_max_us as f64) / 1000.0;
+    let queue_res_mean_ms =
+        (diag.video_queue_residence_us as f64 / diag.video_queue_popped.max(1) as f64) / 1000.0;
+    let queue_res_max_ms = (diag.video_queue_residence_max_us as f64) / 1000.0;
+
+    assert!(decoded_frames >= 115, "decoded_frames={decoded_frames}");
+    assert_eq!(telemetry.codec_errors, 0);
+    assert_eq!(telemetry.queue.overflows, 0);
+    assert_eq!(telemetry.invalid_timestamps, 0);
+    assert_eq!(telemetry.main_pcm_short_frames, 0);
+    assert_eq!(non_zero_audio_chunks, 120);
+    assert!(decode_mean_ms < 50.0, "decode_mean_ms={decode_mean_ms}");
+
+    eprintln!(
+        "STABILITY_METRIC_JSON {{\"test\":\"synthetic_pipeline\",\"decoded_frames\":{},\"decode_mean_ms\":{:.3},\"decode_max_ms\":{:.3},\"queue_res_mean_ms\":{:.3},\"queue_res_max_ms\":{:.3},\"overflows\":{},\"codec_errors\":{},\"invalid_timestamps\":{},\"main_pcm_short_frames\":{},\"audio_chunks\":{}}}",
+        decoded_frames,
+        decode_mean_ms,
+        decode_max_ms,
+        queue_res_mean_ms,
+        queue_res_max_ms,
+        telemetry.queue.overflows,
+        telemetry.codec_errors,
+        telemetry.invalid_timestamps,
+        telemetry.main_pcm_short_frames,
+        non_zero_audio_chunks
+    );
+}
+
+#[test]
+fn reconnect_and_fault_injection_storm_preserves_invariants() {
+    let mut prev_gen = 0u64;
+    let mut prev_epoch = 0u64;
+    let mut recovered_cycles = 0u64;
+    let mut total_corrupt_rejections = 0u64;
+    let mut total_codec_errors = 0u64;
+    let mut total_invalid_ts = 0u64;
+    let mut total_mode_changes = 0u64;
+
+    for cycle in 0..20usize {
+        let preset = PerformancePreset::ALL[cycle % PerformancePreset::ALL.len()];
+        let mut settings = DesktopSettings::default();
+        preset.apply(&mut settings);
+        let mut h = Harness::from_settings(&settings);
+        let _info = h.advertise_info();
+        let neg = settings.negotiated_display();
+        let w = u32::from(neg.width);
+        let ht = u32::from(neg.height);
+
+        let mut screen = h.open_screen(w, ht, default_sps_pps());
+        let (_main_player, mut main_prod) = h.open_started_audio(
+            StreamType::MainAudio,
+            AudioType::Media,
+            AudioFormat::PCM_44100_STEREO,
+            44_100,
+            2,
+            2048,
+        );
+        main_prod.write(&[1111i16; 1024]);
+        let (_audio_id, _) = h.desktop.audio_format().unwrap();
+
+        if cycle > 0 {
+            assert!(!h.desktop.is_current(prev_gen));
+            assert!(!h.desktop.can_retain(prev_epoch));
+        }
+
+        // Valid baseline frame.
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, Instant::now())))
+            .unwrap();
+        let (_, f0) = h.desktop.pop_video().unwrap();
+        assert!(h.desktop.is_current(f0.generation));
+        assert!(h.desktop.can_retain(f0.ownership_epoch));
+
+        // 1) Corrupt Annex-B payload fails protocol validation without crashing.
+        let bad = EncodedVideoFrame {
+            pts: Pts(Instant::now()),
+            width: w,
+            height: ht,
+            data: BytesMut::from(&[0x12, 0x34, 0x56, 0x78][..]),
+            config: None,
+            nal_offsets: None,
+            is_keyframe: None,
+            header_buf: BytesMut::new(),
+            chacha_tag_buf: BytesMut::new(),
+        };
+        assert!(matches!(
+            block_on(screen.process_frame(bad)),
+            Err(RtspError::ProtocolViolation(_))
+        ));
+        total_corrupt_rejections += 1;
+
+        // 2) Decoder failure preserves ownership epoch, bumps generation, increments codec_errors.
+        h.desktop.decoder_failed(f0.generation);
+        assert!(!h.desktop.is_current(f0.generation));
+        assert!(h.desktop.can_retain(f0.ownership_epoch));
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, Instant::now())))
+            .unwrap();
+        let (_, f_dec_rec) = h.desktop.pop_video().unwrap();
+        assert_ne!(f_dec_rec.generation, f0.generation);
+
+        // 3) Regressed PTS forces queue reset + keyframe recovery.
+        let future_anchor = Instant::now() + Duration::from_millis(120);
+        let earlier = Instant::now() + Duration::from_millis(60);
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, future_anchor)))
+            .unwrap();
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x41, 128, earlier))).unwrap();
+        assert!(h.desktop.pop_video().is_none());
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, Instant::now())))
+            .unwrap();
+        let _ = h.desktop.pop_video().unwrap();
+
+        // 4) Far-future PTS (+10s) is dropped on pop_video without stalling subsequent frames.
+        block_on(screen.process_frame(make_encoded_frame(
+            w,
+            ht,
+            0x65,
+            128,
+            Instant::now() + Duration::from_secs(10),
+        )))
+        .unwrap();
+        assert!(h.desktop.pop_video().is_none());
+
+        // 5) Mode ownership revocation & re-grant recovers cleanly.
+        let mut rev = AirPlayModeState::default();
+        rev.screen = ResourceState::AccessoryHas;
+        block_on(h.receiver.on_modes(&rev));
+        assert!(!h.desktop.can_retain(f0.ownership_epoch));
+        rev.screen = ResourceState::ControllerHas;
+        block_on(h.receiver.on_modes(&rev));
+
+        block_on(screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, Instant::now())))
+            .unwrap();
+        let (_, recovered) = h.desktop.pop_video().unwrap();
+        prev_gen = recovered.generation;
+        prev_epoch = recovered.ownership_epoch;
+        recovered_cycles += 1;
+
+        let t = h.desktop.telemetry();
+        assert_eq!(t.codec_errors, 1);
+        assert!(t.invalid_timestamps >= 2);
+        assert!(t.mode_changes >= 2);
+        total_codec_errors += t.codec_errors;
+        total_invalid_ts += t.invalid_timestamps;
+        total_mode_changes += t.mode_changes;
+
+        assert!(h.desktop.lab_observation().unwrap().events.len() <= 64);
+        let _ = h.drain_rtsp_count();
+
+        drop(screen);
+        drop(h.receiver);
+        assert!(h.desktop.pop_video().is_none());
+        assert!(h.desktop.active_display().is_none());
+        assert!(h.desktop.audio_format().is_none());
+        assert!(!h.desktop.is_current(prev_gen));
+        assert!(!h.desktop.can_retain(prev_epoch));
+    }
+
+    assert_eq!(recovered_cycles, 20);
+    eprintln!(
+        "STABILITY_METRIC_JSON {{\"test\":\"reconnect_fault_storm\",\"cycles\":{},\"corrupt_rejections\":{},\"codec_errors_recovered\":{},\"invalid_ts_caught\":{},\"mode_changes\":{}}}",
+        recovered_cycles,
+        total_corrupt_rejections,
+        total_codec_errors,
+        total_invalid_ts,
+        total_mode_changes
+    );
+}
+
+#[test]
+fn bounded_memory_and_queue_soak_across_sustained_load() {
+    // Prepare one valid real SPS/PPS + slice payload from OpenH264 to reuse across 3,000 iterations.
+    let mut enc = SyntheticEncoder::new().unwrap();
+    enc.request_keyframe();
+    let pkt = enc.next_packet(1, 1).unwrap().unwrap();
+    let (sps_pps, slice_payload, key) = split_annex_b_for_airplay(&pkt.annex_b);
+    assert!(key && !sps_pps.is_empty());
+
+    let mut total_video_frames = 0u64;
+    let mut peak_depth_observed = 0usize;
+    let mut peak_bytes_observed = 0usize;
+
+    for preset in PerformancePreset::ALL {
+        let mut settings = DesktopSettings::default();
+        preset.apply(&mut settings);
+        let (limit_frames, limit_bytes) = (
+            settings.effective_video_queue_frames(),
+            settings.video_queue_bytes(),
+        );
+        let mut h = Harness::from_settings(&settings);
+        let _ = h.advertise_info();
+        let mut screen = h.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, sps_pps.clone());
+
+        // Exercise bounded event ring (>64 transitions).
+        for step in 0..80usize {
+            let mut modes = AirPlayModeState::default();
+            modes.turn_by_turn = if step % 2 == 0 {
+                EntityEnum::Controller
+            } else {
+                EntityEnum::None
+            };
+            block_on(h.receiver.on_modes(&modes));
+        }
+        assert!(h.desktop.lab_observation().unwrap().events.len() <= 64);
+
+        for idx in 0..1000u64 {
+            let encoded = EncodedVideoFrame {
+                pts: Pts(Instant::now()),
+                width: SYNTH_WIDTH as u32,
+                height: SYNTH_HEIGHT as u32,
+                data: BytesMut::from(slice_payload.as_slice()),
+                config: None,
+                nal_offsets: None,
+                is_keyframe: None,
+                header_buf: BytesMut::new(),
+                chacha_tag_buf: BytesMut::new(),
+            };
+            block_on(screen.process_frame(encoded)).unwrap();
+            let diag = h.desktop.diagnostics().unwrap();
+            assert!(diag.video_queue_depth <= limit_frames);
+            assert!(diag.video_queue_bytes <= limit_bytes);
+            peak_depth_observed = peak_depth_observed.max(diag.video_queue_depth);
+            peak_bytes_observed = peak_bytes_observed.max(diag.video_queue_bytes);
+            // Pop every second frame once depth builds up to verify continuous drain under load.
+            if idx % 2 == 1 || diag.video_queue_depth + 1 >= limit_frames {
+                while h.desktop.pop_video().is_some() {
+                    total_video_frames += 1;
+                }
+            }
+        }
+        while h.desktop.pop_video().is_some() {
+            total_video_frames += 1;
+        }
+        let end_diag = h.desktop.diagnostics().unwrap();
+        assert_eq!(end_diag.video_queue_depth, 0);
+        assert_eq!(end_diag.video_queue_bytes, 0);
+        assert_eq!(end_diag.video_overflows, 0);
+    }
+    assert_eq!(total_video_frames, 3000);
+
+    // 3,000-chunk mixed audio soak + standalone AudioConverter capacity invariance check.
+    let mut conv =
+        AudioConverter::new(AudioSpec::new(44_100, 2), AudioSpec::new(48_000, 2)).unwrap();
+    let initial_scratch_cap = conv.input_scratch_capacity_frames();
+    let mut dst_conv = vec![0i16; 512 * 2];
+
+    let mut settings = DesktopSettings::default();
+    PerformancePreset::Balanced.apply(&mut settings);
+    let mut h = Harness::from_settings(&settings);
+    let _ = h.advertise_info();
+    let (_main_player, mut main_prod) = h.open_started_audio(
+        StreamType::MainAudio,
+        AudioType::Media,
+        AudioFormat::PCM_44100_STEREO,
+        44_100,
+        2,
+        16_384,
+    );
+    let (_alt_player, mut alt_prod) = h.open_started_audio(
+        StreamType::AltAudio,
+        AudioType::Default,
+        AudioFormat::PCM_16000_MONO,
+        16_000,
+        1,
+        8_192,
+    );
+    let mut modes = AirPlayModeState::default();
+    modes.turn_by_turn = EntityEnum::Controller;
+    block_on(h.receiver.on_modes(&modes));
+    let (audio_id, _) = h.desktop.audio_format().unwrap();
+
+    let mut main_buf = vec![0i16; 2048];
+    let mut alt_buf = vec![0i16; 512];
+    let mut mix_out = vec![0i16; 512 * 2];
+    let mut phase = 0usize;
+
+    for chunk in 0..3000u64 {
+        let want = conv.needed_new_frames_for(512).min(conv.input_scratch_capacity_frames());
+        fill_sine_pcm(conv.input_scratch_mut(want), &mut phase, 2, 16);
+        let (_accepted, produced) = conv.convert_from_scratch(want, &mut dst_conv);
+        assert_eq!(produced, 512);
+        assert!(conv.input_scratch_capacity_frames() <= initial_scratch_cap);
+
+        if main_prod.stat().free >= main_buf.len() {
+            fill_sine_pcm(&mut main_buf, &mut phase, 2, 16);
+            main_prod.write(&main_buf);
+        }
+        if chunk % 50 < 10 && alt_prod.stat().free >= alt_buf.len() {
+            fill_sine_pcm(&mut alt_buf, &mut phase, 1, 8);
+            alt_prod.write(&alt_buf);
+        }
+        let epoch = h.desktop.audio_epoch(audio_id);
+        assert!(PresentationSource::read_pcm_epoch(
+            &h.desktop,
+            audio_id,
+            epoch,
+            &mut mix_out
+        ));
+    }
+
+    let telemetry = h.desktop.telemetry();
+    assert_eq!(telemetry.main_pcm_short_frames, 0);
+    eprintln!(
+        "STABILITY_METRIC_JSON {{\"test\":\"bounded_soak\",\"video_frames\":{},\"audio_chunks\":3000,\"peak_depth\":{},\"peak_bytes\":{},\"converter_cap_frames\":{},\"main_pcm_short_frames\":{}}}",
+        total_video_frames,
+        peak_depth_observed,
+        peak_bytes_observed,
+        initial_scratch_cap,
+        telemetry.main_pcm_short_frames
+    );
+}
+
+#[test]
+fn audio_and_video_latency_budget_regression_guard() {
+    let base = Instant::now();
+    let us = |n: u64| base + Duration::from_micros(n);
+
+    // 1) Nominal 60 FPS Low-Latency schedule (16.667 ms period): zero misses, sub-ms jitter.
+    let mut nominal = Pacing::default();
+    let period_60_us = 16_667u64;
+    for i in 1..=120u64 {
+        let deadline = us(i * period_60_us);
+        let decode_done = deadline - Duration::from_micros(2_000);
+        let submit_before = deadline + Duration::from_micros(400);
+        let submit_after = submit_before + Duration::from_micros(300);
+        nominal.decode(decode_done, deadline);
+        nominal.promoted(decode_done, submit_before);
+        nominal.submission(submit_before, submit_after, Some((1, deadline)), Some(16.67));
+    }
+    let nom_sum = nominal.summary();
+    assert_eq!(nom_sum.decode_samples, 120);
+    assert_eq!(nom_sum.fresh, 120);
+    assert_eq!(nom_sum.late_over_period, 0);
+    assert!(nom_sum.interval_error_max_ms < 1.0);
+    assert!(nom_sum.submit_late_max_ms < 2.0);
+
+    // 2) Balanced 30 FPS schedule (33.333 ms period) with 2 deterministic jitter spikes.
+    let mut jitter = Pacing::default();
+    let period_30_us = 33_333u64;
+    for i in 1..=60u64 {
+        let deadline = us(i * period_30_us);
+        let lateness_us = if i == 20 || i == 45 { 40_000 } else { 500 };
+        let decode_done = deadline - Duration::from_micros(1_500);
+        let submit_before = deadline + Duration::from_micros(lateness_us);
+        let submit_after = submit_before + Duration::from_micros(400);
+        jitter.decode(decode_done, deadline);
+        jitter.promoted(decode_done, submit_before);
+        jitter.submission(submit_before, submit_after, Some((1, deadline)), Some(33.33));
+    }
+    let jit_sum = jitter.summary();
+    assert_eq!(jit_sum.fresh, 60);
+    assert_eq!(jit_sum.late_over_period, 2);
+    assert!(jit_sum.interval_error_max_ms >= 35.0);
+
+    // 3) Generation change must not attribute a false interval error jump.
+    let t0 = us(3_000_000);
+    jitter.submission(t0, t0 + Duration::from_micros(300), Some((2, t0)), Some(33.33));
+    assert_eq!(jitter.summary().interval_error_max_ms, jit_sum.interval_error_max_ms);
+
+    eprintln!(
+        "STABILITY_METRIC_JSON {{\"test\":\"pacing_guard\",\"nom_fresh\":{},\"nom_late_over_period\":{},\"nom_submit_late_max_ms\":{:.3},\"nom_interval_err_max_ms\":{:.3},\"jitter_late_over_period\":{},\"jitter_interval_err_max_ms\":{:.3}}}",
+        nom_sum.fresh,
+        nom_sum.late_over_period,
+        nom_sum.submit_late_max_ms,
+        nom_sum.interval_error_max_ms,
+        jit_sum.late_over_period,
+        jit_sum.interval_error_max_ms
+    );
+}

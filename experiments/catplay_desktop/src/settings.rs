@@ -21,6 +21,96 @@ pub const MAX_WIDTH: u16 = 1920;
 pub const MAX_HEIGHT: u16 = 1080;
 pub const MIN_WIDTH: u16 = 320;
 pub const MIN_HEIGHT: u16 = 240;
+pub const DEFAULT_VIDEO_QUEUE_FRAMES: u8 = 8;
+pub const MIN_VIDEO_QUEUE_FRAMES: u8 = 2;
+pub const MAX_VIDEO_QUEUE_FRAMES: u8 = 16;
+pub const VIDEO_QUEUE_BYTES_STANDARD: usize = 2 * 1024 * 1024;
+pub const VIDEO_QUEUE_BYTES_HIGH: usize = 4 * 1024 * 1024;
+
+/// Real-parameter performance profiles binding negotiated display geometry,
+/// frame rate, aspect ratio, and encoded access-unit queue bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerformancePreset {
+    LowLatency,
+    Balanced,
+    HighQuality,
+}
+
+impl PerformancePreset {
+    pub const ALL: [Self; 3] = [Self::LowLatency, Self::Balanced, Self::HighQuality];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "low-latency",
+            Self::Balanced => "balanced",
+            Self::HighQuality => "high-quality",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::LowLatency => "Low latency",
+            Self::Balanced => "Balanced",
+            Self::HighQuality => "High quality",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low-latency" | "low_latency" | "low" => Some(Self::LowLatency),
+            "balanced" => Some(Self::Balanced),
+            "high-quality" | "high_quality" | "high" => Some(Self::HighQuality),
+            _ => None,
+        }
+    }
+
+    pub fn display_width(self) -> u16 {
+        match self {
+            Self::LowLatency => 800,
+            Self::Balanced => 1280,
+            Self::HighQuality => 1920,
+        }
+    }
+
+    pub fn display_height(self) -> u16 {
+        match self {
+            Self::LowLatency => 480,
+            Self::Balanced => 720,
+            Self::HighQuality => 1080,
+        }
+    }
+
+    pub fn fps(self) -> u16 {
+        match self {
+            Self::LowLatency => 60,
+            Self::Balanced | Self::HighQuality => 30,
+        }
+    }
+
+    pub fn aspect_ratio(self) -> AspectRatio {
+        match self {
+            Self::LowLatency | Self::Balanced => AspectRatio::Auto,
+            Self::HighQuality => AspectRatio::R16x9,
+        }
+    }
+
+    pub fn video_queue_frames(self) -> u8 {
+        match self {
+            Self::LowLatency => 4,
+            Self::Balanced => 8,
+            Self::HighQuality => 12,
+        }
+    }
+
+    /// Apply all real controllable parameters associated with this preset.
+    pub fn apply(self, settings: &mut DesktopSettings) {
+        settings.display_width = self.display_width();
+        settings.display_height = self.display_height();
+        settings.fps = self.fps();
+        settings.aspect_ratio = self.aspect_ratio();
+        settings.video_queue_frames = self.video_queue_frames();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -148,6 +238,8 @@ pub struct DesktopSettings {
     pub display_height: u16,
     pub fps: u16,
     pub aspect_ratio: AspectRatio,
+    /// Maximum buffered encoded video frames before keyframe-resync reset.
+    pub video_queue_frames: u8,
     pub window_mode: WindowMode,
     pub window_width: u32,
     pub window_height: u32,
@@ -171,6 +263,7 @@ impl Default for DesktopSettings {
             display_height: DEFAULT_HEIGHT,
             fps: DEFAULT_FPS,
             aspect_ratio: AspectRatio::Auto,
+            video_queue_frames: DEFAULT_VIDEO_QUEUE_FRAMES,
             window_mode: WindowMode::Windowed,
             window_width: 1280,
             window_height: 720,
@@ -276,6 +369,12 @@ impl DesktopSettings {
         if !(1..=120).contains(&self.fps) {
             return Err(SettingsError::Invalid(format!("fps {} out of range 1..=120", self.fps)));
         }
+        if !(MIN_VIDEO_QUEUE_FRAMES..=MAX_VIDEO_QUEUE_FRAMES).contains(&self.video_queue_frames) {
+            return Err(SettingsError::Invalid(format!(
+                "video_queue_frames {} out of range {}..={}",
+                self.video_queue_frames, MIN_VIDEO_QUEUE_FRAMES, MAX_VIDEO_QUEUE_FRAMES
+            )));
+        }
         if !(1..=8192).contains(&self.window_width) || !(1..=8192).contains(&self.window_height) {
             return Err(SettingsError::Invalid("window dimensions must be within 1..=8192".into()));
         }
@@ -314,6 +413,7 @@ impl DesktopSettings {
         self.display_width = self.display_width.clamp(MIN_WIDTH, MAX_WIDTH);
         self.display_height = self.display_height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         self.fps = self.fps.clamp(1, 120);
+        self.video_queue_frames = self.video_queue_frames.clamp(MIN_VIDEO_QUEUE_FRAMES, MAX_VIDEO_QUEUE_FRAMES);
         self.volume_percent = self.volume_percent.min(100);
         self.window_width = self.window_width.clamp(1, 8192);
         self.window_height = self.window_height.clamp(1, 8192);
@@ -358,6 +458,32 @@ impl DesktopSettings {
         }
     }
 
+    pub fn effective_video_queue_frames(&self) -> usize {
+        usize::from(self.video_queue_frames.clamp(MIN_VIDEO_QUEUE_FRAMES, MAX_VIDEO_QUEUE_FRAMES))
+    }
+
+    pub fn video_queue_bytes(&self) -> usize {
+        if self.effective_video_queue_frames() > usize::from(DEFAULT_VIDEO_QUEUE_FRAMES)
+            || self.display_width >= MAX_WIDTH
+        {
+            VIDEO_QUEUE_BYTES_HIGH
+        } else {
+            VIDEO_QUEUE_BYTES_STANDARD
+        }
+    }
+
+    /// Derive matching performance preset from real settings; returns None
+    /// (Custom) whenever any preset-governed field was adjusted manually.
+    pub fn performance_preset(&self) -> Option<PerformancePreset> {
+        PerformancePreset::ALL.into_iter().find(|p| {
+            self.display_width == p.display_width()
+                && self.display_height == p.display_height()
+                && self.fps == p.fps()
+                && self.aspect_ratio == p.aspect_ratio()
+                && self.video_queue_frames == p.video_queue_frames()
+        })
+    }
+
     pub fn display_negotiation_changed(&self, other: &Self) -> bool {
         let a = self.negotiated_display();
         let b = other.negotiated_display();
@@ -385,6 +511,7 @@ impl DesktopSettings {
             "display_height": self.display_height,
             "fps": self.fps,
             "aspect_ratio": self.aspect_ratio.label(),
+            "video_queue_frames": self.video_queue_frames,
             "window_mode": self.window_mode.label(),
             "window_width": self.window_width,
             "window_height": self.window_height,
@@ -410,6 +537,9 @@ impl DesktopSettings {
         if let Some(x) = obj.get("aspect_ratio") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("aspect_ratio must be string".into()))?;
             s.aspect_ratio = AspectRatio::parse(raw).ok_or_else(|| SettingsError::Invalid(format!("unknown aspect_ratio: {raw}")))?;
+        }
+        if let Some(x) = obj.get("video_queue_frames") {
+            s.video_queue_frames = json_u8(x, "video_queue_frames")?;
         }
         if let Some(x) = obj.get("window_mode") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("window_mode must be string".into()))?;
@@ -810,11 +940,13 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 pub fn settings_summary(settings: &DesktopSettings) -> String {
     format!(
-        "display={}x{}@{} aspect={} window={} audio={} volume={} logging={} auto_reconnect={}",
+        "preset={} display={}x{}@{} aspect={} queue_frames={} window={} audio={} volume={} logging={} auto_reconnect={}",
+        settings.performance_preset().map_or("custom", PerformancePreset::label),
         settings.display_width,
         settings.display_height,
         settings.fps,
         settings.aspect_ratio.label(),
+        settings.video_queue_frames,
         settings.window_mode.label(),
         settings.audio_backend.label(),
         settings.volume_percent,
@@ -863,6 +995,64 @@ mod tests {
         assert_eq!(s.window_mode, WindowMode::Windowed);
         assert_eq!(s.volume_percent, 100);
         assert_eq!(s.log_level, crate::diagnostics::Level::Normal);
+        assert_eq!(s.video_queue_frames, DEFAULT_VIDEO_QUEUE_FRAMES);
+        assert_eq!(s.video_queue_bytes(), VIDEO_QUEUE_BYTES_STANDARD);
+        assert_eq!(s.performance_preset(), None);
+    }
+
+    #[test]
+    fn performance_presets_apply_and_detect_custom_on_manual_edit() {
+        let mut s = DesktopSettings::default();
+        for preset in PerformancePreset::ALL {
+            preset.apply(&mut s);
+            s.validate().unwrap();
+            assert_eq!(s.performance_preset(), Some(preset));
+            let json = s.to_json_value();
+            assert_eq!(DesktopSettings::from_json_value(&json).unwrap(), s);
+        }
+
+        PerformancePreset::LowLatency.apply(&mut s);
+        assert_eq!((s.display_width, s.display_height, s.fps, s.video_queue_frames), (800, 480, 60, 4));
+        assert_eq!(s.video_queue_bytes(), VIDEO_QUEUE_BYTES_STANDARD);
+
+        let mut balanced = DesktopSettings::default();
+        PerformancePreset::Balanced.apply(&mut balanced);
+        assert_eq!((balanced.display_width, balanced.display_height, balanced.fps, balanced.video_queue_frames), (1280, 720, 30, 8));
+        assert_eq!(balanced.video_queue_bytes(), VIDEO_QUEUE_BYTES_STANDARD);
+        assert!(balanced.reconnect_required_for(&s));
+
+        let mut hq = DesktopSettings::default();
+        PerformancePreset::HighQuality.apply(&mut hq);
+        assert_eq!((hq.display_width, hq.display_height, hq.fps, hq.aspect_ratio, hq.video_queue_frames), (1920, 1080, 30, AspectRatio::R16x9, 12));
+        assert_eq!(hq.video_queue_bytes(), VIDEO_QUEUE_BYTES_HIGH);
+        assert!(hq.reconnect_required_for(&balanced));
+
+        hq.fps = 45;
+        assert_eq!(hq.performance_preset(), None);
+        PerformancePreset::Balanced.apply(&mut hq);
+        hq.video_queue_frames = 10;
+        assert_eq!(hq.performance_preset(), None);
+        assert_eq!(hq.video_queue_bytes(), VIDEO_QUEUE_BYTES_HIGH);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_video_queue_frames_and_rejects_out_of_range() {
+        let legacy = serde_json::json!({
+            "display_width": 1280,
+            "display_height": 720,
+            "fps": 30
+        });
+        let loaded = DesktopSettings::from_json_value(&legacy).unwrap();
+        assert_eq!(loaded.video_queue_frames, DEFAULT_VIDEO_QUEUE_FRAMES);
+        assert_eq!(loaded.performance_preset(), Some(PerformancePreset::Balanced));
+
+        for bad in [0u8, 1, 17] {
+            let mut s = DesktopSettings::default();
+            s.video_queue_frames = bad;
+            assert!(s.validate().is_err());
+            let clamped = s.sanitized();
+            assert!((MIN_VIDEO_QUEUE_FRAMES..=MAX_VIDEO_QUEUE_FRAMES).contains(&clamped.video_queue_frames));
+        }
     }
 
     #[test]
