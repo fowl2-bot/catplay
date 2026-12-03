@@ -884,6 +884,9 @@ fn run_source_combined(
     let mut last_gpu_serial = None;
     let mut device_scan: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>> = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
+        let mut projected_before = false;
+        let mut idle_pixels = Vec::new();
+        let mut idle_stamp = None;
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
             let panel_was_visible = lab.visible || ui.as_deref().is_some_and(|panel| panel.visible());
@@ -1198,6 +1201,7 @@ fn run_source_combined(
                 || shown
                     .as_ref()
                     .is_some_and(|f| source.is_current(f.generation));
+            projected_before |= active_projection;
             if let Some(inhibitor) = inhibitor.as_ref() {
                 inhibitor.sync(active_projection);
             }
@@ -1396,6 +1400,7 @@ fn run_source_combined(
                 .filter(|_| source.display_size() == (dw, dh))
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
                 .filter(|f| geometry.accepts_raster(f.width, f.height, f.raster_len()));
+            let idle = source_frame.is_none() && shown.is_none() && !active_projection;
             let mut gpu_handled = false;
             let mut submitted = false;
             let mut submitted_fresh = false;
@@ -1407,9 +1412,15 @@ fn run_source_combined(
                 let content = if lab.visible { Content::Lab { revision: lab.revision() } }
                     else if ui_visible { Content::Settings }
                     else if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
+                    else if idle { Content::Idle { disconnected: projected_before } }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
-                    let ui_pixels = if ui_visible && size.0 > 0 && size.1 > 0 {
+                    let ui_pixels = if matches!(content, Content::Idle { .. }) && size.0 > 0 && size.1 > 0 {
+                        if size.0 > 7680 || size.1 > 4320 { return Err("projection window too large".into()); }
+                        overlay_buf.resize(size.0 * size.1, 0);
+                        crate::ui::render_idle(&mut overlay_buf, size, projected_before, ui.is_some());
+                        Some(overlay_buf.as_slice())
+                    } else if ui_visible && size.0 > 0 && size.1 > 0 {
                         if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
                         overlay_buf.resize(size.0*size.1,0);
                         if lab.visible {
@@ -1440,7 +1451,7 @@ fn run_source_combined(
                                     last_gpu_serial = Some(stats.frames);
                                 }
                             }
-                            Content::Lab { .. } => {}
+                            Content::Idle { .. } | Content::Lab { .. } => {}
                         }
                     }
                 }
@@ -1474,6 +1485,15 @@ fn run_source_combined(
                 if source_frame.is_some() { stats.submissions += 1; }
             } else if let Some(f) = source_frame {
                 window.update_with_buffer(&f.pixels, f.width, f.height)?;
+                stats.submissions += 1;
+            } else if idle {
+                let stamp = (w, h, projected_before);
+                if idle_stamp != Some(stamp) {
+                    idle_pixels.resize(w * h, 0);
+                    crate::ui::render_idle(&mut idle_pixels, (w, h), projected_before, ui.is_some());
+                    idle_stamp = Some(stamp);
+                }
+                window.update_with_buffer(&idle_pixels, w, h)?;
                 stats.submissions += 1;
             } else if shown.as_ref().is_some() {
                 // Retained frame is dimensionally incompatible; clear rather than
