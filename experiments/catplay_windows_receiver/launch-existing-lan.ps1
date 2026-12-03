@@ -8,6 +8,8 @@ param(
     [switch]$ChoosePhone,
     [switch]$ForgetPhone,
     [switch]$AllPairedPeers,
+    [string]$PhoneProfile = '',
+    [string]$ProfileName = '',
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -113,6 +115,14 @@ try {
     if ($ChoosePhone) { $peerOptions += '--choose-phone' }
     if ($ForgetPhone) { $peerOptions += '--forget-phone' }
     if ($AllPairedPeers) { $peerOptions += '--all-paired-peers' }
+    if (-not [string]::IsNullOrWhiteSpace($PhoneProfile)) {
+        $peerOptions += '--phone'
+        $peerOptions += $PhoneProfile
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
+        $peerOptions += '--profile-name'
+        $peerOptions += $ProfileName
+    }
     & $Receiver --live default $Interface $Ssid --local-mfi-dir $MfiDirectory --state-dir $StateDirectory --existing-lan @peerOptions
     Write-Host "Receiver exit: $LASTEXITCODE"
 } finally {
