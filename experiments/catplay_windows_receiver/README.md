@@ -9,15 +9,20 @@ cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments
 ## Portable Windows x64 package
 
 Build the release executable in an x64 MSVC developer shell and package it with
-Python 3. Use the executable from your Cargo target directory.
+Python 3. Use the executable from your Cargo target directory. Set
+`LIBOPUS_STATIC` for the build below so the packaged executable can start
+without a separate `opus.dll`. The target Windows PC needs the x64 Visual C++
+runtime and Windows media components. Use a supported Windows x64 desktop
+with Bluetooth and Wi-Fi for live reception.
 
 ```powershell
+$env:LIBOPUS_STATIC = '1'
 cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
 py -3 experiments/catplay_windows_receiver/package-portable.py --exe experiments/catplay_windows_receiver/target/x86_64-pc-windows-msvc/release/catplay-windows-receiver.exe --output CatPlay-Windows-x64.zip
 ```
 
 The ZIP contains the executable and this README. Identical inputs produce the
-same archive and SHA-256. The package is unsigned. Keep authorized MFi files
+same archive and SHA-256. The package is unsigned. Review third-party notices before redistributing it. Keep authorized MFi files
 and receiver state in their own directories outside the extracted package.
 
 Extract the ZIP to a user-owned directory and open the executable to enter
