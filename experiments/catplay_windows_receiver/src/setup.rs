@@ -478,6 +478,9 @@ mod native {
 
     fn tray_command(h: HWND, command: u32) {
         use windows::core::w;
+        if LOG_VIEWER.with(|cell| cell.borrow().is_some()) {
+            return;
+        }
         if command == win::WM_LBUTTONUP || command == win::WM_LBUTTONDBLCLK {
             tray::show(h);
         } else if command == win::WM_RBUTTONUP {
@@ -560,6 +563,9 @@ mod native {
                     1
                 }
                 LOGS => {
+                    if CURRENT.with(|cell| cell.borrow().as_ref().is_none_or(|d| d.closing)) {
+                        return 1;
+                    }
                     let state = CURRENT.with(|cell| {
                         let dialog = cell.borrow();
                         dialog.as_ref().filter(|d| d.running.is_some()).map(|d| d.config.state.clone())

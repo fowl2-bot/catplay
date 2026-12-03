@@ -494,8 +494,10 @@ impl Desktop {
         }
         s.revoke_microphone();
         s.microphone_device = device.map(str::to_owned);
-        s.microphone_reconnect_required = s.session.is_some();
-        s.microphone_reconnect_required
+        if s.session.is_some() && s.microphone_factory.is_some() {
+            s.microphone_reconnect_required = true;
+        }
+        s.microphone_reconnect_required && s.microphone_factory.is_some()
     }
 
     pub fn microphone_enabled(&self) -> bool {
@@ -2410,6 +2412,7 @@ mod tests {
             ));
             if !enabled {
                 assert!(result.is_err());
+                assert!(!d.set_microphone_device(Some("USB Mic")));
                 assert!(block_on(receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format)).is_err());
                 continue;
             }

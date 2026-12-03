@@ -151,9 +151,23 @@ pub fn export_summary(dir: &Path, snapshot: &str) -> io::Result<PathBuf> {
     validate_log_directory(dir)?;
     let path = dir.join(format!("catplay-diagnostics-{}-{}.json", now_ms(), std::process::id()));
     let bytes = serde_json::to_vec_pretty(&safe_summary(snapshot))?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let mut file = create_private_file(&path)?;
     file.write_all(&bytes)?;
     Ok(path)
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // readers only during writes
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 struct Rotating {
@@ -182,17 +196,7 @@ impl Rotating {
         self.file.take();
         let path = self.dir.join(format!("{PREFIX}{:020}-{}-{:08}.log",self.session,std::process::id(),self.sequence));
         self.sequence += 1;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(windows)] {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1); // readers only; active logs cannot be deleted
-        }
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        self.file = Some(options.open(&path)?);
+        self.file = Some(create_private_file(&path)?);
         self.bytes = 0;
         let logs = log_entries(&self.dir)?;
         let mut retained = 1;
