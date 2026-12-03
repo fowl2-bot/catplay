@@ -510,7 +510,8 @@ pub fn save_settings(path: &Path, settings: &DesktopSettings) -> Result<(), Sett
     Ok(())
 }
 
-fn atomic_save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Atomically save non-secret user configuration using the settings path checks.
+pub fn atomic_save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = match path.file_name() {
         Some(name) if !name.is_empty() => name.to_owned(),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "settings path has no file name")),

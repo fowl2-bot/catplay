@@ -6,6 +6,28 @@ Native build, from the repository root in an x64 MSVC developer shell:
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
 ```
 
+## Native setup (existing LAN)
+
+Open the Windows executable without arguments, or pass `--setup`, to configure
+and start the receiver. Setup is a native Windows dialog, not a PowerShell
+launcher. Select **Detect Wi-Fi** to discover a usable connected WLAN, or enter
+the interface and exact SSID. Choose your authorised local MFi directory and
+persistent state directory, enter the current WLAN password, and opt in to
+microphone or experimental multitouch if desired. **Save and start** validates
+the credential and WLAN before starting the existing live receiver. Cancel
+does not start networking or change configuration. The iPhone must already be
+paired in Windows Bluetooth settings; the existing explicit phone picker runs
+in the console when necessary.
+
+Non-secret launch settings are saved separately from display/audio settings in
+the user configuration directory (`%APPDATA%\catplay\windows-setup.json` by
+default). The password is masked and passed to the live process only through
+its environment; it is never stored in this setup file. Receiver pairing and
+logs use the selected state directory. Use an existing state directory to
+retain its pairing identity. Run setup as the ordinary desktop user, not an
+administrator. Existing CLI invocations, loopback signer support, advanced
+hotspot mode and the PowerShell WLAN-profile launcher remain available.
+
 The local signer option uses the existing P-256 software backend. Keep your authorised DER
 PKCS#7 certificate (`certificate.p7b`) and DER PKCS#8 key (`identity.pk8`) in a private
 directory outside the source tree and build output. Do not copy them into logs, source,

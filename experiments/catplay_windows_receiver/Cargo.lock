@@ -694,6 +694,7 @@ dependencies = [
  "catplay_netif",
  "catplay_util",
  "macaddr",
+ "serde_json",
  "tokio",
  "windows 0.58.0",
 ]

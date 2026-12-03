@@ -26,6 +26,8 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
 mod diagnostic_log;
+#[cfg(any(windows,test))]
+mod setup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetworkMode {
@@ -419,6 +421,14 @@ fn main() {
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() || args.as_slice() == ["--setup"] {
+        if let Err(err) = setup::run() {
+            report_error(err.as_ref());
+            std::process::exit(1);
+        }
+        return;
+    }
     if diagnostic_log::enabled(&args) {
         let result = (|| -> Result<i32, Box<dyn Error>> {
             let state = parse_args(&args)?.4;
