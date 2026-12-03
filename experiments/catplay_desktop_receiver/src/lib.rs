@@ -974,10 +974,10 @@ impl PresentationSource for Desktop {
         let [yl,yh] = y.to_le_bytes();
         let report = [u8::from(down),xl,xh,yl,yh];
         if down && s.last_touch.is_some() { return false; }
-        if !down && s.last_touch != Some([1,xl,xh,yl,yh]) { return false; }
+        if !down && !matches!(s.last_touch, Some(LastTouch::Single(r)) if r == [1,xl,xh,yl,yh]) { return false; }
         let Some(h) = s.handle.as_ref() else { return false; };
         h.send_hid_report(Instant::now(), &s.hid, &report);
-        s.last_touch = down.then_some(report);
+        s.last_touch = down.then_some(LastTouch::Single(report));
         s.lab_event(if down {"Lab touch pressed"} else {"Lab touch released"});
         true
     }
@@ -1099,7 +1099,14 @@ impl PresentationSource for Desktop {
         self.read_pcm_epoch_locked(id, epoch, out)
     }
     fn audio_valid(&self, id: u64) -> bool {
-        let Ok(s) = self.0.try_lock() else { return false; };
+        // Contention is not revocation. The atomic epoch and locked PCM
+        // read fence prevent stale samples from crossing an ownership change.
+        // A transient WouldBlock must not cancel a healthy playback session.
+        let s = match self.0.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+            Err(std::sync::TryLockError::Poisoned(_)) => return false,
+        };
         s.output_audio_id == id &&
             ((s.main_audio_visible && s.main_audio.as_ref().is_some_and(Audio::is_ready)) ||
              (s.alt_audio_visible && s.alt_audio.as_ref().is_some_and(Audio::is_ready)))
@@ -1207,7 +1214,7 @@ impl AirPlayReceiverSink for Receiver {
         s.lab_media = lab_matching_hid(info,&catplay_hid::MediaButtonsReport::descriptor());
         let touch=lab_matching_hid(info,&TouchScreenSingleReport::descriptor(s.display.width,s.display.height));
         s.lab_input_caps=catplay_desktop::lab::InputCapabilities {
-            single_touch:touch.is_some_and(|d|d.uuid==s.hid.uuid),
+            single_touch:!s.multi_advertised && touch.is_some_and(|d|d.uuid==s.hid.uuid),
             knob:s.lab_knob.is_some(),media:s.lab_media.is_some(),
         };
         s.lab_protocol = Some(Arc::new(lab_protocol_details(info)));
@@ -2251,6 +2258,16 @@ mod tests {
         }
         // Correct carry accounting should keep producing through most of these reads.
         assert!(nonzero_chunks >= 8, "carry accounting over-read ring into silence: {nonzero_chunks}");
+    }
+
+    #[test]
+    fn audio_valid_contention_is_not_revocation() {
+        let d = Desktop::new();
+        let lock = d.0.lock().unwrap();
+        let id = lock.output_audio_id;
+        assert!(PresentationSource::audio_valid(&d,id));
+        drop(lock);
+        assert!(!PresentationSource::audio_valid(&d,id));
     }
 
     #[test]
