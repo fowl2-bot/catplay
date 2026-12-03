@@ -497,7 +497,6 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     wifi_is_wpa: self.wpa,
                     wifi_channel: self.channel,
                     is_usb_transport: false,
-                    has_gps: true,
                     wants_now_playing: false,
                     ..CarPlaySessionIdentity::default()
                 };

@@ -226,7 +226,6 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayUsbGadget<T> {
                         display_name: "CatPlay".into(),
                         ncm_iface: Some(1),
                         is_usb_transport: true,
-                        has_gps: true,
                         wants_now_playing: true,
                         ..CarPlaySessionIdentity::default()
                     };

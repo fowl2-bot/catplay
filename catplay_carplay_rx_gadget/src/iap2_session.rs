@@ -62,6 +62,7 @@ pub struct CarPlaySessionIdentity {
     /// Whether current session will be USB or Bluetooth/AirPlay one; some operations are illegal depending on the mode and will kill the connection.
     pub is_usb_transport: bool,
 
+    /// Set only when a permitted source is connected to the session event channel.
     pub has_gps: bool,
 
     /// Whether NowPlaying should be subscribed; useless for a temporary Bluetooth connection during CarPlay pairing.
@@ -461,12 +462,12 @@ impl CsmSession for CarPlayServerSession {
             self.on_now_playing(np.clone());
         }
 
-        if let Some(start_location) = packet.cast::<StartLocationInformation>() {
+        if self.identity.has_gps && let Some(start_location) = packet.cast::<StartLocationInformation>() {
             self.gps_sub = true;
             self.publish(CarPlayServerSessionEventTx::StartLocationInformation(start_location.clone()));
         }
 
-        if let Some(stop_location) = packet.cast::<StopLocationInformation>() {
+        if self.identity.has_gps && let Some(stop_location) = packet.cast::<StopLocationInformation>() {
             self.gps_sub = false;
             self.publish(CarPlayServerSessionEventTx::StopLocationInformat(stop_location.clone()));
         }
@@ -511,5 +512,29 @@ impl CsmSession for CarPlayServerSession {
         }
 
         return Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_usb_and_wireless_identity_do_not_advertise_gnss() {
+        for is_usb_transport in [false, true] {
+            let identity = CarPlaySessionIdentity {
+                is_usb_transport,
+                ..Default::default()
+            };
+            let id = CarPlayServerSession::id(&identity);
+            assert!(id.location_information_component.is_none());
+            let with_source = CarPlayServerSession::id(&CarPlaySessionIdentity {
+                has_gps: true,
+                ..identity
+            });
+            assert!(with_source.location_information_component.is_some());
+            assert_ne!(id.messages_sent_by_accessory, with_source.messages_sent_by_accessory);
+            assert_ne!(id.messages_received_from_device, with_source.messages_received_from_device);
+        }
     }
 }
