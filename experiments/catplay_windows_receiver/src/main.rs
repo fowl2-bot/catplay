@@ -290,8 +290,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut last_iteration = last_lan_check;
             let mut recovery = lan_snapshot.map(lan::Recovery::new);
             let mut lan_failure = None;
+            let mut waiting_since: Option<Instant> = None;
+            let mut manual_pending = false;
             while !worker_shutdown.load(Ordering::Acquire) {
                 let now = Instant::now();
+                manual_pending |= worker_reconnect.swap(false, Ordering::AcqRel);
+                if waiting_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(120)) {
+                    lan_failure = Some("Configured WLAN did not stabilize within two minutes; check Wi-Fi and start again".into());
+                    break;
+                }
                 // A long scheduling gap includes suspend/resume. Revalidate
                 // even if the surviving interface reports the same addresses.
                 let interrupted = now.duration_since(last_iteration) >= Duration::from_secs(8);
@@ -303,6 +310,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                             lan::RecoveryAction::Keep => {}
                             lan::RecoveryAction::Wait => {
                                 if let Some(mut active) = receiver.take() {
+                                    waiting_since = Some(now);
                                     projection_active = false;
                                     eprintln!("RECEIVER_PHASE=waiting_trusted_lan");
                                     active.shutdown().await;
@@ -312,6 +320,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                             }
                             lan::RecoveryAction::Resume => {
                                 if worker_shutdown.load(Ordering::Acquire) { break; }
+                                waiting_since = None;
+                                // Apply a queued request to the new transport without
+                                // shutting it down again or expiring the invite window
+                                // while the WLAN is unavailable.
+                                if std::mem::take(&mut manual_pending) {
+                                    policy.request(Instant::now());
+                                }
                                 receiver = Some(make_receiver());
                                 previous = None;
                                 last_error = None;
@@ -328,7 +343,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 };
-                if worker_reconnect.swap(false, Ordering::AcqRel) {
+                if std::mem::take(&mut manual_pending) {
                     policy.request(Instant::now());
                     last_blocked = None;
                     receiver_active.shutdown().await;

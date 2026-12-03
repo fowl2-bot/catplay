@@ -61,7 +61,7 @@ impl Phase {
         match self {
             Self::Starting=>"Starting receiver...",
             Self::Waiting=>"Waiting for Bluetooth / Wi-Fi / phone...",
-            Self::WaitingTrustedLan=>"Waiting for the configured Wi-Fi network on the original adapter...",
+            Self::WaitingTrustedLan=>"Waiting up to two minutes for the configured Wi-Fi network...",
             Self::Inviting=>"Connecting to paired iPhone...",
             Self::Ready=>"Receiver ready; waiting for projection...",
             Self::Connected=>"CarPlay projection active",
@@ -90,6 +90,8 @@ mod tests {
         assert_eq!(phase(b"RECEIVER_PHASE=receiving",Phase::Connected),Phase::Connected);
         assert_eq!(phase(b"RECEIVER_PROJECTION=inactive",Phase::Connected),Phase::Ready);
         assert_eq!(phase(b"RECEIVER_PHASE=error",Phase::Ready),Phase::Error);
+        assert_eq!(phase(b"RECEIVER_PHASE=waiting_trusted_lan", Phase::Connected), Phase::WaitingTrustedLan);
+        assert_eq!(phase(b"RECEIVER_PHASE=waiting_trusted_lan extra", Phase::Ready), Phase::Ready);
         assert_eq!(phase(b"prefix RECEIVER_PHASE=receiving",Phase::Error),Phase::Error);
         assert_eq!(phase(b"RECEIVER_PHASE=receiving extra",Phase::Error),Phase::Error);
     }
