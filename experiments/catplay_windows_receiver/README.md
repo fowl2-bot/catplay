@@ -6,6 +6,29 @@ Native build, from the repository root in an x64 MSVC developer shell:
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
 ```
 
+## Portable Windows x64 package
+
+Build the release executable in an x64 MSVC developer shell and package it with
+Python 3. Use the executable from your Cargo target directory.
+
+```powershell
+cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
+py -3 experiments/catplay_windows_receiver/package-portable.py --exe experiments/catplay_windows_receiver/target/x86_64-pc-windows-msvc/release/catplay-windows-receiver.exe --output CatPlay-Windows-x64.zip
+```
+
+The ZIP contains the executable and this README. Identical inputs produce the
+same archive and SHA-256. The package is unsigned. Keep authorized MFi files
+and receiver state in their own directories outside the extracted package.
+
+Extract the ZIP to a user-owned directory and open the executable to enter
+setup. You can create a shortcut to the executable in your user Start menu.
+Login startup is an explicit setup option, and at login it opens only setup.
+Before moving or removing the package, stop the receiver, turn off **Open
+CatPlay at Windows login** if enabled, and quit. Then remove the shortcut and
+the extracted folder. Keep the app's user configuration, pairing state, and
+logs if you want them available to a rollback binary. The current source
+repository has no Windows packaging CI job.
+
 ## Native setup (existing LAN)
 
 Open the Windows executable without arguments, or pass `--setup`, to configure
@@ -91,8 +114,9 @@ try {
 
 Replace the illustrative interface and SSID with your actual values. An optional separate `--state-dir` retains CarPlay pairing identity,
 but the infrastructure passphrase is not saved there. No AP, routes, firewall
-or WLAN association are changed. The receiver stops on detected profile or
-scoped address changes. Requires the selected network to have usable IPv4 and
+or WLAN association are changed. The receiver stops the current transport when the configured WLAN fails
+validation or its scoped addresses change. It can resume on the original
+adapter after two matching samples, with a two-minute recovery limit. Requires the selected network to have usable IPv4 and
 IPv6 link-local addresses; this is not a Bluetooth-free bootstrap.
 
 Prior art: DiPlay Existing Wi-Fi / Same LAN (#223, released 2026-10-04):
