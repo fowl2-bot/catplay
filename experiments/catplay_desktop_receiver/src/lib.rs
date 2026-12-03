@@ -2408,8 +2408,8 @@ mod tests {
         assert!(new > old);
         producer.write(&[1234; 16]);
         let readable = || {
-            d.0.lock().unwrap().main_audio.as_ref().unwrap()
-                .ring.as_ref().unwrap().stat().readable
+            d.0.lock().unwrap().main_audio.as_mut().unwrap()
+                .ring.as_mut().unwrap().stat().readable
         };
         let before = readable();
         assert!(before > 0);
