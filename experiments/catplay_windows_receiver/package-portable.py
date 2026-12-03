@@ -3,7 +3,6 @@
 
 import argparse
 import hashlib
-import shutil
 import struct
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
@@ -13,48 +12,57 @@ EXE = "catplay-windows-receiver.exe"
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
 
-def check_receiver(path):
+def read_and_check_receiver(path: Path) -> bytes:
     if path.name.casefold() != EXE or not path.is_file():
         raise ValueError(f"expected a built {EXE}")
     with path.open("rb") as binary:
-        dos = binary.read(64)
-        if len(dos) != 64 or dos[:2] != b"MZ":
-            raise ValueError("receiver is not a Windows PE executable")
-        offset = struct.unpack_from("<I", dos, 60)[0]
-        if offset < len(dos) or offset > path.stat().st_size - 26:
-            raise ValueError("invalid PE header offset")
-        binary.seek(offset)
-        header = binary.read(26)
-        signature, machine, sections, _, _, _, optional_size, flags, magic = struct.unpack(
-            "<4sHHIIIHHH", header
-        )
-        if (signature != b"PE\0\0" or machine != 0x8664 or not sections
-                or optional_size < 2 or offset + 24 + optional_size > path.stat().st_size
-                or not flags & 0x0002 or flags & 0x2000 or magic != 0x20B):
-            raise ValueError("receiver must be a Windows x64 executable")
+        payload = binary.read()
+    if len(payload) < 64 or payload[:2] != b"MZ":
+        raise ValueError("receiver is not a Windows PE executable")
+    offset = struct.unpack_from("<I", payload, 60)[0]
+    if offset < 64 or offset > len(payload) - 26:
+        raise ValueError("invalid PE header offset")
+    signature, machine, sections, _, _, _, optional_size, flags, magic = struct.unpack_from(
+        "<4sHHIIIHHH", payload, offset
+    )
+    if (
+        signature != b"PE\0\0"
+        or machine != 0x8664
+        or sections == 0
+        or optional_size < 2
+        or offset + 24 + optional_size > len(payload)
+        or (flags & 0x0002) == 0
+        or (flags & 0x2000) != 0
+        or magic != 0x20B
+    ):
+        raise ValueError("receiver must be a Windows x64 executable")
+    return payload
 
 
 def package(executable, output):
-    check_receiver(executable)
+    exe_bytes = read_and_check_receiver(executable)
     if output.suffix.casefold() != ".zip":
         raise ValueError("output must end in .zip")
 
     readme = Path(__file__).with_name("README.md")
-    # A fixed allowlist, timestamp, entry order and storage method make the
-    # archive independent of host file metadata and compression libraries.
+    if not readme.is_file():
+        raise ValueError("missing README.md beside package-portable.py")
+    readme_bytes = readme.read_bytes()
+
+    # A fixed allowlist, timestamp, entry order, explicit ZipInfo metadata,
+    # and writestr() make the archive deterministic across hosts.
     with output.open("xb") as destination:
         try:
             with ZipFile(destination, "w", compression=ZIP_STORED) as archive:
-                for name, source in [(EXE, executable), ("README.md", readme)]:
+                for name, payload in [(EXE, exe_bytes), ("README.md", readme_bytes)]:
                     entry = ZipInfo(name, ZIP_EPOCH)
+                    entry.compress_type = ZIP_STORED
                     entry.create_system = 3
                     entry.external_attr = 0o100644 << 16
-                    entry.file_size = source.stat().st_size
-                    with source.open("rb") as data, archive.open(entry, "w") as member:
-                        shutil.copyfileobj(data, member)
+                    archive.writestr(entry, payload)
         except (Exception, KeyboardInterrupt):
             destination.close()
-            output.unlink()
+            output.unlink(missing_ok=True)
             raise
 
     digest = hashlib.sha256()
