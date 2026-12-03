@@ -1752,13 +1752,14 @@ mod tests {
         let mut r = Receiver { desktop: d.clone(), id: Some(id) };
         let mut info = InfoMessageResponse::default();
         block_on(r.on_info(&mut info));
-        assert_eq!(info.hid_devices.last().unwrap().hid_descriptor.as_ref(), &TouchScreenSingleReport::descriptor(800, 480));
+        assert_eq!(info.hid_devices.iter().find(|d| d.uuid == HID_UUID).unwrap().hid_descriptor.as_ref(), &TouchScreenSingleReport::descriptor(800, 480));
         assert!(!info.displays.last().unwrap().features.contains(DisplayFeature::HIGHFI_TOUCH));
+        assert!(d.0.lock().unwrap().lab_input_caps.single_touch);
 
         d.native_touch_capture_ready(true);
         let mut repeated = InfoMessageResponse::default();
         block_on(r.on_info(&mut repeated));
-        assert_eq!(repeated.hid_devices.last().unwrap().uuid, HID_UUID);
+        assert!(repeated.hid_devices.iter().any(|d| d.uuid == HID_UUID));
         assert!(!d.multitouch_active(0));
         r.stop();
 
@@ -1767,11 +1768,12 @@ mod tests {
         let mut r = Receiver { desktop: d.clone(), id: Some(id) };
         let mut info = InfoMessageResponse::default();
         block_on(r.on_info(&mut info));
-        let hid = info.hid_devices.last().unwrap();
+        let hid = info.hid_devices.iter().find(|d| d.uuid == MULTI_HID_UUID).unwrap();
         assert_eq!(hid.uuid, MULTI_HID_UUID);
         assert_eq!(hid.display_uuid, info.displays.last().unwrap().uuid);
         assert_eq!(hid.hid_descriptor.as_ref(), &TouchScreenMultiReport::descriptor(1280, 720));
         assert!(info.displays.last().unwrap().features.contains(DisplayFeature::HIGHFI_TOUCH));
+        assert!(!d.0.lock().unwrap().lab_input_caps.single_touch);
         let generation = {
             let mut s = d.0.lock().unwrap();
             let screen = s.next();
@@ -1787,7 +1789,7 @@ mod tests {
         assert!(d.set_negotiated_display(800, 480, 30));
         let mut repeated = InfoMessageResponse::default();
         block_on(r.on_info(&mut repeated));
-        assert_eq!(repeated.hid_devices.last().unwrap().hid_descriptor.as_ref(), &TouchScreenMultiReport::descriptor(1280, 720));
+        assert_eq!(repeated.hid_devices.iter().find(|d| d.uuid == MULTI_HID_UUID).unwrap().hid_descriptor.as_ref(), &TouchScreenMultiReport::descriptor(1280, 720));
         d.native_touch_capture_ready(false);
         assert!(!d.multitouch_active(generation));
         r.stop();
@@ -1797,7 +1799,7 @@ mod tests {
         d.native_touch_capture_ready(true);
         let mut info = InfoMessageResponse::default();
         block_on(r.on_info(&mut info));
-        assert_eq!(info.hid_devices.last().unwrap().uuid, HID_UUID);
+        assert!(info.hid_devices.iter().any(|d| d.uuid == HID_UUID));
     }
 
     #[test]
