@@ -118,6 +118,39 @@ implemented. Dependencies require license/distribution review before shipping.
   atomic; strict GPU fencing is still needed for production. OpenH264 internal
   allocation/security behavior is not sandboxed. No untrusted live input.
 
+## Desktop projection controls (#470)
+
+When the focused window displays a current projection and the F1 settings
+overlay is closed, the desktop receiver advertises its existing single-touch
+HID plus separate knob and media HID descriptors. Keyboard bindings emit
+discrete press/neutral pulses, not held keys or text.
+
+| Key | Projection action |
+| --- | --- |
+| Arrows | Knob X/Y direction |
+| Enter | Knob select |
+| Home / Backspace | Home / Back |
+| PageUp / PageDown | Rotary +1 / -1 |
+| Space or F8 | Play/pause |
+| F7 / F9 | Previous / next track |
+
+Set `CATPLAY_DESKTOP_KEYMAP` before launch to replace the whole keyboard
+map, e.g. `A=rotate-left,D=rotate-right,Enter=select,F8=play-pause`. An empty
+value disables keyboard bindings. Keys are case-sensitive; F1 and Escape
+are reserved. Invalid or duplicate mappings fail startup rather than silently
+falling back. Other action names: `left,right,up,down,home,back,play,pause,next,previous`.
+
+Windows additionally accepts focused-window media virtual keys and
+WM_APPCOMMAND for play/pause/next/previous (including separate play/pause
+commands), and translates WM_MOUSEWHEEL deltas into rotary steps. System
+volume, mute, stop, background media hooks and arbitrary HID/rotary devices
+are not captured. The minifb 0.29 key enum has no media keys and its Windows
+wheel API exposes only a scaled last delta, so these use the existing
+window-procedure subclass rather than global hooks. Native input is discarded
+on focus loss, overlay transitions and projection generation changes. Hardware
+delivery and iPhone interpretation of the extra descriptors/pulses still need
+a Windows/iPhone bench test; software dispatch is best-effort, not an ACK.
+
 ## Evidence (2026-11-28)
 - jDev WSL: software-video tests 6/6.
 - jDev native Windows x64 MSVC: desktop tests 6/6; headless decoded 30/30;
@@ -187,3 +220,5 @@ presentation slots, blit submission and present-call times (not scanout).
 This mode is experimental and fails explicitly if required capabilities are
 missing. Use the existing `media-foundation-d3d11` or system-memory
 `media-foundation` mode for comparison or rollback.
+
+For keyboard/media/rotary troubleshooting, set `CATPLAY_DESKTOP_CONTROL_TRACE=1` before starting the receiver. It logs mapped actions, focus/geometry/overlay/generation gates, receiver rejection reasons and HID pulse bytes. `locally_accepted` means the receiver accepted the dispatch, not that the phone acknowledged or acted on it. Raw/unmapped keystrokes are not logged.
