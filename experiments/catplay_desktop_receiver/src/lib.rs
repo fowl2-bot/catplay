@@ -225,6 +225,7 @@ struct State {
     lab_started: Instant,
     lab_sequence: u64,
     reconnect_required: bool,
+    pending_queue_limits: Option<(usize, usize)>,
     last_touch: Option<LastTouch>,
     multi_requested: bool,
     capture_ready: bool,
@@ -346,6 +347,12 @@ impl State {
         self.multi_advertised = false;
         self.hid = hid_for_display(&self.display, false);
         self.reconnect_required = false;
+        self.apply_pending_queue_limits();
+    }
+    fn apply_pending_queue_limits(&mut self) {
+        if let Some((max_frames, max_bytes)) = self.pending_queue_limits.take() {
+            let _ = self.queue.reconfigure_limits(max_frames, max_bytes);
+        }
     }
     fn close(&mut self) {
         self.revoke_ownership();
@@ -414,6 +421,7 @@ impl Desktop {
             lab_started: Instant::now(),
             lab_sequence: 0,
             reconnect_required: false,
+            pending_queue_limits: None,
             last_touch: None,
             multi_requested: false,
             capture_ready: false,
@@ -589,7 +597,8 @@ impl Desktop {
 
     pub fn video_queue_limits(&self) -> (usize, usize) {
         let s = self.0.lock().unwrap();
-        (s.queue.max_frames(), s.queue.max_bytes())
+        s.pending_queue_limits
+            .unwrap_or((s.queue.max_frames(), s.queue.max_bytes()))
     }
 
     /// Apply desktop settings that affect AirPlay negotiation. Returns true if
@@ -599,12 +608,13 @@ impl Desktop {
         let max_bytes = settings.video_queue_bytes();
         {
             let mut s = self.0.lock().unwrap();
-            if s.queue.reconfigure_limits(max_frames, max_bytes) && s.screen.is_some() {
-                s.release_touch();
-                s.reset_video();
-                if let Some(h) = s.handle.as_ref() {
-                    h.request_keyframe();
-                }
+            if s.screen.is_some() {
+                // Keep the negotiated stream's byte limit until it closes: rejecting
+                // an AU against a newly lowered setting would terminate the TCP loop.
+                s.pending_queue_limits = Some((max_frames, max_bytes));
+            } else {
+                let _ = s.queue.reconfigure_limits(max_frames, max_bytes);
+                s.pending_queue_limits = None;
             }
         }
         let d = settings.negotiated_display();
@@ -1485,6 +1495,7 @@ impl Screen {
             s.queue.close();
             s.video_generation = None;
             s.bump_ownership();
+            s.apply_pending_queue_limits();
         }
     }
 }
@@ -1518,9 +1529,6 @@ impl ScreenReceiverSink for Screen {
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
         }
-        if config.avcc.sps_pps.len() > s.queue.max_bytes() / 4 {
-            return Err(RtspError::NotSupported);
-        }
         // The phone may repeat identical VideoConfig before IDRs. Treating
         // each repeat as a new screen epoch clears the presented raster and
         // touch, and requesting another IDR can create a feedback loop.
@@ -1546,7 +1554,6 @@ impl ScreenReceiverSink for Screen {
             .ok_or(RtspError::UnexpectedState("no video config".into()))?;
         if frame.width != config.width
             || frame.height != config.height
-            || frame.data.len() > catplay_desktop::settings::VIDEO_QUEUE_BYTES_HIGH
             || frame.config.as_ref().is_some_and(|c| c != config)
         {
             return Err(RtspError::NotSupported);
@@ -1566,7 +1573,8 @@ impl ScreenReceiverSink for Screen {
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
         }
-        if frame.data.len() > s.queue.max_bytes() {
+        let current_byte_limit = s.queue.max_bytes();
+        if frame.data.len() > current_byte_limit {
             return Err(RtspError::NotSupported);
         }
         if !s.visible {
@@ -2755,7 +2763,7 @@ mod tests {
             assert_eq!(d.display_size(), (expected_display.0, expected_display.1));
         }
 
-        // Active HighQuality session -> buffer 6 frames -> apply LowLatency live.
+        // Stage the lower limits while the High Quality stream has buffered frames.
         let mut hq = DesktopSettings::default();
         PerformancePreset::HighQuality.apply(&mut hq);
         let d = Desktop::from_launch_settings(&hq, false).unwrap();
@@ -2772,15 +2780,14 @@ mod tests {
         assert!(d.apply_desktop_settings(&low));
         assert!(d.reconnect_required());
         assert_eq!(d.video_queue_limits(), (4, VIDEO_QUEUE_BYTES_STANDARD));
-        assert_eq!(d.diagnostics().unwrap().video_queue_depth, 0);
-        assert!(!d.is_current(prev_gen));
+        assert_eq!(d.diagnostics().unwrap().video_queue_depth, 6);
+        assert!(d.is_current(prev_gen));
         assert_eq!(d.display_size(), (1920, 1080), "active display must wait for reconnect");
         assert_eq!(d.negotiated_display(), (800, 480, 60));
 
-        // New keyframe resumes cleanly on the reconfigured generation.
-        block_on(screen.process_frame(make_encoded_frame(0x65, 250_000))).unwrap();
-        let (_, frame) = d.pop_video().unwrap();
-        assert!(frame.keyframe);
-        assert!(d.is_current(frame.generation));
+        drop(screen);
+        let state = d.0.lock().unwrap();
+        assert_eq!((state.queue.max_frames(), state.queue.max_bytes()), (4, VIDEO_QUEUE_BYTES_STANDARD));
+        assert!(state.video_generation.is_none());
     }
 }

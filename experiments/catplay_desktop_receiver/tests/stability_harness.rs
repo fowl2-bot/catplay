@@ -41,7 +41,10 @@ struct Harness {
 
 impl Harness {
     fn from_settings(settings: &DesktopSettings) -> Self {
-        let desktop = Desktop::from_launch_settings(settings, false).unwrap();
+        Self::attach(Desktop::from_launch_settings(settings, false).unwrap())
+    }
+
+    fn attach(desktop: Desktop) -> Self {
         let mut receiver = desktop.sink();
         let (rtsp_queue, rtsp_drain) = RtspQueue::fifo();
         let (task_tx, task_rx) = futures::channel::mpsc::unbounded();
@@ -271,6 +274,18 @@ fn preset_profiles_measure_real_queue_and_negotiation_tradeoffs() {
             h.desktop.video_queue_limits(),
             (4, VIDEO_QUEUE_BYTES_STANDARD)
         );
+        // The connected sender remains under its original negotiated limit until
+        // its screen closes; an AU between the old and new caps must not end RTSP.
+        if preset == PerformancePreset::HighQuality {
+            let between_caps = block_on(screen.process_frame(make_encoded_frame(
+                disp.width_pixels,
+                disp.height_pixels,
+                0x65,
+                VIDEO_QUEUE_BYTES_STANDARD + 1,
+                Instant::now(),
+            )));
+            assert!(between_caps.is_ok());
+        }
         eprintln!(
             "STABILITY_METRIC_JSON {{\"test\":\"preset_tradeoffs\",\"preset\":\"{}\",\"negotiated\":\"{}x{}@{}\",\"max_frames\":{},\"max_bytes\":{},\"overflows_on_10f_burst\":{},\"final_depth\":{},\"keyframe_requests\":{},\"accepts_2_5mib_au\":{}}}",
             preset.label(),
@@ -438,6 +453,7 @@ fn reconnect_and_fault_injection_storm_preserves_invariants() {
         let mut settings = DesktopSettings::default();
         preset.apply(&mut settings);
         let mut h = Harness::from_settings(&settings);
+        let desktop = h.desktop.clone();
         let _info = h.advertise_info();
         let neg = settings.negotiated_display();
         let w = u32::from(neg.width);
@@ -530,25 +546,32 @@ fn reconnect_and_fault_injection_storm_preserves_invariants() {
         prev_gen = recovered.generation;
         prev_epoch = recovered.ownership_epoch;
         recovered_cycles += 1;
-
-        let t = h.desktop.telemetry();
+        let t = desktop.telemetry();
         assert_eq!(t.codec_errors, 1);
         assert!(t.invalid_timestamps >= 2);
         assert!(t.mode_changes >= 2);
         total_codec_errors += t.codec_errors;
         total_invalid_ts += t.invalid_timestamps;
         total_mode_changes += t.mode_changes;
-
-        assert!(h.desktop.lab_observation().unwrap().events.len() <= 64);
+        assert!(desktop.lab_observation().unwrap().events.len() <= 64);
         let _ = h.drain_rtsp_count();
 
         drop(screen);
-        drop(h.receiver);
-        assert!(h.desktop.pop_video().is_none());
-        assert!(h.desktop.active_display().is_none());
-        assert!(h.desktop.audio_format().is_none());
-        assert!(!h.desktop.is_current(prev_gen));
-        assert!(!h.desktop.can_retain(prev_epoch));
+        drop(h);
+        let mut replacement = Harness::attach(desktop.clone());
+        replacement.advertise_info();
+        let mut replacement_screen = replacement.open_screen(w, ht, default_sps_pps());
+        block_on(replacement_screen.process_frame(make_encoded_frame(w, ht, 0x65, 128, Instant::now())))
+            .unwrap();
+        let (_, replacement_frame) = desktop.pop_video().unwrap();
+        assert!(desktop.is_current(replacement_frame.generation));
+        assert_ne!(replacement_frame.generation, prev_gen);
+        assert_ne!(replacement_frame.ownership_epoch, prev_epoch);
+        assert!(!desktop.is_current(prev_gen));
+        assert!(!desktop.can_retain(prev_epoch));
+        drop(replacement_screen);
+        drop(replacement);
+        assert!(desktop.pop_video().is_none());
     }
 
     assert_eq!(recovered_cycles, 20);
