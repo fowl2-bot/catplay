@@ -829,6 +829,8 @@ fn run_source_combined(
     #[cfg(windows)]
     if let Some(cap) = win_capture.as_ref() { cap.set_keymap(keymap.clone()); }
     let mut input_gate = crate::input::InputGate::default();
+    let trace_controls = std::env::var("CATPLAY_DESKTOP_CONTROL_TRACE").as_deref() == Ok("1");
+    if trace_controls { eprintln!("control_trace: enabled supports_controls={}",source.supports_controls()); }
     let mut audio = AudioController::new();
     let gain = Arc::new(AtomicU8::new(100));
     let audio_source: Arc<dyn PresentationSource> = Arc::new(VolumeSource { inner: source.clone(), volume: gain.clone() });
@@ -1179,7 +1181,7 @@ fn run_source_combined(
                     for key in &keys {
                         if let Some(action) = keymap.get(&format!("{key:?}")) {
                             let accepted = source.send_control(generation, action);
-                            if force_trace { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
+                            if force_trace || trace_controls { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
                         }
                     }
                 }
@@ -1189,7 +1191,7 @@ fn run_source_combined(
                 if let Some(generation) = control_generation {
                     for action in native_actions {
                         let accepted = source.send_control(generation, action);
-                        if force_trace { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
+                        if force_trace || trace_controls { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
                     }
                 }
             }

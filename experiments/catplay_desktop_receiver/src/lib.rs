@@ -624,12 +624,19 @@ impl Desktop {
     /// Send a complete discrete control pulse while holding the same session
     /// lock used by touch; neither half can target a replacement session.
     pub fn send_control(&self, generation: u64, action: Action) -> bool {
+        let trace = std::env::var("CATPLAY_DESKTOP_CONTROL_TRACE").as_deref() == Ok("1");
         let s = self.0.lock().unwrap();
         if !s.visible || !s.configured || s.screen.is_none() || s.session.is_none()
             || s.video_generation != Some(generation) {
+            if trace {
+                eprintln!("control_trace: receiver rejected visible={} configured={} screen={} session={} generation_matches={}", s.visible, s.configured, s.screen.is_some(), s.session.is_some(), s.video_generation == Some(generation));
+            }
             return false;
         }
-        let Some(handle) = s.handle.as_ref() else { return false; };
+        let Some(handle) = s.handle.as_ref() else {
+            if trace { eprintln!("control_trace: receiver rejected missing handle"); }
+            return false;
+        };
         let [knob, media] = control_devices();
         let pulse = action.pulse();
         let (device, press, release): (&HidDevice, &[u8], &[u8]) = match &pulse {
@@ -639,6 +646,9 @@ impl Desktop {
         let now = Instant::now();
         handle.send_hid_report(now, device, press);
         handle.send_hid_report(now, device, release);
+        if trace {
+            eprintln!("control_trace: receiver dispatched device={} press={press:02x?} release={release:02x?} (remote acknowledgement unknown)", device.name);
+        }
         true
     }
 

@@ -257,6 +257,8 @@ This mode is experimental and fails explicitly if required capabilities are
 missing. Use the existing `media-foundation-d3d11` or system-memory
 `media-foundation` mode for comparison or rollback.
 
+For keyboard/media/rotary troubleshooting, set `CATPLAY_DESKTOP_CONTROL_TRACE=1` before starting the receiver. It logs mapped actions, focus/geometry/overlay/generation gates, receiver rejection reasons and HID pulse bytes. `locally_accepted` means the receiver accepted the dispatch, not that the phone acknowledged or acted on it. Raw/unmapped keystrokes are not logged.
+
 
 ## Receiver Laboratory (F2)
 
