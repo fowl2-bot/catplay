@@ -249,6 +249,22 @@ impl VideoQueue {
     }
     pub fn depth(&self) -> usize { self.frames.len() }
     pub fn queued_bytes(&self) -> usize { self.bytes }
+    pub fn max_frames(&self) -> usize { self.max_frames }
+    pub fn max_bytes(&self) -> usize { self.max_bytes }
+    /// Update queue bounds. Preserves the active decoding chain unless current
+    /// buffered depth or bytes already exceed the new limits, in which case the
+    /// queue resets and callers must request a fresh keyframe.
+    pub fn reconfigure_limits(&mut self, max_frames: usize, max_bytes: usize) -> bool {
+        assert!(max_frames > 0 && max_bytes > 0);
+        self.max_frames = max_frames;
+        self.max_bytes = max_bytes;
+        if self.frames.len() > self.max_frames || self.bytes > self.max_bytes {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
     pub fn oldest_age_us(&self, now: Instant) -> u64 {
         self.frames.front().map_or(0, |(enqueued, _)| micros(now.saturating_duration_since(*enqueued)))
     }
@@ -537,6 +553,40 @@ mod tests {
         assert_eq!(q.push(recovery), Admission::Accepted);
         assert_eq!(q.pop().unwrap().pts_us, 5);
     }
+
+    #[test]
+    fn reconfigure_limits_preserves_within_bounds_and_resets_when_tightened() {
+        let mut q = VideoQueue::new(4, 32);
+        q.start(1);
+        for pts in 0..3 {
+            let mut frame = f(1, pts, pts == 0);
+            frame.annex_b = vec![pts as u8; 4];
+            assert_eq!(q.push(frame), Admission::Accepted);
+        }
+        assert_eq!(q.depth(), 3);
+        assert_eq!(q.queued_bytes(), 12);
+
+        // Widening or tightening while staying within bounds preserves the chain.
+        assert!(!q.reconfigure_limits(8, 64));
+        assert_eq!((q.max_frames(), q.max_bytes()), (8, 64));
+        assert!(!q.reconfigure_limits(3, 12));
+        assert_eq!(q.depth(), 3);
+        assert_eq!(q.queued_bytes(), 12);
+
+        // Tightening below buffered occupancy clears queue and requires keyframe.
+        assert!(q.reconfigure_limits(2, 12));
+        assert_eq!((q.depth(), q.queued_bytes()), (0, 0));
+        assert_eq!(q.push(f(1, 3, false)), Admission::AwaitingKeyframe);
+        assert_eq!(q.push(f(1, 4, true)), Admission::Accepted);
+        assert_eq!(q.pop().unwrap().pts_us, 4);
+
+        // Tightening byte cap below buffered bytes also resets cleanly.
+        assert_eq!(q.push(f(1, 5, true)), Admission::Accepted);
+        assert_eq!(q.push(f(1, 6, false)), Admission::Accepted);
+        assert_eq!(q.queued_bytes(), 4);
+        assert!(q.reconfigure_limits(4, 3));
+        assert_eq!((q.depth(), q.queued_bytes()), (0, 0));
+    }
     #[test]
     fn touch_letterbox_and_release() {
         let v = Viewport {
@@ -648,4 +698,4 @@ mod mf_d3d11;
 mod gpu_present;
 
 #[cfg(any(test, feature = "desktop"))]
-mod pacing_diagnostics;
+pub mod pacing_diagnostics;

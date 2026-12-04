@@ -5,7 +5,7 @@
 //! Accessibility note: minifb provides no native screen-reader integration;
 //! settings are also persisted to a JSON config file for external editing.
 
-use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, WindowMode, SETTINGS_FILE_NAME};
+use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, PerformancePreset, WindowMode, SETTINGS_FILE_NAME};
 
 /// Platform-independent settings input; the native window maps its keys here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,7 @@ enum Field {
     Resolution,
     Fps,
     Aspect,
+    PerformancePreset,
     WindowMode,
     WindowSize,
     Monitor,
@@ -63,10 +64,11 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 17] = [
+    const ALL: [Field; 18] = [
         Field::Resolution,
         Field::Fps,
         Field::Aspect,
+        Field::PerformancePreset,
         Field::WindowMode,
         Field::WindowSize,
         Field::Monitor,
@@ -88,6 +90,7 @@ impl Field {
             Field::Resolution => "Resolution *",
             Field::Fps => "FPS *",
             Field::Aspect => "Aspect ratio *",
+            Field::PerformancePreset => "Preset *",
             Field::WindowMode => "Window mode",
             Field::WindowSize => "Window size",
             Field::Monitor => "Physical display",
@@ -281,6 +284,17 @@ impl SettingsPanel {
                 let mut idx = opts.iter().position(|a| *a == self.settings.aspect_ratio).unwrap_or(0) as i32;
                 idx = (idx + dir).rem_euclid(opts.len() as i32);
                 self.settings.aspect_ratio = opts[idx as usize];
+            }
+            Field::PerformancePreset => {
+                let next = match self.settings.performance_preset() {
+                    Some(cur) => {
+                        let idx = PerformancePreset::ALL.iter().position(|p| *p == cur).unwrap_or(0) as i32;
+                        PerformancePreset::ALL[(idx + dir).rem_euclid(PerformancePreset::ALL.len() as i32) as usize]
+                    }
+                    None if dir >= 0 => PerformancePreset::ALL[0],
+                    None => PerformancePreset::ALL[PerformancePreset::ALL.len() - 1],
+                };
+                next.apply(&mut self.settings);
             }
             Field::WindowMode => {
                 self.settings.window_mode = match self.settings.window_mode {
@@ -495,6 +509,10 @@ impl SettingsPanel {
             }
             Field::Fps => format!("{}", self.settings.fps),
             Field::Aspect => self.settings.aspect_ratio.label().into(),
+            Field::PerformancePreset => match self.settings.performance_preset() {
+                Some(p) => format!("{} (q={})", p.display_name(), self.settings.video_queue_frames),
+                None => format!("Custom (q={})", self.settings.video_queue_frames),
+            },
             Field::WindowMode => self.settings.window_mode.label().into(),
             Field::WindowSize => format!("{}x{}", self.settings.window_width, self.settings.window_height),
             Field::Monitor => match &self.settings.monitor {
@@ -945,5 +963,35 @@ mod tests {
         for _ in 0..50 { p.handle_key(Key::Up); }
         p.handle_key(Key::Right); // adjust top field (Resolution)
         assert!(p.dirty());
+    }
+
+    #[test]
+    fn performance_preset_updates_real_fields_and_falls_back_to_custom() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        assert_eq!(p.field_value(Field::PerformancePreset), "Custom (q=8)");
+        p.selected = Field::ALL.iter().position(|f| *f == Field::PerformancePreset).unwrap();
+
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert!(p.reconnect_required());
+        assert_eq!(p.settings().performance_preset(), Some(PerformancePreset::LowLatency));
+        assert_eq!((p.settings().display_width, p.settings().display_height, p.settings().fps, p.settings().video_queue_frames), (800, 480, 60, 4));
+        assert_eq!(p.field_value(Field::PerformancePreset), "Low latency (q=4)");
+
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings().performance_preset(), Some(PerformancePreset::Balanced));
+        assert_eq!((p.settings().display_width, p.settings().display_height, p.settings().fps, p.settings().video_queue_frames), (1280, 720, 30, 8));
+        assert_eq!(p.field_value(Field::PerformancePreset), "Balanced (q=8)");
+
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings().performance_preset(), Some(PerformancePreset::HighQuality));
+        assert_eq!((p.settings().display_width, p.settings().display_height, p.settings().fps, p.settings().aspect_ratio, p.settings().video_queue_frames), (1920, 1080, 30, AspectRatio::R16x9, 12));
+        assert_eq!(p.field_value(Field::PerformancePreset), "High quality (q=12)");
+
+        // Manual resolution edit diverges from HighQuality -> Custom (q=12).
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Resolution).unwrap();
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings().performance_preset(), None);
+        assert_eq!(p.field_value(Field::PerformancePreset), "Custom (q=12)");
     }
 }
