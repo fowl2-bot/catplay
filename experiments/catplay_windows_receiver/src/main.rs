@@ -235,7 +235,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         NetworkMode::ExistingLan => {
             let resolved = lan::pick_paired_profile(
                 state.as_ref(),
-                default_config_path.as_deref(),
                 &peer_options,
             )?;
             eprintln!("Active phone profile: {}", resolved.profile_name);

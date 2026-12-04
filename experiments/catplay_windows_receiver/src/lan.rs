@@ -238,7 +238,6 @@ pub fn list_paired_peers(_: bool) -> Result<(), Box<dyn Error>> {
 #[cfg(windows)]
 pub fn pick_paired_profile(
     state: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
-    legacy_settings_path: Option<&std::path::Path>,
     options: &PeerOptions,
 ) -> Result<crate::phone_profiles::ResolvedProfile, Box<dyn Error>> {
     use std::io::{self, IsTerminal};
@@ -259,7 +258,6 @@ pub fn pick_paired_profile(
         .collect();
     crate::phone_profiles::resolve_phone_profile(
         state,
-        legacy_settings_path,
         options,
         &summary,
         |candidate| {
@@ -326,7 +324,6 @@ pub fn check_profile_ready(
 #[cfg(not(windows))]
 pub fn pick_paired_profile(
     _: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
-    _: Option<&std::path::Path>,
     _: &PeerOptions,
 ) -> Result<crate::phone_profiles::ResolvedProfile, Box<dyn Error>> {
     Err("Paired-device selection is currently Windows-only".into())
