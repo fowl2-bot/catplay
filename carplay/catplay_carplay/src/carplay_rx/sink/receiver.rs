@@ -881,9 +881,9 @@ impl AirPlayReceiver {
             && let Some(packet) = drain.take()
         {
             debug!("Forwarding iAP2 packet");
-            let fut = handle.send_command(Command::IApSendMessage(CommandIApSendMessage {
+            handle.send_command_and_forget(Command::IApSendMessage(CommandIApSendMessage {
                 data: packet.into_inner().into(),
-            }))?;
+            }));
         }
 
         Ok(())
