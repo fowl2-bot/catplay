@@ -27,6 +27,7 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 mod lan;
 mod diagnostic_log;
 mod control;
+mod phone_profiles;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -84,7 +85,7 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
 fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, bool, lan::PeerOptions), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch] [--choose-phone | --forget-phone] [--all-paired-peers] [--gui-phone-picker] [--no-file-log]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch] [--choose-phone | --forget-phone | --phone NAME] [--profile-name NAME] [--all-paired-peers] [--gui-phone-picker] [--no-file-log]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
@@ -111,6 +112,22 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
             "--existing-lan" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::ExistingLan,
             "--choose-phone" if !peer_options.choose && !peer_options.forget => peer_options.choose = true,
             "--forget-phone" if !peer_options.choose && !peer_options.forget => peer_options.forget = true,
+            "--phone" => {
+                if peer_options.select_profile.is_some() {
+                    return Err("duplicate --phone".into());
+                }
+                i += 1;
+                let name = args.get(i).ok_or("--phone requires a profile name")?;
+                peer_options.select_profile = Some(phone_profiles::validate_profile_name(name)?);
+            }
+            "--profile-name" => {
+                if peer_options.profile_name.is_some() {
+                    return Err("duplicate --profile-name".into());
+                }
+                i += 1;
+                let name = args.get(i).ok_or("--profile-name requires a name")?;
+                peer_options.profile_name = Some(phone_profiles::validate_profile_name(name)?);
+            }
             "--all-paired-peers" => peer_options.all_paired = true,
             "--gui-phone-picker" => peer_options.graphical = true,
             "--microphone" => {
@@ -124,12 +141,27 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
         }
         i += 1;
     }
+    if peer_options.select_profile.is_some()
+        && (peer_options.choose
+            || peer_options.forget
+            || peer_options.all_paired
+            || peer_options.profile_name.is_some())
+    {
+        return Err(
+            "--phone cannot be combined with --choose-phone, --forget-phone, --all-paired-peers, or --profile-name"
+                .into(),
+        );
+    }
     if peer_options.all_paired && !peer_options.forget { peer_options.choose = true; }
     if network_mode != NetworkMode::ExistingLan && peer_options != lan::PeerOptions::default() {
         return Err("Phone selection options require --existing-lan".into());
     }
-    if peer_options.forget && state_dir.is_none() {
-        return Err("--forget-phone requires --state-dir".into());
+    if (peer_options.forget
+        || peer_options.select_profile.is_some()
+        || peer_options.profile_name.is_some())
+        && state_dir.is_none()
+    {
+        return Err("--forget-phone, --phone, and --profile-name require --state-dir".into());
     }
     Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode, multitouch, peer_options))
 }
@@ -197,10 +229,25 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         NetworkMode::Hotspot => None,
     };
+    let default_config_path = settings::default_settings_path();
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
-    let allowed_peer = match network_mode {
-        NetworkMode::ExistingLan => Some(lan::pick_paired_peer(state.as_ref(), peer_options)?),
-        NetworkMode::Hotspot => None,
+    let (allowed_peer, config_path, initial) = match network_mode {
+        NetworkMode::ExistingLan => {
+            let resolved = lan::pick_paired_profile(
+                state.as_ref(),
+                default_config_path.as_deref(),
+                &peer_options,
+            )?;
+            eprintln!("Active phone profile: {}", resolved.profile_name);
+            (Some(resolved.mac), resolved.settings_path, resolved.settings)
+        }
+        NetworkMode::Hotspot => {
+            let initial = match &default_config_path {
+                Some(path) => settings::load_settings_or_default(path)?,
+                None => DesktopSettings::default(),
+            };
+            (None, default_config_path, initial)
+        }
     };
     if shutdown.load(Ordering::Acquire) { return Ok(()); }
     let password = match network_mode {
@@ -223,11 +270,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         NetworkMode::Hotspot => state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned()),
     };
 
-    let config_path = settings::default_settings_path();
-    let initial = match &config_path {
-        Some(path) => settings::load_settings_or_default(path)?,
-        None => DesktopSettings::default(),
-    };
     catplay_desktop::diagnostics::set_level(initial.log_level);
     eprintln!("Logging preset: {}",catplay_desktop::diagnostics::level().label());
     let desktop = Arc::new(Desktop::from_launch_settings(&initial, microphone)?);
@@ -526,11 +568,41 @@ fn main() {
         lan::list_paired_peers(true)
     } else if args.first().map(String::as_str) == Some("--forget-phone") {
         (|| -> Result<(), Box<dyn Error>> {
-            if args.len() != 3 || args[1] != "--state-dir" {
+            if args.len() != 3 || args[1] != "--state-dir" || args[2].is_empty() || args[2].starts_with("--") {
                 return Err("usage: --forget-phone --state-dir DIR".into());
             }
-            WirelessIdentityPaths::new(PathBuf::from(&args[2])).forget_selected_peer()?;
-            println!("Remembered phone forgotten; pairing identity unchanged");
+            let paths = WirelessIdentityPaths::new(PathBuf::from(&args[2]));
+            if let Some(name) = phone_profiles::forget_active_profile(&paths)? {
+                println!("Forgot active phone profile '{name}'; pairing identity unchanged");
+            } else {
+                println!("Remembered phone forgotten; pairing identity unchanged");
+            }
+            Ok(())
+        })()
+    } else if args.first().map(String::as_str) == Some("--forget-profile") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() != 4 || args[2] != "--state-dir" || args[3].is_empty() || args[3].starts_with("--") {
+                return Err("usage: --forget-profile NAME --state-dir DIR".into());
+            }
+            let paths = WirelessIdentityPaths::new(PathBuf::from(&args[3]));
+            let removed = phone_profiles::forget_profile_by_name(&paths, &args[1])?;
+            println!("Forgot phone profile '{removed}'; pairing identity unchanged");
+            Ok(())
+        })()
+    } else if args.first().map(String::as_str) == Some("--list-phone-profiles") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() != 3 || args[1] != "--state-dir" || args[2].is_empty() || args[2].starts_with("--") {
+                return Err("usage: --list-phone-profiles --state-dir DIR".into());
+            }
+            let paths = WirelessIdentityPaths::new(PathBuf::from(&args[2]));
+            let entries = phone_profiles::list_profiles_readonly(&paths)?;
+            if entries.is_empty() {
+                println!("No saved phone profiles");
+            } else {
+                for (name, active) in entries {
+                    println!("{} {}", if active { "*" } else { " " }, name);
+                }
+            }
             Ok(())
         })()
     } else if args.first().map(String::as_str) == Some("--check-existing-lan") {
@@ -600,6 +672,46 @@ mod signer_tests {
         v.extend(args(&["--forget-phone", "--choose-phone"]));
         assert!(parse_args(&v).is_err());
         assert!(parse_args(&args(&["--live", "default", "WiFi", "Lab", "127.0.0.1:19002", "--choose-phone"])).is_err());
+    }
+
+    #[test]
+    fn named_phone_profile_arguments_enforce_exclusivity_and_state_dir() {
+        let base = ["--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan", "--state-dir", "state"];
+        let mut v = args(&base);
+        v.extend(args(&["--phone", " Work iPhone "]));
+        let opts = parse_args(&v).unwrap().8;
+        assert_eq!(opts.select_profile.as_deref(), Some("Work iPhone"));
+
+        let mut named = args(&base);
+        named.extend(args(&["--choose-phone", "--profile-name", "Personal"]));
+        let opts = parse_args(&named).unwrap().8;
+        assert!(opts.choose && opts.profile_name.as_deref() == Some("Personal"));
+
+        for conflict in [
+            vec!["--phone", "Work", "--choose-phone"],
+            vec!["--phone", "Work", "--forget-phone"],
+            vec!["--phone", "Work", "--all-paired-peers"],
+            vec!["--phone", "Work", "--profile-name", "Other"],
+            vec!["--phone", "Work", "--phone", "Other"],
+            vec!["--profile-name", "A", "--profile-name", "B"],
+            vec!["--phone", "--bad-flag"],
+            vec!["--phone", ""],
+        ] {
+            let mut bad = args(&base);
+            bad.extend(args(&conflict));
+            assert!(parse_args(&bad).is_err(), "expected failure for {conflict:?}");
+        }
+
+        // Requires --state-dir and --existing-lan.
+        assert!(parse_args(&args(&[
+            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan", "--phone", "Work",
+        ])).is_err());
+        assert!(parse_args(&args(&[
+            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan", "--profile-name", "Work",
+        ])).is_err());
+        assert!(parse_args(&args(&[
+            "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--state-dir", "state", "--phone", "Work",
+        ])).is_err());
     }
 
     #[test]

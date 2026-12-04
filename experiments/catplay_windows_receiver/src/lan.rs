@@ -147,12 +147,14 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerOptions {
     pub choose: bool,
     pub forget: bool,
     pub all_paired: bool,
     pub graphical: bool,
+    pub select_profile: Option<String>,
+    pub profile_name: Option<String>,
 }
 
 #[cfg(windows)]
@@ -234,71 +236,98 @@ pub fn list_paired_peers(_: bool) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(windows)]
-pub fn pick_paired_peer(
+pub fn pick_paired_profile(
     state: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
-    options: PeerOptions,
-) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    legacy_settings_path: Option<&std::path::Path>,
+    options: &PeerOptions,
+) -> Result<crate::phone_profiles::ResolvedProfile, Box<dyn Error>> {
     use std::io::{self, IsTerminal};
-    if options.forget {
-        state.ok_or("--forget-phone requires --state-dir")?.forget_selected_peer()?;
+    if options.forget && state.is_none() {
+        return Err("--forget-phone requires --state-dir".into());
+    }
+    if (options.select_profile.is_some() || options.profile_name.is_some()) && state.is_none() {
+        return Err("Named phone profiles require --state-dir".into());
     }
     let devices = paired_peers()?;
-    if !options.choose && !options.forget {
-        if let Some(state) = state {
-            match state.load_selected_peer() {
-                Ok(Some(raw)) => {
-                    if let Some(peer) = devices.iter().find(|p| p.address == raw) {
-                        if let Ok(address) = verify_peer(peer) {
-                            println!("Using remembered paired phone");
-                            return Ok(address);
-                        }
-                    }
-                    eprintln!("Remembered peer no longer available; explicit selection required");
-                }
-                Ok(None) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    eprintln!("Invalid remembered peer; explicit selection required");
-                }
-                Err(e) => return Err(e.into()),
+    let summary: Vec<crate::phone_profiles::PairedPeer> = devices
+        .iter()
+        .map(|p| crate::phone_profiles::PairedPeer {
+            name: p.name.clone(),
+            address: p.address,
+            phone_class: p.phone,
+        })
+        .collect();
+    crate::phone_profiles::resolve_phone_profile(
+        state,
+        legacy_settings_path,
+        options,
+        &summary,
+        |candidate| {
+            let peer = devices
+                .iter()
+                .find(|p| p.address == candidate.address)
+                .ok_or("Selected peer is no longer paired with the same Classic identity")?;
+            verify_peer(peer)
+        },
+        |candidates| {
+            if !options.graphical && !io::stdin().is_terminal() {
+                return Err("Explicit peer selection requires an interactive console".into());
             }
-        }
-    }
-    if !options.graphical && !io::stdin().is_terminal() {
-        return Err("Explicit peer selection requires an interactive console".into());
-    }
-    let candidates: Vec<&Peer> = devices.iter().filter(|p| options.all_paired || p.phone).collect();
-    if candidates.is_empty() {
-        return Err("No paired Classic phone-class devices. Pair your iPhone, or use --all-paired-peers if its class is reported incorrectly.".into());
-    }
-    let index = if options.graphical {
-        let names: Vec<String> = candidates.iter().map(|p|
-            p.name.chars().filter(|c| !c.is_control()).collect()).collect();
-        crate::setup::choose_phone(&names)?.ok_or("Phone selection cancelled")?
-    } else {
-        println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
-        for (index, peer) in candidates.iter().enumerate() {
-            let name: String = peer.name.chars().filter(|c| !c.is_control()).collect();
-            println!("  {}. {}", index+1, name);
-        }
-        if !options.all_paired {
-            println!("Other paired devices hidden; --all-paired-peers shows them.");
-        }
-        println!("Device number (Enter to cancel):");
-        let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
-        choice.trim().parse::<usize>().ok().and_then(|v| v.checked_sub(1))
-            .filter(|&v| v < candidates.len()).ok_or("No valid device selected")?
-    };
-    let peer = candidates[index];
-    let address = verify_peer(peer)?;
-    if let Some(state) = state {
-        state.save_selected_peer(peer.address)?;
-        println!("Selected phone remembered for future launches");
-    }
-    Ok(address)
+            if options.graphical {
+                let names: Vec<String> = candidates
+                    .iter()
+                    .map(|p| crate::phone_profiles::sanitize_bluetooth_name(&p.name))
+                    .collect();
+                crate::setup::choose_phone(&names)?
+                    .ok_or_else(|| -> Box<dyn Error> { "Phone selection cancelled".into() })
+            } else {
+                println!("Select your already-paired iPhone. Only the selected peer may receive WLAN configuration.");
+                for (index, peer) in candidates.iter().enumerate() {
+                    let name = crate::phone_profiles::sanitize_bluetooth_name(&peer.name);
+                    println!("  {}. {}", index + 1, name);
+                }
+                if !options.all_paired {
+                    println!("Other paired devices hidden; --all-paired-peers shows them.");
+                }
+                println!("Device number (Enter to cancel):");
+                let mut choice = String::new();
+                io::stdin().read_line(&mut choice)?;
+                choice
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|v| v.checked_sub(1))
+                    .filter(|&v| v < candidates.len())
+                    .ok_or_else(|| -> Box<dyn Error> { "No valid device selected".into() })
+            }
+        },
+    )
+}
+
+#[cfg(windows)]
+pub fn check_profile_ready(
+    state: &catplay_carplay_rx_gadget::WirelessIdentityPaths,
+    profile_name: &str,
+) -> Result<(), Box<dyn Error>> {
+    let address = crate::phone_profiles::lookup_profile_peer_address_readonly(state, profile_name)?;
+    let devices = paired_peers()?;
+    let peer = devices
+        .iter()
+        .find(|p| p.address == address)
+        .ok_or_else(|| {
+            format!("Saved phone profile '{profile_name}' is not currently paired in Windows.")
+        })?;
+    verify_peer(peer).map_err(|_| -> Box<dyn Error> {
+        format!("Saved phone profile '{profile_name}' could not be verified as paired.").into()
+    })?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn pick_paired_peer(_: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>, _: PeerOptions) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+pub fn pick_paired_profile(
+    _: Option<&catplay_carplay_rx_gadget::WirelessIdentityPaths>,
+    _: Option<&std::path::Path>,
+    _: &PeerOptions,
+) -> Result<crate::phone_profiles::ResolvedProfile, Box<dyn Error>> {
     Err("Paired-device selection is currently Windows-only".into())
 }
