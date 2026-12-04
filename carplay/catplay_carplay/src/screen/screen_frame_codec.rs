@@ -16,7 +16,7 @@ use log::{debug, trace};
 #[cfg(test)]
 use crate::cipher::create_chacha_ciphers_with;
 use crate::{
-    cipher::{AirPlayCipherSaltType, AirPlayStreamEncryption, create_chacha_ciphers, derive_aes_stream_keys},
+    cipher::{AirPlayCipherSaltType, AirPlayStreamEncryption, derive_aes_stream_keys},
     rtsp_frame::{RtspError, RtspResult},
     screen::{ScreenFrame, ScreenFrameHeader, ScreenOpCode},
 };
