@@ -1,6 +1,8 @@
 use bytes::{BufMut, BytesMut};
 use catplay_tokio::BytesMutUtil;
 use catplay_tokio::{Decoder, Encoder};
+#[cfg(debug_assertions)]
+use catplay_tracing::hexdump::pretty_hexdump;
 use log::{debug, trace};
 use std::mem;
 use std::str::FromStr;
