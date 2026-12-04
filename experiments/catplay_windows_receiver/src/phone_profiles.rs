@@ -74,6 +74,7 @@ pub enum LoadOutcome {
     InvalidLegacyPeer,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileSwitchImpact {
     pub peer_changed: bool,
@@ -151,7 +152,8 @@ pub fn validate_peer_address(raw: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub fn mac_from_raw(raw: u64) -> Result<macaddr::MacAddr6, String> {
+#[cfg(test)]
+fn mac_from_raw(raw: u64) -> Result<macaddr::MacAddr6, String> {
     validate_peer_address(raw)?;
     let b = raw.to_be_bytes();
     Ok(macaddr::MacAddr6::new(b[2], b[3], b[4], b[5], b[6], b[7]))
@@ -909,7 +911,7 @@ where
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn switch_impact(
     current_peer: u64,
     current_settings: &DesktopSettings,

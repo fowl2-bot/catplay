@@ -445,7 +445,7 @@ mod native {
     }
     fn enable(h:HWND,id:i32,enabled:bool) {
         if let Ok(child)=unsafe{win::GetDlgItem(h,id)} {
-            unsafe{windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(child,enabled);}
+            unsafe { let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(child, enabled); }
         }
     }
     fn controls(h:HWND,running:bool,stopping:bool) {
