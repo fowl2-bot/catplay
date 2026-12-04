@@ -1,9 +1,9 @@
 //! Named paired-phone profiles and per-phone display/audio preferences.
 //!
-//! Builds on #554's single remembered peer by keeping Bluetooth identity mapping
-//! inside `STATE_DIR/phone-profiles.json` and storing each phone's non-secret
-//! `DesktopSettings` in `STATE_DIR/phone-profile-<id>.json`. WLAN passphrases
-//! and automatic microphone consent are never persisted here.
+//! `STATE_DIR/phone-profiles.json` is the single source of truth for saved
+//! phone identity and the active profile. Each phone's non-secret
+//! `DesktopSettings` is stored in `STATE_DIR/phone-profile-<id>.json`.
+//! WLAN passphrases and automatic microphone consent are never persisted here.
 
 use std::{
     collections::HashSet,
@@ -18,7 +18,6 @@ use catplay_desktop::settings::{self, DesktopSettings};
 
 pub const STORE_VERSION: u64 = 1;
 pub const STORE_FILE_NAME: &str = "phone-profiles.json";
-pub const MIGRATED_DEFAULT_NAME: &str = "Migrated iPhone";
 pub const MAX_PROFILE_NAME_LEN: usize = 64;
 pub const MAX_PROFILES: usize = 64;
 
@@ -63,15 +62,6 @@ pub struct ResolvedProfile {
     pub mac: macaddr::MacAddr6,
     pub settings_path: Option<PathBuf>,
     pub settings: DesktopSettings,
-    pub migrated_from_single_peer: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LoadOutcome {
-    Loaded(PhoneProfileStore),
-    Migrated(PhoneProfileStore),
-    Empty,
-    InvalidLegacyPeer,
 }
 
 #[cfg(test)]
@@ -359,33 +349,6 @@ fn load_profile_settings(path: &Path) -> Result<DesktopSettings, Box<dyn Error>>
     Ok(settings::load_settings_or_default(path)?)
 }
 
-fn load_legacy_settings(legacy_path: Option<&Path>) -> Result<DesktopSettings, Box<dyn Error>> {
-    let Some(path) = legacy_path else {
-        return Ok(DesktopSettings::default());
-    };
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "legacy settings file must not be a symlink",
-                )
-                .into());
-            }
-            if !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "legacy settings path must be a regular file",
-                )
-                .into());
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DesktopSettings::default()),
-        Err(e) => return Err(e.into()),
-    }
-    Ok(settings::load_settings_or_default(path)?)
-}
-
 fn remove_private_file(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
@@ -417,54 +380,20 @@ fn save_store(
     Ok(())
 }
 
-pub fn load_store_with_migration(
+pub fn load_store(
     state: &WirelessIdentityPaths,
-    legacy_settings_path: Option<&Path>,
-    paired_hint: &[PairedPeer],
-) -> Result<LoadOutcome, Box<dyn Error>> {
+) -> Result<Option<PhoneProfileStore>, Box<dyn Error>> {
     state.ensure_private_dir()?;
     let path = store_path(state);
     match fs::symlink_metadata(&path) {
         Ok(_) => {
             let bytes = read_private_regular_file(&path)?;
             let store = parse_store(&bytes)?;
-            return Ok(LoadOutcome::Loaded(store));
+            Ok(Some(store))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
-
-    let raw_addr = match state.load_selected_peer() {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return Ok(LoadOutcome::Empty),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            return Ok(LoadOutcome::InvalidLegacyPeer);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    validate_peer_address(raw_addr)?;
-
-    let name = paired_hint
-        .iter()
-        .find(|p| p.address == raw_addr)
-        .map(|p| sanitize_bluetooth_name(&p.name))
-        .unwrap_or_else(|| MIGRATED_DEFAULT_NAME.to_owned());
-    let profile_id = "p1".to_owned();
-    let legacy_settings = load_legacy_settings(legacy_settings_path)?;
-    settings::save_settings(&profile_settings_path(state, &profile_id), &legacy_settings)?;
-
-    let store = PhoneProfileStore {
-        version: STORE_VERSION,
-        next_id: 2,
-        active_profile_id: Some(profile_id.clone()),
-        profiles: vec![PhoneProfile {
-            id: profile_id,
-            name,
-            peer_address: raw_addr,
-        }],
-    };
-    save_store(state, &store)?;
-    Ok(LoadOutcome::Migrated(store))
 }
 
 fn ensure_existing_private_dir_readonly(state: &WirelessIdentityPaths) -> Result<bool, Box<dyn Error>> {
@@ -484,29 +413,17 @@ pub fn list_profiles_readonly(
     if !ensure_existing_private_dir_readonly(state)? {
         return Ok(Vec::new());
     }
-    let path = store_path(state);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            let bytes = read_private_regular_file(&path)?;
-            let store = parse_store(&bytes)?;
-            return Ok(store
-                .profiles
-                .iter()
-                .map(|p| {
-                    let active = store.active_profile_id.as_deref() == Some(p.id.as_str());
-                    (p.name.clone(), active)
-                })
-                .collect());
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    match state.load_selected_peer() {
-        Ok(Some(_)) => Ok(vec![(MIGRATED_DEFAULT_NAME.to_owned(), true)]),
-        Ok(None) => Ok(Vec::new()),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
-    }
+    let Some(store) = load_store(state)? else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .profiles
+        .iter()
+        .map(|p| {
+            let active = store.active_profile_id.as_deref() == Some(p.id.as_str());
+            (p.name.clone(), active)
+        })
+        .collect())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -518,59 +435,35 @@ pub fn lookup_profile_peer_address_readonly(
     if !ensure_existing_private_dir_readonly(state)? {
         return Err(format!("Saved phone profile '{wanted}' not found").into());
     }
-    let path = store_path(state);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            let bytes = read_private_regular_file(&path)?;
-            let store = parse_store(&bytes)?;
-            let profile = store
-                .profiles
-                .iter()
-                .find(|p| same_profile_name(&p.name, &wanted))
-                .ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
-            return Ok(profile.peer_address);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    match state.load_selected_peer() {
-        Ok(Some(raw)) if same_profile_name(&wanted, MIGRATED_DEFAULT_NAME) => Ok(raw),
-        Ok(_) => Err(format!("Saved phone profile '{wanted}' not found").into()),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            Err(format!("Saved phone profile '{wanted}' not found").into())
-        }
-        Err(e) => Err(e.into()),
-    }
+    let Some(store) = load_store(state)? else {
+        return Err(format!("Saved phone profile '{wanted}' not found").into());
+    };
+    let profile = store
+        .profiles
+        .iter()
+        .find(|p| same_profile_name(&p.name, &wanted))
+        .ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
+    Ok(profile.peer_address)
 }
 
 pub fn forget_active_profile(
     state: &WirelessIdentityPaths,
 ) -> Result<Option<String>, Box<dyn Error>> {
     state.ensure_private_dir()?;
-    let path = store_path(state);
-    let removed = match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            let bytes = read_private_regular_file(&path)?;
-            let mut store = parse_store(&bytes)?;
-            if let Some(active_id) = store.active_profile_id.take() {
-                if let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) {
-                    let removed = store.profiles.remove(idx);
-                    remove_private_file(&profile_settings_path(state, &removed.id))?;
-                    save_store(state, &store)?;
-                    Some(removed.name)
-                } else {
-                    save_store(state, &store)?;
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    let Some(mut store) = load_store(state)? else {
+        return Ok(None);
     };
-    state.forget_selected_peer()?;
-    Ok(removed)
+    let Some(active_id) = store.active_profile_id.take() else {
+        return Ok(None);
+    };
+    let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) else {
+        save_store(state, &store)?;
+        return Ok(None);
+    };
+    let removed = store.profiles.remove(idx);
+    remove_private_file(&profile_settings_path(state, &removed.id))?;
+    save_store(state, &store)?;
+    Ok(Some(removed.name))
 }
 
 pub fn forget_profile_by_name(
@@ -579,45 +472,26 @@ pub fn forget_profile_by_name(
 ) -> Result<String, Box<dyn Error>> {
     let wanted = validate_profile_name(name)?;
     state.ensure_private_dir()?;
-    let path = store_path(state);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            let bytes = read_private_regular_file(&path)?;
-            let mut store = parse_store(&bytes)?;
-            let idx = store
-                .profiles
-                .iter()
-                .position(|p| same_profile_name(&p.name, &wanted))
-                .ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
-            let removed = store.profiles.remove(idx);
-            let was_active = store.active_profile_id.as_deref() == Some(removed.id.as_str());
-            if was_active {
-                store.active_profile_id = None;
-            }
-            remove_private_file(&profile_settings_path(state, &removed.id))?;
-            save_store(state, &store)?;
-            if was_active {
-                state.forget_selected_peer()?;
-            }
-            Ok(removed.name)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Ok(Some(_)) = state.load_selected_peer() {
-                if same_profile_name(&wanted, MIGRATED_DEFAULT_NAME) {
-                    state.forget_selected_peer()?;
-                    return Ok(MIGRATED_DEFAULT_NAME.to_owned());
-                }
-            }
-            Err(format!("Saved phone profile '{wanted}' not found").into())
-        }
-        Err(e) => Err(e.into()),
+    let Some(mut store) = load_store(state)? else {
+        return Err(format!("Saved phone profile '{wanted}' not found").into());
+    };
+    let idx = store
+        .profiles
+        .iter()
+        .position(|p| same_profile_name(&p.name, &wanted))
+        .ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
+    let removed = store.profiles.remove(idx);
+    if store.active_profile_id.as_deref() == Some(removed.id.as_str()) {
+        store.active_profile_id = None;
     }
+    remove_private_file(&profile_settings_path(state, &removed.id))?;
+    save_store(state, &store)?;
+    Ok(removed.name)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn resolve_phone_profile<V, P>(
     state: Option<&WirelessIdentityPaths>,
-    legacy_settings_path: Option<&Path>,
     options: &crate::lan::PeerOptions,
     paired_devices: &[PairedPeer],
     mut verify_fn: V,
@@ -632,21 +506,14 @@ where
         if let Some(removed_name) = forget_active_profile(state)? {
             println!("Forgot phone profile '{removed_name}'; pairing identity unchanged");
         } else {
-            println!("Remembered phone forgotten; pairing identity unchanged");
+            println!("No saved phone profile to forget; pairing identity unchanged");
         }
     }
 
     if let Some(ref target_name) = options.select_profile {
         let state = state.ok_or("--phone requires --state-dir")?;
         let wanted = validate_profile_name(target_name)?;
-        let (mut store, migrated_from_single_peer) =
-            match load_store_with_migration(state, legacy_settings_path, paired_devices)? {
-                LoadOutcome::Loaded(s) => (s, false),
-                LoadOutcome::Migrated(s) => (s, true),
-                LoadOutcome::Empty | LoadOutcome::InvalidLegacyPeer => {
-                    return Err(format!("Saved phone profile '{wanted}' not found").into());
-                }
-            };
+        let mut store = load_store(state)?.ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
         let idx = store
             .profiles
             .iter()
@@ -668,7 +535,6 @@ where
         let profile_id = store.profiles[idx].id.clone();
         store.active_profile_id = Some(profile_id.clone());
         save_store(state, &store)?;
-        state.save_selected_peer(peer_address)?;
         let settings_path = profile_settings_path(state, &profile_id);
         let settings = load_profile_settings(&settings_path)?;
         println!("Using phone profile: {profile_name}");
@@ -679,98 +545,44 @@ where
             mac,
             settings_path: Some(settings_path),
             settings,
-            migrated_from_single_peer,
         });
     }
 
-    let mut migrated_from_single_peer = false;
     let mut loaded_store: Option<PhoneProfileStore> = None;
 
     if !options.choose && !options.forget {
         if let Some(state) = state {
-            match load_store_with_migration(state, legacy_settings_path, paired_devices)? {
-                LoadOutcome::Loaded(mut store) => {
-                    if let Some(active_id) = store.active_profile_id.clone() {
-                        if let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) {
-                            let peer_addr = store.profiles[idx].peer_address;
-                            let verified = paired_devices
-                                .iter()
-                                .find(|p| p.address == peer_addr)
-                                .and_then(|peer| verify_fn(peer).ok().map(|mac| (peer, mac)));
-                            if let Some((peer, mac)) = verified {
-                                if store.profiles[idx].name == MIGRATED_DEFAULT_NAME {
-                                    let upgraded = unique_profile_name(
-                                        &sanitize_bluetooth_name(&peer.name),
-                                        &store.profiles,
-                                        Some(&active_id),
-                                    );
-                                    store.profiles[idx].name = upgraded;
-                                    save_store(state, &store)?;
-                                }
-                                state.save_selected_peer(peer_addr)?;
-                                let profile = &store.profiles[idx];
-                                let settings_path = profile_settings_path(state, &profile.id);
-                                let settings = load_profile_settings(&settings_path)?;
-                                println!("Using phone profile: {}", profile.name);
-                                return Ok(ResolvedProfile {
-                                    profile_id: profile.id.clone(),
-                                    profile_name: profile.name.clone(),
-                                    peer_address: profile.peer_address,
-                                    mac,
-                                    settings_path: Some(settings_path),
-                                    settings,
-                                    migrated_from_single_peer: false,
-                                });
-                            }
-                            eprintln!(
-                                "Saved phone profile '{}' is no longer paired; explicit selection required",
-                                store.profiles[idx].name
-                            );
+            if let Some(store) = load_store(state)? {
+                if let Some(active_id) = store.active_profile_id.clone() {
+                    if let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) {
+                        let peer_addr = store.profiles[idx].peer_address;
+                        let verified = paired_devices
+                            .iter()
+                            .find(|p| p.address == peer_addr)
+                            .and_then(|peer| verify_fn(peer).ok().map(|mac| (peer, mac)));
+                        if let Some((_peer, mac)) = verified {
+                            let profile = &store.profiles[idx];
+                            let settings_path = profile_settings_path(state, &profile.id);
+                            let settings = load_profile_settings(&settings_path)?;
+                            println!("Using phone profile: {}", profile.name);
+                            return Ok(ResolvedProfile {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                peer_address: profile.peer_address,
+                                mac,
+                                settings_path: Some(settings_path),
+                                settings,
+                            });
                         }
+                        eprintln!(
+                            "Saved phone profile '{}' is no longer paired; explicit selection required",
+                            store.profiles[idx].name
+                        );
                     }
-                    loaded_store = Some(store);
                 }
-                LoadOutcome::Migrated(store) => {
-                    migrated_from_single_peer = true;
-                    if let Some(active_id) = store.active_profile_id.clone() {
-                        if let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) {
-                            let peer_addr = store.profiles[idx].peer_address;
-                            let verified = paired_devices
-                                .iter()
-                                .find(|p| p.address == peer_addr)
-                                .and_then(|peer| verify_fn(peer).ok().map(|mac| (peer, mac)));
-                            if let Some((_, mac)) = verified {
-                                state.save_selected_peer(peer_addr)?;
-                                let profile = &store.profiles[idx];
-                                let settings_path = profile_settings_path(state, &profile.id);
-                                let settings = load_profile_settings(&settings_path)?;
-                                println!("Using phone profile: {}", profile.name);
-                                return Ok(ResolvedProfile {
-                                    profile_id: profile.id.clone(),
-                                    profile_name: profile.name.clone(),
-                                    peer_address: profile.peer_address,
-                                    mac,
-                                    settings_path: Some(settings_path),
-                                    settings,
-                                    migrated_from_single_peer: true,
-                                });
-                            }
-                            eprintln!(
-                                "Saved phone profile '{}' is no longer paired; explicit selection required",
-                                store.profiles[idx].name
-                            );
-                        }
-                    }
-                    loaded_store = Some(store);
-                }
-                LoadOutcome::Empty => {
-                    loaded_store = Some(PhoneProfileStore::empty());
-                }
-                LoadOutcome::InvalidLegacyPeer => {
-                    eprintln!("Invalid remembered peer; explicit selection required");
-                    loaded_store = Some(PhoneProfileStore::empty());
-                }
+                loaded_store = Some(store);
             }
+            // No store: stay empty and require explicit selection/picker below.
         }
     }
 
@@ -794,14 +606,7 @@ where
     if let Some(state) = state {
         let mut store = match loaded_store {
             Some(s) => s,
-            None => match load_store_with_migration(state, legacy_settings_path, paired_devices)? {
-                LoadOutcome::Loaded(s) => s,
-                LoadOutcome::Migrated(s) => {
-                    migrated_from_single_peer = true;
-                    s
-                }
-                LoadOutcome::Empty | LoadOutcome::InvalidLegacyPeer => PhoneProfileStore::empty(),
-            },
+            None => load_store(state)?.unwrap_or_else(PhoneProfileStore::empty),
         };
 
         if let Some(idx) = store
@@ -820,20 +625,12 @@ where
                     return Err(format!("A phone profile named '{validated}' already exists").into());
                 }
                 store.profiles[idx].name = validated;
-            } else if store.profiles[idx].name == MIGRATED_DEFAULT_NAME {
-                let self_id = store.profiles[idx].id.clone();
-                store.profiles[idx].name = unique_profile_name(
-                    &sanitize_bluetooth_name(&peer.name),
-                    &store.profiles,
-                    Some(&self_id),
-                );
             }
             let profile = store.profiles[idx].clone();
             store.active_profile_id = Some(profile.id.clone());
             let settings_path = profile_settings_path(state, &profile.id);
             let settings = load_profile_settings(&settings_path)?;
             save_store(state, &store)?;
-            state.save_selected_peer(peer.address)?;
             println!("Selected phone profile saved: {}", profile.name);
             return Ok(ResolvedProfile {
                 profile_id: profile.id,
@@ -842,17 +639,10 @@ where
                 mac,
                 settings_path: Some(settings_path),
                 settings,
-                migrated_from_single_peer,
             });
         }
 
-        if store.profiles.len() >= MAX_PROFILES {
-            return Err(
-                "Maximum number of saved phone profiles reached; forget an unused profile first"
-                    .into(),
-            );
-        }
-        let name = if let Some(ref explicit_name) = options.profile_name {
+        let profile_name = if let Some(ref explicit_name) = options.profile_name {
             let validated = validate_profile_name(explicit_name)?;
             if store
                 .profiles
@@ -863,52 +653,55 @@ where
             }
             validated
         } else {
-            unique_profile_name(
-                &sanitize_bluetooth_name(&peer.name),
-                &store.profiles,
-                None,
-            )
+            unique_profile_name(&sanitize_bluetooth_name(&peer.name), &store.profiles, None)
         };
-        let profile_id = format!("p{}", store.next_id);
-        store.next_id = store
-            .next_id
-            .checked_add(1)
-            .ok_or("Phone profile ID counter overflow")?;
+        let profile_id = next_profile_id(&mut store)?;
         let settings_path = profile_settings_path(state, &profile_id);
         let settings = DesktopSettings::default();
         // Strict per-phone isolation: new profiles always start from default
-        // display/audio preferences rather than copying another phone's file.
+        // display/audio preferences rather than copying another phone's settings.
         settings::save_settings(&settings_path, &settings)?;
-        store.profiles.push(PhoneProfile {
+        let profile = PhoneProfile {
             id: profile_id.clone(),
-            name: name.clone(),
+            name: profile_name.clone(),
             peer_address: peer.address,
-        });
+        };
+        store.profiles.push(profile);
         store.active_profile_id = Some(profile_id.clone());
         save_store(state, &store)?;
-        state.save_selected_peer(peer.address)?;
-        println!("Selected phone profile saved: {name}");
+        println!("Selected phone profile saved: {profile_name}");
         return Ok(ResolvedProfile {
             profile_id,
-            profile_name: name,
+            profile_name,
             peer_address: peer.address,
             mac,
             settings_path: Some(settings_path),
             settings,
-            migrated_from_single_peer,
         });
     }
 
-    let settings = load_legacy_settings(legacy_settings_path)?;
+    let settings = DesktopSettings::default();
     Ok(ResolvedProfile {
         profile_id: String::new(),
         profile_name: sanitize_bluetooth_name(&peer.name),
         peer_address: peer.address,
         mac,
-        settings_path: legacy_settings_path.map(Path::to_path_buf),
+        settings_path: None,
         settings,
-        migrated_from_single_peer: false,
     })
+}
+
+
+fn next_profile_id(store: &mut PhoneProfileStore) -> Result<String, Box<dyn Error>> {
+    if store.profiles.len() >= MAX_PROFILES {
+        return Err("Maximum number of saved phone profiles reached; forget an unused profile first".into());
+    }
+    let id = format!("p{}", store.next_id);
+    store.next_id = store
+        .next_id
+        .checked_add(1)
+        .ok_or("Phone profile ID counter overflow")?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -924,7 +717,7 @@ pub fn switch_impact(
     let audio_output_changed = (current_settings.audio_backend, &current_settings.audio_device)
         != (target_settings.audio_backend, &target_settings.audio_device);
     let reconnect_required =
-        peer_changed || display_negotiation_changed || audio_input_changed;
+        peer_changed || display_negotiation_changed || audio_input_changed || audio_output_changed;
     ProfileSwitchImpact {
         peer_changed,
         display_negotiation_changed,
@@ -966,9 +759,6 @@ mod tests {
             Self { root, state }
         }
 
-        fn legacy_settings_path(&self) -> PathBuf {
-            self.root.join("config").join(SETTINGS_FILE_NAME)
-        }
     }
 
     impl Drop for TempState {
@@ -979,84 +769,6 @@ mod tests {
 
     fn verify_any(peer: &PairedPeer) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
         Ok(mac_from_raw(peer.address)?)
-    }
-
-    #[test]
-    fn migrates_legacy_single_peer_and_settings_without_secrets_or_mic_opt_in() {
-        let env = TempState::new();
-        let legacy_addr = 0x123456789abc_u64;
-        env.state.save_selected_peer(legacy_addr).unwrap();
-
-        let legacy_path = env.legacy_settings_path();
-        let mut legacy_settings = DesktopSettings::default();
-        legacy_settings.display_width = 1280;
-        legacy_settings.display_height = 720;
-        legacy_settings.fps = 60;
-        legacy_settings.microphone_device = Some("USB Desk Mic".into());
-        legacy_settings.audio_device = Some("Car Speakers".into());
-        settings::save_settings(&legacy_path, &legacy_settings).unwrap();
-
-        let peers = vec![PairedPeer {
-            name: "Alex's iPhone".into(),
-            address: legacy_addr,
-            phone_class: true,
-        }];
-        let resolved = resolve_phone_profile(
-            Some(&env.state),
-            Some(&legacy_path),
-            &PeerOptions::default(),
-            &peers,
-            verify_any,
-            |_| unreachable!("remembered peer should resolve without picker"),
-        )
-        .unwrap();
-
-        assert!(resolved.migrated_from_single_peer);
-        assert_eq!(resolved.profile_id, "p1");
-        assert_eq!(resolved.profile_name, "Alex's iPhone");
-        assert_eq!(resolved.peer_address, legacy_addr);
-        assert_eq!(resolved.settings, legacy_settings);
-
-        let store_raw = fs::read_to_string(store_path(&env.state)).unwrap();
-        assert!(!store_raw.contains("password"));
-        assert!(!store_raw.contains("microphone_enabled"));
-
-        let profile_path = profile_settings_path(&env.state, "p1");
-        let profile_raw = fs::read_to_string(&profile_path).unwrap();
-        assert!(!profile_raw.contains("microphone_enabled"));
-        assert!(!profile_raw.contains("password"));
-        // Legacy global settings remain intact for rollback.
-        assert_eq!(
-            settings::load_settings(&legacy_path).unwrap(),
-            legacy_settings
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let store_mode = fs::metadata(store_path(&env.state))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            let prof_mode = fs::metadata(&profile_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(store_mode, 0o600);
-            assert_eq!(prof_mode, 0o600);
-        }
-
-        // Second load uses existing phone-profiles.json and is idempotent.
-        let second = resolve_phone_profile(
-            Some(&env.state),
-            Some(&legacy_path),
-            &PeerOptions::default(),
-            &peers,
-            verify_any,
-            |_| unreachable!(),
-        )
-        .unwrap();
-        assert!(!second.migrated_from_single_peer);
-        assert_eq!(second.profile_id, "p1");
-        assert_eq!(second.settings, legacy_settings);
     }
 
     #[test]
@@ -1078,7 +790,6 @@ mod tests {
         // Pick phone A ("Work iPhone") and customize its display/audio preferences.
         let phone_a = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1101,7 +812,6 @@ mod tests {
         // Pick phone B with explicit --choose-phone and custom --profile-name.
         let phone_b = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 choose: true,
                 profile_name: Some("Weekend Car".into()),
@@ -1125,7 +835,6 @@ mod tests {
         // Switch back to Phone A by name: verifies isolation both ways.
         let back_to_a = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 select_profile: Some("work iphone".into()),
                 ..PeerOptions::default()
@@ -1140,7 +849,6 @@ mod tests {
 
         let back_to_b = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 select_profile: Some("Weekend Car".into()),
                 ..PeerOptions::default()
@@ -1169,7 +877,6 @@ mod tests {
         };
         resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &[peer_a.clone(), peer_b.clone()],
             verify_any,
@@ -1178,7 +885,6 @@ mod tests {
         .unwrap();
         resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 choose: true,
                 ..PeerOptions::default()
@@ -1192,7 +898,6 @@ mod tests {
         // Active Phone B is deleted from Windows Bluetooth pairings while Phone A remains paired.
         let err = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &[peer_a.clone()],
             verify_any,
@@ -1209,7 +914,6 @@ mod tests {
         // Explicit --phone "Phone B" also fails closed when Phone B is unpaired.
         let explicit_err = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 select_profile: Some("Phone B".into()),
                 ..PeerOptions::default()
@@ -1232,7 +936,6 @@ mod tests {
         }];
         let first = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1245,7 +948,6 @@ mod tests {
 
         let cancel_err = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 choose: true,
                 ..PeerOptions::default()
@@ -1259,7 +961,6 @@ mod tests {
 
         let resumed = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1289,7 +990,6 @@ mod tests {
 
         let p1 = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1298,7 +998,6 @@ mod tests {
         .unwrap();
         let p2 = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 choose: true,
                 ..PeerOptions::default()
@@ -1314,7 +1013,6 @@ mod tests {
         assert!(!p2.settings_path.as_ref().unwrap().exists());
         assert!(p1.settings_path.as_ref().unwrap().exists());
         assert!(env.state.homekit_db().exists());
-        assert_eq!(env.state.load_selected_peer().unwrap(), None);
 
         let listed = list_profiles_readonly(&env.state).unwrap();
         assert_eq!(listed, vec![("Phone One".to_owned(), false)]);
@@ -1322,7 +1020,6 @@ mod tests {
         // Because active profile was forgotten, Phone One is NOT auto-activated.
         let err = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1334,7 +1031,6 @@ mod tests {
         // Re-activating Phone One explicitly preserves its saved profile, then forget_active cleans it.
         resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 select_profile: Some("Phone One".into()),
                 ..PeerOptions::default()
@@ -1370,7 +1066,6 @@ mod tests {
         ];
         let p1 = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions::default(),
             &peers,
             verify_any,
@@ -1379,7 +1074,6 @@ mod tests {
         .unwrap();
         let p2 = resolve_phone_profile(
             Some(&env.state),
-            None,
             &PeerOptions {
                 choose: true,
                 ..PeerOptions::default()
@@ -1437,7 +1131,7 @@ mod tests {
             fs::write(&outside, "{}").unwrap();
             symlink(&outside, store_path(&env.state)).unwrap();
             assert!(
-                load_store_with_migration(&env.state, None, &[]).is_err()
+                load_store(&env.state).is_err()
             );
         }
     }
