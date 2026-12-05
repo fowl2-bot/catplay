@@ -996,10 +996,15 @@ fn run_source_combined(
                     }
                 }
             }
-            if lab.visible && window.is_active() {
-                if let Some((_,dy))=window.get_scroll_wheel() {
-                    if dy.is_finite() && dy!=0. { lab.scroll((-dy.round() as i32).clamp(-12,12)); }
+            let mut scroll_wheel = 0i32;
+            if let Some((_, dy)) = window.get_scroll_wheel() {
+                if dy.is_finite() && dy != 0.0 {
+                    scroll_wheel = (-dy.round() as i32).clamp(-12, 12);
                 }
+            }
+            if lab.visible && window.is_active() && scroll_wheel != 0 {
+                lab.scroll(scroll_wheel);
+                scroll_wheel = 0;
             }
             lab_mouse_down=mouse_down;
             lab.tick(now_ms,window.is_active(),&*source);
@@ -1244,6 +1249,14 @@ fn run_source_combined(
                             if crate::diagnostics::video_input() || crate::diagnostics::controls() { eprintln!("input_control: origin=key action={action:?} accepted={accepted}"); }
                         }
                     }
+                    if scroll_wheel != 0 && !ui_visible {
+                        let steps = scroll_wheel.clamp(-12, 12);
+                        let action = crate::input::Action::Rotate(steps.clamp(-127, 127) as i8);
+                        let accepted = source.send_control(generation, action);
+                        if crate::diagnostics::video_input() || crate::diagnostics::controls() {
+                            eprintln!("input_control: origin=wheel action={action:?} accepted={accepted}");
+                        }
+                    }
                 }
             }
             #[cfg(target_os = "windows")]
@@ -1252,6 +1265,14 @@ fn run_source_combined(
                     for action in native_actions {
                         let accepted = source.send_control(generation, action);
                         if crate::diagnostics::video_input() || crate::diagnostics::controls() { eprintln!("input_control: origin=native action={action:?} accepted={accepted}"); }
+                    }
+                    if !sampled_controls && !modified && scroll_wheel != 0 && !ui_visible {
+                        let steps = scroll_wheel.clamp(-12, 12);
+                        let action = crate::input::Action::Rotate(steps.clamp(-127, 127) as i8);
+                        let accepted = source.send_control(generation, action);
+                        if crate::diagnostics::video_input() || crate::diagnostics::controls() {
+                            eprintln!("input_control: origin=wheel action={action:?} accepted={accepted}");
+                        }
                     }
                 }
             }
