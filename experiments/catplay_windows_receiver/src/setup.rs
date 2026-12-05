@@ -162,7 +162,7 @@ mod native {
     }
 
     enum Prepared {
-        Checked,
+        Checked(String),
         Launch(Config, Launch),
     }
     struct Running {
@@ -373,6 +373,63 @@ mod native {
         })
     }
 
+    fn readiness_report(c: &Config) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push("Readiness checks (non-invasive; no radio/network changes, no microphone capture, no port reservation):".into());
+
+        // WLAN/signer/phone are validated by prepare() before this report is built.
+        lines.push("WLAN: OK (selected interface/SSID snapshot read).".into());
+        lines.push("Local signer: OK (MFi credentials readable).".into());
+
+        // Audio output endpoint (enumeration only; no stream opened, no mic capture).
+        #[cfg(windows)]
+        {
+            use windows::Win32::Media::Audio::{eConsole, eRender, DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator};
+            use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+            let audio = (|| -> Result<String, String> {
+                unsafe {
+                    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| format!("unknown (audio endpoint enumeration unavailable: {e})"))?;
+                    let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                        .map_err(|e| format!("unknown (audio output enumeration failed: {e})"))?;
+                    let count = collection.GetCount()
+                        .map_err(|e| format!("unknown (audio output count failed: {e})"))?;
+                    let default = enumerator.GetDefaultAudioEndpoint(eRender, eConsole);
+                    match (count, default) {
+                        (0, _) => Err("unavailable (no active audio output endpoint)".into()),
+                        (n, Ok(_)) => Ok(format!("OK ({n} active output endpoint(s); default endpoint present)")),
+                        (n, Err(e)) => Ok(format!("warning ({n} active output endpoint(s); default endpoint unavailable: {e})")),
+                    }
+                }
+            })();
+            match audio {
+                Ok(msg) => lines.push(format!("Audio output: {msg}")),
+                Err(msg) if msg.starts_with("unavailable") => lines.push(format!("Audio output: FAIL - {msg}")),
+                Err(msg) => lines.push(format!("Audio output: {msg}")),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            lines.push("Audio output: unknown (non-Windows build)".into());
+        }
+
+        // Video backend: report compiled/runtime probe without creating a swapchain/window.
+        #[cfg(windows)]
+        {
+            lines.push("Video backend: D3D11-capable Windows build expected; runtime adapter/D3D11 device not probed (non-invasive check does not create graphics device).".into());
+        }
+        #[cfg(not(windows))]
+        {
+            lines.push("Video backend: unknown (non-Windows build)".into());
+        }
+
+        // Listener/port requirements: cannot probe without reserving ports.
+        lines.push("Listener ports: unknown (not probed; readiness avoids port reservation/listener startup).".into());
+        lines.push(format!("State directory: {}", c.state));
+        lines.push("No radio/network changes were made and no microphone was captured.".into());
+        lines
+    }
+
     fn prepare(c: Config, operation: Preflight) -> Result<Prepared, Box<dyn Error>> {
         use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
         struct Apartment;
@@ -387,11 +444,13 @@ mod native {
             return Err("The local MFi certificate is empty. Select a valid credential directory.".into());
         }
         let Preflight::Start(manual) = operation else {
+            let mut report = readiness_report(&c);
             if let Some(ref profile_name) = c.phone_profile {
                 if !c.choose_phone && !c.all_paired {
                     let paths = catplay_carplay_rx_gadget::WirelessIdentityPaths::new(c.state.as_str());
                     crate::lan::check_profile_ready(&paths, profile_name)?;
-                    return Ok(Prepared::Checked);
+                    report.insert(3, format!("Paired phone profile: OK ({profile_name})"));
+                    return Ok(Prepared::Checked(report.join("\n")));
                 }
             }
             if !crate::lan::has_paired_phone_candidate(c.all_paired)
@@ -399,7 +458,8 @@ mod native {
             {
                 return Err("No paired phone candidate. Pair the iPhone in Windows, then retry readiness.".into());
             }
-            return Ok(Prepared::Checked);
+            report.insert(3, "Paired phone candidate: OK (at least one candidate available)".into());
+            return Ok(Prepared::Checked(report.join("\n")));
         };
         let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
         Ok(Prepared::Launch(c, Launch { args, password }))
@@ -547,10 +607,10 @@ mod native {
             Action::None=>{},
             Action::Cancelled=>{controls(h,false,false);receiver_status(h,"Setup check cancelled.");},
             Action::Status(msg)=>receiver_status(h, msg),
-            Action::Prepared(Ok(Prepared::Checked), _) => {
+            Action::Prepared(Ok(Prepared::Checked(report)), _) => {
                 controls(h, false, false);
-                receiver_status(h, "WLAN, signer and paired-device checks passed.");
-                alert(h, "WLAN, local signer and at least one paired-device candidate are available. The receiver is stopped. Start to check the passphrase, select or confirm the phone, and open the live endpoints.");
+                receiver_status(h, "Readiness checks completed (see details).");
+                alert(h, &report);
             }
             Action::Prepared(result,path)=>{
                 let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|prepared| {
