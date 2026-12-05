@@ -162,8 +162,6 @@ type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 struct DpiRect {left:i32,top:i32,right:i32,bottom:i32}
-#[repr(C)]
-struct DpiMonitorInfo {size:u32,monitor:DpiRect,work:DpiRect,flags:u32}
 #[link(name = "user32")]
 unsafe extern "system" {
     unsafe fn GetPointerInfo(pointerId: u32, pointerInfo: *mut POINTER_INFO) -> BOOL;
@@ -180,8 +178,6 @@ unsafe extern "system" {
     unsafe fn SetCapture(hWnd: HWND) -> HWND;
     unsafe fn SetWindowPos(hWnd:HWND,after:HWND,x:i32,y:i32,cx:i32,cy:i32,flags:u32)->BOOL;
     unsafe fn GetWindowLongW(hWnd:HWND,index:i32)->i32;
-    unsafe fn MonitorFromRect(rect:*const DpiRect,flags:u32)->isize;
-    unsafe fn GetMonitorInfoW(monitor:isize,info:*mut DpiMonitorInfo)->BOOL;
     unsafe fn GetCapture() -> HWND;
     unsafe fn ReleaseCapture() -> BOOL;
 }
@@ -231,10 +227,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
         let mut target=suggested;
         let fullscreen=style&0x80000000!=0 && style&0x00cf0000==0;
         if fullscreen {
-            let monitor=unsafe{MonitorFromRect(&suggested,2)};
-            let mut info=DpiMonitorInfo{size:std::mem::size_of::<DpiMonitorInfo>() as u32,monitor:DpiRect::default(),work:DpiRect::default(),flags:0};
-            if monitor==0 || unsafe{GetMonitorInfoW(monitor,&mut info)}==0{return result;}
-            target=info.monitor;
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+            let monitor=unsafe{MonitorFromRect(&suggested as *const DpiRect as *const windows::Win32::Foundation::RECT, MONITOR_DEFAULTTONEAREST)};
+            if !monitor.is_invalid() {
+                let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32, ..Default::default()};
+                if unsafe{GetMonitorInfoW(monitor,&mut info)}.as_bool() {
+                    target=DpiRect{left:info.rcMonitor.left,top:info.rcMonitor.top,right:info.rcMonitor.right,bottom:info.rcMonitor.bottom};
+                } else {
+                    return result;
+                }
+            } else {
+                return result;
+            }
         }
         if target.right>target.left && target.bottom>target.top {
             unsafe{SetWindowPos(hwnd,0,target.left,target.top,target.right-target.left,target.bottom-target.top,0x0004|0x0010);}
