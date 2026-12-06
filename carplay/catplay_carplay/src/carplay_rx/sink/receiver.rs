@@ -35,7 +35,7 @@ use crate::{
     msg::{
         Command, CommandError, CommandIApSendMessage, ControllerFeature, ExtendedFeature, HevcInfo, InfoMessage, InfoMessageResponse,
         InfoMessageTxtAirPlayResponse, InitialSetup, InitialSetupResponse, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
-        StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
+        StreamDescriptionResponse, StreamDescriptionScreen, StreamFeedback, StreamType, TeardownPayload,
     },
     pairing::PairingHelperRx,
     rtp::RtpReceiver,
@@ -540,7 +540,7 @@ impl AirPlayReceiver {
 
             (Post, "/command") => self.respond_command(req, resp).await?,
             (Post, "/diag-info") => Err(HttpStatus::NotFound)?,
-            (Post, "/feedback") => Err(HttpStatus::Ok)?,
+            (Post, "/feedback") => self.respond_feedback(req, resp)?,
             (Post, "/info") => self.respond_info(req, resp).await?,
             (Post, "/audio-mode") => Err(HttpStatus::Ok)?,
             (Post, _) => Err(HttpStatus::NotFound)?,
@@ -579,6 +579,31 @@ impl AirPlayReceiver {
             warn!("Ignoring AirPlay SET_PARAMETER payload: {}", body.trim_end());
         }
 
+        Ok(())
+    }
+
+    fn respond_feedback(&mut self, req: &RtspRequest, _resp: &mut RtspResponse) -> RtspResult<()> {
+        // Normal CarPlay audio is scheduled by arrival-time pacing against the
+        // negotiated latency buffer (RtpPlayer), not by mapping RTP timestamps
+        // through the media clock. /feedback is accepted for protocol
+        // compatibility; timestamp fields are parsed for diagnostics but do not
+        // drive audio PTS scheduling on this path.
+        match req.get_plist::<StreamFeedback>() {
+            Ok(feedback) => {
+                debug!(
+                    "Accepted /feedback for {:?} stream_id={}: sample_time={:?} timestamp={:?} timestamp_raw_ns={:?} sr={:?}",
+                    feedback.stream_type,
+                    feedback.stream_connection_id,
+                    feedback.sample_time,
+                    feedback.timestamp,
+                    feedback.timestamp_raw_ns,
+                    feedback.sr
+                );
+            }
+            Err(err) => {
+                debug!("Accepted /feedback without parseable StreamFeedback payload: {err:?}");
+            }
+        }
         Ok(())
     }
 

@@ -294,4 +294,119 @@ mod tests {
             [crate::audio::RingSegment::Data(&[1, 2, 3, 4])]
         );
     }
+
+    /// Offline fixture (issue #641): synthetic RTP audio + RTCP time-sync
+    /// response + POST /feedback request against the receiver route. Asserts
+    /// the normal-audio timebase policy: arrival-time latency-buffer pacing
+    /// for audio, media clock usable where negotiated, unsynchronized remote
+    /// clock input fails closed, and feedback is accepted on the route as
+    /// diagnostics (not audio PTS), with or without a parseable payload.
+    #[tokio::test]
+    async fn normal_audio_timebase_policy_fixture() {
+        use crate::{
+            carplay_rx::{
+                AirPlayReceiverProfile, AirPlayReceiverSink,
+                sink::{AirPlayReceiver, AirPlayServerShared},
+            },
+            clock::{MediaClock, MediaClockProxy, MediaClockSession, NtpU64, RtcpTimeSyncPacket},
+            msg::{StreamFeedback, StreamType},
+            rtsp_frame::{HttpStatus, RtspMethod, RtspRequest, RtspResponse},
+        };
+        use catplay_hap::HomekitStorageFile;
+        use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+        use macaddr::MacAddr6;
+        use std::sync::{Arc, Mutex};
+
+        struct RouteSink;
+        impl AsyncShutdown for RouteSink {}
+        impl EventSleeper for RouteSink {}
+        impl EventReconciler for RouteSink {
+            type Error = RtspError;
+        }
+        impl AirPlayReceiverSink for RouteSink {}
+
+        // --- synthetic RTP audio (arrival-time pacing, no media-clock PTS) ---
+        let playback = Arc::new(Mutex::new(Playback::default()));
+        let mut session = RtpSession::new_with_cipher(
+            RtpCipher::None,
+            Duration::from_millis(20),
+            Decoder,
+            Box::new(Player(playback.clone())),
+        )
+        .unwrap();
+        // no timestamp negotiation / no media clock: start is driven by latency buffer only
+        assert!(matches!(session.start_deadline, Deadline::Never));
+        let header = RtpHeader::from_buf(&[0x80, 0x60, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+        let mut packet = header.to_buf().to_vec();
+        packet.extend_from_slice(&[10, 20, 30, 40]);
+        session.on_recv(&mut packet).unwrap();
+        let events = playback.lock().unwrap().events.clone();
+        assert_eq!(events, [AudioPlayerEvent::Anchor, AudioPlayerEvent::AddedDataToRing]);
+        // start deadline is set from arrival-time buffer (latency), not a media-clock PTS
+        assert!(session.player.as_ref().unwrap().start_deadline().is_some());
+
+        // --- RTCP time-sync response + media clock (used where negotiated) ---
+        let clock_session = Arc::new(Mutex::new(MediaClockSession::new()));
+        let clock = MediaClockProxy::new(clock_session.clone());
+        assert!(!clock.is_synchronized());
+        // unsynchronized input fails closed
+        assert!(clock.decode_remote(NtpU64(0x0000_0001_0000_0000)).is_none());
+        assert!(clock.encode_remote(std::time::Instant::now()).is_none());
+
+        // Feed synthetic RTCP time-sync responses until synchronized.
+        for i in 0..8u64 {
+            let base = 1_000_000_000u64 + i * 10_000_000;
+            let t1 = NtpU64(base);
+            let t2 = NtpU64(base + 5_000_000);
+            let t3 = NtpU64(base + 5_100_000);
+            let resp = RtcpTimeSyncPacket::build_response(t1, t2, t3);
+            let wire = resp.serialize();
+            let parsed = RtcpTimeSyncPacket::parse(&wire).expect("synthetic RTCP time-sync parses");
+            clock_session.lock().unwrap().feed(parsed);
+        }
+        assert!(clock.is_synchronized(), "media clock synchronizes after RTCP time-sync responses");
+        assert!(clock.decode_remote(NtpU64(1_005_000_000)).is_some(), "synchronized clock decodes remote timestamps");
+
+        // --- POST /feedback route (diagnostics-only; not used for audio PTS mapping) ---
+        let feedback = StreamFeedback {
+            sr: Some(44100.0),
+            stream_type: StreamType::MainAudio,
+            stream_connection_id: 42,
+            sample_time: Some(48_000),
+            timestamp: Some(1_234_567),
+            timestamp_raw_ns: Some(9_000_000_000),
+        };
+        assert_eq!(feedback.stream_connection_id, 42);
+        assert_eq!(feedback.sample_time, Some(48_000));
+        assert_eq!(feedback.timestamp_raw_ns, Some(9_000_000_000));
+
+        // The normal audio path accepts feedback as diagnostics via the
+        // POST /feedback route; it does not map these timestamps into audio
+        // PTS scheduling.
+        let mut receiver = AirPlayReceiver::new(
+            "lo",
+            MacAddr6::from([0; 6]),
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            Box::new(RouteSink),
+            AirPlayReceiverProfile::CarPlay,
+        );
+
+        // Parseable StreamFeedback plist payload is accepted with 200.
+        let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+        req.set_plist(feedback).unwrap();
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        assert_eq!(resp.status, HttpStatus::Ok);
+
+        // Unparseable payload is still accepted with 200.
+        let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+        req.payload.extend_from_slice(b"not-a-binary-plist");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        assert_eq!(resp.status, HttpStatus::Ok);
+
+        assert!(session.player.as_ref().unwrap().start_deadline().is_some());
+    }
 }
