@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
 use catplay_hap::HomekitStorageRef;
@@ -29,6 +29,9 @@ pub struct AirPlayServer {
     inviter: Option<CarPlayInviter>,
 
     listener_handle: Option<TcpServer<RtspReceiver<AirPlayReceiver>>>,
+    // The exact scoped address set the active listener is bound to. Empty when
+    // the platform binds by interface name rather than per address.
+    bound_addresses: Vec<SocketAddr>,
     shared: AirPlayServerShared,
     sink: AirPlayReceiverSinkCallback,
     profile: AirPlayReceiverProfile,
@@ -55,6 +58,7 @@ impl AirPlayServer {
             bonjour: None,
             inviter: None,
             listener_handle: None,
+            bound_addresses: Vec::new(),
             shared,
             profile,
             sink: Arc::new(move || Box::new((sink)())),
@@ -84,17 +88,25 @@ impl AirPlayServer {
         let listener = TcpServer::bind_iface(&self.iface, self.port, factory)?;
         #[cfg(windows)]
         let listener = {
+            let addresses = catplay_netif::local_addresses(&self.iface, self.port)?;
             let mut listeners = Vec::new();
-            for address in catplay_netif::local_addresses(&self.iface, self.port)? {
+            for address in &addresses {
                 let listener = std::net::TcpListener::bind(address)?;
                 listener.set_nonblocking(true)?;
                 listeners.push(listener);
             }
+            self.bound_addresses = addresses;
             TcpServer::new_with_listeners(listeners, factory)?
         };
         self.listener_handle.replace(listener);
 
         Ok(())
+    }
+
+    /// The exact scoped address set the active listener is bound to. Empty when
+    /// the platform binds by interface name rather than per address.
+    pub fn bound_addresses(&self) -> &[SocketAddr] {
+        &self.bound_addresses
     }
 
     pub fn start_advertise(&mut self) -> io::Result<()> {
