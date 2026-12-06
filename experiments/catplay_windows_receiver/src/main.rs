@@ -30,6 +30,8 @@ mod diagnostic_log;
 mod log_server;
 mod control;
 mod launcher;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod listener_readiness;
 mod phone_profiles;
 #[cfg(windows)]
 mod tray;

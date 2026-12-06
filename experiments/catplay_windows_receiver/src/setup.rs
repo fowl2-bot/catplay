@@ -560,7 +560,11 @@ mod native {
         }
 
         // Listener/port requirements: cannot probe without reserving ports.
-        lines.push("Listener ports: unknown (not probed; readiness avoids port reservation/listener startup).".into());
+        // Read-only check of the OS listener table. Nothing is bound or listened on.
+        lines.push(
+            crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT)
+                .report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT),
+        );
         lines.push(format!("State directory: {}", c.state));
         lines.push("No radio/network changes were made and no microphone was captured.".into());
         lines
@@ -597,6 +601,10 @@ mod native {
             report.insert(3, "Paired phone candidate: OK (at least one candidate available)".into());
             return Ok(Prepared::Checked(report.join("\n")));
         };
+        let listener = crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT);
+        if listener.blocks_start() {
+            return Err(listener.report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT).into());
+        }
         let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
         Ok(Prepared::Launch(c, Launch { args, password }))
     }
