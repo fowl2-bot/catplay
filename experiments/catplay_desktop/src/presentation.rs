@@ -18,6 +18,53 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Keep the existing models and renderers while moving tool input/paint to
+// independent native windows. The fixed raster stays allocated until after
+// its Window is destroyed (minifb's Win32 paint callback retains its pointer).
+struct ToolWindow {
+    window: Window,
+    pixels: Box<[u32]>,
+    last_paint: Option<Instant>,
+}
+impl ToolWindow {
+    const SIZE: (usize, usize) = (960, 640);
+    fn open(title: &str) -> Result<Self, minifb::Error> {
+        let mut window = Window::new(title, Self::SIZE.0, Self::SIZE.1, WindowOptions {
+            resize: true, scale_mode: ScaleMode::Stretch, ..Default::default()
+        })?;
+        window.set_target_fps(0);
+        let mut tool = Self { window, pixels: vec![0; Self::SIZE.0 * Self::SIZE.1].into_boxed_slice(), last_paint: None };
+        tool.window.update_with_buffer(&tool.pixels, Self::SIZE.0, Self::SIZE.1)?;
+        Ok(tool)
+    }
+    fn focused(&self) -> bool { self.window.is_open() && self.window.is_active() }
+    fn edges(&self) -> Vec<Key> {
+        if self.focused() { self.window.get_keys_pressed(KeyRepeat::No) } else { Vec::new() }
+    }
+    fn repeats(&self, edges: &[Key]) -> Vec<Key> {
+        if !self.focused() { return Vec::new(); }
+        self.window.get_keys_pressed(KeyRepeat::Yes).into_iter()
+            .filter(|k| !edges.contains(k) && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right)).collect()
+    }
+    fn point(&self) -> Option<(usize, usize)> {
+        let (x,y) = self.window.get_unscaled_mouse_pos(MouseMode::Discard)?;
+        let (w,h) = self.window.get_size();
+        if w == 0 || h == 0 || x < 0. || y < 0. || x >= w as f32 || y >= h as f32 { return None; }
+        Some(((x * Self::SIZE.0 as f32 / w as f32) as usize,
+              (y * Self::SIZE.1 as f32 / h as f32) as usize))
+    }
+    fn paint(&mut self, render: impl FnOnce(&mut [u32], usize, usize)) -> Result<(), minifb::Error> {
+        let now = Instant::now();
+        if self.last_paint.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(33)) {
+            self.pixels.fill(0);
+            render(&mut self.pixels, Self::SIZE.0, Self::SIZE.1);
+            self.window.update_with_buffer(&self.pixels, Self::SIZE.0, Self::SIZE.1)?;
+            self.last_paint = Some(now);
+        } else { self.window.update(); }
+        Ok(())
+    }
+}
+
 struct VolumeSource {
     inner: Arc<dyn PresentationSource>,
     volume: Arc<AtomicU8>,
@@ -919,7 +966,9 @@ fn run_source_combined(
     let mut lab = crate::lab::Lab::default();
     let mut lab_mouse_down = false;
     let mut projection_mouse_fenced = false;
-    let mut lab_cpu_stamp = None;
+    let mut lab_window: Option<ToolWindow> = None;
+    let mut settings_window: Option<ToolWindow> = None;
+    let mut settings_mouse_down = true;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
     let mut presented = 0u64;
@@ -950,16 +999,31 @@ fn run_source_combined(
         let mut idle_pixels = Vec::new();
         let mut idle_stamp = None;
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            let keys = window.get_keys_pressed(KeyRepeat::No);
-            let panel_was_visible = lab.visible || ui.as_deref().is_some_and(|panel| panel.visible());
-            if keys.contains(&Key::F2) {
+            // Each surface owns its own focus and key edges. A tool being open
+            // does not block the projection when the projection has focus.
+            if lab_window.as_ref().is_some_and(|tool| !tool.window.is_open()) {
+                lab_window = None;
+                if lab.visible { lab.toggle(); }
+            }
+            if settings_window.as_ref().is_some_and(|tool| !tool.window.is_open()) {
+                settings_window = None;
                 if let Some(panel) = ui.as_deref_mut() { if panel.visible() { panel.toggle(); } }
-                lab.toggle();
-            } else if lab.visible && keys.contains(&Key::F1) {
-                lab.toggle();
-                if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
-            } else if lab.visible {
-                for key in keys.iter().filter(|_| window.is_active()) {
+            }
+            let keys = if window.is_active() { window.get_keys_pressed(KeyRepeat::No) } else { Vec::new() };
+            let lab_keys = lab_window.as_ref().map(ToolWindow::edges).unwrap_or_default();
+            let setting_keys = settings_window.as_ref().map(ToolWindow::edges).unwrap_or_default();
+            let lab_repeats = lab_window.as_ref().map(|tool| tool.repeats(&lab_keys)).unwrap_or_default();
+            let setting_repeats = settings_window.as_ref().map(|tool| tool.repeats(&setting_keys)).unwrap_or_default();
+            let panel_was_visible = !window.is_active();
+            let settings_was_open = settings_window.is_some();
+            let toggle_lab = keys.contains(&Key::F2) || lab_keys.contains(&Key::F2) || setting_keys.contains(&Key::F2);
+            let toggle_settings = keys.contains(&Key::F1) || lab_keys.contains(&Key::F1) || setting_keys.contains(&Key::F1);
+            if toggle_lab { lab.toggle(); }
+            if toggle_settings {
+                if let Some(panel) = ui.as_deref_mut() { panel.toggle(); }
+            }
+            if lab.visible && !toggle_lab {
+                for key in lab_keys.iter().chain(&lab_repeats) {
                     match key {
                         Key::Escape => lab.toggle(),
                         Key::Left => lab.navigate(-1),
@@ -971,17 +1035,37 @@ fn run_source_combined(
                         Key::F5 => lab.arm_command(crate::lab::Command::LimitUi),
                         Key::F7 => lab.arm_command(crate::lab::Command::RestoreUi),
                         Key::F9 => lab.arm_command(crate::lab::Command::TouchTest),
-                        Key::Enter if !keys.iter().any(|k| matches!(k, Key::F3|Key::F4|Key::F5|Key::F7|Key::F9)) => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
+                        Key::Enter if !lab_keys.iter().any(|k| matches!(k, Key::F3|Key::F4|Key::F5|Key::F7|Key::F9)) => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
                         Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
                         Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
                         _ => {}
                     }
                 }
-            } else if let Some(panel) = ui.as_deref_mut() {
+            }
+            if let Some(panel) = ui.as_deref_mut() {
+                panel.observe_projection_size(window.get_size());
                 panel.set_microphone_state(source.microphone_state());
                 panel.set_microphone_peak(panel.visible().then(|| source.microphone_peak_percent()).flatten());
-                for key in &keys {
-                    let action = panel.handle_key((*key).into());
+                let mouse_action = if let Some(tool) = settings_window.as_ref() {
+                    let down=tool.window.get_mouse_down(MouseButton::Left);
+                    let action=if tool.focused() && down && !settings_mouse_down && !toggle_settings {
+                        tool.point().map_or(crate::ui::UiAction::None,|point|panel.click(ToolWindow::SIZE,point))
+                    } else { crate::ui::UiAction::None };
+                    settings_mouse_down=down;
+                    if tool.focused() {
+                        if let Some((_,dy))=tool.window.get_scroll_wheel() {
+                            if dy.is_finite() { panel.scroll_rows((-dy.round() as i32).clamp(-12,12)); }
+                        }
+                    }
+                    action
+                } else { crate::ui::UiAction::None };
+                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((k, false))))
+                    .chain(setting_repeats.iter().map(|k| Some((k, true)))) {
+                    let action=match input {
+                        None => mouse_action,
+                        Some((key,true)) => panel.handle_key_repeat((*key).into()),
+                        Some((key,false)) => panel.handle_key((*key).into()),
+                    };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
                         crate::ui::UiAction::SaveRequested => {
@@ -1016,10 +1100,10 @@ fn run_source_combined(
                     }
                 }
                 let ui_visible = panel.visible();
-                if ui_visible && !panel_was_visible {
+                if ui_visible && !settings_was_open {
                     if let Some(native)=native_window.as_ref(){panel.set_monitors(native.monitors());}
                 }
-                if ui_visible && !panel_was_visible && device_scan.is_none() {
+                if ui_visible && !settings_was_open && device_scan.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     if std::thread::Builder::new().name("catplay-device-list".into()).spawn(move || {
                         let host = cpal::default_host();
@@ -1048,34 +1132,58 @@ fn run_source_combined(
             }
             let mouse_down = window.get_mouse_down(MouseButton::Left);
             let now_ms = start.elapsed().as_millis() as u64;
-            if lab.visible && panel_was_visible && window.is_active() && mouse_down && !lab_mouse_down {
-                if let Some((x,y)) = window.get_unscaled_mouse_pos(MouseMode::Discard) {
-                    let (w,h)=window.get_size();
-                    if x>=0. && y>=0. {
-                        if let Some(hit)=lab.hit(w,h,x as usize,y as usize) {
+            if lab.visible && lab_window.is_none() {
+                match ToolWindow::open("CatPlay - Receiver Lab") {
+                    Ok(tool) => { lab_window = Some(tool); lab_mouse_down = true; }
+                    Err(e) => { eprintln!("receiver_lab: cannot open window: {e}"); lab.toggle(); }
+                }
+            }
+            if !lab.visible { lab_window = None; }
+            if let Some(panel) = ui.as_deref_mut() {
+                if panel.visible() && settings_window.is_none() {
+                    match ToolWindow::open("CatPlay - Settings") {
+                        Ok(tool) => { settings_window = Some(tool); settings_mouse_down = true; }
+                        Err(e) => { eprintln!("settings: cannot open window: {e}"); panel.toggle(); }
+                    }
+                }
+                if !panel.visible() { settings_window = None; }
+            }
+            if let Some(tool) = lab_window.as_ref() {
+                let down = tool.window.get_mouse_down(MouseButton::Left);
+                if tool.focused() && down && !lab_mouse_down {
+                    if let Some((x,y)) = tool.point() {
+                        let (w,h) = ToolWindow::SIZE;
+                        if let Some(hit) = lab.hit(w,h,x,y) {
                             lab.click(hit,now_ms,&*source,config_path.and_then(|p|p.parent()));
                         }
                     }
                 }
+                if tool.focused() {
+                    if let Some((_,dy)) = tool.window.get_scroll_wheel() {
+                        if dy.is_finite() && dy != 0.0 { lab.scroll((-dy.round() as i32).clamp(-12,12)); }
+                    }
+                }
+                lab_mouse_down = down;
             }
-            let mut scroll_wheel = 0i32;
-            if let Some((_, dy)) = window.get_scroll_wheel() {
-                if dy.is_finite() && dy != 0.0 {
-                    scroll_wheel = (-dy.round() as i32).clamp(-12, 12);
+            lab.tick(now_ms,lab_window.as_ref().is_some_and(ToolWindow::focused),&*source);
+            if let Some(tool) = lab_window.as_mut() {
+                if let Err(e) = tool.paint(|pixels,w,h| lab.render(pixels,w,h)) {
+                    eprintln!("receiver_lab: window update failed: {e}"); lab.toggle();
                 }
             }
-            if lab.visible && window.is_active() && scroll_wheel != 0 {
-                lab.scroll(scroll_wheel);
-                scroll_wheel = 0;
+            if let (Some(tool), Some(panel)) = (settings_window.as_mut(), ui.as_deref_mut()) {
+                if let Err(e) = tool.paint(|pixels,w,h| panel.render(pixels,w,h)) {
+                    eprintln!("settings: window update failed: {e}"); panel.toggle();
+                }
             }
-            lab_mouse_down=mouse_down;
-            lab.tick(now_ms,window.is_active(),&*source);
-            let ui_visible = lab.visible || ui.as_deref().is_some_and(|p| p.visible());
-            // A mouse press that began on a local UI must never become a
-            // projection touch when that UI closes.
+            let mut scroll_wheel = 0i32;
+            if let Some((_,dy)) = window.get_scroll_wheel() {
+                if dy.is_finite() && dy != 0.0 { scroll_wheel = (-dy.round() as i32).clamp(-12,12); }
+            }
+            let ui_visible = !window.is_active() || toggle_lab || toggle_settings;
+            // Fence any press across focus changes, not merely because a tool exists.
             if ui_visible || panel_was_visible { projection_mouse_fenced = true; }
             else if !mouse_down { projection_mouse_fenced=false; }
-            if !lab.visible { lab_cpu_stamp = None; }
             // Geometry can change on a confirmed reconnect while the UI window
             // remains open. Reset decoder/queued raster/touch before decoding
             // against the new geometry. minifb accepts new raster dimensions
@@ -1106,7 +1214,7 @@ fn run_source_combined(
             }
             // Escape closes an open settings panel without also exiting the
             // application; use the key edge, not its held state.
-            if !panel_was_visible && !ui_visible && keys.contains(&Key::Escape) {
+            if window.is_active() && !panel_was_visible && !ui_visible && keys.contains(&Key::Escape) {
                 break;
             }
             if pending
@@ -1492,9 +1600,7 @@ fn run_source_combined(
             if let Some(presenter) = gpu_presenter.as_mut() {
                 use crate::gpu_present::Content;
                 let size = window.get_size();
-                let content = if lab.visible { Content::Lab { revision: lab.revision() } }
-                    else if ui_visible { Content::Settings }
-                    else if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
+                let content = if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
                     else if idle { Content::Idle { disconnected: projected_before } }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
@@ -1502,16 +1608,6 @@ fn run_source_combined(
                         if size.0 > 7680 || size.1 > 4320 { return Err("projection window too large".into()); }
                         overlay_buf.resize(size.0 * size.1, 0);
                         crate::ui::render_idle(&mut overlay_buf, size, projected_before, ui.is_some());
-                        Some(overlay_buf.as_slice())
-                    } else if ui_visible && size.0 > 0 && size.1 > 0 {
-                        if size.0 > 7680 || size.1 > 4320 { return Err("settings window too large".into()); }
-                        overlay_buf.resize(size.0*size.1,0);
-                        if lab.visible {
-                            overlay_buf.fill(0);
-                            lab.render(&mut overlay_buf,size.0,size.1);
-                            for pixel in &mut overlay_buf { *pixel |= 0xff000000; }
-                        } else if let Some(panel) = ui.as_deref_mut() { panel.render_overlay(&mut overlay_buf,size.0,size.1); }
-                        else { overlay_buf.fill(0); }
                         Some(overlay_buf.as_slice())
                     } else { None };
                     let frame = source_frame.and_then(|f| f.gpu.as_ref());
@@ -1548,24 +1644,6 @@ fn run_source_combined(
             }
             if gpu_handled {
                 // Swap-chain submission already handled.
-            } else if lab.visible {
-                let (ow, oh) = window.get_size();
-                if ow > 0 && oh > 0 && ow <= 7680 && oh <= 4320 {
-                    let stamp = (lab.revision(), ow, oh);
-                    if lab_cpu_stamp != Some(stamp) {
-                        overlay_buf.resize(ow * oh,0);
-                        lab.render(&mut overlay_buf,ow,oh);
-                        window.update_with_buffer(&overlay_buf,ow,oh)?;
-                        lab_cpu_stamp = Some(stamp);
-                    } else { window.update(); }
-                } else { window.update(); }
-            } else if ui_visible {
-                let (pixels, ow, oh) = source_frame.map(|f| (f.pixels.as_slice(), f.width, f.height)).unwrap_or((blank.as_slice(), w, h));
-                overlay_buf.clear();
-                overlay_buf.extend_from_slice(pixels);
-                if let Some(panel) = ui.as_deref_mut() { panel.render(&mut overlay_buf, ow, oh); }
-                window.update_with_buffer(&overlay_buf, ow, oh)?;
-                if source_frame.is_some() { stats.submissions += 1; }
             } else if let Some(f) = source_frame {
                 window.update_with_buffer(&f.pixels, f.width, f.height)?;
                 stats.submissions += 1;
@@ -1598,7 +1676,7 @@ fn run_source_combined(
                 stats.submissions += 1;
             }
             if !gpu_handled {
-                submitted_fresh = !lab.visible && fresh_frame && source_frame.is_some();
+                submitted_fresh = fresh_frame && source_frame.is_some();
                 pacing.submission(submit_started,Instant::now(),
                     if submitted_fresh { shown_deadline.zip(source_frame).map(|(due,f)| (f.generation,due)) } else { None },
                     frame_period_ms);
