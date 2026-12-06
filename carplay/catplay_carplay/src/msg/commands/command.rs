@@ -188,7 +188,9 @@ mod tests {
     #[test]
     fn update_view_area_wire_payload_is_an_index_not_a_rectangle() {
         let cmd = Command::UpdateViewArea(super::super::CommandUpdateViewArea {
-            uuid: "display".into(), view_area_index: 1, animation_duration_millis: 250,
+            uuid: "display".into(),
+            view_area_index: 1,
+            animation_duration_millis: 250,
             adjacent_view_areas: vec![0],
         });
         let mut params = Dictionary::new();
