@@ -1,13 +1,40 @@
 use std::{
     num::NonZeroUsize,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use catplay_util::ModSeq;
 use log::{debug, trace, warn};
 
-use crate::audio::{RingBuffer, RingConsumer, RingProducer, codec::AudioDecoder};
+use crate::audio::{RingBuffer, RingConsumer, RingProducer, RingStats, codec::AudioDecoder};
 use crate::rtp::AsRtpPacket;
+
+fn audio_latency_diagnostics_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("CATPLAY_AUDIO_LATENCY_DIAGNOSTICS").as_deref() == Ok("1")
+            || std::env::var("CATPLAY_AUDIO_LATENCY_TRACE").as_deref() == Ok("1")
+    })
+}
+
+/// Cheap, allocation-free snapshot for audio latency diagnosis (default-off logging).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpPlayerStats {
+    pub buffer_ms: u64,
+    pub started: bool,
+    pub first_decode_ms: Option<u64>,
+    pub start_deadline_ms: Option<u64>,
+    pub first_ring_write_ms: Option<u64>,
+    pub decoded_packets: u64,
+    pub decoded_samples_total: u64,
+    pub gap_frames_total: u64,
+    pub late_packets: u64,
+    pub lost_packets: u64,
+    pub decode_errors: u64,
+    pub overflow_events: u64,
+    pub ring: Option<RingStats>,
+}
 
 /// Consumes RTP packets, performs de-jitter and codec decode, and manages producer side of audio ring buffer.
 pub struct RtpPlayer<T: AudioDecoder> {
@@ -22,6 +49,16 @@ pub struct RtpPlayer<T: AudioDecoder> {
     buffer_ms: Duration,
     _play: Option<Instant>,
     start: Option<Instant>,
+    created_at: Instant,
+    diag: bool,
+    first_decode_at: Option<Instant>,
+    first_ring_write_at: Option<Instant>,
+    decoded_packets: u64,
+    decoded_samples_total: u64,
+    gap_frames_total: u64,
+    late_packets: u64,
+    decode_errors: u64,
+    overflow_events: u64,
 
     is_legacy_buffering_stream: bool,
 }
@@ -53,6 +90,16 @@ impl<T: AudioDecoder> RtpPlayer<T> {
             buffer_ms: latency_ms,
             _play: None,
             start: None,
+            created_at: Instant::now(),
+            diag: audio_latency_diagnostics_enabled(),
+            first_decode_at: None,
+            first_ring_write_at: None,
+            decoded_packets: 0,
+            decoded_samples_total: 0,
+            gap_frames_total: 0,
+            late_packets: 0,
+            decode_errors: 0,
+            overflow_events: 0,
             is_legacy_buffering_stream: true, // TODO
         };
 
@@ -72,6 +119,26 @@ impl<T: AudioDecoder> RtpPlayer<T> {
 
     pub fn total_written(&mut self) -> usize {
         self.ring.stat().written
+    }
+
+    pub fn stats(&mut self) -> RtpPlayerStats {
+        let ring = self.ring.stat();
+        let ms = |i: Instant| i.saturating_duration_since(self.created_at).as_millis() as u64;
+        RtpPlayerStats {
+            buffer_ms: self.buffer_ms.as_millis() as u64,
+            started: self.start.is_some(),
+            first_decode_ms: self.first_decode_at.map(ms),
+            start_deadline_ms: self.start_deadline().map(ms),
+            first_ring_write_ms: self.first_ring_write_at.map(ms),
+            decoded_packets: self.decoded_packets,
+            decoded_samples_total: self.decoded_samples_total,
+            gap_frames_total: self.gap_frames_total,
+            late_packets: self.late_packets,
+            lost_packets: self.lost_counter,
+            decode_errors: self.decode_errors,
+            overflow_events: self.overflow_events,
+            ring: Some(ring),
+        }
     }
 
     // pub fn feedback(&mut self) -> (usize, Instant) {
@@ -117,6 +184,9 @@ impl<T: AudioDecoder> RtpPlayer<T> {
         if ts < last_decoded_ts {
             // This is informative for modern streams (supports_high_accuracy_timestamps) but super spammy for legacy streams
             // where iOS spams us with retransmissions constantly as a redundancy
+            if self.diag {
+                self.late_packets = self.late_packets.saturating_add(1);
+            }
             if self.is_legacy_buffering_stream {
                 debug!("Ignored late packet: {ts} vs {last_decoded_ts}");
             } else {
@@ -130,6 +200,9 @@ impl<T: AudioDecoder> RtpPlayer<T> {
             // we need to write a silence frame, repeated by the size of the gap.
             if ts_delta > 0 {
                 debug!("Before decoding, fill gap of {ts_delta}");
+                if self.diag {
+                    self.gap_frames_total = self.gap_frames_total.saturating_add(ts_delta as u64);
+                }
                 self.write_silence_gap(ts_delta as _);
             } else {
                 trace!("No gap fill required");
@@ -161,6 +234,9 @@ impl<T: AudioDecoder> RtpPlayer<T> {
 
         match decoded {
             Err(err) => {
+                if self.diag {
+                    self.decode_errors = self.decode_errors.saturating_add(1);
+                }
                 warn!("Ignoring packet ts={ts}, failed decode: {err}");
             }
             Ok((decoded_samples, consumed)) => {
@@ -185,8 +261,28 @@ impl<T: AudioDecoder> RtpPlayer<T> {
                 }
 
                 self.ring.write_commit(decoded_samples);
+                if self.first_ring_write_at.is_none() {
+                    self.first_ring_write_at = Some(decode_start);
+                }
                 if self.start.is_none() {
                     self.start.replace(decode_start);
+                    if self.first_decode_at.is_none() {
+                        self.first_decode_at = Some(decode_start);
+                    }
+                    if self.diag {
+                        if let Some(deadline) = self.start_deadline() {
+                            debug!(
+                                "RTP audio latency: first_decode_ms={} start_deadline_ms={} buffer_ms={}",
+                                decode_start.saturating_duration_since(self.created_at).as_millis(),
+                                deadline.saturating_duration_since(self.created_at).as_millis(),
+                                self.buffer_ms.as_millis()
+                            );
+                        }
+                    }
+                }
+                if self.diag {
+                    self.decoded_packets = self.decoded_packets.saturating_add(1);
+                    self.decoded_samples_total = self.decoded_samples_total.saturating_add(decoded_samples as u64);
                 }
 
                 let stat = self.ring.stat().as_audio_stats(
@@ -201,6 +297,9 @@ impl<T: AudioDecoder> RtpPlayer<T> {
                 );
 
                 if !stat.overflow.is_zero() {
+                    if self.diag {
+                        self.overflow_events = self.overflow_events.saturating_add(1);
+                    }
                     warn!("RTP player queue overflown after decode, is remote flooding us? Is audio player keeping up? {stat:?}");
                 }
 

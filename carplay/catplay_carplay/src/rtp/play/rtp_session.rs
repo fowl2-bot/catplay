@@ -109,6 +109,10 @@ impl<C: AudioDecoder> RtpSession<C> {
         }
     }
 
+    pub fn player_stats(&mut self) -> Option<super::rtp_player::RtpPlayerStats> {
+        self.player.as_mut().map(|p| p.stats())
+    }
+
     fn on_recv(&mut self, data: &mut [u8]) -> RtspResult<()> {
         if self.stopped {
             return Ok(());
@@ -218,6 +222,42 @@ mod tests {
         fn on_event(&mut self, event: AudioPlayerEvent) {
             self.0.lock().unwrap().events.push(event);
         }
+    }
+
+    #[tokio::test]
+    async fn player_stats_capture_pacing_gate_and_ring_occupancy() {
+        let playback = Arc::new(Mutex::new(Playback::default()));
+        let mut session = RtpSession::new_with_cipher(
+            RtpCipher::None,
+            Duration::from_millis(20),
+            Decoder,
+            Box::new(Player(playback.clone())),
+        )
+        .unwrap();
+        // Before any decode there is no start/deadline.
+        let stats = session.player_stats().unwrap();
+        assert_eq!(stats.buffer_ms, 20);
+        assert!(!stats.started);
+        assert_eq!(stats.decoded_packets, 0);
+        assert_eq!(stats.first_decode_ms, None);
+
+        let header = RtpHeader::from_buf(&[0x80, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut packet = header.to_buf().to_vec();
+        packet.extend_from_slice(&[1, 2, 3, 4]);
+        session.on_recv(&mut packet).unwrap();
+
+        let stats = session.player_stats().unwrap();
+        assert!(stats.started);
+        assert_eq!(stats.decoded_packets, 1);
+        assert_eq!(stats.decoded_samples_total, 4);
+        assert!(stats.first_decode_ms.is_some());
+        assert!(stats.start_deadline_ms.is_some());
+        assert!(stats.first_ring_write_ms.is_some());
+        let ring = stats.ring.unwrap();
+        assert_eq!(ring.written, 4);
+        assert_eq!(ring.readable, 4);
+        assert!(ring.capacity >= 4);
+        assert_eq!(ring.overflow.total(), 0);
     }
 
     #[tokio::test]

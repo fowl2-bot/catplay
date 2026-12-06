@@ -64,6 +64,16 @@ pub fn video_input() -> bool {
     trace() || *FLAG.get_or_init(||std::env::var("CATPLAY_VIDEO_TRACE").as_deref()==Ok("1"))
 }
 
+/// Default-off audio-latency instrumentation gate. When disabled, hot-path
+/// instrumentation must stay branch-cheap and allocation-free.
+pub fn audio_latency() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("CATPLAY_AUDIO_LATENCY_DIAGNOSTICS").as_deref() == Ok("1")
+            || std::env::var("CATPLAY_AUDIO_LATENCY_TRACE").as_deref() == Ok("1")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

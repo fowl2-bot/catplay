@@ -118,6 +118,16 @@ pub struct DesktopTelemetry {
     pub video_bytes: u64,
     pub main_pcm_short_frames: u64,
     pub alt_pcm_short_frames: u64,
+    // Audio latency / xrun instrumentation (additive, cheap).
+    pub main_pcm_underrun_frames: u64,
+    pub alt_pcm_underrun_frames: u64,
+    pub main_ring_readable_samples: u64,
+    pub alt_ring_readable_samples: u64,
+    pub main_ring_capacity_samples: u64,
+    pub alt_ring_capacity_samples: u64,
+    pub main_ring_overflow_samples: u64,
+    pub alt_ring_overflow_samples: u64,
+    pub pcm_lock_misses: u64,
 }
 
 type MicrophoneFactory = Arc<dyn Fn(Arc<MicrophoneLease>, Option<String>) -> AudioRecorderBox<i16> + Send + Sync>;
@@ -779,6 +789,8 @@ impl Desktop {
         let mut offset_frames = 0usize;
         let mut main_short = 0u64;
         let mut alt_short = 0u64;
+        let mut main_underrun = 0u64;
+        let mut alt_underrun = 0u64;
         while offset_frames < total_frames {
             let chunk_frames = (total_frames - offset_frames).min(MIX_FRAMES);
             let out_chunk = &mut out[offset_frames * dc..(offset_frames + chunk_frames) * dc];
@@ -808,17 +820,25 @@ impl Desktop {
                                         // No data: do not advance ring timeline (avoids stuck-ahead on idle).
                                         scratch.fill(0);
                                         got_ring_samples = 0;
+                                        alt_underrun += src_n as u64;
                                     } else {
                                         got_ring_samples = match ring.read(scratch) {
                                             Ok(()) => scratch.len(),
-                                            Err(r) => r.copied,
+                                            Err(r) => {
+                                                if r.underflow > 0 {
+                                                    alt_underrun += (r.underflow / sc) as u64;
+                                                }
+                                                r.copied
+                                            }
                                         };
                                     }
                                 } else {
                                     scratch.fill(0);
+                                    alt_underrun += src_n as u64;
                                 }
                             }
-                            alt_short += src_n.saturating_sub(got_ring_samples / sc) as u64;
+                            let short = src_n.saturating_sub(got_ring_samples / sc) as u64;
+                            alt_short += short;
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
@@ -861,17 +881,25 @@ impl Desktop {
                                     if readable == 0 {
                                         scratch.fill(0);
                                         got_ring_samples = 0;
+                                        main_underrun += src_n as u64;
                                     } else {
                                         got_ring_samples = match ring.read(scratch) {
                                             Ok(()) => scratch.len(),
-                                            Err(r) => r.copied,
+                                            Err(r) => {
+                                                if r.underflow > 0 {
+                                                    main_underrun += (r.underflow / sc) as u64;
+                                                }
+                                                r.copied
+                                            }
                                         };
                                     }
                                 } else {
                                     scratch.fill(0);
+                                    main_underrun += src_n as u64;
                                 }
                             }
-                            main_short += src_n.saturating_sub(got_ring_samples / sc) as u64;
+                            let short = src_n.saturating_sub(got_ring_samples / sc) as u64;
+                            main_short += short;
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
@@ -897,6 +925,21 @@ impl Desktop {
         }
         s.telemetry.main_pcm_short_frames = s.telemetry.main_pcm_short_frames.saturating_add(main_short);
         s.telemetry.alt_pcm_short_frames = s.telemetry.alt_pcm_short_frames.saturating_add(alt_short);
+        s.telemetry.main_pcm_underrun_frames = s.telemetry.main_pcm_underrun_frames.saturating_add(main_underrun);
+        s.telemetry.alt_pcm_underrun_frames = s.telemetry.alt_pcm_underrun_frames.saturating_add(alt_underrun);
+        // Snapshot ring occupancy/overflow for diagnostics (cheap; no allocation).
+        if let Some(a) = s.main_audio.as_ref().and_then(|a| a.ring.as_ref()) {
+            let st = a.stat();
+            s.telemetry.main_ring_readable_samples = st.readable as u64;
+            s.telemetry.main_ring_capacity_samples = st.capacity as u64;
+            s.telemetry.main_ring_overflow_samples = st.overflow.total() as u64;
+        }
+        if let Some(a) = s.alt_audio.as_ref().and_then(|a| a.ring.as_ref()) {
+            let st = a.stat();
+            s.telemetry.alt_ring_readable_samples = st.readable as u64;
+            s.telemetry.alt_ring_capacity_samples = st.capacity as u64;
+            s.telemetry.alt_ring_overflow_samples = st.overflow.total() as u64;
+        }
         true
     }
 }
@@ -1080,6 +1123,18 @@ impl PresentationSource for Desktop {
             main_pcm_short_frames: t.main_pcm_short_frames,
             alt_pcm_short_frames: t.alt_pcm_short_frames,
             pcm_lock_misses: self.2.load(std::sync::atomic::Ordering::Relaxed),
+            main_pcm_underrun_frames: t.main_pcm_underrun_frames,
+            alt_pcm_underrun_frames: t.alt_pcm_underrun_frames,
+            main_ring_readable_samples: t.main_ring_readable_samples,
+            alt_ring_readable_samples: t.alt_ring_readable_samples,
+            main_ring_capacity_samples: t.main_ring_capacity_samples,
+            alt_ring_capacity_samples: t.alt_ring_capacity_samples,
+            main_ring_overflow_samples: t.main_ring_overflow_samples,
+            alt_ring_overflow_samples: t.alt_ring_overflow_samples,
+            output_callback_count: 0,
+            output_callback_short_frames: 0,
+            output_underrun_callbacks: 0,
+            output_stream_error_count: 0,
         })
     }
     fn microphone_peak_percent(&self) -> Option<u8> {
