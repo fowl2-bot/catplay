@@ -309,16 +309,36 @@ pub fn enabled(args: &[String]) -> bool {
         && !args.iter().any(|a| a=="--no-file-log")
 }
 
+fn framed_output() -> bool {
+    std::env::var_os("CATPLAY_LOG_FRAMED").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn log_secrets() -> Vec<String> {
+    let mut secrets: Vec<String> = ["CATPLAY_LAN_WIFI_PASSWORD","CATPLAY_LAB_WIFI_PASSWORD"].iter()
+        .filter_map(|key|std::env::var(key).ok()).filter(|v|!v.is_empty()).collect();
+    secrets.sort_by_key(|s|std::cmp::Reverse(s.len()));
+    secrets
+}
+
+/// Report a supervisor failure through the framed console contract when the
+/// GUI launched us with structured logging. In GUI-subsystem mode stderr is
+/// routed to NUL, so a plain eprintln! would otherwise be lost.
+pub fn report_supervisor_failure(error: &dyn std::error::Error) {
+    if !framed_output() {
+        crate::report_error(error);
+        return;
+    }
+    let mut tee = Tee { log: None, secrets: log_secrets(), framed: true };
+    tee.line("launcher", format!("Receiver supervisor failed: {error}").as_bytes());
+}
+
 pub fn run(args: &[String], dir: &Path) -> io::Result<i32> {
     let log = match Rotating::new(dir,LIMIT,KEEP) {
         Ok(log) => Some(log),
         Err(e) => { eprintln!("Cannot open diagnostic log: {e}; continuing on console"); None }
     };
-    let mut secrets: Vec<String> = ["CATPLAY_LAN_WIFI_PASSWORD","CATPLAY_LAB_WIFI_PASSWORD"].iter()
-        .filter_map(|key|std::env::var(key).ok()).filter(|v|!v.is_empty()).collect();
-    secrets.sort_by_key(|s|std::cmp::Reverse(s.len()));
-    let framed = std::env::var_os("CATPLAY_LOG_FRAMED").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let tee=Arc::new(Mutex::new(Tee{log,secrets,framed}));
+    let framed = framed_output();
+    let tee=Arc::new(Mutex::new(Tee{log,secrets:log_secrets(),framed}));
     // Both parent and child receive console shutdown events. The receiver
     // owns the actual protocol shutdown; the parent waits and drains output.
     catplay_desktop::bootstrap::install_shutdown_handlers()?;
