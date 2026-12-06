@@ -1,7 +1,7 @@
 use std::{
     io,
     str::FromStr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::{AtomicU8, Ordering}},
 };
 
 use tokio::sync::broadcast;
@@ -14,10 +14,52 @@ pub enum BackendEvent {
     Removed { service_type: String, fullname: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RegistrationStatus {
+    Pending = 0,
+    Active = 1,
+    Failed = 2,
+    Closed = 3,
+}
+
+impl RegistrationStatus {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Pending,
+            1 => Self::Active,
+            2 => Self::Failed,
+            3 => Self::Closed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReannounceOutcome {
+    Reannounced,
+    Unsupported,
+    NotActive,
+}
+
+pub(crate) type RegistrationToken = Arc<AtomicU8>;
+
+pub(crate) fn status_of(token: &AtomicU8) -> RegistrationStatus {
+    RegistrationStatus::from_u8(token.load(Ordering::Acquire))
+}
+
+pub(crate) fn is_terminal(token: &AtomicU8) -> bool {
+    matches!(status_of(token), RegistrationStatus::Failed | RegistrationStatus::Closed)
+}
+
+pub(crate) fn mark_status(token: &AtomicU8, status: RegistrationStatus) {
+    token.store(status as u8, Ordering::Release);
+}
+
 pub(crate) trait MdnsBackend: Send + Sync {
-    fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>>;
-    fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>);
-    fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>);
+    fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken>;
+    fn unregister(&self, meta: &BonjourMeta, token: &RegistrationToken);
+    fn reannounce(&self, fullname: &str, token: &RegistrationToken) -> ReannounceOutcome;
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
     fn snapshot_service(&self, service_type: &str) -> Vec<BonjourMeta>;
     fn query_service(&self, service_type: &str);
@@ -85,13 +127,13 @@ pub fn configured_iface_backend() -> io::Result<BackendSelector> {
 #[cfg(feature = "mdns-sd")]
 pub(crate) struct TrackedRegistration {
     pub meta: BonjourMeta,
-    pub token: Arc<AtomicBool>,
+    pub token: RegistrationToken,
     pub auto_ips: bool,
 }
 
 #[cfg(feature = "mdns-sd")]
 impl TrackedRegistration {
-    pub fn new(meta: BonjourMeta, token: Arc<AtomicBool>) -> Self {
+    pub fn new(meta: BonjourMeta, token: RegistrationToken) -> Self {
         let auto_ips = meta.ips.is_empty();
         Self { meta, token, auto_ips }
     }

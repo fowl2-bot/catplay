@@ -454,6 +454,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             if should_probe_multicast {
                 self.last_multicast_check = Some(Instant::now());
             }
+
+            // Bonjour registration can fail asynchronously (e.g. DNS-SD callback
+            // error after pending start). Surface that as a recoverable error so
+            // the reconciler restarts advertisement boundedly.
+            if let Some(status) = self.server.as_ref().and_then(|s| s.advertisement_status()) {
+                if status == catplay_bonjour::RegistrationStatus::Failed {
+                    return Err(LocalError::Bonjour(ArcBox::new(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Bonjour advertisement registration failed asynchronously",
+                    ))));
+                }
+            }
         }
 
         if let Some(last_mac) = self.last_mac {

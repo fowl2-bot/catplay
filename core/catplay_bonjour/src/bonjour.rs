@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
+use crate::{RegistrationStatus, ReannounceOutcome, backend::RegistrationToken};
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum BonjourType {
@@ -132,9 +132,9 @@ impl Bonjour {
 
         let close_backend = self.backend.clone();
         let close_meta = meta.clone();
-        let close_token = reg_token;
+        let close_token = reg_token.clone();
         let close_fn = Arc::new(move || close_backend.unregister(&close_meta, &close_token));
-        Ok(BonjourEntryHandle::new(meta, reannounce_fn, close_fn))
+        Ok(BonjourEntryHandle::new(meta, reg_token, reannounce_fn, close_fn))
     }
 
     pub fn watch<E: BonjourEntryType>(&self) -> BonjourLiveCache<E> {
@@ -233,16 +233,16 @@ impl RawBackendAdapter {
 
 #[cfg(target_os = "linux")]
 impl MdnsBackend for RawBackendAdapter {
-    fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>> {
+    fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken> {
         self.raw.register(meta)
     }
 
-    fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+    fn unregister(&self, meta: &BonjourMeta, token: &RegistrationToken) {
         self.raw.unregister(meta, token);
     }
 
-    fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>) {
-        self.raw.reannounce(fullname, token);
+    fn reannounce(&self, fullname: &str, token: &RegistrationToken) -> ReannounceOutcome {
+        self.raw.reannounce(fullname, token)
     }
 
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<BackendEvent> {
@@ -306,13 +306,22 @@ mod tests {
         collections::HashMap,
         io,
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
         time::Duration,
     };
 
     use catplay_tracing::logger::setup_test_logger;
     use tokio::time::sleep;
 
-    use crate::{Bonjour, BonjourCached, BonjourEntryType, BonjourMeta, bonjour::BonjourType, get_bonjour_txt_optional};
+    use crate::{
+        Bonjour, BonjourCached, BonjourEntryType, BonjourMeta, RegistrationStatus, ReannounceOutcome,
+        bonjour::BonjourType, get_bonjour_txt_optional,
+        backend::{MdnsBackend, RegistrationToken, mark_status},
+        BackendEvent,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct CarPlayCtrlBonjourEntry {
@@ -355,6 +364,91 @@ mod tests {
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Unsupported);
     }
 
+
+    #[derive(Clone)]
+    struct FakeBackend {
+        token: RegistrationToken,
+        reannounce_outcome: ReannounceOutcome,
+        reannounced: Arc<std::sync::atomic::AtomicUsize>,
+        unregistered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeBackend {
+        fn new(status: RegistrationStatus, reannounce_outcome: ReannounceOutcome) -> Self {
+            let token = Arc::new(AtomicU8::new(status as u8));
+            Self {
+                token,
+                reannounce_outcome,
+                reannounced: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                unregistered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl MdnsBackend for FakeBackend {
+        fn register(&self, _meta: &BonjourMeta) -> io::Result<RegistrationToken> {
+            Ok(self.token.clone())
+        }
+        fn unregister(&self, _meta: &BonjourMeta, _token: &RegistrationToken) {
+            self.unregistered.fetch_add(1, Ordering::Relaxed);
+            mark_status(&self.token, RegistrationStatus::Closed);
+        }
+        fn reannounce(&self, _fullname: &str, token: &RegistrationToken) -> ReannounceOutcome {
+            if crate::backend::is_terminal(token) {
+                return ReannounceOutcome::NotActive;
+            }
+            self.reannounced.fetch_add(1, Ordering::Relaxed);
+            self.reannounce_outcome
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<BackendEvent> {
+            let (tx, rx) = tokio::sync::broadcast::channel(1);
+            drop(tx);
+            rx
+        }
+        fn snapshot_service(&self, _service_type: &str) -> Vec<BonjourMeta> { Vec::new() }
+        fn query_service(&self, _service_type: &str) {}
+    }
+
+
+    #[test]
+    fn registration_handle_exposes_async_failure_and_reannounce_semantics() {
+        let backend = Arc::new(FakeBackend::new(RegistrationStatus::Pending, ReannounceOutcome::Unsupported));
+        let bonjour = Bonjour { backend: backend.clone(), iface: "lo".into() };
+        let handle = bonjour.register::<CarPlayCtrlBonjourEntry>(
+            CarPlayCtrlBonjourEntry { srcvers: "1".into(), id: "id".into() },
+            "host.local.",
+            "carplay",
+            7000,
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ).unwrap();
+        assert_eq!(handle.registration_status(), RegistrationStatus::Pending);
+        assert_eq!(handle.reannounce(), ReannounceOutcome::Unsupported);
+        assert_eq!(backend.reannounced.load(Ordering::Relaxed), 1);
+
+        // Simulate async backend failure after start.
+        mark_status(&backend.token, RegistrationStatus::Failed);
+        assert_eq!(handle.registration_status(), RegistrationStatus::Failed);
+        assert!(!handle.is_healthy());
+        // Backend reports not-active once terminal failure is observed.
+        assert_eq!(handle.reannounce(), ReannounceOutcome::NotActive);
+        mark_status(&backend.token, RegistrationStatus::Closed);
+        assert_eq!(handle.reannounce(), ReannounceOutcome::NotActive);
+    }
+
+    #[test]
+    fn registration_handle_reports_actual_reannounce() {
+        let backend = Arc::new(FakeBackend::new(RegistrationStatus::Active, ReannounceOutcome::Reannounced));
+        let bonjour = Bonjour { backend: backend.clone(), iface: "lo".into() };
+        let handle = bonjour.register::<CarPlayCtrlBonjourEntry>(
+            CarPlayCtrlBonjourEntry { srcvers: "1".into(), id: "id".into() },
+            "host.local.",
+            "carplay",
+            7000,
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ).unwrap();
+        assert_eq!(handle.reannounce(), ReannounceOutcome::Reannounced);
+        assert_eq!(backend.reannounced.load(Ordering::Relaxed), 1);
+    }
     #[cfg(feature = "mdns-sd")]
     #[test]
     fn portable_backend_rejects_missing_adapter_without_fallback() {

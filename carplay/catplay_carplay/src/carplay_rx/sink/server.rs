@@ -1,6 +1,6 @@
 use std::{io, sync::Arc};
 
-use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
+use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType, RegistrationStatus};
 use catplay_hap::HomekitStorageRef;
 use catplay_mfi::MfiDeficeRef;
 use catplay_tokio::TcpServer;
@@ -107,6 +107,17 @@ impl AirPlayServer {
 
         debug!("AirPlayServer started advertising");
         Ok(())
+    }
+
+    /// Returns current Bonjour advertisement registration health.
+    /// `None` means no advertisement was started.
+    pub fn advertisement_status(&self) -> Option<RegistrationStatus> {
+        self.bonjour_entry.as_ref().map(|h| h.registration_status())
+    }
+
+    /// Explicit reannounce; returns whether backend actually reannounced.
+    pub fn reannounce_advertisement(&self) -> Option<catplay_bonjour::ReannounceOutcome> {
+        self.bonjour_entry.as_ref().map(|h| h.reannounce())
     }
 
     pub fn start_inviting(&mut self) -> bool {

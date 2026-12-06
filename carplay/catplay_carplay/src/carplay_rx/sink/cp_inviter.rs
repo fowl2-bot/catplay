@@ -55,9 +55,17 @@ impl CarPlayInviter {
                 // and then invites get accepted but never result in any connections.
                 // This is easily reproducible if Wi-Fi connects before Bluetooth does,
                 // and restarting Wi-Fi on iPhone's side results in immediate connection...
-
-                // To fix it, we force advertisement before inviting.
-                entry.reannounce();
+                //
+                // Best-effort: force advertisement before inviting. Backends that
+                // own refresh/TTL (native Windows DNS-SD, mdns-sd) report Unsupported
+                // rather than claiming an immediate multicast was sent; raw backend
+                // performs an actual reannounce.
+                let outcome = entry.reannounce();
+                if outcome == catplay_bonjour::ReannounceOutcome::Unsupported {
+                    debug!("Bonjour reannounce unsupported by backend; relying on daemon refresh/TTL");
+                } else if outcome == catplay_bonjour::ReannounceOutcome::NotActive {
+                    debug!("Bonjour reannounce skipped: registration not active");
+                }
 
                 let client = CarPlayCtrlClient::new(&phone.1.entry);
                 let hostname = &phone.1.entry.meta.hostname;
