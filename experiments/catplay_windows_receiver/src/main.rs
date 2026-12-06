@@ -267,7 +267,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         NetworkMode::ExistingLan => lan::validate_password(
             std::env::var("CATPLAY_LAN_WIFI_PASSWORD").ok()
         )?,
-        NetworkMode::Hotspot | NetworkMode::WifiDirect => resolve_password(state_dir.as_ref())?,
+        NetworkMode::Hotspot | NetworkMode::WifiDirect => resolve_password(state_dir.as_ref())
+            .map_err(|e| format!("Resolve persisted hotspot passphrase: {e}"))?,
     };
 
     let homekit = match &state {
@@ -684,6 +685,19 @@ mod signer_tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn fresh_hotspot_passphrase_is_generated_and_reused() {
+        let dir = std::env::temp_dir().join(format!("catplay-hotspot-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let paths = WirelessIdentityPaths::new(&dir);
+        assert!(paths.load_wifi_passphrase().unwrap().is_none());
+        let password = paths.load_or_create_wifi_passphrase().unwrap();
+        assert_eq!(password.len(), 32);
+        assert!(password.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(paths.load_or_create_wifi_passphrase().unwrap(), password);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

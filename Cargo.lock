@@ -557,6 +557,7 @@ dependencies = [
  "catplay_netif",
  "catplay_util",
  "futures",
+ "getrandom 0.2.17",
  "log",
  "macaddr",
  "thiserror 2.0.18",

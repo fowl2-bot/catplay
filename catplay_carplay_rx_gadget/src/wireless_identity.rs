@@ -173,11 +173,14 @@ pub fn validate_wpa_passphrase(passphrase: &str) -> io::Result<()> {
 }
 
 fn random_hex_passphrase() -> io::Result<String> {
-    use std::fs::File;
-    use std::io::Read;
     let mut bytes = [0u8; 16];
-    let mut f = File::open("/dev/urandom")?;
-    f.read_exact(&mut bytes)?;
+    #[cfg(windows)]
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(format!("OS random generation failed: {e}")))?;
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    }
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;

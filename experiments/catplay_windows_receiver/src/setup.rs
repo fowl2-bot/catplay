@@ -1246,12 +1246,13 @@ mod native {
                 unsafe { let _ = win::SendMessageW(list, 0x1000 + 19 /*LVM_ENSUREVISIBLE*/, WPARAM((count - 1) as usize), LPARAM(1)); }
             }
         }
-        LOG_VIEWER.with(|cell| {
-            if let Some(v) = cell.borrow().as_ref() {
-                set(h, LOG_FILTER, &format!("Level: {}", v.level.label()));
-                set(h, LOG_PAUSE, if v.follow { "Pause" } else { "Resume" });
-            }
-        });
+        let labels = LOG_VIEWER.with(|cell| cell.borrow().as_ref().map(|v| (
+            format!("Level: {}", v.level.label()), if v.follow { "Pause" } else { "Resume" }
+        )));
+        if let Some((level, pause)) = labels {
+            set(h, LOG_FILTER, &level);
+            set(h, LOG_PAUSE, pause);
+        }
     }
 
     fn lv_record_for_row(row: i32) -> Option<crate::log_server::Record> {
@@ -1283,18 +1284,17 @@ mod native {
 
     fn copy_selected(list: HWND) {
         // Snapshot selected records under one lock to avoid mixed rows/fields.
-        let selected_ids: Vec<u64> = LOG_VIEWER.with(|cell| {
-            let st = cell.borrow();
-            let Some(v) = st.as_ref() else { return Vec::new(); };
+        let rows = LOG_VIEWER.with(|cell| cell.borrow().as_ref().map(|v| v.rows.clone()).unwrap_or_default());
+        let selected_ids: Vec<u64> = {
             let mut ids = Vec::new();
             let mut idx = -1i32;
             loop {
                 idx = unsafe { win::SendMessageW(list, 0x1000 + 12 /*LVM_GETNEXTITEM*/, WPARAM(idx as usize), LPARAM(0x0002 /*LVNI_SELECTED*/ as isize)).0 as i32 };
                 if idx < 0 { break; }
-                if let Some(&id) = v.rows.get(idx as usize) { ids.push(id); }
+                if let Some(&id) = rows.get(idx as usize) { ids.push(id); }
             }
             ids
-        });
+        };
         if selected_ids.is_empty() { return; }
         let lines: Vec<String> = LOG_VIEWER.with(|cell| {
             let st = cell.borrow();
@@ -1372,11 +1372,13 @@ mod native {
             win::WM_SIZE => { layout_log_view(h); return 0; }
             win::WM_TIMER => { if w.0 == 2 { sync_log_view(h, false); } return 1; }
             win::WM_NOTIFY => {
+                if l.0 == 0 { return 0; }
                 let nmhdr = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMHDR) };
+                if nmhdr.hwndFrom != log_list(h) { return 0; }
                 if nmhdr.code == windows::Win32::UI::Controls::LVN_GETDISPINFOW {
                     let disp = unsafe { &mut *(l.0 as *mut windows::Win32::UI::Controls::NMLVDISPINFOW) };
                     let item = unsafe { &mut disp.item };
-                    if (item.mask.0 & 0x0001 /*LVIF_TEXT*/) != 0 {
+                    if (item.mask.0 & 0x0001 /*LVIF_TEXT*/) != 0 && item.cchTextMax > 0 && !item.pszText.0.is_null() {
                         let text = lv_text_for(item.iItem, item.iSubItem);
                         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
                         let max = (item.cchTextMax as usize).saturating_sub(1);
@@ -1456,16 +1458,18 @@ mod native {
                     }
                     LOG_REFRESH_ID => { LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.dirty.store(true, Ordering::Release); }); sync_log_view(h, true); return 1; }
                     LOG_FOLDER_ID => {
-                        let result = LOG_VIEWER.with(|cell| {
-                            let st = cell.borrow();
-                            let Some(v)=st.as_ref() else { return None; };
-                            if let Err(e)=crate::diagnostic_log::validate_log_directory(&v.dir) { return Some(format!("Receiver log folder unavailable: {e}")); }
-                            let path: Vec<u16> = v.dir.as_os_str().encode_wide().chain(Some(0)).collect();
+                        // ShellExecuteW can dispatch nested window messages. Never hold a
+                        // RefCell borrow while entering the shell (or showing an alert).
+                        let dir = LOG_VIEWER.with(|cell| cell.borrow().as_ref().map(|v| v.dir.clone()));
+                        let result = (|| {
+                            let dir = dir?;
+                            if let Err(e)=crate::diagnostic_log::validate_log_directory(&dir) { return Some(format!("Receiver log folder unavailable: {e}")); }
+                            let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
                             let verb = wide("open");
                             let r = unsafe { windows::Win32::UI::Shell::ShellExecuteW(h, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), win::SW_SHOWNORMAL) };
                             if r.0 as isize <= 32 { return Some("Could not open the receiver log folder.".into()); }
                             None
-                        });
+                        })();
                         if let Some(message)=result { alert(h, &message); }
                         return 1;
                     }
