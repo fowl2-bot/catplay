@@ -86,6 +86,15 @@ impl Output {
             Self::Session(s) => s.activate(source, fmt, session_epoch),
         }
     }
+    /// Off-render-thread teardown: session helpers are handed to the bounded
+    /// reaper (never joins a stalled child/pump on the render thread).
+    fn retire(self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Session(s) => s.stop_and_flush(),
+            Self::Cpal { stream, .. } => drop(stream),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +289,9 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
                             *o = f32::from(*s) / 32768.0;
                         }
                     }
+                    // Whole-buffer final fence (review263): a revocation that
+                    // lands mid-callback must silence EARLIER chunks too, not
+                    // only the chunk being filled.
                     if source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id) {
                         out.fill(0.0);
                         if let Some(c) = converter.as_mut() { c.reset(); }
@@ -304,6 +316,8 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
                             *o = (i32::from(*s) + 32768) as u16;
                         }
                     }
+                    // Whole-buffer final fence (review263): silence is 32768
+                    // for unsigned samples; revoked mid-callback zeroes all.
                     if source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id) {
                         out.fill(32768);
                         if let Some(c) = converter.as_mut() { c.reset(); }
@@ -507,9 +521,9 @@ impl AudioController {
     }
     fn stop_flush_output(&mut self) {
         if let Some(o) = self.output.take() {
-            // Non-blocking on the UI thread: SessionOutput drop kills the helper
-            // and hands its reap and pump join to a background reaper (review 277).
-            drop(o);
+            // Non-blocking on the UI/render thread: session cleanup is bounded
+            // and off this thread (review277); CPAL streams are dropped here.
+            o.retire();
         }
     }
     fn invalidate(&mut self) {
@@ -616,7 +630,10 @@ impl AudioController {
                         }
                     } else {
                         if crate::diagnostics::audio() { eprintln!("[catplay-audio] open result rejected (mismatch/cancelled)"); }
-                        drop(o);
+                        drop(o); // kill/flush produced helper; not adopted
+                        // Count rejected adoptions too, so sustained epoch
+                        // flapping cannot cycle helper spawns forever.
+                        self.schedule_retry(now, "pending audio result no longer matches");
                     }
                 }
                 Ok(AudioOpenMsg::Ready(Err(e))) => {

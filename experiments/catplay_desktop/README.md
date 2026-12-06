@@ -112,7 +112,11 @@ implemented. Dependencies require license/distribution review before shipping.
 - PCM tests verify bounded synthetic FIFO; the real adapter uses CatPlay's
   existing RingConsumer timeline. CPAL requires matching mono/stereo sample
   rate, supports signed i16 or conversion to f32/u16; no resampling/mixing or
-  microphone. Callback buffers preallocated, stream ID checked by adapter.
+  microphone. Callback buffers preallocated, stream ID and immutable ownership
+  epoch checked by the adapter; epoch-tagged reads are validated under the same
+  lock that consumes the ring, so a revoke/reacquire cannot leak replacement
+  PCM. Teardown (kill/reap helper + join pump) runs on a background reaper
+  with an explicit deadline, never on the render thread.
 - Native UI keeps one pending decoded frame and one displayed frame; checks
   generation before submission. Submission and ownership change are not
   atomic; strict GPU fencing is still needed for production. OpenH264 internal

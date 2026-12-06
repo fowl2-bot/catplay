@@ -775,6 +775,11 @@ impl Desktop {
     pub fn read_pcm(&self, id: u64, out: &mut [i16]) {
         self.read_pcm_epoch_locked(id, self.1.load(std::sync::atomic::Ordering::Acquire), out);
     }
+    /// Epoch-tagged, lock-atomic read: `epoch` is validated under the SAME
+    /// state lock that consumes the rings, so revoke/reacquire between a
+    /// caller's precheck and this read cannot drain replacement PCM.
+    /// Returns whether samples were consumed from exactly `epoch`;
+    /// `false` (including lock contention) leaves `out` silent and consumes nothing.
     fn read_pcm_epoch_locked(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
@@ -2795,6 +2800,31 @@ mod tests {
         player.on_event(AudioPlayerEvent::Stop);
         assert!(d.audio_epoch(id) > new);
         assert!(!d.audio_valid(id));
+    }
+
+    #[test]
+    fn epoch_tagged_read_contention_is_silence_without_consuming() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 1024);
+        producer.write(&[7, 8, 9, 10]);
+        player.on_event(AudioPlayerEvent::Start);
+        let epoch = d.audio_epoch(id);
+        let readable = || {
+            d.0.lock().unwrap().main_audio.as_mut().unwrap()
+                .ring.as_mut().unwrap().stat().readable
+        };
+        let before = readable();
+        assert!(before > 0);
+        let guard = d.0.lock().unwrap();
+        let mut out = [9i16; 4];
+        assert!(!PresentationSource::read_pcm_epoch(&d, id, epoch, &mut out), "contention is not success");
+        assert_eq!(out, [0; 4]);
+        drop(guard);
+        assert_eq!(readable(), before, "contention must not consume the ring");
+        let mut out = [0i16; 4];
+        assert!(PresentationSource::read_pcm_epoch(&d, id, epoch, &mut out));
+        assert!(out.iter().any(|&s| s != 0), "current epoch still sees the original samples");
     }
 
     #[test]

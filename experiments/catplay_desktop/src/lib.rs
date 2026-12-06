@@ -113,14 +113,25 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn audio_format(&self) -> Option<PcmFormat>;
     fn read_pcm(&self, id: u64, out: &mut [i16]);
     /// Read PCM only for the supplied epoch. Epoch-tracked implementations
-    /// must validate under the same lock used to consume source samples.
+    /// must validate under the same lock used to consume source samples:
+    /// a check-then-read sequence is not sufficient, because
+    /// revoke/reacquire can happen between the checks. On `false` the
+    /// caller must treat `out` as silence.
+    ///
+    /// The default implementation is for untracked (`epoch == 0`) sources:
+    /// pre-check epoch/validity, read, post-check, and zero on change. It
+    /// is intentionally conservative and never adopts a later epoch.
     fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
         if epoch != 0 || self.audio_epoch(id) != 0 || !self.audio_valid(id) {
             out.fill(0);
             return false;
         }
         self.read_pcm(id, out);
-        true
+        let ok = self.audio_epoch(id) == epoch && self.audio_valid(id);
+        if !ok {
+            out.fill(0);
+        }
+        ok
     }
     /// Nonblocking callback-side audio validity epoch.
     /// `None` means unsupported (fallback to format check). `Some(0)` means

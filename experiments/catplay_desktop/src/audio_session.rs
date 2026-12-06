@@ -221,6 +221,11 @@ impl Drop for SessionOutput {
     }
 }
 
+/// Explicit cleanup deadline for a retired helper (kill/reap + pump join).
+/// Teardown never blocks the caller; a child/pump still wedged at the
+/// deadline is detached/abandoned so the reaper (and helper slot) can move on.
+const AUDIO_REAP_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Own both resources until actually retired. Poll rather than blocking the
 /// caller, and retain the single helper slot if the OS/source is wedged.
 fn reap_session_output(mut child: Option<Child>, mut pump: Option<JoinHandle<()>>) {
@@ -237,9 +242,12 @@ fn reap_session_output(mut child: Option<Child>, mut pump: Option<JoinHandle<()>
             if let Some(p) = pump.take() { let _ = p.join(); }
         }
         if child.is_none() && pump.is_none() { break; }
-        if !warned && started.elapsed() >= Duration::from_secs(2) {
-            let _ = writeln!(std::io::stderr(), "audio helper teardown stalled; retaining ownership and refusing replacement helpers");
+        if !warned && started.elapsed() >= AUDIO_REAP_DEADLINE {
+            let _ = writeln!(std::io::stderr(), "audio helper teardown stalled past deadline; detaching and releasing helper slot");
             warned = true;
+        }
+        if started.elapsed() >= AUDIO_REAP_DEADLINE {
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -837,9 +845,16 @@ pub fn fill_output_i16(
         }
         in_buf.fill(0);
         if !source.read_pcm_epoch(fmt.id, epoch, in_buf) {
-            conv.reset();
-            out.fill(0);
-            return;
+            // Refused epoch-tagged read: never convert stale/partial input.
+            // Reset resampler carry only when ownership actually changed;
+            // deliberate lock contention must not discard converter state.
+            // Remainder is silence; the final fence below zeroes the whole
+            // buffer if ownership changed during the callback.
+            if source.audio_epoch(id) != epoch || !source.audio_valid(id) {
+                conv.reset();
+            }
+            out[out_off..].fill(0);
+            break;
         }
         let (accepted, got) = conv.convert_from_scratch(actual_src_frames, dst_slice);
         if got > 0 {
@@ -1545,11 +1560,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn trusted_helper_exe_accepts_self_binary() {
-        // our own test binary is a real file; not group/world writable in CI sandboxes.
+        // Our own test binary is absolute, a regular non-symlink file, and
+        // owned by the current euid; only group/world-writability depends on
+        // the sandbox, so that is the single tolerated rejection reason.
         let me = std::env::current_exe().unwrap();
-        // only assert it does not reject for absoluteness/structure; sandbox perms vary.
-        let r = validate_trusted_helper_exe(&me);
-        assert!(r.is_ok() || r.is_err()); // never panics; result is explicit
+        assert!(me.is_absolute());
+        assert!(no_symlink_ancestors(&me).is_ok(), "test binary has symlinked ancestors");
+        let meta = std::fs::symlink_metadata(&me).unwrap();
+        assert!(meta.is_file());
+        assert!(!meta.file_type().is_symlink());
+        match validate_trusted_helper_exe(&me) {
+            Ok(()) => {}
+            Err(e) => assert!(
+                e.contains("group/world writable"),
+                "unexpected trusted-path rejection: {e}"
+            ),
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "desktop"))]
@@ -1757,5 +1783,17 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hand_off_teardown_is_idempotent_and_drop_is_nonblocking() {
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let mut out = dormant_child_session(fmt, AudioSpec::new(48000, 1), 1);
+        let start = std::time::Instant::now();
+        out.hand_off_teardown();
+        out.hand_off_teardown(); // idempotent: no double kill/reap
+        drop(out); // Drop must not block or re-reap
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
