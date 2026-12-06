@@ -3,8 +3,8 @@ use std::{error::Error, os::windows::ffi::OsStrExt};
 use windows::{
     core::{PCWSTR, w},
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, POINT},
-        System::{Registry as reg, Threading::CreateMutexW},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HINSTANCE, HWND, POINT, WPARAM, LPARAM},
+        System::{Registry as reg, Threading::CreateMutexW, LibraryLoader::GetModuleHandleW},
         UI::{Shell as shell, WindowsAndMessaging as win},
     },
 };
@@ -53,8 +53,26 @@ fn icon(window: HWND) -> shell::NOTIFYICONDATAW {
     }
 }
 
+fn app_icon(small: bool) -> windows::core::Result<win::HICON> {
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        let (cx, cy) = if small { (win::SM_CXSMICON, win::SM_CYSMICON) } else { (win::SM_CXICON, win::SM_CYICON) };
+        let handle = win::LoadImageW(HINSTANCE(module.0), PCWSTR(101usize as *const u16),
+            win::IMAGE_ICON, win::GetSystemMetrics(cx), win::GetSystemMetrics(cy), win::LR_SHARED)?;
+        Ok(win::HICON(handle.0))
+    }
+}
+
+pub fn set_window_icon(window: HWND) {
+    for (small, kind) in [(true, win::ICON_SMALL), (false, win::ICON_BIG)] {
+        if let Ok(icon) = app_icon(small) {
+            unsafe { win::SendMessageW(window, win::WM_SETICON, WPARAM(kind as usize), LPARAM(icon.0 as isize)); }
+        }
+    }
+}
+
 pub fn install(window: HWND) -> bool {
-    let Ok(handle) = (unsafe { win::LoadIconW(None, win::IDI_APPLICATION) }) else {
+    let Ok(handle) = app_icon(true).or_else(|_| unsafe { win::LoadIconW(None, win::IDI_APPLICATION) }) else {
         return false;
     };
     let mut data = icon(window);

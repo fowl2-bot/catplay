@@ -1,3 +1,5 @@
+mod icon_resource;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +8,8 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=icon_resource.rs");
+    println!("cargo:rerun-if-changed=assets/catplay.ico");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "windows" || target_env != "msvc" {
@@ -18,6 +22,10 @@ fn main() {
     // elevation) and do not set DPI-awareness fields (runtime behavior unchanged).
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{manifest}");
+    let icon = fs::read("assets/catplay.ico").expect("read CatPlay ICO");
+    let resource = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("catplay-icon.res");
+    fs::write(&resource, icon_resource::compile_icon(&icon).expect("compile CatPlay icon")).expect("write icon resource");
+    println!("cargo:rustc-link-arg-bins={}", resource.display());
     stage_dynamic_opus_dll();
 }
 

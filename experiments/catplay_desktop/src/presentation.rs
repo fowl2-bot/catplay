@@ -822,6 +822,25 @@ fn run_source_combined(
             ..Default::default()
         },
     )?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows::{core::PCWSTR, Win32::{Foundation::{HWND, HINSTANCE, LPARAM, WPARAM},
+            System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging as win}};
+        // CatPlay's receiver embeds group 101. Other desktop consumers need not
+        // provide it; missing resources simply leave the platform default.
+        unsafe {
+            if let Ok(module) = GetModuleHandleW(None) {
+                let hwnd = HWND(window.get_window_handle());
+                for (kind, cx, cy) in [(win::ICON_SMALL, win::SM_CXSMICON, win::SM_CYSMICON),
+                    (win::ICON_BIG, win::SM_CXICON, win::SM_CYICON)] {
+                    if let Ok(icon) = win::LoadImageW(HINSTANCE(module.0), PCWSTR(101usize as *const u16),
+                        win::IMAGE_ICON, win::GetSystemMetrics(cx), win::GetSystemMetrics(cy), win::LR_SHARED) {
+                        win::SendMessageW(hwnd, win::WM_SETICON, WPARAM(kind as usize), LPARAM(icon.0 as isize));
+                    }
+                }
+            }
+        }
+    }
     window.set_target_fps(120);
     let mut native_window = if initial_window.is_some() {
         match unsafe { crate::native_window::NativeWindow::new(window.get_window_handle() as usize) } {

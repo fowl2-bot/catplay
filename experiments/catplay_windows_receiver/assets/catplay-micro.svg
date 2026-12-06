@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>CatPlay — micro icon</title>
+  <rect width="16" height="16" rx="3" fill="#F8FAFC"/>
+  <path d="M2 1L6 4H10L14 1V7L15 9V13Q15 14 14 14V15H11V14H5V15H2V14Q1 14 1 13V9L2 7Z" fill="#101D42"/>
+  <path d="M3 2.5L5.5 5H3ZM13 2.5L10.5 5H13Z" fill="#FF4985"/>
+  <path d="M6 6L11 9.5L6 13Z" fill="#00DDEB"/>
+  <rect x="2" y="9" width="2" height="2" rx=".5" fill="#FFD21F"/>
+  <rect x="12" y="9" width="2" height="2" rx=".5" fill="#FFD21F"/>
+</svg>

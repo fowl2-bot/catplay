@@ -798,6 +798,7 @@ mod native {
     unsafe extern "system" fn proc(h: HWND,msg:u32,w:WPARAM,l:LPARAM)->isize {
         match msg {
             win::WM_INITDIALOG => {
+                tray::set_window_icon(h);
                 CURRENT.with(|cell| if let Some(d)=cell.borrow().as_ref() {
                     let c=&d.config;
                     for (id,value) in [(ADAPTER,&c.adapter),(IFACE,&c.iface),(SSID,&c.ssid),(MFI,&c.mfi),(STATE,&c.state)] {set(h,id,value);}
@@ -1210,6 +1211,7 @@ mod native {
     unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
         match msg {
             win::WM_INITDIALOG => {
+                tray::set_window_icon(h);
                 lv_set_columns(log_list(h));
                 layout_log_view(h);
                 sync_log_view(h, true);
@@ -1396,6 +1398,7 @@ mod native {
     unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
         match msg {
             win::WM_INITDIALOG => {
+                tray::set_window_icon(h);
                 let populated=if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
                     LIST_PICKER.with(|picker| picker.borrow().as_ref().is_some_and(|p| p.names.iter().enumerate().all(|(index,name)| {
                         let text=wide(&format!("{}. {}",index+1,name));
