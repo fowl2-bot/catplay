@@ -77,15 +77,23 @@ saved passphrase. The password is masked and passed to the live process only thr
 its environment; it is never stored in this setup file. Receiver pairing and
 logs use the selected state directory. Use an existing state directory to
 retain its pairing identity. Run setup as the ordinary desktop user, not an
-administrator. Existing CLI invocations, loopback signer support, advanced
-hotspot mode and the PowerShell WLAN-profile launcher remain available.
+administrator. The GUI executable uses the Windows GUI subsystem so it does not
+open a terminal. The normal portable ZIP still contains one GUI executable. The
+same Cargo build also produces the optional console-subsystem
+`catplay-windows-receiver-cli.exe`, using the identical receiver implementation;
+use that companion for terminal/script invocations, pipes, Ctrl+C and exit
+codes. The GUI executable still accepts command-line options, but an
+interactive Windows shell may not wait for a GUI-subsystem process. Use the CLI
+companion when synchronous terminal behavior matters. Existing CLI invocations,
+loopback signer support, advanced hotspot mode and the PowerShell WLAN-profile
+launcher remain available.
 
 The local signer option uses the existing P-256 software backend. Keep your authorised DER
 PKCS#7 certificate (`certificate.p7b`) and DER PKCS#8 key (`identity.pk8`) in a private
 directory outside the source tree and build output. Do not copy them into logs, source,
 or the executable.
 
-Run the executable with `--check-local-mfi-dir DIR` to check that the certificate is
+Run the CLI companion with `--check-local-mfi-dir DIR` to check that the certificate is
 nonempty and the private key can be decoded. This is a credential-load check, not proof
 that the certificate and key match or that an iPhone accepts them. No radio or listener
 is started.
@@ -93,7 +101,7 @@ is started.
 For a live bench with a preconfigured network interface and an authorised identity:
 
 ```
-catplay-windows-receiver --live BT_ADAPTER IFACE SSID --local-mfi-dir DIR --state-dir PRIVATE_STATE_DIR
+catplay-windows-receiver-cli --live BT_ADAPTER IFACE SSID --local-mfi-dir DIR --state-dir PRIVATE_STATE_DIR
 ```
 
 The actual AP must use the same passphrase as the receiver's persistent lab identity;
@@ -131,7 +139,7 @@ Example (PowerShell, with an already configured local credential directory):
 $secret = Read-Host 'Current WLAN WPA passphrase' -AsSecureString
 $env:CATPLAY_LAN_WIFI_PASSWORD = [System.Net.NetworkCredential]::new('', $secret).Password
 try {
-    .\catplay-windows-receiver.exe --live default WiFi 'Your SSID' --local-mfi-dir "$env:USERPROFILE\catplay-certs\mfi" --existing-lan
+    .\catplay-windows-receiver-cli.exe --live default WiFi 'Your SSID' --local-mfi-dir "$env:USERPROFILE\catplay-certs\mfi" --existing-lan
 } finally {
     Remove-Item Env:CATPLAY_LAN_WIFI_PASSWORD -ErrorAction SilentlyContinue
 }
