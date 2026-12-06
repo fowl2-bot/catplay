@@ -934,6 +934,12 @@ fn run_source_combined(
         let mut idle_stamp = None;
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let keys = window.get_keys_pressed(KeyRepeat::No);
+            // Keep projection HID and one-shot shortcuts on key edges. Only
+            // visible local tools consume repeat events, with their own allowlists.
+            let repeats: Vec<Key> = if window.is_active() {
+                window.get_keys_pressed(KeyRepeat::Yes).into_iter()
+                    .filter(|k| !keys.contains(k) && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right)).collect()
+            } else { Vec::new() };
             let panel_was_visible = lab.visible || ui.as_deref().is_some_and(|panel| panel.visible());
             if keys.contains(&Key::F2) {
                 if let Some(panel) = ui.as_deref_mut() { if panel.visible() { panel.toggle(); } }
@@ -942,7 +948,7 @@ fn run_source_combined(
                 lab.toggle();
                 if let Some(panel) = ui.as_deref_mut() { if !panel.visible() { panel.toggle(); } }
             } else if lab.visible {
-                for key in keys.iter().filter(|_| window.is_active()) {
+                for key in keys.iter().chain(&repeats).filter(|_| window.is_active()) {
                     match key {
                         Key::Escape => lab.toggle(),
                         Key::Left => lab.navigate(-1),
@@ -963,8 +969,9 @@ fn run_source_combined(
             } else if let Some(panel) = ui.as_deref_mut() {
                 panel.set_microphone_state(source.microphone_state());
                 panel.set_microphone_peak(panel.visible().then(|| source.microphone_peak_percent()).flatten());
-                for key in &keys {
-                    let action = panel.handle_key((*key).into());
+                for (key, repeated) in keys.iter().map(|k| (k, false)).chain(repeats.iter().map(|k| (k, true))) {
+                    let action = if repeated { panel.handle_key_repeat((*key).into()) }
+                        else { panel.handle_key((*key).into()) };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
                         crate::ui::UiAction::SaveRequested => {

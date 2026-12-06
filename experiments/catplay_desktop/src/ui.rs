@@ -241,6 +241,18 @@ impl SettingsPanel {
         }
     }
 
+    /// Repeated local navigation is deliberately distinct from an initial
+    /// key press. Never repeat command activation or binary setting toggles.
+    pub fn handle_key_repeat(&mut self, key: UiKey) -> UiAction {
+        if !self.visible { return UiAction::None; }
+        match key {
+            UiKey::Up | UiKey::Down => self.handle_key(key),
+            UiKey::Left | UiKey::Right if matches!(Field::ALL[self.selected],
+                Field::Resolution | Field::Fps | Field::Aspect | Field::Volume) => self.handle_key(key),
+            _ => UiAction::None,
+        }
+    }
+
     pub fn handle_key(&mut self, key: UiKey) -> UiAction {
         use UiKey::*;
         if key == F1 {
@@ -729,6 +741,29 @@ mod tests {
 
     use super::*;
     use super::UiKey as Key;
+
+    #[test]
+    fn repeated_local_keys_never_activate_commands_or_toggle_binary_settings() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert_eq!(p.handle_key_repeat(Key::Down), UiAction::None);
+        assert_eq!(p.selected, 0);
+        p.toggle();
+        p.handle_key_repeat(Key::Down);
+        assert_eq!(p.selected, 1);
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Volume).unwrap();
+        p.settings.volume_percent = 50;
+        assert_eq!(p.handle_key_repeat(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings.volume_percent, 55);
+        for field in [Field::WindowMode, Field::AutoReconnect, Field::Microphone, Field::Reconnect, Field::Save, Field::Close] {
+            p.selected = Field::ALL.iter().position(|f| *f == field).unwrap();
+            let before = p.settings.clone();
+            for key in [Key::Right, Key::Left, Key::Enter, Key::Space, Key::Escape, Key::F1] {
+                assert_eq!(p.handle_key_repeat(key), UiAction::None);
+            }
+            assert_eq!(p.settings, before);
+            assert!(p.visible());
+        }
+    }
 
     #[test]
     fn toggle_and_adjust_resolution() {
