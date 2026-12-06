@@ -15,7 +15,7 @@ const files = {
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const approved = {
   "latency-route-probe.css": "0d7ea9415717a24f99a3799e6752fc6406d3a7066518c278274be6b19f875dc7",
-  "latency-route-probe.js": "56a2b7ee3cf857a0e02b931170da1d7f36db175c81a3c5e79cdca097037c8eab",
+  "latency-route-probe.js": "4658acf59483a35411cd87e52cabf54efcf807f72c9d24d670aa52d71135892e",
 };
 const output = process.argv[2];
 if (!output || process.argv.length !== 3)

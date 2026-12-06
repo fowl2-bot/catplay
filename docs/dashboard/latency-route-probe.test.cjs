@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {makeProbe}=require('./tools/latency-route-probe.js');
+const {makeProbe,toneScore}=require('./tools/latency-route-probe.js');
 
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 const makeHarness=(overrides={})=>{
@@ -28,7 +28,7 @@ const makeHarness=(overrides={})=>{
   function makeStream(){const track=new FakeTrack();tracks.push(track);
     const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};streams.push(stream);return stream;}
   class AudioContext {
-    constructor(){this.closed=false;this.currentTime=0;this.destination={};this.state=overrides.audioState??'running';this.resumeCount=0;this.oscillators=[];contexts.push(this);}
+    constructor(){this.closed=false;this.currentTime=0;this.sampleRate=48000;this.destination={};this.state=overrides.audioState??'running';this.resumeCount=0;this.oscillators=[];contexts.push(this);}
     async resume(){this.resumeCount++;
       if(overrides.hangMicResume && contexts.indexOf(this)===1)return new Promise(()=>{});
       if(overrides.deferMicResume && contexts.indexOf(this)===1)await overrides.deferMicResume();
@@ -176,9 +176,9 @@ test('tab hide and pagehide stop current mic, all timers, even during a pending 
   assert.equal(h.probe.getMode(),'idle');
 });
 
-test('capture has 15s timeout and no replay or inferred route on expiry',async()=>{
+test('capture has 30s timeout and no replay or inferred route on expiry',async()=>{
   const h=makeHarness();await baseline(h);await h.probe.requestMic();
-  assert.ok(h.timers.fireTimeout(15000));
+  assert.ok(h.timers.fireTimeout(30000));
   assert.equal(h.tracks[0].stopped,true);
   assert.equal(h.probe.getMode(),'idle');
   assert.match(h.node('result').textContent,/automatically stopped/);
@@ -323,4 +323,30 @@ test('a stream without any live microphone track fails closed and releases all o
   assert.equal(track.stopped,true);
   assert.equal(h.node('playAfter').disabled,true);
   assert.equal(h.contexts.every(c=>c.closed),true);
+});
+
+test('exact input constraint and reported track settings; session restored on stop',async()=>{
+  const audioSession={type:'auto',state:'active'};
+  const h=makeHarness({audioSession});await baseline(h);
+  h.node('inputDevice').value='iphone-mic';
+  h.node('sessionType').value='play-and-record';
+  await h.probe.requestMic();
+  assert.deepEqual(h.micRequests[0].audio.deviceId,{exact:'iphone-mic'});
+  assert.equal(audioSession.type,'play-and-record');
+  h.probe.stop();
+  assert.equal(audioSession.type,'auto');
+});
+test('tone correlation distinguishes target from other frequencies and DC',()=>{
+  const sine=f=>Uint8Array.from({length:2048},(_,i)=>Math.round(128+20*Math.sin(2*Math.PI*f*i/48000)));
+  assert.ok(toneScore(sine(660),48000)>0.9);
+  assert.ok(toneScore(sine(880),48000)<0.05);
+  assert.equal(toneScore(new Uint8Array(2048).fill(128),48000),0);
+});
+test('unsupported explicit output fails closed instead of silently playing default',async()=>{
+  const h=makeHarness();h.park();
+  h.node('outputDevice').value='carplay';
+  await h.probe.playBefore();
+  assert.equal(h.probe.getMode(),'failed');
+  assert.equal(h.contexts[0].oscillators.length,0);
+  assert.equal(h.contexts[0].closed,true);
 });

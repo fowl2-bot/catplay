@@ -4,13 +4,25 @@
  */
 (function (root) {
   'use strict';
-  const MAX_CAPTURE_MS = 15000;
-  const TONE_SECONDS = 0.35;
+  const MAX_CAPTURE_MS = 30000;
+  const TONE_SECONDS = 8;
   const TONE_HZ = 660;
+  // Normalized quadrature correlation; detection, not latency.
+  function toneScore(values, sampleRate) {
+    if (!sampleRate || !values.length) return 0;
+    const mean=values.reduce((a,b)=>a+b,0)/values.length;
+    let e=0,x=0,y=0;
+    for(let i=0;i<values.length;i++) {
+      const v=values[i]-mean, a=2*Math.PI*TONE_HZ*i/sampleRate;
+      e+=v*v;x+=v*Math.cos(a);y+=v*Math.sin(a);
+    }
+    return e/values.length>1 ? Math.min(1,2*(x*x+y*y)/(e*values.length)):0;
+  }
   function makeProbe(doc, options = {}) {
     const nodes = Object.fromEntries([
       'parked', 'environment', 'playBefore', 'beforeChoices', 'requestMic',
       'micStatus', 'micLevel', 'playAfter', 'afterChoices', 'result', 'stop',
+      'refreshDevices','inputDevice','outputDevice','sessionType','deviceStatus','routeStatus','trackStatus','sessionStatus','toneDetection',
     ].map(id => [id, doc.getElementById(id)]));
     const media = options.mediaDevices ?? root.navigator?.mediaDevices;
     const Audio = options.AudioContext ?? root.AudioContext ?? root.webkitAudioContext;
@@ -32,6 +44,69 @@
     let captureLimit = null;
     let cancelTone = null;
     const contexts = new Set();
+    const players=new Map();
+    const session=options.audioSession??root.navigator?.audioSession;
+    let savedSession=null, baseline=0, baselineCount=0, hits=0, windows=0;
+    let refreshGeneration=0;
+    const labels=new Map();
+    async function refreshDevices() {
+      if (!supported || !media.enumerateDevices) return;
+      const own=++refreshGeneration;
+      try {
+        const list=await media.enumerateDevices();
+        if(own!==refreshGeneration)return;
+        labels.clear();
+        for(const [node,kind] of [[nodes.inputDevice,'audioinput'],[nodes.outputDevice,'audiooutput']]){
+          const previous=node.value;
+          node.replaceChildren();
+          const add=(id,label)=>{const o=doc.createElement('option');o.value=id;o.textContent=label;node.append(o);};
+          add('','System default');
+          const choices=list.filter(d=>d.kind===kind&&d.deviceId);
+          choices.forEach((d,i)=>{const label=d.label||kind+' '+(i+1);labels.set(d.deviceId,label);add(d.deviceId,label);});
+          if(choices.some(d=>d.deviceId===previous))node.value=previous;
+        }
+        nodes.deviceStatus.textContent='Device list refreshed; labels may require permission.';
+      } catch {nodes.deviceStatus.textContent='Device enumeration failed.';}
+    }
+    function applySession(){
+      const requested=nodes.sessionType.value;
+      if(requested){
+        if(!session)throw Error('AudioSession unsupported');
+        if(savedSession===null)savedSession=session.type;
+        session.type=requested;
+      }
+      nodes.sessionStatus.textContent='Reported session: '+(session?.type||'unavailable')+' / '+(session?.state||'unknown');
+    }
+    function restoreSession(){
+      if(savedSession!==null){try{session.type=savedSession;}catch{}savedSession=null;}
+    }
+    function releasePlayer(ctx){
+      const p=players.get(ctx);if(!p)return;
+      players.delete(ctx);
+      try{p.pause();for(const t of p.srcObject?.getTracks?.()||[])t.stop();p.srcObject=null;}catch{}
+    }
+    async function outputDestination(ctx,generation){
+      const id=nodes.outputDevice.value;
+      if(!id){nodes.routeStatus.textContent='Default output; physical route unverified.';return ctx.destination;}
+      const label=labels.get(id)||'selected device';
+      if(typeof ctx.setSinkId==='function'){
+        await deadline(ctx.setSinkId(id),3500);
+        if(serial!==generation)throw Error('Stopped');
+        nodes.routeStatus.textContent='AudioContext selected '+label+'; verify by listening.';
+        return ctx.destination;
+      }
+      const player=doc.createElement('audio');
+      if(typeof player.setSinkId!=='function'||typeof ctx.createMediaStreamDestination!=='function')throw Error('Explicit output selection unavailable');
+      const dest=ctx.createMediaStreamDestination();
+      players.set(ctx,player);
+      player.srcObject=dest.stream;
+      const select=Promise.resolve(player.setSinkId(id));
+      const play=Promise.resolve().then(()=>serial===generation?player.play():Promise.reject(Error("Stopped")));
+      await deadline(Promise.all([select,play]),3500);
+      if(serial!==generation){releasePlayer(ctx);throw Error('Stopped');}
+      nodes.routeStatus.textContent='Media element selected '+label+'; verify by listening.';
+      return dest;
+    }
 
     function status(message) { nodes.result.textContent = message; }
     function update() {
@@ -41,9 +116,11 @@
       nodes.requestMic.disabled = !parked || mode !== 'beforeCar';
       nodes.playAfter.disabled = !parked || mode !== 'micReady';
       nodes.afterChoices.disabled = mode !== 'afterResult';
+      for(const n of [nodes.inputDevice,nodes.outputDevice,nodes.sessionType,nodes.refreshDevices])n.disabled=!parked||!['idle','beforeCar','finished','failed'].includes(mode);
     }
     function closeContext(ctx) {
       if (!ctx) return;
+      releasePlayer(ctx);
       contexts.delete(ctx);
       try { const promise = ctx.close(); promise?.catch?.(() => {}); } catch { /* already closed */ }
     }
@@ -62,6 +139,7 @@
       closeContext(micContext);
       micContext = null;
       for (const ctx of contexts) closeContext(ctx);
+      restoreSession();
     }
     function stop(reason = 'Stopped. No microphone stream or active audio contexts retained.') {
       serial++;
@@ -70,6 +148,7 @@
       mode = 'idle'; before = null;
       nodes.parked.checked = false;
       nodes.micStatus.textContent = 'Microphone not requested.';
+      void refreshDevices();
       status(reason);
       update();
     }
@@ -85,14 +164,15 @@
       })]).finally(() => timers.clearTimeout(timer));
     }
     async function tone(ctx, generation) {
-      if (ctx.state === 'suspended') await deadline(ctx.resume(), 3500);
+      const activation=ctx.state==='suspended'?deadline(ctx.resume(),3500):Promise.resolve();
+      const [,destination]=await Promise.all([activation,outputDestination(ctx,generation)]);
       if (serial !== generation) return false;
       const oscillator = ctx.createOscillator();
       const gain = ctx.createGain();
       oscillator.type = 'sine';
       oscillator.frequency.value = TONE_HZ;
       oscillator.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(destination);
       const t = ctx.currentTime;
       gain.gain.setValueAtTime(0, t);
       gain.gain.linearRampToValueAtTime(0.045, t + 0.025);
@@ -115,7 +195,7 @@
           finish(false);
         };
         oscillator.onended = () => finish(true);
-        deadline = timers.setTimeout(() => cancelTone?.(), 2000);
+        deadline = timers.setTimeout(() => cancelTone?.(), 11000);
         try {
           oscillator.start(t);
           oscillator.stop(t + TONE_SECONDS);
@@ -128,17 +208,18 @@
       if (!supported || !nodes.parked.checked || mode !== 'idle') return;
       const own = ++serial;
       mode = 'playingBefore'; update();
-      status('Playing a short, quiet tone. Listen for the source.');
+      status('Playing an eight-second, quiet tone. Listen for the source.');
       let ctx;
       try {
+        applySession();
         ctx = makeContext();
         if (!(await tone(ctx, own))) throw Error('Tone interrupted');
         if (serial !== own) return;
         mode = 'beforeResult';
         status('Where did the first tone come from? Choose an observation above.');
-      } catch {
-        if (serial === own) {mode = 'failed';status('Audio playback unavailable or interrupted. Stop to reset.');}
-      } finally {closeContext(ctx);update();}
+      } catch(err) {
+        if (serial === own) {mode = 'failed';status('Audio playback unavailable or interrupted. Stop to reset.');nodes.routeStatus.textContent=err.message;}
+      } finally {closeContext(ctx);if(serial===own)restoreSession();update();}
     }
     function reportBefore(value) {
       if (mode !== 'beforeResult') return;
@@ -159,6 +240,7 @@
         // On iOS an AudioContext must be resumed in the ORIGINAL click
         // activation, not after an asynchronous microphone permission sheet.
         // Start both APIs before the first await. Neither records to storage.
+        applySession();
         const ctx = makeContext();
         micContext = ctx;
         // Observe rejection IMMEDIATELY. If permission takes a long time,
@@ -166,7 +248,7 @@
         const activation = Promise.resolve(ctx.state === 'suspended' ? ctx.resume() : undefined)
           .then(() => true, () => false);
         const requested = media.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,
-          autoGainControl:false},video:false});
+          autoGainControl:false,...(nodes.inputDevice.value?{deviceId:{exact:nodes.inputDevice.value}}:{})},video:false});
         stream = await requested;
         if (serial !== own || doc.hidden || !nodes.parked.checked) {
           for (const track of stream.getTracks()) track.stop();
@@ -189,7 +271,7 @@
         // Start privacy timer immediately on stream acquisition, even if
         // WebKit stalls a resumed audio context after the permission sheet.
         captureLimit = timers.setTimeout(() => {
-          stop('Microphone access automatically stopped after 15 seconds. Stop/reset to retry.');
+          stop('Microphone access automatically stopped after 30 seconds. Stop/reset to retry.');
         }, MAX_CAPTURE_MS);
         if (!(await deadline(activation, 3500))) throw Error('Audio activation failed');
         if (serial !== own) return;
@@ -197,20 +279,30 @@
           throw Error('Microphone track ended during audio activation');
         const source = ctx.createMediaStreamSource(stream);
         analyzer = ctx.createAnalyser();
-        analyzer.fftSize = 256;
+        analyzer.fftSize = 2048;
+        const track=tracks[0], settings=track.getSettings?.()||{};
+        nodes.trackStatus.textContent='Input: '+(track.label||labels.get(settings.deviceId)||'unknown')+
+          '; rate '+(settings.sampleRate||'unknown')+'; EC '+(settings.echoCancellation??'unknown')+
+          '; NS '+(settings.noiseSuppression??'unknown')+'; AGC '+(settings.autoGainControl??'unknown');
+        baseline=0;baselineCount=0;hits=0;windows=0;
+        nodes.toneDetection.textContent='Waiting for baseline.';
         source.connect(analyzer); // NOT connected to speakers; prevents feedback.
         const values = new Uint8Array(analyzer.fftSize);
         meterInterval = timers.setInterval(() => {
-          if (!analyzer || mode !== 'micReady') return;
+          if (!analyzer || !['micReady','playingAfter'].includes(mode)) return;
           analyzer.getByteTimeDomainData(values);
           let sum = 0;
           for (const value of values) {const v = (value - 128) / 128;sum += v * v;}
           nodes.micLevel.value = Math.min(100, Math.round(Math.sqrt(sum / values.length) * 300));
+          const score=toneScore(values,ctx.sampleRate);
+          if(mode==='micReady'){baseline=Math.max(baseline,score);baselineCount++;}
+          else{windows++;if(score>Math.max(0.3,baseline+0.15))hits++;
+            nodes.toneDetection.textContent='Matching windows: '+hits+' / '+windows;}
         }, 150);
         if (serial !== own || tracks.some(track => track.readyState === 'ended'))
           throw Error('Microphone no longer active');
         mode = 'micReady';
-        nodes.micStatus.textContent = 'Microphone active (source unknown). Only live signal level is examined; no recording.';
+        nodes.micStatus.textContent = 'Microphone active; browser-reported input above. No recording retained.';
         status('Now play again while microphone access is active. Stop if radio/calls/Siri are interrupted.');
       } catch {
         // getUserMedia may have succeeded but supplied zero usable audio
@@ -236,14 +328,16 @@
       }
       const own = ++serial;
       mode = 'playingAfter';update();
-      status('Playing a short, quiet tone while microphone capture is open.');
+      status('Playing an eight-second, quiet tone while microphone capture is open.');
       let heard = false;
-      try {heard = await tone(micContext, own);} catch { /* fail closed */ }
+      try {heard = await tone(micContext, own);} catch(err) {if(serial===own)nodes.routeStatus.textContent=err.message;}
       if (serial !== own) return;
       const live = mic?.getAudioTracks().length > 0 &&
         mic.getAudioTracks().every(track => track.readyState !== 'ended');
+      nodes.toneDetection.textContent=baselineCount<2?'Inconclusive: insufficient baseline.':hits>=3?'Matching tone detected ('+hits+'/'+windows+' windows); not latency.':'No reliable matching tone ('+hits+'/'+windows+' windows).';
       stopMedia(); // Release microphone as soon as the tone finishes.
       nodes.micStatus.textContent = 'Microphone released; no recording was kept.';
+      void refreshDevices();
       if (heard && live) {
         mode = 'afterResult';status('Where was the second tone heard? Select an observation.');
       } else {mode = 'failed';status('Second tone failed or was interrupted. No result inferred.');}
@@ -257,7 +351,9 @@
       else status('Inconclusive audio routing. Do not attempt closed-loop CarPlay calibration yet.');
       update();
     }
-    nodes.parked.addEventListener('change', () => {if (!nodes.parked.checked)stop();else update();});
+    nodes.refreshDevices.addEventListener('click',()=>{void refreshDevices();});
+    media?.addEventListener?.('devicechange',()=>{if(mode==='idle'||mode==='beforeCar')void refreshDevices();});
+    nodes.parked.addEventListener('change', () => {if (!nodes.parked.checked)stop();else {update();void refreshDevices();}});
     nodes.playBefore.addEventListener('click', () => {void playBefore();});
     nodes.requestMic.addEventListener('click', () => {void requestMic();});
     nodes.playAfter.addEventListener('click', () => {void playAfter();});
@@ -277,7 +373,7 @@
     update();
     return {playBefore,reportBefore,requestMic,playAfter,reportAfter,stop,getMode:()=>mode,isSupported:()=>supported};
   }
-  const api = {makeProbe};
+  const api = {makeProbe,toneScore};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayLatencyRouteProbe = api;
   if (typeof document !== 'undefined' && document.getElementById('playBefore')) makeProbe(document);

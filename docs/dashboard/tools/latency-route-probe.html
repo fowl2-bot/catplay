@@ -13,7 +13,7 @@
   <main>
     <header><p class="eyebrow">CatPlay · Latency Lab · Phase 0</p>
       <h1>Can one iPhone play through CarPlay and use its microphone?</h1>
-      <p class="lede">This checks <strong>audio routing only</strong>. It does not measure latency, identify which microphone is used, or capture recordings. No media leaves this browser.</p>
+      <p class="lede">This checks <strong>audio routing and tone detection only</strong>. It does not measure latency, prove physical microphone identity, or retain recordings. No media leaves this browser.</p>
     </header>
     <section aria-labelledby="safetyTitle">
       <h2 id="safetyTitle">Before you begin</h2>
@@ -21,9 +21,18 @@
       <label class="confirm"><input type="checkbox" id="parked"> I'm parked, with no active calls, Siri, navigation instructions or radio to interrupt.</label>
       <p id="environment" role="status">Checking browser access…</p>
     </section>
+    <section aria-labelledby="routingTitle">
+      <h2 id="routingTitle">Audio devices</h2>
+      <button id="refreshDevices" type="button">Refresh devices</button>
+      <p>Labels may require microphone permission. For newly granted permission, stop and refresh the list before retrying.</p>
+      <p><label for="inputDevice">Microphone</label> <select id="inputDevice"><option value="">System default</option></select></p>
+      <p><label for="outputDevice">Output</label> <select id="outputDevice"><option value="">System default</option></select></p>
+      <p><label for="sessionType">Audio session</label> <select id="sessionType"><option value="">Unchanged</option><option>auto</option><option>playback</option><option>play-and-record</option><option>ambient</option></select></p>
+      <p id="deviceStatus" role="status"></p><p id="routeStatus" role="status"></p><p id="trackStatus" role="status"></p><p id="sessionStatus" role="status"></p>
+    </section>
     <section aria-labelledby="firstTitle">
       <h2 id="firstTitle">1. Play before microphone permission</h2>
-      <p>Connect CarPlay, then play a quiet 0.35-second test tone. Listen where it comes from. The page cannot determine the audio route itself.</p>
+      <p>Connect CarPlay, then play a quiet 8-second test tone. Listen where it comes from. The page cannot determine the audio route itself.</p>
       <button type="button" id="playBefore" disabled>Play test tone</button>
       <fieldset id="beforeChoices" disabled><legend>Where did you hear it?</legend>
         <button type="button" data-before="car">Car speakers</button>
@@ -33,7 +42,7 @@
     </section>
     <section aria-labelledby="secondTitle">
       <h2 id="secondTitle">2. Request microphone</h2>
-      <p>Only proceed if the first tone came from the car. The browser will ask permission; microphone capture can change playback routing. We show an activity level only—no recording or device identifiers.</p>
+      <p>Only proceed if the first tone came from the car. The browser will ask permission; microphone capture can change playback routing. We show signal level and track settings; no audio is retained.</p>
       <button type="button" id="requestMic" disabled>Request microphone access</button>
       <p id="micStatus" role="status">Microphone not requested.</p>
       <div class="meter"><label for="micLevel">Live mic activity (not proof of which microphone)</label>
@@ -41,8 +50,9 @@
     </section>
     <section aria-labelledby="thirdTitle">
       <h2 id="thirdTitle">3. Play again, with microphone active</h2>
-      <p>While the microphone is open, replay the tone. The page automatically releases microphone access immediately after this short test.</p>
+      <p>While the microphone is open, replay the tone. The page automatically releases microphone access immediately after this eight-second test.</p>
       <button type="button" id="playAfter" disabled>Play while microphone is active</button>
+      <p id="toneDetection" role="status">Tone detection not run.</p>
       <fieldset id="afterChoices" disabled><legend>Where did this tone come from?</legend>
         <button type="button" data-after="car">Still car speakers</button>
         <button type="button" data-after="phone">Now iPhone</button>
@@ -51,7 +61,7 @@
     </section>
     <section aria-labelledby="resultTitle"><h2 id="resultTitle">Result</h2>
       <p id="result" role="status" aria-live="polite">No test performed.</p>
-      <p class="muted">Even if both tones come from the car, this does not establish that the input is the iPhone's built-in microphone, or that usable CarPlay loopback timing is possible. The next experiment must validate that separately.</p>
+      <p class="muted">Even if both tones come from the car, this does not establish that the input is the iPhone's built-in microphone, or that usable CarPlay loopback timing is possible. A matching tone is evidence of signal presence, not proof of the acoustic path or a latency measurement.</p>
       <button type="button" id="stop" class="stop">Stop / clear all media</button>
     </section>
     <footer><p>This is a <strong>standalone, opt-in audio routing experiment</strong>. A raw HTTP dongle IP is not a secure microphone origin. Open this page over trusted HTTPS or phone-local localhost; do not bypass certificate warnings. Hosting this page in firmware does not itself enable microphone access.</p></footer>
