@@ -5,7 +5,6 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,7 +20,8 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    BonjourMeta, BonjourType,
+    BonjourMeta, BonjourType, ReannounceOutcome, RegistrationStatus,
+    backend::{RegistrationToken, is_terminal, mark_status},
     raw::{CLASS_IN, MdnsAnnouncer, MdnsCoder, TYPE_A, TYPE_AAAA, TYPE_PTR},
 };
 
@@ -62,7 +62,7 @@ struct RegisteredService {
     meta: BonjourMeta,
     packet: Arc<Vec<u8>>,
     names: HashSet<String>,
-    canceled: Arc<AtomicBool>,
+    canceled: RegistrationToken,
     auto_ips: bool,
 }
 
@@ -171,7 +171,7 @@ impl RawMdnsBackend {
         let _ = self.inner.state.announcer.send_mdns(&packet);
     }
 
-    pub fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>> {
+    pub fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken> {
         let mut meta = meta.clone();
         let auto_ips = meta.ips.is_empty();
         if auto_ips {
@@ -205,7 +205,7 @@ impl RawMdnsBackend {
         names.insert(meta.hostname.to_ascii_lowercase());
         names.insert("_services._dns-sd._udp.local.".to_string());
 
-        let canceled = Arc::new(AtomicBool::new(false));
+        let canceled = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8));
         let reg = RegisteredService {
             meta: meta.clone(),
             packet: Arc::new(packet),
@@ -222,7 +222,7 @@ impl RawMdnsBackend {
             .unwrap()
             .insert(meta.fullname.clone(), reg.clone());
         if let Some(old) = replaced {
-            old.canceled.store(true, Ordering::Relaxed);
+            mark_status(&old.canceled, RegistrationStatus::Closed);
         }
 
         let _ = self
@@ -231,6 +231,7 @@ impl RawMdnsBackend {
             .event_tx
             .send(RawMdnsEvent::Resolved(meta.clone()));
         Self::reannounce_fullname(&self.inner.state, &meta.fullname);
+        mark_status(&canceled, RegistrationStatus::Active);
 
         let state = self.inner.state.clone();
         let fullname = meta.fullname.clone();
@@ -244,7 +245,7 @@ impl RawMdnsBackend {
             ];
             for delay in BURST_DELAYS {
                 sleep(delay).await;
-                if canceled_burst.load(Ordering::Relaxed) {
+                if is_terminal(&canceled_burst) {
                     return;
                 }
 
@@ -263,7 +264,7 @@ impl RawMdnsBackend {
         Ok(canceled)
     }
 
-    pub fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+    pub fn unregister(&self, meta: &BonjourMeta, token: &RegistrationToken) {
         let mut removed = false;
         {
             let mut guard = self.inner.state.registered.lock().unwrap();
@@ -271,7 +272,7 @@ impl RawMdnsBackend {
                 && Arc::ptr_eq(&reg.canceled, token)
             {
                 let reg = guard.remove(&meta.fullname).unwrap();
-                reg.canceled.store(true, Ordering::Relaxed);
+                mark_status(&reg.canceled, RegistrationStatus::Closed);
                 removed = true;
             }
         }
@@ -286,11 +287,11 @@ impl RawMdnsBackend {
         }
     }
 
-    pub fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>) {
+    pub fn reannounce(&self, fullname: &str, token: &RegistrationToken) -> ReannounceOutcome {
         let packet = {
             let guard = self.inner.state.registered.lock().unwrap();
             guard.get(fullname).and_then(|r| {
-                if Arc::ptr_eq(&r.canceled, token) {
+                if Arc::ptr_eq(&r.canceled, token) && !is_terminal(&r.canceled) {
                     Some(r.packet.clone())
                 } else {
                     None
@@ -299,8 +300,10 @@ impl RawMdnsBackend {
         };
         if let Some(packet) = packet {
             let _ = self.inner.state.announcer.send_mdns(packet.as_slice());
+            ReannounceOutcome::Reannounced
         } else {
             warn!("Ignoring stale reannounce for {}", fullname);
+            ReannounceOutcome::NotActive
         }
     }
 

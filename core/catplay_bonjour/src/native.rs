@@ -6,7 +6,7 @@ use std::{
     ptr::{NonNull, null, null_mut},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -28,7 +28,8 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    BackendEvent, BonjourMeta, BonjourType, MdnsBackend,
+    BackendEvent, BonjourMeta, BonjourType, MdnsBackend, ReannounceOutcome, RegistrationStatus,
+    backend::{RegistrationToken, is_terminal, mark_status},
     interface::{InterfaceSnapshot, MulticastFamily},
     native_policy::{NativeFamilyPlan, admit_resolved_instance, plan_registration},
     portable::{meta_from_service_parts, split_fullname, validate_registration_meta},
@@ -380,7 +381,7 @@ struct PendingOperation {
 struct NativeRegistration {
     id: u64,
     meta: BonjourMeta,
-    token: Arc<AtomicBool>,
+    token: RegistrationToken,
     auto_ips: bool,
     families: Vec<u64>,
 }
@@ -393,15 +394,15 @@ struct NativeObserved {
 enum Command {
     Register {
         meta: BonjourMeta,
-        reply: mpsc::Sender<io::Result<Arc<AtomicBool>>>,
+        reply: mpsc::Sender<io::Result<RegistrationToken>>,
     },
     Unregister {
         meta: BonjourMeta,
-        token: Arc<AtomicBool>,
+        token: RegistrationToken,
     },
     Reannounce {
         fullname: String,
-        token: Arc<AtomicBool>,
+        token: RegistrationToken,
     },
     Query {
         service_type: String,
@@ -479,7 +480,7 @@ impl Drop for NativeBackend {
 }
 
 impl MdnsBackend for NativeBackend {
-    fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>> {
+    fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken> {
         if self.disabled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "native DNS-SD backend is disabled"));
         }
@@ -490,18 +491,24 @@ impl MdnsBackend for NativeBackend {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Windows DNS-SD worker stopped"))?
     }
 
-    fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+    fn unregister(&self, meta: &BonjourMeta, token: &RegistrationToken) {
         let _ = self.send(Command::Unregister {
             meta: meta.clone(),
             token: token.clone(),
         });
     }
 
-    fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>) {
+    fn reannounce(&self, fullname: &str, token: &RegistrationToken) -> ReannounceOutcome {
+        if is_terminal(token) {
+            return ReannounceOutcome::NotActive;
+        }
         let _ = self.send(Command::Reannounce {
             fullname: fullname.to_string(),
             token: token.clone(),
         });
+        // Windows DNS-SD owns refresh/TTL; we do not synthesize goodbye/re-register.
+        // Report unsupported (no active packet sent) rather than claiming equivalence.
+        ReannounceOutcome::Unsupported
     }
 
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -561,7 +568,7 @@ impl NativeWorker {
                     if self
                         .registrations
                         .get(&fullname)
-                        .is_some_and(|registration| Arc::ptr_eq(&registration.token, &token) && !registration.token.load(Ordering::Acquire))
+                        .is_some_and(|registration| Arc::ptr_eq(&registration.token, &token) && !is_terminal(&registration.token))
                     {
                         // Windows DNS-SD owns refresh/TTL. Avoid a raw packet or
                         // goodbye/new-registration cycle for this compatibility hook.
@@ -631,11 +638,11 @@ impl NativeWorker {
         id
     }
 
-    fn register(&mut self, meta: BonjourMeta) -> io::Result<Arc<AtomicBool>> {
-        self.start_registration(meta, Arc::new(AtomicBool::new(false)))
+    fn register(&mut self, meta: BonjourMeta) -> io::Result<RegistrationToken> {
+        self.start_registration(meta, Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8)))
     }
 
-    fn start_registration(&mut self, meta: BonjourMeta, token: Arc<AtomicBool>) -> io::Result<Arc<AtomicBool>> {
+    fn start_registration(&mut self, meta: BonjourMeta, token: RegistrationToken) -> io::Result<RegistrationToken> {
         if self.disabled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "native DNS-SD backend is disabled"));
         }
@@ -699,7 +706,7 @@ impl NativeWorker {
                 // Removing the pending operation releases the context and its
                 // OwnedInstance (DnsServiceFreeInstance) on synchronous errors.
                 self.pending.remove(&id);
-                token.store(true, Ordering::Release);
+                mark_status(&token, RegistrationStatus::Failed);
                 self.deactivate_families(&registration.families);
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
@@ -712,7 +719,7 @@ impl NativeWorker {
         let fullname = registration.meta.fullname.clone();
         let event_meta = registration.meta.clone();
         if let Some(old) = self.registrations.insert(fullname.clone(), registration) {
-            old.token.store(true, Ordering::Release);
+            mark_status(&old.token, RegistrationStatus::Closed);
             self.deactivate_families(&old.families);
         }
         info!("started native DNS-SD registration for {fullname}");
@@ -720,7 +727,7 @@ impl NativeWorker {
         Ok(token)
     }
 
-    fn unregister(&mut self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+    fn unregister(&mut self, meta: &BonjourMeta, token: &RegistrationToken) {
         let Some(registration) = self.registrations.get(&meta.fullname) else {
             warn!("ignoring stale native unregister for {}", meta.fullname);
             return;
@@ -730,7 +737,7 @@ impl NativeWorker {
             return;
         }
         let registration = self.registrations.remove(&meta.fullname).unwrap();
-        registration.token.store(true, Ordering::Release);
+        mark_status(&registration.token, RegistrationStatus::Closed);
         self.deactivate_families(&registration.families);
         let _ = self.event_tx.send(BackendEvent::Removed {
             service_type: registration.meta.service_type,
@@ -966,6 +973,16 @@ impl NativeWorker {
                     && let OperationState::Register(family) = &mut pending.state
                 {
                     family.registered = true;
+                    if let Some(reg) = self.registrations.get(&fullname).filter(|registration| registration.id == registration_id) {
+                        // Move Pending->Active on first successful family callback; keep
+                        // Active if another family already confirmed.
+                        let _ = reg.token.compare_exchange(
+                            RegistrationStatus::Pending as u8,
+                            RegistrationStatus::Active as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
                 }
                 if deregistering || status != ERROR_SUCCESS {
                     // Reclaim request/cancel/instance before failing the rest
@@ -1084,7 +1101,7 @@ impl NativeWorker {
             return;
         };
         let registration = self.registrations.remove(&fullname).unwrap();
-        registration.token.store(true, Ordering::Release);
+        mark_status(&registration.token, RegistrationStatus::Failed);
         // One failed family invalidates the whole dual-stack registration;
         // never leave a partially scoped advertisement running.
         self.deactivate_families(&registration.families);
@@ -1155,8 +1172,9 @@ impl NativeWorker {
                 let old = self.registrations.remove(&fullname).unwrap();
                 let token = old.token.clone();
                 self.deactivate_families(&old.families);
+                mark_status(&token, RegistrationStatus::Pending);
                 if let Err(err) = self.register_with_token(meta, token.clone()) {
-                    token.store(true, Ordering::Release);
+                    mark_status(&token, RegistrationStatus::Failed);
                     return Err(err);
                 }
                 let meta = self.registrations.get(&fullname).unwrap().meta.clone();
@@ -1166,7 +1184,7 @@ impl NativeWorker {
         Ok(())
     }
 
-    fn register_with_token(&mut self, meta: BonjourMeta, token: Arc<AtomicBool>) -> io::Result<()> {
+    fn register_with_token(&mut self, meta: BonjourMeta, token: RegistrationToken) -> io::Result<()> {
         self.start_registration(meta, token).map(|_| ())
     }
 
@@ -1176,7 +1194,7 @@ impl NativeWorker {
         }
         let registrations = std::mem::take(&mut self.registrations);
         for registration in registrations.into_values() {
-            registration.token.store(true, Ordering::Release);
+            mark_status(&registration.token, RegistrationStatus::Closed);
             self.deactivate_families(&registration.families);
             let _ = self.event_tx.send(BackendEvent::Removed {
                 service_type: registration.meta.service_type,
@@ -1223,6 +1241,7 @@ impl NativeRegistration {
 mod tests {
     use super::*;
     use crate::interface::AdapterRecord;
+    use std::sync::atomic::AtomicBool;
 
     fn synthetic_meta() -> BonjourMeta {
         BonjourMeta {
@@ -1342,7 +1361,7 @@ mod tests {
             NativeRegistration {
                 id: 2,
                 meta: meta.clone(),
-                token: Arc::new(AtomicBool::new(false)),
+                token: Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Active as u8)),
                 auto_ips: false,
                 families: Vec::new(),
             },

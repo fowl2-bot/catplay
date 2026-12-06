@@ -13,10 +13,10 @@ mod portable;
 #[cfg(target_os = "windows")]
 mod native;
 
-pub(crate) use backend::MdnsBackend;
+pub(crate) use backend::{MdnsBackend, RegistrationToken, is_terminal, mark_status, status_of};
 #[cfg(feature = "mdns-sd")]
 pub(crate) use backend::TrackedRegistration;
-pub use backend::{BackendEvent, BackendSelector, configured_iface_backend};
+pub use backend::{BackendEvent, BackendSelector, ReannounceOutcome, RegistrationStatus, configured_iface_backend};
 pub use bonjour::*;
 pub use entry::*;
 pub use entry_handle::*;

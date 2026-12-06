@@ -2,33 +2,51 @@ use std::sync::{Arc, Mutex};
 
 use log::info;
 
-use crate::BonjourMeta;
+use crate::{BonjourMeta, ReannounceOutcome, RegistrationStatus, backend::{RegistrationToken, status_of}};
 
 #[derive(Clone)]
 pub struct BonjourEntryHandle {
     meta: Arc<BonjourMeta>,
-    reannounce_fn: Arc<dyn Fn() + Send + Sync>,
+    status: RegistrationToken,
+    reannounce_fn: Arc<dyn Fn() -> ReannounceOutcome + Send + Sync>,
     close_fn: Arc<dyn Fn() + Send + Sync>,
     closed: Arc<Mutex<bool>>,
 }
 
 impl BonjourEntryHandle {
-    pub(crate) fn new(meta: BonjourMeta, reannounce_fn: Arc<dyn Fn() + Send + Sync>, close_fn: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub(crate) fn new(
+        meta: BonjourMeta,
+        status: RegistrationToken,
+        reannounce_fn: Arc<dyn Fn() -> ReannounceOutcome + Send + Sync>,
+        close_fn: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
             meta: Arc::new(meta),
+            status,
             reannounce_fn,
             close_fn,
             closed: Arc::new(Mutex::new(false)),
         }
     }
 
-    /// Force reannouncment but without unregistering.
-    pub fn reannounce(&self) {
-        if *self.closed.lock().unwrap() {
-            return;
-        }
+    /// Returns current backend registration health. `Failed` means the
+    /// backend reported an async registration failure (e.g. DNS-SD callback
+    /// error after a pending start); callers should drop and re-register.
+    pub fn registration_status(&self) -> RegistrationStatus {
+        status_of(&self.status)
+    }
 
-        (self.reannounce_fn)();
+    pub fn is_healthy(&self) -> bool {
+        matches!(self.registration_status(), RegistrationStatus::Pending | RegistrationStatus::Active)
+    }
+
+    /// Force reannouncment but without unregistering. Returns whether the
+    /// backend actually performed a reannouncement or only validated state.
+    pub fn reannounce(&self) -> ReannounceOutcome {
+        if *self.closed.lock().unwrap() {
+            return ReannounceOutcome::NotActive;
+        }
+        (self.reannounce_fn)()
     }
 
     /// Prevent further calls to [reannounce] from doing anything and unregister the service.
@@ -56,3 +74,4 @@ impl Drop for BonjourEntryHandle {
         }
     }
 }
+

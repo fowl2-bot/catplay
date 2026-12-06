@@ -20,7 +20,7 @@ use log::{debug, info, warn};
 use tokio::sync::broadcast;
 
 #[cfg(feature = "mdns-sd")]
-use crate::{BackendEvent, MdnsBackend, TrackedRegistration};
+use crate::{BackendEvent, MdnsBackend, ReannounceOutcome, RegistrationStatus, TrackedRegistration, backend::{RegistrationToken, is_terminal, mark_status}};
 
 #[cfg(feature = "mdns-sd")]
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
@@ -370,7 +370,7 @@ mod imp {
                 if let Some(registration) = self.registrations.lock().unwrap().remove(&fullname)
                     && Arc::ptr_eq(&registration.token, &token)
                 {
-                    registration.token.store(true, Ordering::Release);
+                    mark_status(&registration.token, RegistrationStatus::Failed);
                 }
                 self.remove_observed(&fullname, &service_type);
             }
@@ -413,7 +413,7 @@ mod imp {
                 });
             }
             for registration in registrations.into_values() {
-                registration.token.store(true, Ordering::Release);
+                mark_status(&registration.token, RegistrationStatus::Closed);
                 let _ = self.event_tx.send(BackendEvent::Removed {
                     service_type: registration.meta.service_type,
                     fullname: registration.meta.fullname,
@@ -423,11 +423,11 @@ mod imp {
     }
 
     impl MdnsBackend for MdnsSdBackend {
-        fn register(&self, meta: &BonjourMeta) -> io::Result<Arc<AtomicBool>> {
+        fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken> {
             self.ensure_enabled()?;
             let service = self.service_info(meta)?;
             let daemon = self.daemon()?;
-            let token = Arc::new(AtomicBool::new(false));
+            let token = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8));
             let registration = TrackedRegistration::new(meta.clone(), token.clone());
 
             let old = self
@@ -437,7 +437,7 @@ mod imp {
                 .unwrap()
                 .insert(meta.fullname.clone(), registration);
             if let Some(old) = old {
-                old.token.store(true, Ordering::Release);
+                mark_status(&old.token, RegistrationStatus::Closed);
                 let _ = daemon.unregister(&old.meta.fullname);
             }
             if let Err(err) = daemon.register(service) {
@@ -448,10 +448,11 @@ mod imp {
                     .unwrap()
                     .remove(&meta.fullname);
                 if let Some(current) = current {
-                    current.token.store(true, Ordering::Release);
+                    mark_status(&current.token, RegistrationStatus::Failed);
                 }
                 return Err(mdns_io(err));
             }
+            mark_status(&token, RegistrationStatus::Active);
             info!("registered {} through mdns-sd on {}", meta.fullname, self.inner.selector);
             let _ = self
                 .inner
@@ -460,7 +461,7 @@ mod imp {
             Ok(token)
         }
 
-        fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+        fn unregister(&self, meta: &BonjourMeta, token: &RegistrationToken) {
             let removed = self
                 .inner
                 .registrations
@@ -472,7 +473,7 @@ mod imp {
                 warn!("ignoring stale mdns-sd unregister for {}", meta.fullname);
                 return;
             };
-            registration.token.store(true, Ordering::Release);
+            mark_status(&registration.token, RegistrationStatus::Closed);
             if let Ok(daemon) = self.daemon() {
                 let _ = daemon.unregister(&meta.fullname);
             }
@@ -482,17 +483,19 @@ mod imp {
             });
         }
 
-        fn reannounce(&self, fullname: &str, token: &Arc<AtomicBool>) {
+        fn reannounce(&self, fullname: &str, token: &RegistrationToken) -> ReannounceOutcome {
             let registrations = self.inner.registrations.lock().unwrap();
             if registrations
                 .get(fullname)
-                .is_some_and(|registration| Arc::ptr_eq(&registration.token, token) && !registration.token.load(Ordering::Acquire))
+                .is_some_and(|registration| Arc::ptr_eq(&registration.token, token) && !is_terminal(&registration.token))
             {
                 // mdns-sd owns announcement refresh and TTL. Do not synthesize
                 // a goodbye/new-registration cycle for this hook.
                 debug!("mdns-sd registration {fullname} is active; daemon refresh remains scheduled");
+                ReannounceOutcome::Unsupported
             } else {
                 warn!("ignoring stale mdns-sd reannounce for {fullname}");
+                ReannounceOutcome::NotActive
             }
         }
 
