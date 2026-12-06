@@ -121,6 +121,16 @@ plist_struct! {
     }
 }
 
+// Receiver -> phone. Select a pre-declared view area, not a rectangle.
+plist_struct! {
+    pub struct CommandUpdateViewArea {
+        pub uuid: String,
+        pub view_area_index: u32,
+        pub animation_duration_millis: u32,
+        pub adjacent_view_areas: Vec<u32>,
+    }
+}
+
 plist_struct! {
     pub struct CommandUpdateVehicleInformation {
         // TODO

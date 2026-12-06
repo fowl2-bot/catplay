@@ -29,7 +29,7 @@ pub enum CommandType {
     // hidSetReport
     // updateDisplayPanels
     // updateVocoderInfo
-    // updateViewArea
+    UpdateViewArea,
     // changeUIContext
     // uiAppearanceUpdate
     // mapAppearanceUpdate
@@ -66,6 +66,7 @@ impl FromStr for CommandType {
             "setLimitedUI" => CommandType::SetLimitedUI,
             "iAPSendMessage" => CommandType::IApSendMessage,
             "changeMapZoomLevel" => CommandType::ChangeMapZoomLevel,
+            "updateViewArea" => CommandType::UpdateViewArea,
 
             _ => return Err(()),
         };
@@ -90,6 +91,7 @@ impl AsRef<str> for CommandType {
             CommandType::SetLimitedUI => "setLimitedUI",
             CommandType::IApSendMessage => "iAPSendMessage",
             CommandType::ChangeMapZoomLevel => "changeMapZoomLevel",
+            CommandType::UpdateViewArea => "updateViewArea",
         }
     }
 }
@@ -110,7 +112,8 @@ impl CommandType {
             | CommandType::RequestUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI
-            | CommandType::ChangeMapZoomLevel => CommandDirection::FromAccessory,
+            | CommandType::ChangeMapZoomLevel
+            | CommandType::UpdateViewArea => CommandDirection::FromAccessory,
 
             CommandType::IApSendMessage => CommandDirection::Bidirectional,
         }

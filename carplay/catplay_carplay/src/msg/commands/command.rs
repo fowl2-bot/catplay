@@ -9,7 +9,7 @@ use crate::{
     msg::{
         CommandChangeMapZoomLevel, CommandDisableBluetooth, CommandDuckAudio, CommandForceKeyFrame, CommandHidSendReport,
         CommandHidSetInputMode, CommandIApSendMessage, CommandModesChanged, CommandRequestSiri, CommandRequestUI, CommandSetLimitedUI,
-        CommandSetNightMode, CommandType, CommandUnduckAudio,
+        CommandSetNightMode, CommandType, CommandUnduckAudio, CommandUpdateViewArea,
     },
     rtsp_frame::RtspString,
 };
@@ -32,6 +32,7 @@ pub enum Command {
     SetNightMode(CommandSetNightMode),
     SetLimitedUI(CommandSetLimitedUI),
     ChangeMapZoomLevel(CommandChangeMapZoomLevel),
+    UpdateViewArea(CommandUpdateViewArea),
 
     IApSendMessage(CommandIApSendMessage),
 }
@@ -52,6 +53,7 @@ impl Command {
             Command::SetNightMode(_) => CommandType::SetNightMode,
             Command::SetLimitedUI(_) => CommandType::SetLimitedUI,
             Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
+            Command::UpdateViewArea(_) => CommandType::UpdateViewArea,
             Command::IApSendMessage(_) => CommandType::IApSendMessage,
         }
     }
@@ -123,6 +125,7 @@ impl Serialize for Command {
             Command::SetNightMode(data) => map.serialize_entry("params", data)?,
             Command::SetLimitedUI(data) => map.serialize_entry("params", data)?,
             Command::ChangeMapZoomLevel(data) => map.serialize_entry("params", data)?,
+            Command::UpdateViewArea(data) => map.serialize_entry("params", data)?,
             Command::IApSendMessage(data) => map.serialize_entry("params", data)?,
         }
 
@@ -162,6 +165,7 @@ impl<'de> Deserialize<'de> for Command {
             CommandType::SetNightMode => from_value(&from_nested(&mut map)?).map(Command::SetNightMode),
             CommandType::SetLimitedUI => from_value(&from_nested(&mut map)?).map(Command::SetLimitedUI),
             CommandType::ChangeMapZoomLevel => from_value(&from_nested(&mut map)?).map(Command::ChangeMapZoomLevel),
+            CommandType::UpdateViewArea => from_value(&from_nested(&mut map)?).map(Command::UpdateViewArea),
             CommandType::IApSendMessage => from_value(&from_nested(&mut map)?).map(Command::IApSendMessage),
             CommandType::HidSendReport => from_value(&from_flat(map)).map(Command::HidSendReport),
         }
@@ -180,6 +184,28 @@ mod tests {
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
 
     use crate::msg::{Command, CommandChangeMapZoomLevel, CommandForceKeyFrame, CommandRequestUI};
+
+    #[test]
+    fn update_view_area_wire_payload_is_an_index_not_a_rectangle() {
+        let cmd = Command::UpdateViewArea(super::super::CommandUpdateViewArea {
+            uuid: "display".into(),
+            view_area_index: 1,
+            animation_duration_millis: 250,
+            adjacent_view_areas: vec![0],
+        });
+        let mut params = Dictionary::new();
+        params.insert("uuid".into(), "display".into());
+        params.insert("viewAreaIndex".into(), 1u64.into());
+        params.insert("animationDurationMillis".into(), 250u64.into());
+        params.insert("adjacentViewAreas".into(), Value::Array(vec![0u64.into()]));
+        let mut expected = Dictionary::new();
+        expected.insert("type".into(), "updateViewArea".into());
+        expected.insert("params".into(), params.into());
+        let payload = cmd.serialize().unwrap();
+        assert_eq!(from_bytes::<Value>(&payload).unwrap(), expected.into());
+        assert_eq!(Command::deserialize(&payload).unwrap(), cmd);
+        assert!(matches!(cmd.get_type().direction(), super::super::CommandDirection::FromAccessory));
+    }
 
     #[test]
     fn test_serialize_payload_direct_hid() {
