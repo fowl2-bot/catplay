@@ -107,31 +107,39 @@ impl AirPlayReceiver {
         });
 
         // --- Audio Latencies ---
+        //
+        // Normal CarPlay audio uses arrival-time pacing with a latency buffer
+        // (SETUP `audio_latency_ms`, clamped to 32..2000ms; legacy conversion
+        // enforces a 250ms floor). Advertise that same floor here so /info does
+        // not claim zero-latency buffering that the receiver does not schedule.
+        const NOMINAL_AUDIO_SCHEDULING_LATENCY_MICROS: u64 = 250_000;
+        let lat = Some(NOMINAL_AUDIO_SCHEDULING_LATENCY_MICROS);
+
         for (stype, atype, input_latency, output_latency) in [
             // -------- MainAudio --------
 
             // MainAudio catch-all (duplex)
-            (StreamType::MainAudio, None, Some(0), Some(0)),
+            (StreamType::MainAudio, None, lat, lat),
             // MainAudio Default (duplex)
-            (StreamType::MainAudio, Some(AudioType::Default), Some(0), Some(0)),
+            (StreamType::MainAudio, Some(AudioType::Default), lat, lat),
             // MainAudio Media (output-only)
-            (StreamType::MainAudio, Some(AudioType::Media), None, Some(0)),
+            (StreamType::MainAudio, Some(AudioType::Media), None, lat),
             // MainAudio Telephony (duplex)
-            (StreamType::MainAudio, Some(AudioType::Telephony), Some(0), Some(0)),
+            (StreamType::MainAudio, Some(AudioType::Telephony), lat, lat),
             // MainAudio SpeechRecognition (duplex)
-            (StreamType::MainAudio, Some(AudioType::SpeechRecognition), Some(0), Some(0)),
+            (StreamType::MainAudio, Some(AudioType::SpeechRecognition), lat, lat),
             // MainAudio Alert (output-only)
-            (StreamType::MainAudio, Some(AudioType::Alert), None, Some(0)),
+            (StreamType::MainAudio, Some(AudioType::Alert), None, lat),
             // -------- AltAudio --------
 
             // AltAudio catch-all (output-only)
-            (StreamType::AltAudio, None, None, Some(0)),
+            (StreamType::AltAudio, None, None, lat),
             // AltAudio Default (output-only)
-            (StreamType::AltAudio, Some(AudioType::Default), None, Some(0)),
+            (StreamType::AltAudio, Some(AudioType::Default), None, lat),
             // -------- MainHighAudio --------
 
             // MainHighAudio Media (output-only)
-            (StreamType::MainHighAudio, Some(AudioType::Media), None, Some(0)),
+            (StreamType::MainHighAudio, Some(AudioType::Media), None, lat),
         ] {
             r.audio_latencies.push(AudioLatency {
                 stream_type: Some(stype),
@@ -142,6 +150,29 @@ impl AirPlayReceiver {
                 input_latency_micros: input_latency.map(Into::into),
                 output_latency_micros: output_latency.map(Into::into),
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::InfoMessageResponse;
+
+    #[test]
+    fn info_audio_latencies_match_scheduling_floor() {
+        // Normal audio scheduling uses a 250ms latency-buffer floor
+        // (legacy conversion enforces it; setup clamps 32..2000ms).
+        let mut r = InfoMessageResponse::default();
+        AirPlayReceiver::setup_audio_defaults(&mut r);
+        assert!(!r.audio_latencies.is_empty(), "audio latencies must be advertised");
+        for l in &r.audio_latencies {
+            if let Some(v) = l.output_latency_micros {
+                assert_eq!(u64::from(v), 250_000, "output latency must match 250ms scheduling floor for {l:?}");
+            }
+            if let Some(v) = l.input_latency_micros {
+                assert_eq!(u64::from(v), 250_000, "input latency must match 250ms scheduling floor for {l:?}");
+            }
         }
     }
 }
