@@ -1,6 +1,16 @@
 //! Windows launch helpers: console attachment for CLI modes and no-console
 //! stdio routing for GUI mode. Must run before any println!/eprintln! so a
 //! windows-subsystem binary never panics on invalid standard handles.
+//!
+//! Design note (windows_subsystem = "windows"):
+//! The binary uses the GUI subsystem to prevent a blank console flash on
+//! double-click/GUI launch (slice 1 goal). Tradeoff: cmd.exe does not wait for
+//! GUI-subsystem processes, so `catplay-windows-receiver --check-existing-lan ...`
+//! may return to the prompt before exit. PowerShell `&` / `Start-Process -Wait`
+//! and `cmd.exe /c start /wait /b ...` preserve waiting/exit-code capture for
+//! scripted calls. When stdout/stderr are already redirected (pipes/files), we
+//! keep those handles and do not attach a console, preserving redirection and
+//! exit status. AttachConsole is best-effort for interactive CLI use.
 #[cfg(windows)]
 pub fn init_console(gui: bool) {
     use std::fs::OpenOptions;

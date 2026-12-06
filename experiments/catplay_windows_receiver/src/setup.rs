@@ -172,62 +172,121 @@ mod native {
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
     }
+    fn redact_line(mut value: String, secrets: &[String]) -> String {
+        for secret in secrets {
+            if !secret.is_empty() { value = value.replace(secret, "[REDACTED]"); }
+        }
+        value
+    }
+
+    fn drain_supervisor_output<R: Read>(
+        mut output: R,
+        default_stream: crate::log_server::Stream,
+        ring: Arc<Mutex<crate::log_server::Ring>>,
+        dirty: Arc<AtomicBool>,
+        phase: Arc<Mutex<Phase>>,
+        show: Arc<AtomicBool>,
+        secrets: Arc<Vec<String>>,
+    ) {
+        let mut buf=[0u8;4096];
+        let mut line=Vec::with_capacity(256);
+        let mut oversized=false;
+        loop {
+            let n=match output.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>n};
+            for &b in &buf[..n] {
+                if b==b'\n' {
+                    if oversized {
+                        let record = crate::log_server::parse_emitted_line("[oversize line omitted]", 0, default_stream);
+                        if let Ok(mut ring)=ring.lock() { ring.push(record); }
+                        dirty.store(true,Ordering::Release);
+                    } else {
+                        let text=String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
+                        let mut record = if text.starts_with('{') {
+                            crate::log_server::Record::from_json_line(&text)
+                        } else { None };
+                        if record.is_none() {
+                            // Plain stderr/supervisor line: redact before it enters the ring.
+                            let redacted = redact_line(text, secrets.as_slice());
+                            record = Some(crate::log_server::parse_emitted_line(&redacted, 0, default_stream));
+                        }
+                        if let Some(record)=record {
+                            let control_msg = record.message.clone();
+                            if control_msg == "RECEIVER_CONTROL=show" {
+                                show.store(true,Ordering::Release);
+                            }
+                            if let Ok(mut state)=phase.lock() {
+                                *state=control::phase(control_msg.as_bytes(),*state);
+                            }
+                            if let Ok(mut ring)=ring.lock() { ring.push(record); }
+                            dirty.store(true,Ordering::Release);
+                        }
+                    }
+                    line.clear();oversized=false;
+                } else if !oversized && line.len() < 64 * 1024 { line.push(b); }
+                else { oversized=true; line.clear(); }
+            }
+        }
+        if oversized || !line.is_empty() {
+            let value = if oversized {
+                "[oversize line omitted]".to_owned()
+            } else {
+                redact_line(String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned(), secrets.as_slice())
+            };
+            let record = crate::log_server::parse_emitted_line(&value, 0, default_stream);
+            let control_msg = record.message.clone();
+            if control_msg == "RECEIVER_CONTROL=show" { show.store(true,Ordering::Release); }
+            if let Ok(mut state)=phase.lock() { *state=control::phase(control_msg.as_bytes(),*state); }
+            if let Ok(mut ring)=ring.lock() { ring.push(record); }
+            dirty.store(true,Ordering::Release);
+        }
+    }
+
     impl Running {
         fn spawn(launch: Launch, ring: Arc<Mutex<crate::log_server::Ring>>, dirty: Arc<AtomicBool>)->Result<Self,Box<dyn Error>> {
             #[cfg(windows)]
             use std::os::windows::process::CommandExt;
+            let mut secrets: Vec<String> = ["CATPLAY_LAN_WIFI_PASSWORD","CATPLAY_LAB_WIFI_PASSWORD"]
+                .iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()).collect();
+            if !launch.password.is_empty() { secrets.push(launch.password.clone()); }
+            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            let secrets = Arc::new(secrets);
             let mut cmd=Command::new(std::env::current_exe()?);
             cmd.args(launch.args)
                 .env("CATPLAY_LAN_WIFI_PASSWORD",launch.password)
                 .env(control::ENABLED,"1")
                 .env("CATPLAY_LOG_FRAMED","1")
                 .env_remove("CATPLAY_NATIVE_LOG_CHILD")
-                .stdin(Stdio::piped()).stdout(Stdio::piped());
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(windows)]
             cmd.creation_flags(crate::launcher::CREATE_NO_WINDOW);
             let mut child=cmd.spawn()?;
             let input=child.stdin.take();
-            let mut output=child.stdout.take().ok_or("Missing receiver output pipe")?;
+            let output=child.stdout.take().ok_or("Missing receiver output pipe")?;
+            let stderr=child.stderr.take().ok_or("Missing receiver stderr pipe")?;
             let phase=Arc::new(Mutex::new(Phase::Starting));
-            let observed=phase.clone();
             let show_control=Arc::new(AtomicBool::new(false));
-            let show=show_control.clone();
-            let ring_sink=ring.clone();
-            let dirty_sink=dirty.clone();
-            // Drain the log supervisor's redacted output continuously.
-            // Parse framed JSON records when present; always honor plain control/phase lines.
-            std::thread::spawn(move|| {
-                let mut buf=[0u8;4096];
-                let mut line=Vec::with_capacity(256);
-                let mut oversized=false;
-                loop {
-                    let n=match output.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>n};
-                    for &b in &buf[..n] {
-                        if b==b'\n' {
-                            if !oversized {
-                                let text=String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
-                                let mut control_text: Option<String> = None;
-                                if text.starts_with('{') {
-                                    if let Some(record)=crate::log_server::Record::from_json_line(&text) {
-                                        control_text = Some(record.message.clone());
-                                        if let Ok(mut ring)=ring_sink.lock() { ring.push(record); }
-                                        dirty_sink.store(true,Ordering::Release);
-                                    }
-                                }
-                                let control = control_text.as_deref().unwrap_or(text.as_str());
-                                if control == "RECEIVER_CONTROL=show" {
-                                    show.store(true,Ordering::Release);
-                                }
-                                if let Ok(mut state)=observed.lock() {
-                                    *state=control::phase(control.as_bytes(),*state);
-                                }
-                            }
-                            line.clear();oversized=false;
-                        } else if !oversized && line.len() < 64 * 1024 { line.push(b); }
-                        else { oversized=true; line.clear(); }
-                    }
-                }
-            });
+            // Drain supervisor stdout (framed JSON) and stderr (plain/redacted) into the
+            // same bounded ring so startup/log-open/child failures are visible in the GUI.
+            {
+                let ring_sink=ring.clone();
+                let dirty_sink=dirty.clone();
+                let phase_sink=phase.clone();
+                let show_sink=show_control.clone();
+                let secrets_sink=secrets.clone();
+                std::thread::Builder::new().name("catplay-supervisor-out".into()).spawn(move|| {
+                    drain_supervisor_output(output, crate::log_server::Stream::Stdout, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                }).map_err(|e| format!("start supervisor stdout drain thread: {e}"))?;
+            }
+            {
+                let ring_sink=ring.clone();
+                let dirty_sink=dirty.clone();
+                let phase_sink=phase.clone();
+                let show_sink=show_control.clone();
+                let secrets_sink=secrets.clone();
+                std::thread::Builder::new().name("catplay-supervisor-err".into()).spawn(move|| {
+                    drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
+            }
             Ok(Self{child,input,phase,stopping:None,show_control,ring,dirty})
         }
         fn stop(&mut self) {
@@ -894,8 +953,9 @@ mod native {
         level: catplay_desktop::diagnostics::Level,
         filter: String,
         follow: bool,
-        rows: Vec<usize>,
-        last_total: usize,
+        rows: Vec<u64>, // stable record IDs
+        last_next_id: u64,
+        last_base_id: u64,
     }
 
     thread_local! { static LOG_VIEWER: RefCell<Option<LogViewer>> = const { RefCell::new(None) }; }
@@ -914,7 +974,7 @@ mod native {
         let mut words = Vec::new();
         dword(&mut words, 0x90c808c4); // popup, caption, sysmenu, thickframe, modal frame, set font, center
         dword(&mut words, 0);
-        words.extend([10, 0, 0, 560, 300, 0, 0]);
+        words.extend([11, 0, 0, 560, 300, 0, 0]);
         words.extend(wide("CatPlay - Receiver logs"));
         words.push(9);
         words.extend(wide("Segoe UI"));
@@ -969,51 +1029,65 @@ mod native {
         record.component.to_ascii_lowercase().contains(&needle) || record.message.to_ascii_lowercase().contains(&needle)
     }
 
-    fn rebuild_rows(viewer: &mut LogViewer) {
-        let ring = viewer.ring.lock().ok();
-        let Some(ring) = ring else { viewer.rows.clear(); viewer.last_total = 0; return; };
+    fn rebuild_rows_from_snapshot(viewer: &mut LogViewer, snap: Vec<(u64, crate::log_server::Record)>, base: u64, next: u64) {
+        viewer.last_base_id = base;
+        viewer.last_next_id = next;
         viewer.rows.clear();
-        for i in 0..ring.len() {
-            if let Some(r) = ring.get(i) {
-                if row_matches(r, viewer.level, &viewer.filter) { viewer.rows.push(i); }
-            }
+        for (id, r) in snap {
+            if row_matches(&r, viewer.level, &viewer.filter) { viewer.rows.push(id); }
         }
-        viewer.last_total = ring.len();
     }
 
     fn lv_set_count(list: HWND, count: usize) {
         unsafe { win::SendMessageW(list, 0x1000 + 47 /*LVM_SETITEMCOUNT*/, WPARAM(count), LPARAM(0)); }
     }
 
+    fn lv_clear_selection(list: HWND) {
+        // -1 (all items) with state mask LVIS_SELECTED=0x0002 cleared.
+        unsafe {
+            let state = windows::Win32::UI::Controls::LVITEMW { state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0), stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0002), ..Default::default() };
+            let _ = win::SendMessageW(list, 0x1000 + 43 /*LVM_SETITEMSTATE*/, WPARAM(usize::MAX), LPARAM(&state as *const _ as isize));
+        }
+    }
+
     fn sync_log_view(h: HWND, rebuild: bool) {
         let list = log_list(h);
-        let follow = LOG_VIEWER.with(|cell| {
+        // Compute new row state under RefCell+ring locks, but do not send
+        // synchronous ListView messages while holding the RefCell borrow.
+        let (follow, count, clear_sel) = LOG_VIEWER.with(|cell| {
             let mut st = cell.borrow_mut();
-            let Some(v) = st.as_mut() else { return false; };
-            if rebuild || v.dirty.swap(false, Ordering::Acquire) {
-                if !rebuild {
-                    let ring = v.ring.lock().ok();
-                    if let Some(ring) = ring {
-                        let total = ring.len();
-                        if total < v.last_total {
-                            drop(ring);
-                            rebuild_rows(v);
-                        } else {
-                            for i in v.last_total..total {
-                                if let Some(r) = ring.get(i) {
-                                    if row_matches(r, v.level, &v.filter) { v.rows.push(i); }
-                                }
-                            }
-                            v.last_total = total;
-                        }
-                    }
-                } else {
-                    rebuild_rows(v);
+            let Some(v) = st.as_mut() else { return (false, 0usize, false); };
+            let dirty = v.dirty.swap(false, Ordering::Acquire);
+            if !(rebuild || dirty) {
+                return (v.follow, v.rows.len(), false);
+            }
+            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return (v.follow, v.rows.len(), false) };
+            let base = ring.base_id();
+            let next = ring.next_id();
+            let evicted = base != v.last_base_id;
+            if rebuild || evicted || next < v.last_next_id {
+                // Full rebuild on filter/level/rebuild request or ring eviction.
+                // Eviction invalidates index->ID mapping; clear selection explicitly.
+                let snap = ring.snapshot_entries();
+                drop(ring);
+                rebuild_rows_from_snapshot(v, snap, base, next);
+                return (v.follow, v.rows.len(), true);
+            }
+            let prev_next = v.last_next_id;
+            let snap = ring.snapshot_entries();
+            v.last_base_id = base;
+            v.last_next_id = next;
+            drop(ring);
+            for (id, r) in snap {
+                if id >= prev_next {
+                    if row_matches(&r, v.level, &v.filter) { v.rows.push(id); }
                 }
             }
-            lv_set_count(list, v.rows.len());
-            v.follow
+            (v.follow, v.rows.len(), false)
         });
+
+        if clear_sel { lv_clear_selection(list); }
+        lv_set_count(list, count);
         if follow {
             let count = unsafe { win::SendMessageW(list, 0x1000 + 4 /*LVM_GETITEMCOUNT*/, WPARAM(0), LPARAM(0)).0 as isize };
             if count > 0 {
@@ -1028,22 +1102,25 @@ mod native {
         });
     }
 
-    fn lv_text_for(item: i32, sub: i32) -> String {
+    fn lv_record_for_row(row: i32) -> Option<crate::log_server::Record> {
         LOG_VIEWER.with(|cell| {
             let st = cell.borrow();
-            let Some(v) = st.as_ref() else { return String::new(); };
-            let Some(&ring_idx) = v.rows.get(item as usize) else { return String::new(); };
-            let ring = v.ring.lock().ok();
-            let Some(ring) = ring else { return String::new(); };
-            let Some(r) = ring.get(ring_idx) else { return String::new(); };
-            match sub {
-                0 => format_ts(r.ts_ms),
-                1 => r.level.as_str().into(),
-                2 => r.component.clone(),
-                3 => r.message.clone(),
-                _ => String::new(),
-            }
+            let v = st.as_ref()?;
+            let &id = v.rows.get(row as usize)?;
+            let ring = v.ring.lock().ok()?;
+            ring.get_by_id(id).cloned()
         })
+    }
+
+    fn lv_text_for(item: i32, sub: i32) -> String {
+        let Some(r) = lv_record_for_row(item) else { return String::new(); };
+        match sub {
+            0 => format_ts(r.ts_ms),
+            1 => r.level.as_str().into(),
+            2 => r.component,
+            3 => r.message,
+            _ => String::new(),
+        }
     }
 
     fn format_ts(ts_ms: u128) -> String {
@@ -1053,13 +1130,29 @@ mod native {
     }
 
     fn copy_selected(list: HWND) {
-        let mut lines: Vec<String> = Vec::new();
-        let mut idx = -1i32;
-        loop {
-            idx = unsafe { win::SendMessageW(list, 0x1000 + 12 /*LVM_GETNEXTITEM*/, WPARAM(idx as usize), LPARAM(0x0002 /*LVNI_SELECTED*/ as isize)).0 as i32 };
-            if idx < 0 { break; }
-            lines.push([lv_text_for(idx,0), lv_text_for(idx,1), lv_text_for(idx,2), lv_text_for(idx,3)].join("\t"));
-        }
+        // Snapshot selected records under one lock to avoid mixed rows/fields.
+        let selected_ids: Vec<u64> = LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let Some(v) = st.as_ref() else { return Vec::new(); };
+            let mut ids = Vec::new();
+            let mut idx = -1i32;
+            loop {
+                idx = unsafe { win::SendMessageW(list, 0x1000 + 12 /*LVM_GETNEXTITEM*/, WPARAM(idx as usize), LPARAM(0x0002 /*LVNI_SELECTED*/ as isize)).0 as i32 };
+                if idx < 0 { break; }
+                if let Some(&id) = v.rows.get(idx as usize) { ids.push(id); }
+            }
+            ids
+        });
+        if selected_ids.is_empty() { return; }
+        let lines: Vec<String> = LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let Some(v) = st.as_ref() else { return Vec::new(); };
+            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return Vec::new() };
+            selected_ids.iter().filter_map(|id| {
+                let r = ring.get_by_id(*id)?;
+                Some([format_ts(r.ts_ms), r.level.as_str().into(), r.component.clone(), r.message.clone()].join("\t"))
+            }).collect()
+        });
         if lines.is_empty() { return; }
         set_clipboard_text(lines.join("\r\n"));
     }
@@ -1109,6 +1202,11 @@ mod native {
         }
     }
 
+    fn pause_follow(h: HWND) {
+        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.follow = false; });
+        set(h, LOG_PAUSE, "Resume");
+    }
+
     unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
         match msg {
             win::WM_INITDIALOG => {
@@ -1137,11 +1235,29 @@ mod native {
                     }
                     return 0;
                 }
+                // Pause follow when the user inspects old rows via keyboard or selection.
+                if nmhdr.code == 0xFFFF_FFD3u32 /*LVN_KEYDOWN*/ {
+                    pause_follow(h);
+                    return 0;
+                }
+                if nmhdr.code == 0xFFFF_FF9Bu32 /*LVN_ITEMCHANGED*/ {
+                    let changed = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMLISTVIEW) };
+                    let state_changed = (changed.uChanged & 0x00000008 /*LVIF_STATE*/) != 0;
+                    let selected = (changed.uNewState & 0x0002 /*LVIS_SELECTED*/) != 0;
+                    if state_changed && selected { pause_follow(h); }
+                    return 0;
+                }
                 return 0;
             }
             win::WM_MOUSEWHEEL => {
-                LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.follow = false; });
-                set(h, LOG_PAUSE, "Resume");
+                pause_follow(h);
+                return 0;
+            }
+            win::WM_VSCROLL => {
+                // ListView scrollbars notify the parent dialog.
+                if unsafe { win::GetDlgItem(h, LOG_LIST).ok() }.is_some_and(|c| HWND(l.0 as *mut _) == c) {
+                    pause_follow(h);
+                }
                 return 0;
             }
             win::WM_COMMAND => {
@@ -1166,10 +1282,19 @@ mod native {
                     LOG_CLEAR => {
                         LOG_VIEWER.with(|cell| {
                             if let Some(v)=cell.borrow_mut().as_mut() {
-                                if let Ok(mut ring)=v.ring.lock() { ring.clear(); }
-                                v.rows.clear(); v.last_total = 0; v.dirty.store(false, Ordering::Release);
+                                if let Ok(mut ring)=v.ring.lock() {
+                                    ring.clear();
+                                    v.last_base_id = ring.base_id();
+                                    v.last_next_id = ring.next_id();
+                                } else {
+                                    v.last_base_id = 0;
+                                    v.last_next_id = 0;
+                                }
+                                v.rows.clear();
+                                v.dirty.store(false, Ordering::Release);
                             }
                         });
+                        lv_clear_selection(log_list(h));
                         lv_set_count(log_list(h), 0); return 1;
                     }
                     LOG_REFRESH_ID => { LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.dirty.store(true, Ordering::Release); }); sync_log_view(h, true); return 1; }
@@ -1191,9 +1316,9 @@ mod native {
                         let result = LOG_VIEWER.with(|cell| {
                             let st = cell.borrow();
                             let Some(v)=st.as_ref() else { return Some("No receiver log entries are available to export.".into()); };
-                            let ring = v.ring.lock().ok();
-                            let Some(ring)=ring else { return Some("No receiver log entries are available to export.".into()); };
+                            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return Some("No receiver log entries are available to export.".into()) };
                             if ring.is_empty() { return Some("No receiver log entries are available to export.".into()); }
+                            // Single consistent snapshot under one lock.
                             let mut snapshot = String::new();
                             for r in ring.iter() {
                                 snapshot.push_str(&format!("{} [{}] {}\n", r.ts_ms, r.stream.as_str(), r.message));
@@ -1217,6 +1342,12 @@ mod native {
         0
     }
 
+    fn ensure_common_controls() {
+        use windows::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES};
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        unsafe { let _ = InitCommonControlsEx(&icc); }
+    }
+
     fn show_logs(parent: HWND, dir: PathBuf) -> Result<(), Box<dyn Error>> {
         let _modal = ModalGuard::enter(true);
         let (ring, dirty) = CURRENT.with(|cell| {
@@ -1237,8 +1368,9 @@ mod native {
         LOG_VIEWER.with(|cell| *cell.borrow_mut() = Some(LogViewer {
             dir, ring, dirty,
             level: catplay_desktop::diagnostics::Level::Normal,
-            filter: String::new(), follow: true, rows: Vec::new(), last_total: 0,
+            filter: String::new(), follow: true, rows: Vec::new(), last_next_id: 0, last_base_id: 0,
         }));
+        ensure_common_controls();
         let template = log_template();
         let result = unsafe { win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(), template.as_ptr().cast(),
@@ -1247,83 +1379,6 @@ mod native {
         LOG_VIEWER.with(|cell| { cell.borrow_mut().take(); });
         if result == -1 { return Err(std::io::Error::last_os_error().into()); }
         Ok(())
-    }
-
-    // The chooser only sees sanitized display names and returns an index.
-    // The caller owns the enumerated identities and re-verifies the selected
-    // peer before saving it. No device is preselected.
-    struct ListPicker {
-        names: Vec<String>,
-        empty_hint: String,
-    }
-    thread_local! { static LIST_PICKER: RefCell<Option<ListPicker>> = const { RefCell::new(None) }; }
-    unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
-        match msg {
-            win::WM_INITDIALOG => {
-                let populated=if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
-                    LIST_PICKER.with(|picker| picker.borrow().as_ref().is_some_and(|p| p.names.iter().enumerate().all(|(index,name)| {
-                        let text=wide(&format!("{}. {}",index+1,name));
-                        unsafe{win::SendMessageW(list,0x0180,WPARAM(0),LPARAM(text.as_ptr() as isize)).0==index as isize}
-                    })))
-                } else {false};
-                if !populated || unsafe{win::SetTimer(h,2,250,None)}==0 {
-                    alert(h,"Could not populate the selection list.");
-                    unsafe{let _=win::EndDialog(h,0);}
-                }
-                1
-            }
-            win::WM_TIMER=>{if catplay_desktop::bootstrap::shutdown_requested(){unsafe{let _=win::EndDialog(h,0);}}1}
-            win::WM_DESTROY=>{unsafe{let _=win::KillTimer(h,2);}1}
-            win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
-                START => {
-                    if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
-                        let index=unsafe{win::SendMessageW(list,0x0188,WPARAM(0),LPARAM(0)).0};
-                        if index>=0 {unsafe{let _=win::EndDialog(h,index+1);}}
-                        else {
-                            let hint = LIST_PICKER.with(|picker| picker.borrow().as_ref().map(|p| p.empty_hint.clone()).unwrap_or_else(|| "Select an item before continuing.".into()));
-                            alert(h, &hint);
-                        }
-                    }
-                    1
-                },
-                CANCEL => {unsafe{let _=win::EndDialog(h,0);} 1},
-                _=>0,
-            },
-            win::WM_CLOSE => {unsafe{let _=win::EndDialog(h,0);} 1}
-            _=>0,
-        }
-    }
-    fn pick_from_list(
-        parent: HWND,
-        title: &str,
-        prompt: &str,
-        ok_label: &str,
-        empty_hint: &str,
-        names: &[String],
-    ) -> Result<Option<usize>, Box<dyn Error>> {
-        let _modal = ModalGuard::enter(parent != HWND::default());
-        let mut v=Vec::new();
-        dword(&mut v,0x80c808c0);dword(&mut v,0);
-        v.extend([4,0,0,280,160,0,0]);v.extend(wide(title));
-        v.push(9);v.extend(wide("Segoe UI"));
-        control(&mut v,-1,STATIC,CHILD,[10,8,260,22],prompt);
-        control(&mut v,PHONE_LIST,0x83,CHILD|TAB|0x00800000|0x00200000|1,[10,32,260,99],"");
-        control(&mut v,START,BUTTON_CLASS,BUTTON|1,[155,139,62,15],ok_label);
-        control(&mut v,CANCEL,BUTTON_CLASS,BUTTON,[222,139,48,15],"Cancel");
-        if v.len()%2!=0{v.push(0);}
-        let t:Vec<u32>=v.chunks_exact(2).map(|w|u32::from(w[0])|(u32::from(w[1])<<16)).collect();
-        LIST_PICKER.with(|picker| *picker.borrow_mut() = Some(ListPicker {
-            names: names.to_vec(),
-            empty_hint: empty_hint.to_owned(),
-        }));
-        let result=unsafe{win::DialogBoxIndirectParamW(windows::Win32::Foundation::HINSTANCE::default(),
-            t.as_ptr().cast::<DLGTEMPLATE>(),parent,Some(phone_proc),LPARAM(0))};
-        LIST_PICKER.with(|picker| { picker.borrow_mut().take(); });
-        if result<0{return Err(std::io::Error::last_os_error().into());}
-        if result==0{return Ok(None);}
-        let index=(result-1) as usize;
-        if index>=names.len(){return Err("Invalid selection".into());}
-        Ok(Some(index))
     }
     pub(super) fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {
         pick_from_list(

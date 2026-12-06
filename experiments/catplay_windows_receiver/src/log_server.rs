@@ -163,27 +163,44 @@ fn parse_prefix(line: &str) -> Option<(u128, Stream, &str)> {
 
 #[derive(Clone, Debug)]
 pub struct Ring {
-    items: VecDeque<Record>,
+    items: VecDeque<(u64, Record)>,
     capacity: usize,
+    next_id: u64,
 }
 
 impl Ring {
     pub fn new(capacity: usize) -> Self {
-        Self { items: VecDeque::with_capacity(capacity.min(8192)), capacity: capacity.max(1) }
+        Self { items: VecDeque::with_capacity(capacity.min(8192)), capacity: capacity.max(1), next_id: 0 }
     }
 
-    pub fn push(&mut self, record: Record) {
+    pub fn push(&mut self, record: Record) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         if self.items.len() == self.capacity {
             self.items.pop_front();
         }
-        self.items.push_back(record);
+        self.items.push_back((id, record));
+        id
     }
 
     pub fn len(&self) -> usize { self.items.len() }
     pub fn is_empty(&self) -> bool { self.items.is_empty() }
     pub fn clear(&mut self) { self.items.clear(); }
-    pub fn iter(&self) -> impl Iterator<Item = &Record> { self.items.iter() }
-    pub fn get(&self, index: usize) -> Option<&Record> { self.items.get(index) }
+    pub fn iter(&self) -> impl Iterator<Item = &Record> { self.items.iter().map(|(_, r)| r) }
+    pub fn get(&self, index: usize) -> Option<&Record> { self.items.get(index).map(|(_, r)| r) }
+    pub fn get_entry(&self, index: usize) -> Option<(u64, &Record)> { self.items.get(index).map(|(id, r)| (*id, r)) }
+    /// Stable ID of the oldest retained record, or `next_id` when empty.
+    pub fn base_id(&self) -> u64 { self.items.front().map(|(id, _)| *id).unwrap_or(self.next_id) }
+    pub fn next_id(&self) -> u64 { self.next_id }
+    /// Look up by stable ID. Returns None if evicted or not yet present.
+    pub fn get_by_id(&self, id: u64) -> Option<&Record> {
+        let base = self.base_id();
+        if id < base || id >= self.next_id { return None; }
+        let idx = (id - base) as usize;
+        self.items.get(idx).and_then(|(rid, r)| if *rid == id { Some(r) } else { None })
+    }
+    /// Snapshot all entries under one consistent view (caller holds lock).
+    pub fn snapshot_entries(&self) -> Vec<(u64, Record)> { self.items.iter().cloned().collect() }
 }
 
 #[cfg(test)]
@@ -193,12 +210,87 @@ mod tests {
     #[test]
     fn ring_drops_oldest_and_bounds_capacity() {
         let mut ring = Ring::new(2);
-        ring.push(parse_emitted_line("1 [stdout] a", 0, Stream::Stdout));
-        ring.push(parse_emitted_line("2 [stdout] b", 0, Stream::Stdout));
-        ring.push(parse_emitted_line("3 [stdout] c", 0, Stream::Stdout));
+        let id0 = ring.push(parse_emitted_line("1 [stdout] a", 0, Stream::Stdout));
+        let id1 = ring.push(parse_emitted_line("2 [stdout] b", 0, Stream::Stdout));
+        let id2 = ring.push(parse_emitted_line("3 [stdout] c", 0, Stream::Stdout));
+        assert_eq!((id0, id1, id2), (0, 1, 2));
         assert_eq!(ring.len(), 2);
+        assert_eq!(ring.base_id(), 1);
+        assert_eq!(ring.next_id(), 3);
         assert_eq!(ring.get(0).unwrap().message, "b");
         assert_eq!(ring.get(1).unwrap().message, "c");
+        assert!(ring.get_by_id(0).is_none(), "evicted id must not resolve");
+        assert_eq!(ring.get_by_id(1).unwrap().message, "b");
+        assert_eq!(ring.get_by_id(2).unwrap().message, "c");
+    }
+
+    #[test]
+    fn ring_saturation_preserves_stable_ids_for_filtered_rows() {
+        let mut ring = Ring::new(4);
+        // Fill with mixed records; "keep" messages match a filter, others don't.
+        for i in 0..4 {
+            let msg = if i % 2 == 0 { format!("keep {i}") } else { format!("drop {i}") };
+            ring.push(parse_emitted_line(&format!("{i} [stdout] {msg}"), 0, Stream::Stdout));
+        }
+        // Simulate a filtered view built from stable IDs.
+        let mut view: Vec<u64> = ring.snapshot_entries().into_iter()
+            .filter(|(_, r)| r.message.starts_with("keep"))
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(view, vec![0, 2]);
+        // Push more so the ring saturates and evicts id 0,1.
+        ring.push(parse_emitted_line("4 [stdout] keep 4", 0, Stream::Stdout));
+        ring.push(parse_emitted_line("5 [stdout] drop 5", 0, Stream::Stdout));
+        assert_eq!(ring.base_id(), 2);
+        assert!(ring.get_by_id(0).is_none());
+        assert!(ring.get_by_id(1).is_none());
+        // Rebuild filtered view by stable ID: evicted selected IDs are gone,
+        // surviving/new matching IDs are present in order.
+        view = ring.snapshot_entries().into_iter()
+            .filter(|(_, r)| r.message.starts_with("keep"))
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(view, vec![2, 4]);
+        // The record content for surviving ID is unchanged.
+        assert_eq!(ring.get_by_id(2).unwrap().message, "keep 2");
+        assert_eq!(ring.get_by_id(4).unwrap().message, "keep 4");
+    }
+
+    #[test]
+    fn ring_concurrent_arrivals_keep_snapshot_consistent() {
+        use std::sync::{Arc, Mutex};
+        let ring = Arc::new(Mutex::new(Ring::new(32)));
+        let mut threads = Vec::new();
+        for t in 0..4 {
+            let ring = ring.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..200u32 {
+                    let msg = format!("t{t} i{i} token=secret-{t}");
+                    let rec = parse_emitted_line(&format!("{} [stdout] {msg}", i), i as u128, Stream::Stdout);
+                    let mut g = ring.lock().unwrap();
+                    g.push(rec);
+                }
+            }));
+        }
+        // While writers run, take snapshots and verify each snapshot is internally
+        // consistent (IDs monotonic, no mixed/missing record for an ID present).
+        for _ in 0..100 {
+            let g = ring.lock().unwrap();
+            let snap = g.snapshot_entries();
+            for (idx, (id, rec)) in snap.iter().enumerate() {
+                assert_eq!(g.get_by_id(*id).unwrap().message, rec.message);
+                if idx > 0 { assert_eq!(*id, snap[idx - 1].0 + 1); }
+            }
+            drop(g);
+        }
+        for t in threads { t.join().unwrap(); }
+        let g = ring.lock().unwrap();
+        let snap = g.snapshot_entries();
+        assert!(snap.len() <= 32);
+        // IDs are dense and monotonic within the retained window.
+        for w in snap.windows(2) { assert_eq!(w[1].0, w[0].0 + 1); }
+        // Every retained ID resolves to the same record.
+        for (id, rec) in &snap { assert_eq!(g.get_by_id(*id).unwrap(), rec); }
     }
 
     #[test]

@@ -27,6 +27,7 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
 mod diagnostic_log;
+mod log_server;
 mod control;
 mod launcher;
 mod phone_profiles;
