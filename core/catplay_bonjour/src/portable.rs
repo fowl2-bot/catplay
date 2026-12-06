@@ -130,7 +130,13 @@ pub(crate) fn validate_registration_meta(meta: &BonjourMeta) -> io::Result<()> {
 #[cfg(feature = "mdns-sd")]
 mod imp {
     use super::*;
-    use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+    use mdns_sd::{DaemonStatus, IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+
+    /// Upper bound for waiting on an mdns-sd daemon thread to acknowledge
+    /// `Command::Exit`. The daemon wakes its poller for the exit command, so
+    /// in practice the acknowledgement is immediate; this bound only stops a
+    /// wedged daemon thread from hanging `disable`/drop forever.
+    const DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
     fn mdns_io(error: mdns_sd::Error) -> io::Error {
         let kind = match &error {
@@ -139,6 +145,83 @@ mod imp {
             _ => io::ErrorKind::Other,
         };
         io::Error::new(kind, error.to_string())
+    }
+
+    /// Explicitly shut down an mdns-sd daemon, bounded.
+    ///
+    /// mdns-sd 0.22.0 has no `Drop` for `ServiceDaemon`: its thread holds an
+    /// internal clone of the command sender, so dropping every external
+    /// handle never disconnects the command channel and the thread (with
+    /// its IPv4/IPv6 multicast sockets) lives forever. Only
+    /// `Command::Exit`, sent by [`ServiceDaemon::shutdown`], ends it. The
+    /// daemon's exit cleanup unregisters registered services (goodbye
+    /// packets) and stops browse/hostname operations before acknowledging.
+    ///
+    /// This blocks until the daemon acknowledges shutdown or the bounded
+    /// timeout elapses; the acknowledgement is sent just before the daemon
+    /// thread drops its sockets, so callers that must observe the sockets
+    /// gone still need a short bounded poll afterwards.
+    fn shutdown_daemon_bounded(daemon: &ServiceDaemon) {
+        let deadline = Instant::now() + DAEMON_SHUTDOWN_TIMEOUT;
+        loop {
+            match daemon.shutdown() {
+                Ok(rx) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(remaining) {
+                        Ok(DaemonStatus::Shutdown) => {
+                            debug!("mdns-sd daemon acknowledged shutdown");
+                        }
+                        Ok(other) => {
+                            warn!("mdns-sd daemon returned unexpected shutdown status: {other:?}");
+                        }
+                        Err(err) => {
+                            warn!(
+                                "timed out after {DAEMON_SHUTDOWN_TIMEOUT:?} waiting for mdns-sd daemon shutdown; \
+                                 daemon thread may linger: {err}"
+                            );
+                        }
+                    }
+                    return;
+                }
+                Err(mdns_sd::Error::Again) if Instant::now() < deadline => {
+                    // Command queue full; the daemon drains it each poll
+                    // iteration, so retry briefly within the same bound.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(mdns_sd::Error::DaemonShutdown) => {
+                    debug!("mdns-sd daemon already shut down");
+                    return;
+                }
+                Err(err) => {
+                    warn!("failed to queue mdns-sd daemon shutdown: {err}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Create a daemon and apply `configure` to it. On configuration
+    /// failure the partially-initialized daemon is explicitly shut down
+    /// before the error is returned: dropping the handle alone would leak
+    /// its thread and sockets (see [`shutdown_daemon_bounded`]).
+    fn create_configured_daemon<F>(port: u16, configure: F) -> io::Result<ServiceDaemon>
+    where
+        F: FnOnce(&ServiceDaemon) -> mdns_sd::Result<()>,
+    {
+        let daemon = ServiceDaemon::new_with_port(port).map_err(mdns_io)?;
+        if let Err(err) = configure(&daemon) {
+            warn!("mdns-sd daemon configuration failed on port {port}: {err}; shutting down partially-initialized daemon");
+            shutdown_daemon_bounded(&daemon);
+            return Err(mdns_io(err));
+        }
+        Ok(daemon)
+    }
+
+    fn disabled_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "mdns-sd backend was disabled after an adapter identity change",
+        )
     }
 
     fn scoped_ip_matches_snapshot(scoped: &ScopedIp, snapshot: &InterfaceSnapshot, expected_index: u32) -> bool {
@@ -238,27 +321,39 @@ mod imp {
             self.ensure_enabled()?;
             let mut guard = self.inner.daemon.lock().unwrap();
             if let Some(daemon) = guard.as_ref() {
+                // Re-check under the lock: `disable` flips the flag before
+                // taking the daemon out, and must not let a caller that was
+                // waiting on this lock resurrect or use a shut-down daemon.
+                self.ensure_enabled()?;
                 return Ok(daemon.clone());
             }
+            self.ensure_enabled()?;
             let name = self.inner.snapshot.lock().unwrap().name.clone();
             // mdns-sd 0.22 enables all interfaces by default. Disable All first,
             // then enable the exact adapter; selections are applied in command
-            // order before any later browse/register command.
-            let daemon = ServiceDaemon::new().map_err(mdns_io)?;
-            daemon.disable_interface(IfKind::All).map_err(mdns_io)?;
-            daemon
-                .enable_interface(IfKind::Name(name.clone()))
-                .map_err(mdns_io)?;
+            // order before any later browse/register command. Configuration
+            // failure shuts the partially-initialized daemon down inside
+            // `create_configured_daemon` instead of leaking its sockets.
+            let daemon = create_configured_daemon(mdns_sd::MDNS_PORT, |daemon| {
+                daemon.disable_interface(IfKind::All)?;
+                daemon.enable_interface(IfKind::Name(name))
+            })?;
+            if self.inner.disabled.load(Ordering::Acquire) {
+                // `disable` ran while this daemon was being created. It is
+                // blocked on the lock above to take the daemon, so nothing
+                // was stored yet: do not store or hand out a daemon for a
+                // fail-closed backend.
+                drop(guard);
+                shutdown_daemon_bounded(&daemon);
+                return Err(disabled_error());
+            }
             *guard = Some(daemon.clone());
             Ok(daemon)
         }
 
         fn ensure_enabled(&self) -> io::Result<()> {
             if self.inner.disabled.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "mdns-sd backend was disabled after an adapter identity change",
-                ));
+                return Err(disabled_error());
             }
             Ok(())
         }
@@ -290,6 +385,27 @@ mod imp {
     }
 
     impl PortableInner {
+        /// Take the owned daemon out of its slot (leaving `None`), recovering
+        /// a poisoned lock so teardown still happens on poisoned paths.
+        fn take_daemon(&self) -> Option<ServiceDaemon> {
+            let mut guard = match self.daemon.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        }
+
+        /// Clone the owned daemon handle if one already exists. Never
+        /// creates a daemon: callers such as `unregister` must not bind
+        /// multicast sockets for an operation on a daemon that was never
+        /// started (or has already been shut down).
+        fn existing_daemon(&self) -> Option<ServiceDaemon> {
+            match self.daemon.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+
         fn service_info(&self, meta: &BonjourMeta) -> io::Result<ServiceInfo> {
             validate_registration_meta(meta)?;
             let snapshot = self.snapshot.lock().unwrap().clone();
@@ -400,10 +516,30 @@ mod imp {
                 return;
             }
             let registrations = std::mem::take(&mut *self.registrations.lock().unwrap());
-            if let Some(daemon) = self.daemon.lock().unwrap().as_ref() {
+            let browsers = std::mem::take(&mut *self.browsers.lock().unwrap());
+            // Take the daemon out of its slot first so no concurrent caller
+            // can resurrect or reuse it (callers re-check `disabled` under
+            // the daemon lock), then fail closed on it: graceful unregister
+            // and browse-stop are queued before the bounded shutdown, whose
+            // own cleanup sends goodbye packets for anything still
+            // registered in the daemon. Previously `disable` only
+            // unregistered, leaving the daemon thread and its IPv4/IPv6
+            // sockets alive for the life of the process.
+            let daemon = self.take_daemon();
+            if let Some(daemon) = daemon.as_ref() {
                 for fullname in registrations.keys() {
-                    let _ = daemon.unregister(fullname);
+                    if let Err(err) = daemon.unregister(fullname) {
+                        debug!("mdns-sd unregister of {fullname} during disable failed: {err}");
+                    }
                 }
+                for service_type in &browsers {
+                    if let Err(err) = daemon.stop_browse(service_type) {
+                        debug!("mdns-sd stop_browse of {service_type} during disable failed: {err}");
+                    }
+                }
+            }
+            if let Some(daemon) = daemon {
+                shutdown_daemon_bounded(&daemon);
             }
             let observed = std::mem::take(&mut *self.observed.lock().unwrap());
             for observed in observed.into_values() {
@@ -418,6 +554,33 @@ mod imp {
                     service_type: registration.meta.service_type,
                     fullname: registration.meta.fullname,
                 });
+            }
+        }
+    }
+
+    /// Last-owner shutdown. `PortableInner` is held behind `Arc` by every
+    /// backend owner (the `Bonjour` clone, live-cache watch task and entry
+    /// handles), so this runs only when the final owner is gone and cannot
+    /// disturb a daemon still shared through `with_bonjour`. Browse-bridge
+    /// and reconcile tasks hold only `Weak` references.
+    ///
+    /// Without this, dropping the stored `ServiceDaemon` handle changed
+    /// nothing: mdns-sd has no `Drop` and its thread holds an internal
+    /// command sender, so each reconnect accumulated another daemon thread
+    /// with its IPv4/IPv6 `:5353` sockets. The shutdown's own cleanup
+    /// unregisters any still-registered services with goodbye packets.
+    impl Drop for PortableInner {
+        fn drop(&mut self) {
+            self.disabled.store(true, Ordering::Release);
+            // `&mut self` here means no other strong owner can be holding
+            // the mutexes; still recover from poisoning so a panicked
+            // former holder cannot skip daemon shutdown.
+            let daemon = match self.daemon.get_mut() {
+                Ok(guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            if let Some(daemon) = daemon {
+                shutdown_daemon_bounded(&daemon);
             }
         }
     }
@@ -474,7 +637,12 @@ mod imp {
                 return;
             };
             mark_status(&registration.token, RegistrationStatus::Closed);
-            if let Ok(daemon) = self.daemon() {
+            // Use only an already-running daemon. Creating one here (the
+            // previous `self.daemon()` call) bound :5353 sockets for a
+            // no-op unregister on a never-started or already shut-down
+            // backend and leaked them. If no daemon exists, the
+            // registration never reached mdns-sd, so nothing is owed.
+            if let Some(daemon) = self.inner.existing_daemon() {
                 let _ = daemon.unregister(&meta.fullname);
             }
             let _ = self.inner.event_tx.send(BackendEvent::Removed {
@@ -773,6 +941,253 @@ mod imp {
                 .expect("reconcile loop must stop after failing closed")
                 .unwrap();
             assert!(inner.disabled.load(Ordering::Acquire));
+        }
+
+        // ---- Issue #716: mdns-sd daemon/socket leak across reconnects ----
+        //
+        // mdns-sd 0.22.0 has no `Drop` for `ServiceDaemon` and its thread
+        // holds an internal command sender, so dropping handles alone leaks
+        // the thread and its multicast sockets. These tests pin the explicit
+        // bounded shutdown on the three lifecycle exits: partial-init
+        // failure, fail-closed `disable`, and last-owner drop. Daemons here
+        // use a custom/ephemeral port, never the live :5353 mDNS port.
+
+        fn lifecycle_meta(fullname: &str, service_type: &str) -> BonjourMeta {
+            BonjourMeta {
+                iface: "Ethernet".into(),
+                hostname: "headunit.local.".into(),
+                port: 7000,
+                ips: vec!["192.0.2.10".parse().unwrap()],
+                addrs: vec![],
+                txt: HashMap::new(),
+                service_type: service_type.into(),
+                instance_name: fullname.split('.').next().unwrap_or(fullname).into(),
+                fullname: fullname.into(),
+            }
+        }
+
+        fn lifecycle_inner(
+            daemon: Option<ServiceDaemon>,
+            registrations: HashMap<String, TrackedRegistration>,
+            observed: HashMap<String, PortableObserved>,
+            browsers: HashSet<String>,
+            event_tx: broadcast::Sender<BackendEvent>,
+        ) -> Arc<PortableInner> {
+            let snapshot = InterfaceSnapshot::from_records(
+                "Ethernet",
+                BonjourType::Ipv4,
+                vec![AdapterRecord {
+                    name: "Ethernet".into(),
+                    adapter_id: Some("adapter-a".into()),
+                    index: Some(7),
+                    ip: "192.0.2.10".parse().unwrap(),
+                    up: true,
+                }],
+            )
+            .unwrap();
+            Arc::new(PortableInner {
+                selector: "Ethernet".into(),
+                btype: BonjourType::Ipv4,
+                snapshot: Mutex::new(snapshot),
+                disabled: AtomicBool::new(false),
+                daemon: Mutex::new(daemon),
+                registrations: Mutex::new(registrations),
+                observed: Mutex::new(observed),
+                browsers: Mutex::new(browsers),
+                event_tx,
+            })
+        }
+
+        fn test_daemon_with_port(port: u16) -> Option<ServiceDaemon> {
+            match ServiceDaemon::new_with_port(port) {
+                Ok(daemon) => Some(daemon),
+                Err(err) => {
+                    eprintln!("skipping mdns-sd lifecycle test; cannot create daemon on port {port}: {err}");
+                    None
+                }
+            }
+        }
+
+        /// Bounded poll until `daemon` reports `DaemonStatus::Shutdown`.
+        /// While running, `status()` answers `Running(..)`; once the daemon
+        /// thread has exited it answers `Shutdown` directly.
+        fn wait_for_daemon_shutdown(daemon: &ServiceDaemon) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match daemon.status() {
+                    Ok(rx) => {
+                        if let Ok(DaemonStatus::Shutdown) = rx.recv_timeout(Duration::from_millis(100)) {
+                            return;
+                        }
+                    }
+                    Err(mdns_sd::Error::DaemonShutdown) => return,
+                    Err(_) => {}
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mdns-sd daemon did not shut down within the bounded wait"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn partial_init_failure_shuts_down_created_daemon() {
+            let captured: Arc<Mutex<Option<ServiceDaemon>>> = Arc::new(Mutex::new(None));
+            let capture = captured.clone();
+            let result = create_configured_daemon(0, |daemon| {
+                *capture.lock().unwrap() = Some(daemon.clone());
+                Err(mdns_sd::Error::Msg("synthetic partial init failure".into()))
+            });
+            let err = match result {
+                Ok(_) => panic!("partial-init failure must be returned as an error"),
+                Err(err) => err,
+            };
+            let Some(daemon) = captured.lock().unwrap().clone() else {
+                // Daemon creation itself failed before `configure` ran
+                // (restricted test environment); there is no thread to leak.
+                eprintln!("skipping partial-init test; cannot create a test daemon: {err}");
+                return;
+            };
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert!(err.to_string().contains("synthetic partial init failure"), "{err}");
+            // Regression: dropping the handle alone left this daemon running.
+            wait_for_daemon_shutdown(&daemon);
+        }
+
+        #[test]
+        fn disable_shuts_down_daemon_and_fails_closed() {
+            let Some(daemon) = test_daemon_with_port(0) else { return };
+            let daemon_handle = daemon.clone();
+            let (event_tx, mut event_rx) = broadcast::channel(8);
+            let registration_meta = lifecycle_meta("Mine._carplay-716._tcp.local.", "_carplay-716._tcp.local.");
+            let token = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Active as u8));
+            let mut registrations = HashMap::new();
+            registrations.insert(
+                registration_meta.fullname.clone(),
+                TrackedRegistration::new(registration_meta.clone(), token.clone()),
+            );
+            let mut observed_map = HashMap::new();
+            observed_map.insert(
+                "Peer._carplay-716._tcp.local.".to_string(),
+                PortableObserved {
+                    meta: lifecycle_meta("Peer._carplay-716._tcp.local.", "_carplay-716._tcp.local."),
+                    expires_at: Instant::now() + OBSERVED_TTL,
+                },
+            );
+            let inner = lifecycle_inner(
+                Some(daemon),
+                registrations,
+                observed_map,
+                HashSet::from(["_carplay-716._tcp.local.".to_string()]),
+                event_tx,
+            );
+
+            inner.disable();
+
+            assert!(inner.disabled.load(Ordering::Acquire));
+            assert!(
+                inner.daemon.lock().unwrap().is_none(),
+                "disable must take the daemon out of its slot, not leave it running"
+            );
+            assert!(inner.registrations.lock().unwrap().is_empty());
+            assert!(inner.browsers.lock().unwrap().is_empty(), "disable must stop/clear browse state");
+            assert!(inner.observed.lock().unwrap().is_empty());
+            assert_eq!(token.load(Ordering::Acquire), RegistrationStatus::Closed as u8);
+            let mut removed = Vec::new();
+            while let Ok(BackendEvent::Removed { fullname, .. }) = event_rx.try_recv() {
+                removed.push(fullname);
+            }
+            assert!(removed.contains(&"Mine._carplay-716._tcp.local.".to_string()), "removed: {removed:?}");
+            assert!(removed.contains(&"Peer._carplay-716._tcp.local.".to_string()), "removed: {removed:?}");
+            wait_for_daemon_shutdown(&daemon_handle);
+
+            // Fail-closed afterwards: no operation may resurrect a daemon.
+            let backend = MdnsSdBackend { inner: inner.clone() };
+            let register_err = backend.register(&registration_meta).unwrap_err();
+            assert_eq!(register_err.kind(), io::ErrorKind::AddrNotAvailable);
+            backend.query_service("_carplay-716._tcp.local.");
+            assert!(inner.daemon.lock().unwrap().is_none(), "query after disable must not recreate a daemon");
+            assert!(inner.browsers.lock().unwrap().is_empty());
+
+            // Idempotent: a second disable is a no-op, not a second shutdown.
+            inner.disable();
+            assert!(inner.daemon.lock().unwrap().is_none());
+        }
+
+        #[test]
+        fn last_owner_drop_shuts_down_daemon_bounded() {
+            let Some(daemon) = test_daemon_with_port(0) else { return };
+            let daemon_handle = daemon.clone();
+            let (event_tx, _) = broadcast::channel(8);
+            let inner = lifecycle_inner(Some(daemon), HashMap::new(), HashMap::new(), HashSet::new(), event_tx);
+            let weak = Arc::downgrade(&inner);
+
+            drop(inner);
+
+            assert!(weak.upgrade().is_none(), "last strong owner must be gone");
+            // Regression: with no explicit shutdown this daemon stayed
+            // Running (and its sockets stayed bound) forever.
+            wait_for_daemon_shutdown(&daemon_handle);
+        }
+
+        #[cfg(target_os = "linux")]
+        fn count_udp_port_sockets(port: u16) -> usize {
+            let needle = format!(":{port:04X}");
+            let mut total = 0;
+            for path in ["/proc/net/udp", "/proc/net/udp6"] {
+                let Ok(content) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                for line in content.lines().skip(1) {
+                    let mut fields = line.split_whitespace();
+                    let _sl = fields.next();
+                    let Some(local) = fields.next() else { continue };
+                    if local.ends_with(&needle) {
+                        total += 1;
+                    }
+                }
+            }
+            total
+        }
+
+        /// Native socket-count check: repeated create/drop cycles on a
+        /// dedicated test port must return the kernel UDP socket count for
+        /// that port to its baseline (bounded poll; the daemon thread drops
+        /// its sockets just after acknowledging shutdown). Uses no live
+        /// interface and never binds the production :5353 port.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repeated_last_owner_drops_return_native_socket_count_to_baseline() {
+            const PORT: u16 = 55353;
+            let baseline = count_udp_port_sockets(PORT);
+            for cycle in 0..3 {
+                let Some(daemon) = test_daemon_with_port(PORT) else { return };
+                let (event_tx, _) = broadcast::channel(8);
+                let inner = lifecycle_inner(Some(daemon), HashMap::new(), HashMap::new(), HashSet::new(), event_tx);
+
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while count_udp_port_sockets(PORT) <= baseline && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if count_udp_port_sockets(PORT) <= baseline {
+                    eprintln!("skipping socket-count check; daemon sockets not observable on port {PORT}");
+                    return;
+                }
+
+                drop(inner);
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while count_udp_port_sockets(PORT) > baseline && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    count_udp_port_sockets(PORT) <= baseline,
+                    "cycle {cycle}: mdns-sd sockets leaked after last-owner drop \
+                     (baseline {baseline}, now {})",
+                    count_udp_port_sockets(PORT)
+                );
+            }
         }
     }
 }
