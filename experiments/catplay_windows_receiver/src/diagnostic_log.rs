@@ -211,22 +211,23 @@ impl Rotating {
         Ok(())
     }
 
-    fn line(&mut self, stream: &str, value: &str) -> io::Result<()> {
-        let line = format!("{} [{stream}] {value}\n",now_ms());
-        let replacement = format!("{} [{stream}] [oversize line omitted]\n",now_ms());
-        let bytes = if line.len() <= self.limit {line.as_bytes()} else {replacement.as_bytes()};
+    fn line(&mut self, stream: &str, value: &str, ts_ms: u128) -> io::Result<bool> {
+        let line = format!("{} [{stream}] {value}\n", ts_ms);
+        let replacement = format!("{} [{stream}] [oversize line omitted]\n", ts_ms);
+        let (bytes, oversized) = if line.len() <= self.limit { (line.as_bytes(), false) } else { (replacement.as_bytes(), true) };
         if self.bytes + bytes.len() > self.limit { self.rotate()?; }
         let file = self.file.as_mut().ok_or_else(|| io::Error::other("log unavailable"))?;
         file.write_all(bytes)?;
         // No BufWriter: emitted text reaches the OS immediately.
         self.bytes += bytes.len();
-        Ok(())
+        Ok(oversized)
     }
 }
 
 struct Tee {
     log: Option<Rotating>,
     secrets: Vec<String>,
+    framed: bool,
 }
 impl Tee {
     fn line(&mut self, stream: &str, raw: &[u8]) {
@@ -234,14 +235,37 @@ impl Tee {
         for secret in &self.secrets {
             value = value.replace(secret,"[REDACTED]");
         }
+        let ts_ms = now_ms();
         // Both streams are serialized here in receipt order. Never print the
         // original line before redaction. A broken console must not kill capture.
-        let _ = writeln!(io::stdout().lock(),"{value}");
+        let mut file_value = value.clone();
+        let mut file_oversized = false;
         if let Some(log) = &mut self.log {
-            if log.line(stream,&value).is_err() {
-                self.log = None;
-                let _ = writeln!(io::stderr(),"Diagnostic disk logging failed; continuing on console");
+            match log.line(stream, &value, ts_ms) {
+                Ok(oversized) => { file_oversized = oversized; }
+                Err(_) => {
+                    self.log = None;
+                    let _ = writeln!(io::stderr().lock(),"Diagnostic disk logging failed; continuing on console");
+                }
             }
+        }
+        if file_oversized {
+            file_value = "[oversize line omitted]".into();
+        }
+        if self.framed {
+            let stream_kind = match stream {
+                "stdout" => crate::log_server::Stream::Stdout,
+                "stderr" => crate::log_server::Stream::Stderr,
+                _ => crate::log_server::Stream::Launcher,
+            };
+            let record = crate::log_server::parse_emitted_line(
+                &format!("{} [{}] {}", ts_ms, stream, file_value),
+                ts_ms,
+                stream_kind,
+            );
+            let _ = writeln!(io::stdout().lock(), "{}", record.to_json_line());
+        } else {
+            let _ = writeln!(io::stdout().lock(),"{value}");
         }
     }
 }
@@ -293,12 +317,19 @@ pub fn run(args: &[String], dir: &Path) -> io::Result<i32> {
     let mut secrets: Vec<String> = ["CATPLAY_LAN_WIFI_PASSWORD","CATPLAY_LAB_WIFI_PASSWORD"].iter()
         .filter_map(|key|std::env::var(key).ok()).filter(|v|!v.is_empty()).collect();
     secrets.sort_by_key(|s|std::cmp::Reverse(s.len()));
-    let tee=Arc::new(Mutex::new(Tee{log,secrets}));
+    let framed = std::env::var_os("CATPLAY_LOG_FRAMED").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let tee=Arc::new(Mutex::new(Tee{log,secrets,framed}));
     // Both parent and child receive console shutdown events. The receiver
     // owns the actual protocol shutdown; the parent waits and drains output.
     catplay_desktop::bootstrap::install_shutdown_handlers()?;
-    let mut child=Command::new(std::env::current_exe()?).args(args).env(CHILD,"1")
-        .stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd=Command::new(std::env::current_exe()?);
+    cmd.args(args).env(CHILD,"1")
+        .stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(crate::launcher::CREATE_NO_WINDOW);
+    let mut child=cmd.spawn()?;
     tee.lock().unwrap().line("launcher",format!("Receiver started pid={} (native logging)",child.id()).as_bytes());
     let stdout=child.stdout.take().ok_or_else(||io::Error::other("missing stdout pipe"))?;
     let stderr=child.stderr.take().ok_or_else(||io::Error::other("missing stderr pipe"))?;
@@ -345,7 +376,7 @@ mod tests {
     fn rotation_redaction_and_long_lines_are_bounded() {
         let dir=std::env::temp_dir().join(format!("catplay-log-test-{}-{}",std::process::id(),now_ms()));
         let log=Rotating::new(&dir,256,3).unwrap();
-        let tee=Arc::new(Mutex::new(Tee{log:Some(log),secrets:vec!["fake-credential".into()]}));
+        let tee=Arc::new(Mutex::new(Tee{log:Some(log),secrets:vec!["fake-credential".into()],framed:false}));
         drain(&b"stdout fake-credential\r\n"[..],"stdout",&tee).unwrap();
         drain(&b"stderr fake-credential"[..],"stderr",&tee).unwrap();
         let first=fs::read_to_string(fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path()).unwrap();

@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! Minimal Windows wireless CarPlay receiver with live desktop projection.
 //!
 //! Wires catplay_desktop_receiver::Desktop as the AirPlay sink/presentation
@@ -26,7 +27,9 @@ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
 mod diagnostic_log;
+mod log_server;
 mod control;
+mod launcher;
 mod phone_profiles;
 #[cfg(windows)]
 mod tray;
@@ -533,15 +536,22 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let gui_mode = args.is_empty() || args.as_slice() == ["--setup"];
+    // Child receiver process inherits piped stdio from the diagnostic supervisor.
+    let child_log_process = std::env::var_os("CATPLAY_NATIVE_LOG_CHILD").is_some();
+    if !child_log_process {
+        launcher::init_console(gui_mode);
+    }
     #[cfg(windows)]
     catplay_desktop::bootstrap::enable_per_monitor_dpi();
     // Explicit offline credential-load preflight: never start networking,
     // Bluetooth, the presentation loop, or a signing listener.
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
-    if args.is_empty() || args.as_slice() == ["--setup"] {
+    if gui_mode {
         if let Err(err) = setup::run() {
             report_error(err.as_ref());
+            launcher::show_error("CatPlay setup", &format!("catplay-windows-receiver: {err}"));
             std::process::exit(1);
         }
         return;

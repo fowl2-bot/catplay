@@ -169,46 +169,125 @@ mod native {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
         show_control: Arc<AtomicBool>,
+        ring: Arc<Mutex<crate::log_server::Ring>>,
+        dirty: Arc<AtomicBool>,
     }
+    fn redact_line(mut value: String, secrets: &[String]) -> String {
+        for secret in secrets {
+            if !secret.is_empty() { value = value.replace(secret, "[REDACTED]"); }
+        }
+        value
+    }
+
+    fn drain_supervisor_output<R: Read>(
+        mut output: R,
+        default_stream: crate::log_server::Stream,
+        ring: Arc<Mutex<crate::log_server::Ring>>,
+        dirty: Arc<AtomicBool>,
+        phase: Arc<Mutex<Phase>>,
+        show: Arc<AtomicBool>,
+        secrets: Arc<Vec<String>>,
+    ) {
+        let mut buf=[0u8;4096];
+        let mut line=Vec::with_capacity(256);
+        let mut oversized=false;
+        loop {
+            let n=match output.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>n};
+            for &b in &buf[..n] {
+                if b==b'\n' {
+                    if oversized {
+                        let record = crate::log_server::parse_emitted_line("[oversize line omitted]", 0, default_stream);
+                        if let Ok(mut ring)=ring.lock() { ring.push(record); }
+                        dirty.store(true,Ordering::Release);
+                    } else {
+                        let text=String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
+                        let mut record = if text.starts_with('{') {
+                            crate::log_server::Record::from_json_line(&text)
+                        } else { None };
+                        if record.is_none() {
+                            // Plain stderr/supervisor line: redact before it enters the ring.
+                            let redacted = redact_line(text, secrets.as_slice());
+                            record = Some(crate::log_server::parse_emitted_line(&redacted, 0, default_stream));
+                        }
+                        if let Some(record)=record {
+                            let control_msg = record.message.clone();
+                            if control_msg == "RECEIVER_CONTROL=show" {
+                                show.store(true,Ordering::Release);
+                            }
+                            if let Ok(mut state)=phase.lock() {
+                                *state=control::phase(control_msg.as_bytes(),*state);
+                            }
+                            if let Ok(mut ring)=ring.lock() { ring.push(record); }
+                            dirty.store(true,Ordering::Release);
+                        }
+                    }
+                    line.clear();oversized=false;
+                } else if !oversized && line.len() < 64 * 1024 { line.push(b); }
+                else { oversized=true; line.clear(); }
+            }
+        }
+        if oversized || !line.is_empty() {
+            let value = if oversized {
+                "[oversize line omitted]".to_owned()
+            } else {
+                redact_line(String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned(), secrets.as_slice())
+            };
+            let record = crate::log_server::parse_emitted_line(&value, 0, default_stream);
+            let control_msg = record.message.clone();
+            if control_msg == "RECEIVER_CONTROL=show" { show.store(true,Ordering::Release); }
+            if let Ok(mut state)=phase.lock() { *state=control::phase(control_msg.as_bytes(),*state); }
+            if let Ok(mut ring)=ring.lock() { ring.push(record); }
+            dirty.store(true,Ordering::Release);
+        }
+    }
+
     impl Running {
-        fn spawn(launch: Launch)->Result<Self,Box<dyn Error>> {
-            let mut child=Command::new(std::env::current_exe()?)
-                .args(launch.args)
+        fn spawn(launch: Launch, ring: Arc<Mutex<crate::log_server::Ring>>, dirty: Arc<AtomicBool>)->Result<Self,Box<dyn Error>> {
+            #[cfg(windows)]
+            use std::os::windows::process::CommandExt;
+            let mut secrets: Vec<String> = ["CATPLAY_LAN_WIFI_PASSWORD","CATPLAY_LAB_WIFI_PASSWORD"]
+                .iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()).collect();
+            if !launch.password.is_empty() { secrets.push(launch.password.clone()); }
+            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            let secrets = Arc::new(secrets);
+            let mut cmd=Command::new(std::env::current_exe()?);
+            cmd.args(launch.args)
                 .env("CATPLAY_LAN_WIFI_PASSWORD",launch.password)
                 .env(control::ENABLED,"1")
+                .env("CATPLAY_LOG_FRAMED","1")
                 .env_remove("CATPLAY_NATIVE_LOG_CHILD")
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(crate::launcher::CREATE_NO_WINDOW);
+            let mut child=cmd.spawn()?;
             let input=child.stdin.take();
-            let mut output=child.stdout.take().ok_or("Missing receiver output pipe")?;
+            let output=child.stdout.take().ok_or("Missing receiver output pipe")?;
+            let stderr=child.stderr.take().ok_or("Missing receiver stderr pipe")?;
             let phase=Arc::new(Mutex::new(Phase::Starting));
-            let observed=phase.clone();
             let show_control=Arc::new(AtomicBool::new(false));
-            let show=show_control.clone();
-            // Drain the log supervisor's redacted output continuously.
-            // Only fixed status tokens reach the control UI.
-            std::thread::spawn(move|| {
-                let mut buf=[0u8;4096];
-                let mut line=Vec::with_capacity(128);
-                let mut oversized=false;
-                loop {
-                    let n=match output.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>n};
-                    for &b in &buf[..n] {
-                        if b==b'\n' {
-                            if !oversized {
-                                if line.strip_suffix(b"\r").unwrap_or(&line)==b"RECEIVER_CONTROL=show" {
-                                    show.store(true,Ordering::Release);
-                                }
-                                if let Ok(mut state)=observed.lock() {
-                                    *state=control::phase(&line,*state);
-                                }
-                            }
-                            line.clear();oversized=false;
-                        } else if line.len()<128 && !oversized {line.push(b);}
-                        else {oversized=true;}
-                    }
-                }
-            });
-            Ok(Self{child,input,phase,stopping:None,show_control})
+            // Drain supervisor stdout (framed JSON) and stderr (plain/redacted) into the
+            // same bounded ring so startup/log-open/child failures are visible in the GUI.
+            {
+                let ring_sink=ring.clone();
+                let dirty_sink=dirty.clone();
+                let phase_sink=phase.clone();
+                let show_sink=show_control.clone();
+                let secrets_sink=secrets.clone();
+                std::thread::Builder::new().name("catplay-supervisor-out".into()).spawn(move|| {
+                    drain_supervisor_output(output, crate::log_server::Stream::Stdout, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                }).map_err(|e| format!("start supervisor stdout drain thread: {e}"))?;
+            }
+            {
+                let ring_sink=ring.clone();
+                let dirty_sink=dirty.clone();
+                let phase_sink=phase.clone();
+                let show_sink=show_control.clone();
+                let secrets_sink=secrets.clone();
+                std::thread::Builder::new().name("catplay-supervisor-err".into()).spawn(move|| {
+                    drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
+            }
+            Ok(Self{child,input,phase,stopping:None,show_control,ring,dirty})
         }
         fn stop(&mut self) {
             if self.stopping.is_none() {
@@ -231,6 +310,8 @@ mod native {
         preparing: Option<mpsc::Receiver<Result<Prepared,String>>>,
         cancel_prepare:bool,
         tray_status: Option<&'static str>,
+        log_ring: Arc<Mutex<crate::log_server::Ring>>,
+        log_dirty: Arc<AtomicBool>,
     }
     thread_local! {
         static CURRENT: RefCell<Option<Dialog>> = const { RefCell::new(None) };
@@ -260,6 +341,11 @@ mod native {
         if v.len() % 2 != 0 { v.push(0); }
         dword(v, style); dword(v, 0); v.extend(rect); v.push(id as u16);
         v.extend([0xffff, class]); v.extend(wide(text)); v.push(0);
+    }
+    fn control_named(v: &mut Vec<u16>, id: i32, class: &str, style: u32, rect: [u16;4], text: &str) {
+        if v.len() % 2 != 0 { v.push(0); }
+        dword(v, style); dword(v, 0); v.extend(rect); v.push(id as u16);
+        v.extend(wide(class)); v.extend(wide(text)); v.push(0);
     }
     // Standard Win32 DLGTEMPLATE followed by DWORD-aligned DLGITEMTEMPLATE
     // records. Vec<u32> ensures the required base alignment.
@@ -613,11 +699,18 @@ mod native {
                 alert(h, &report);
             }
             Action::Prepared(result,path)=>{
+                let (log_ring, log_dirty) = CURRENT.with(|cell| {
+                    let cell = cell.borrow();
+                    let d = cell.as_ref().unwrap();
+                    (d.log_ring.clone(), d.log_dirty.clone())
+                });
                 let result=result.map_err(|e|->Box<dyn Error>{e.into()}).and_then(|prepared| {
                     let Prepared::Launch(config, launch) = prepared else { unreachable!() };
                     // Save only on the UI's accepted completion, never on a cancelled preflight.
                     config.save(&path)?;
-                    Ok((config, Running::spawn(launch)?))
+                    if let Ok(mut ring)=log_ring.lock() { ring.clear(); }
+                    log_dirty.store(true, Ordering::Release);
+                    Ok((config, Running::spawn(launch, log_ring, log_dirty)?))
                 });
                 match result {
                     Ok((config, running))=>{
@@ -855,109 +948,433 @@ mod native {
     }
     struct LogViewer {
         dir: PathBuf,
-        snapshot: String,
+        ring: Arc<Mutex<crate::log_server::Ring>>,
+        dirty: Arc<AtomicBool>,
         level: catplay_desktop::diagnostics::Level,
+        filter: String,
+        follow: bool,
+        rows: Vec<u64>, // stable record IDs
+        last_next_id: u64,
+        last_base_id: u64,
     }
 
     thread_local! { static LOG_VIEWER: RefCell<Option<LogViewer>> = const { RefCell::new(None) }; }
 
+    const LOG_LIST: i32 = 118;
+    const LOG_SEARCH: i32 = 119;
+    const LOG_FILTER: i32 = 120;
+    const LOG_PAUSE: i32 = 121;
+    const LOG_COPY: i32 = 122;
+    const LOG_CLEAR: i32 = 123;
+    const LOG_FOLDER_ID: i32 = 124;
+    const LOG_EXPORT_ID: i32 = 125;
+    const LOG_REFRESH_ID: i32 = 126;
+
     fn log_template() -> Vec<u32> {
         let mut words = Vec::new();
-        dword(&mut words, 0x80c808c0);
+        dword(&mut words, 0x90c808c4); // popup, caption, sysmenu, thickframe, modal frame, set font, center
         dword(&mut words, 0);
-        words.extend([6, 0, 0, 470, 273, 0, 0]);
+        words.extend([11, 0, 0, 560, 300, 0, 0]);
         words.extend(wide("CatPlay - Receiver logs"));
         words.push(9);
         words.extend(wide("Segoe UI"));
-        // Multiline, vertical scroll, read-only, and keyboard focus.
-        control(&mut words, LOG_TEXT, EDIT_CLASS, CHILD | TAB | 0x00a00844, [8, 8, 454, 234], "");
-        control(&mut words, LOG_LEVEL, BUTTON_CLASS, BUTTON, [8, 250, 86, 15], "Level: Normal");
-        control(&mut words, LOG_REFRESH, BUTTON_CLASS, BUTTON, [100, 250, 58, 15], "Refresh");
-        control(&mut words, LOG_FOLDER, BUTTON_CLASS, BUTTON, [164, 250, 82, 15], "Open log folder");
-        control(&mut words, LOG_EXPORT, BUTTON_CLASS, BUTTON, [252, 250, 112, 15], "Export safe summary");
-        control(&mut words, CANCEL, BUTTON_CLASS, BUTTON, [405, 250, 57, 15], "Close");
+        control(&mut words, -1, STATIC, CHILD, [8, 8, 30, 10], "Search:");
+        control(&mut words, LOG_SEARCH, EDIT_CLASS, EDIT, [42, 6, 150, 14], "");
+        control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [198, 6, 72, 14], "Level: Normal");
+        control(&mut words, LOG_PAUSE, BUTTON_CLASS, BUTTON, [274, 6, 56, 14], "Pause");
+        control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [334, 6, 48, 14], "Refresh");
+        control_named(&mut words, LOG_LIST, "SysListView32",
+            CHILD | TAB | 0x0001 /*LVS_REPORT*/ | 0x1000 /*LVS_OWNERDATA*/ | 0x0008 /*LVS_SHOWSELALWAYS*/ | 0x00800000 /*WS_BORDER*/,
+            [8, 26, 544, 244], "");
+        control(&mut words, LOG_COPY, BUTTON_CLASS, BUTTON, [8, 278, 48, 14], "Copy");
+        control(&mut words, LOG_CLEAR, BUTTON_CLASS, BUTTON, [60, 278, 62, 14], "Clear view");
+        control(&mut words, LOG_FOLDER_ID, BUTTON_CLASS, BUTTON, [126, 278, 78, 14], "Open log folder");
+        control(&mut words, LOG_EXPORT_ID, BUTTON_CLASS, BUTTON, [208, 278, 100, 14], "Export safe summary");
+        control(&mut words, CANCEL, BUTTON_CLASS, BUTTON, [494, 278, 58, 14], "Close");
         if words.len() % 2 != 0 { words.push(0); }
         words.chunks_exact(2).map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16)).collect()
     }
 
-    fn show_log_snapshot(h: HWND, viewer: &LogViewer) {
-        let text = crate::diagnostic_log::filtered_text(&viewer.snapshot, viewer.level);
-        set(h, LOG_TEXT, if text.is_empty() { "No recent entries at this level." } else { &text });
-        set(h, LOG_LEVEL, &format!("Level: {}", viewer.level.label()));
-    }
+    fn log_list(h: HWND) -> HWND { unsafe { win::GetDlgItem(h, LOG_LIST).unwrap_or_default() } }
 
-    fn read_log_snapshot(h: HWND, viewer: &mut LogViewer) {
-        match crate::diagnostic_log::recent_text(&viewer.dir) {
-            Ok(snapshot) => {
-                viewer.snapshot = snapshot;
-                show_log_snapshot(h, viewer);
+    fn lv_set_columns(list: HWND) {
+        use windows::Win32::UI::Controls::{LVCOLUMNW, LVCF_TEXT, LVCF_WIDTH, LVCF_SUBITEM};
+        let cols: [(&str, i32); 4] = [("Time", 90), ("Level", 60), ("Component", 110), ("Message", 420)];
+        unsafe {
+            for (i, (name, width)) in cols.iter().enumerate() {
+                let mut text: Vec<u16> = wide(name);
+                let col = LVCOLUMNW {
+                    mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
+                    cx: *width,
+                    pszText: windows::core::PWSTR(text.as_mut_ptr()),
+                    iSubItem: i as i32,
+                    ..Default::default()
+                };
+                win::SendMessageW(list, 0x1000 + 97 /*LVM_INSERTCOLUMNW*/, WPARAM(i), LPARAM(&col as *const _ as isize));
             }
-            Err(e) => {
-                viewer.snapshot.clear();
-                set(h, LOG_TEXT, &format!("Receiver logs unavailable: {e}"));
-            }
+            let ex = 0x00000020 /*FULLROWSELECT*/ | 0x00000001 /*GRIDLINES*/ | 0x00010000 /*DOUBLEBUFFER*/;
+            win::SendMessageW(list, 0x1000 + 54 /*LVM_SETEXTENDEDLISTVIEWSTYLE*/, WPARAM(0), LPARAM(ex as isize));
         }
     }
 
-    unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, _: LPARAM) -> isize {
-        let command = match msg {
-            win::WM_INITDIALOG => LOG_REFRESH,
-            win::WM_COMMAND if w.0 >> 16 == 0 => (w.0 & 0xffff) as i32,
-            win::WM_CLOSE => CANCEL,
-            _ => return 0,
+    fn row_matches(record: &crate::log_server::Record, level: catplay_desktop::diagnostics::Level, filter: &str) -> bool {
+        let level_ok = match level {
+            catplay_desktop::diagnostics::Level::Normal => record.level == crate::log_server::Level::Normal,
+            catplay_desktop::diagnostics::Level::Diagnostic => record.level != crate::log_server::Level::Trace,
+            catplay_desktop::diagnostics::Level::Trace => true,
         };
-        if command == CANCEL {
-            unsafe { let _ = win::EndDialog(h, 0); }
-            return 1;
+        if !level_ok { return false; }
+        if filter.is_empty() { return true; }
+        let needle = filter.to_ascii_lowercase();
+        record.component.to_ascii_lowercase().contains(&needle) || record.message.to_ascii_lowercase().contains(&needle)
+    }
+
+    fn rebuild_rows_from_snapshot(viewer: &mut LogViewer, snap: Vec<(u64, crate::log_server::Record)>, base: u64, next: u64) {
+        viewer.last_base_id = base;
+        viewer.last_next_id = next;
+        viewer.rows.clear();
+        for (id, r) in snap {
+            if row_matches(&r, viewer.level, &viewer.filter) { viewer.rows.push(id); }
         }
-        // Leave the thread-local borrow before displaying a modal message.
-        let result = LOG_VIEWER.with(|cell| {
-            let mut state = cell.borrow_mut();
-            let viewer = state.as_mut()?;
-            match command {
-                LOG_REFRESH => read_log_snapshot(h, viewer),
-                LOG_LEVEL => {
-                    viewer.level = viewer.level.step(1);
-                    show_log_snapshot(h, viewer);
-                }
-                LOG_FOLDER => {
-                    if let Err(e) = crate::diagnostic_log::validate_log_directory(&viewer.dir) {
-                        return Some(format!("Receiver log folder unavailable: {e}"));
-                    }
-                    let path: Vec<u16> = viewer.dir.as_os_str().encode_wide().chain(Some(0)).collect();
-                    let verb = wide("open");
-                    let result = unsafe { windows::Win32::UI::Shell::ShellExecuteW(
-                        h, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(),
-                        PCWSTR::null(), win::SW_SHOWNORMAL,
-                    ) };
-                    if result.0 as isize <= 32 {
-                        return Some("Could not open the receiver log folder.".into());
-                    }
-                }
-                LOG_EXPORT => {
-                    if viewer.snapshot.is_empty() {
-                        return Some("No receiver log entries are available to export.".into());
-                    }
-                    return Some(match crate::diagnostic_log::export_summary(&viewer.dir, &viewer.snapshot) {
-                        Ok(path) => format!("Saved a summary of event counts to {}", path.display()),
-                        Err(e) => format!("Could not save diagnostics summary: {e}"),
-                    });
-                }
-                _ => return None,
+    }
+
+    fn lv_set_count(list: HWND, count: usize) {
+        unsafe { win::SendMessageW(list, 0x1000 + 47 /*LVM_SETITEMCOUNT*/, WPARAM(count), LPARAM(0)); }
+    }
+
+    fn lv_clear_selection(list: HWND) {
+        // -1 (all items) with state mask LVIS_SELECTED=0x0002 cleared.
+        unsafe {
+            let state = windows::Win32::UI::Controls::LVITEMW { state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0), stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0x0002), ..Default::default() };
+            let _ = win::SendMessageW(list, 0x1000 + 43 /*LVM_SETITEMSTATE*/, WPARAM(usize::MAX), LPARAM(&state as *const _ as isize));
+        }
+    }
+
+    fn sync_log_view(h: HWND, rebuild: bool) {
+        let list = log_list(h);
+        // Compute new row state under RefCell+ring locks, but do not send
+        // synchronous ListView messages while holding the RefCell borrow.
+        let (follow, count, clear_sel) = LOG_VIEWER.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let Some(v) = st.as_mut() else { return (false, 0usize, false); };
+            let dirty = v.dirty.swap(false, Ordering::Acquire);
+            if !(rebuild || dirty) {
+                return (v.follow, v.rows.len(), false);
             }
-            None
+            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return (v.follow, v.rows.len(), false) };
+            let base = ring.base_id();
+            let next = ring.next_id();
+            let evicted = base != v.last_base_id;
+            if rebuild || evicted || next < v.last_next_id {
+                // Full rebuild on filter/level/rebuild request or ring eviction.
+                // Eviction invalidates index->ID mapping; clear selection explicitly.
+                let snap = ring.snapshot_entries();
+                drop(ring);
+                rebuild_rows_from_snapshot(v, snap, base, next);
+                return (v.follow, v.rows.len(), true);
+            }
+            let prev_next = v.last_next_id;
+            let snap = ring.snapshot_entries();
+            v.last_base_id = base;
+            v.last_next_id = next;
+            drop(ring);
+            for (id, r) in snap {
+                if id >= prev_next {
+                    if row_matches(&r, v.level, &v.filter) { v.rows.push(id); }
+                }
+            }
+            (v.follow, v.rows.len(), false)
         });
-        if let Some(message) = result { alert(h, &message); }
-        1
+
+        if clear_sel { lv_clear_selection(list); }
+        lv_set_count(list, count);
+        if follow {
+            let count = unsafe { win::SendMessageW(list, 0x1000 + 4 /*LVM_GETITEMCOUNT*/, WPARAM(0), LPARAM(0)).0 as isize };
+            if count > 0 {
+                unsafe { let _ = win::SendMessageW(list, 0x1000 + 19 /*LVM_ENSUREVISIBLE*/, WPARAM((count - 1) as usize), LPARAM(1)); }
+            }
+        }
+        LOG_VIEWER.with(|cell| {
+            if let Some(v) = cell.borrow().as_ref() {
+                set(h, LOG_FILTER, &format!("Level: {}", v.level.label()));
+                set(h, LOG_PAUSE, if v.follow { "Pause" } else { "Resume" });
+            }
+        });
+    }
+
+    fn lv_record_for_row(row: i32) -> Option<crate::log_server::Record> {
+        LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let v = st.as_ref()?;
+            let &id = v.rows.get(row as usize)?;
+            let ring = v.ring.lock().ok()?;
+            ring.get_by_id(id).cloned()
+        })
+    }
+
+    fn lv_text_for(item: i32, sub: i32) -> String {
+        let Some(r) = lv_record_for_row(item) else { return String::new(); };
+        match sub {
+            0 => format_ts(r.ts_ms),
+            1 => r.level.as_str().into(),
+            2 => r.component,
+            3 => r.message,
+            _ => String::new(),
+        }
+    }
+
+    fn format_ts(ts_ms: u128) -> String {
+        let secs = ts_ms / 1000;
+        let ms = ts_ms % 1000;
+        format!("{secs}.{ms:03}")
+    }
+
+    fn copy_selected(list: HWND) {
+        // Snapshot selected records under one lock to avoid mixed rows/fields.
+        let selected_ids: Vec<u64> = LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let Some(v) = st.as_ref() else { return Vec::new(); };
+            let mut ids = Vec::new();
+            let mut idx = -1i32;
+            loop {
+                idx = unsafe { win::SendMessageW(list, 0x1000 + 12 /*LVM_GETNEXTITEM*/, WPARAM(idx as usize), LPARAM(0x0002 /*LVNI_SELECTED*/ as isize)).0 as i32 };
+                if idx < 0 { break; }
+                if let Some(&id) = v.rows.get(idx as usize) { ids.push(id); }
+            }
+            ids
+        });
+        if selected_ids.is_empty() { return; }
+        let lines: Vec<String> = LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let Some(v) = st.as_ref() else { return Vec::new(); };
+            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return Vec::new() };
+            selected_ids.iter().filter_map(|id| {
+                let r = ring.get_by_id(*id)?;
+                Some([format_ts(r.ts_ms), r.level.as_str().into(), r.component.clone(), r.message.clone()].join("\t"))
+            }).collect()
+        });
+        if lines.is_empty() { return; }
+        set_clipboard_text(lines.join("\r\n"));
+    }
+
+    fn set_clipboard_text(text: String) {
+        use windows::Win32::System::DataExchange::{OpenClipboard, CloseClipboard, EmptyClipboard, SetClipboardData};
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows::Win32::Foundation::HANDLE;
+        unsafe {
+            if OpenClipboard(HWND::default()).is_err() { return; }
+            let _ = EmptyClipboard();
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let bytes = wide.len() * 2;
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(mem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+                    let _ = GlobalUnlock(mem);
+                }
+                let _ = SetClipboardData(13u32 /*CF_UNICODETEXT*/, HANDLE(mem.0));
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    fn layout_log_view(h: HWND) {
+        unsafe {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if win::GetClientRect(h, &mut rc).is_err() { return; }
+            let w = (rc.right - rc.left).max(0);
+            let ht = (rc.bottom - rc.top).max(0);
+            let margin = 8;
+            let top_h = 18;
+            let bottom_h = 18;
+            let list_top = margin + top_h + 6;
+            let list_h = (ht - list_top - bottom_h - margin - 6).max(40);
+            let _ = win::MoveWindow(log_list(h), margin, list_top, (w - margin * 2).max(80), list_h, true);
+            let y = list_top + list_h + 6;
+            for (id, x, bw) in [(LOG_COPY, 8, 48), (LOG_CLEAR, 60, 62), (LOG_FOLDER_ID, 126, 78), (LOG_EXPORT_ID, 208, 100)] {
+                if let Ok(c) = win::GetDlgItem(h, id) { let _ = win::MoveWindow(c, x, y, bw, bottom_h, true); }
+            }
+            if let Ok(c) = win::GetDlgItem(h, CANCEL) { let _ = win::MoveWindow(c, (w - 66).max(8), y, 58, bottom_h, true); }
+            use windows::Win32::UI::Controls::{LVCOLUMNW, LVCF_WIDTH};
+            let col_w = (w - margin*2 - 90 - 60 - 110 - 24).max(120);
+            let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: col_w, ..Default::default() };
+            let _ = win::SendMessageW(log_list(h), 0x1000 + 96 /*LVM_SETCOLUMNW*/, WPARAM(3), LPARAM(&col as *const _ as isize));
+        }
+    }
+
+    fn pause_follow(h: HWND) {
+        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.follow = false; });
+        set(h, LOG_PAUSE, "Resume");
+    }
+
+    unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+        match msg {
+            win::WM_INITDIALOG => {
+                lv_set_columns(log_list(h));
+                layout_log_view(h);
+                sync_log_view(h, true);
+                unsafe { let _ = win::SetTimer(h, 2, 250, None); }
+                return 1;
+            }
+            win::WM_SIZE => { layout_log_view(h); return 0; }
+            win::WM_TIMER => { if w.0 == 2 { sync_log_view(h, false); } return 1; }
+            win::WM_NOTIFY => {
+                let nmhdr = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMHDR) };
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_GETDISPINFOW {
+                    let disp = unsafe { &mut *(l.0 as *mut windows::Win32::UI::Controls::NMLVDISPINFOW) };
+                    let item = unsafe { &mut disp.item };
+                    if (item.mask.0 & 0x0001 /*LVIF_TEXT*/) != 0 {
+                        let text = lv_text_for(item.iItem, item.iSubItem);
+                        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                        let max = (item.cchTextMax as usize).saturating_sub(1);
+                        let n = wide.len().saturating_sub(1).min(max);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(wide.as_ptr(), item.pszText.0, n);
+                            *item.pszText.0.add(n) = 0;
+                        }
+                    }
+                    return 0;
+                }
+                // Pause follow when the user inspects old rows via keyboard, selection, or scrollbar.
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_KEYDOWN {
+                    pause_follow(h);
+                    return 0;
+                }
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_ITEMCHANGED {
+                    let changed = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMLISTVIEW) };
+                    let state_changed = (changed.uChanged & 0x00000008 /*LVIF_STATE*/) != 0;
+                    let selected = (changed.uNewState & 0x0002 /*LVIS_SELECTED*/) != 0;
+                    if state_changed && selected { pause_follow(h); }
+                    return 0;
+                }
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_BEGINSCROLL {
+                    pause_follow(h);
+                    return 0;
+                }
+                return 0;
+            }
+            win::WM_MOUSEWHEEL => {
+                pause_follow(h);
+                return 0;
+            }
+            win::WM_VSCROLL => {
+                // ListView scrollbars notify the parent dialog.
+                if unsafe { win::GetDlgItem(h, LOG_LIST).ok() }.is_some_and(|c| HWND(l.0 as *mut _) == c) {
+                    pause_follow(h);
+                }
+                return 0;
+            }
+            win::WM_COMMAND => {
+                let code = (w.0 >> 16) as u32;
+                let id = (w.0 & 0xffff) as i32;
+                if code == 0x0100 /*EN_CHANGE*/ && id == LOG_SEARCH {
+                    let filter = get(h, LOG_SEARCH).unwrap_or_default();
+                    LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.filter = filter; });
+                    sync_log_view(h, true);
+                    return 1;
+                }
+                match id {
+                    LOG_FILTER => {
+                        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.level = v.level.step(1); });
+                        sync_log_view(h, true); return 1;
+                    }
+                    LOG_PAUSE => {
+                        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.follow = !v.follow; });
+                        sync_log_view(h, false); return 1;
+                    }
+                    LOG_COPY => { copy_selected(log_list(h)); return 1; }
+                    LOG_CLEAR => {
+                        LOG_VIEWER.with(|cell| {
+                            if let Some(v)=cell.borrow_mut().as_mut() {
+                                if let Ok(mut ring)=v.ring.lock() {
+                                    ring.clear();
+                                    v.last_base_id = ring.base_id();
+                                    v.last_next_id = ring.next_id();
+                                } else {
+                                    v.last_base_id = 0;
+                                    v.last_next_id = 0;
+                                }
+                                v.rows.clear();
+                                v.dirty.store(false, Ordering::Release);
+                            }
+                        });
+                        lv_clear_selection(log_list(h));
+                        lv_set_count(log_list(h), 0); return 1;
+                    }
+                    LOG_REFRESH_ID => { LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.dirty.store(true, Ordering::Release); }); sync_log_view(h, true); return 1; }
+                    LOG_FOLDER_ID => {
+                        let result = LOG_VIEWER.with(|cell| {
+                            let st = cell.borrow();
+                            let Some(v)=st.as_ref() else { return None; };
+                            if let Err(e)=crate::diagnostic_log::validate_log_directory(&v.dir) { return Some(format!("Receiver log folder unavailable: {e}")); }
+                            let path: Vec<u16> = v.dir.as_os_str().encode_wide().chain(Some(0)).collect();
+                            let verb = wide("open");
+                            let r = unsafe { windows::Win32::UI::Shell::ShellExecuteW(h, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), win::SW_SHOWNORMAL) };
+                            if r.0 as isize <= 32 { return Some("Could not open the receiver log folder.".into()); }
+                            None
+                        });
+                        if let Some(message)=result { alert(h, &message); }
+                        return 1;
+                    }
+                    LOG_EXPORT_ID => {
+                        let result = LOG_VIEWER.with(|cell| {
+                            let st = cell.borrow();
+                            let Some(v)=st.as_ref() else { return Some("No receiver log entries are available to export.".into()); };
+                            let ring = match v.ring.lock() { Ok(r) => r, Err(_) => return Some("No receiver log entries are available to export.".into()) };
+                            if ring.is_empty() { return Some("No receiver log entries are available to export.".into()); }
+                            // Single consistent snapshot under one lock.
+                            let mut snapshot = String::new();
+                            for r in ring.iter() {
+                                snapshot.push_str(&format!("{} [{}] {}\n", r.ts_ms, r.stream.as_str(), r.message));
+                            }
+                            match crate::diagnostic_log::export_summary(&v.dir, &snapshot) {
+                                Ok(path) => Some(format!("Saved a summary of event counts to {}", path.display())),
+                                Err(e) => Some(format!("Could not save diagnostics summary: {e}")),
+                            }
+                        });
+                        if let Some(message)=result { alert(h, &message); }
+                        return 1;
+                    }
+                    CANCEL => { unsafe { let _ = win::EndDialog(h, 0); } return 1; }
+                    _ => {}
+                }
+            }
+            win::WM_CLOSE => { unsafe { let _ = win::EndDialog(h, 0); } return 1; }
+            win::WM_DESTROY => { unsafe { let _ = win::KillTimer(h, 2); } return 1; }
+            _ => {}
+        }
+        0
+    }
+
+    fn ensure_common_controls() {
+        use windows::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES};
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        unsafe { let _ = InitCommonControlsEx(&icc); }
     }
 
     fn show_logs(parent: HWND, dir: PathBuf) -> Result<(), Box<dyn Error>> {
         let _modal = ModalGuard::enter(true);
+        let (ring, dirty) = CURRENT.with(|cell| {
+            let cell = cell.borrow();
+            let d = cell.as_ref().ok_or("missing dialog state")?;
+            Ok::<_, Box<dyn Error>>((d.log_ring.clone(), d.log_dirty.clone()))
+        })?;
+        if ring.lock().map(|r| r.is_empty()).unwrap_or(false) {
+            if let Ok(text) = crate::diagnostic_log::recent_text(&dir) {
+                if let Ok(mut r) = ring.lock() {
+                    for line in text.lines() {
+                        r.push(crate::log_server::parse_emitted_line(line, 0, crate::log_server::Stream::Stdout));
+                    }
+                }
+                dirty.store(true, Ordering::Release);
+            }
+        }
         LOG_VIEWER.with(|cell| *cell.borrow_mut() = Some(LogViewer {
-            dir,
-            snapshot: String::new(),
+            dir, ring, dirty,
             level: catplay_desktop::diagnostics::Level::Normal,
+            filter: String::new(), follow: true, rows: Vec::new(), last_next_id: 0, last_base_id: 0,
         }));
+        ensure_common_controls();
         let template = log_template();
         let result = unsafe { win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(), template.as_ptr().cast(),
@@ -1065,7 +1482,11 @@ mod native {
                 Config::default()
             }
         };
-        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{config,path,running:None,closing:false,preparing:None,cancel_prepare:false,tray_status:None}));
+        CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{
+            config,path,running:None,closing:false,preparing:None,cancel_prepare:false,tray_status:None,
+            log_ring: Arc::new(Mutex::new(crate::log_server::Ring::new(crate::log_server::DEFAULT_CAPACITY))),
+            log_dirty: Arc::new(AtomicBool::new(false)),
+        }));
         let t=template();
         let result=unsafe {win::DialogBoxIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(),
