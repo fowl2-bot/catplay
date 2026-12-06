@@ -951,6 +951,7 @@ fn run_source_combined(
     let mut projection_mouse_fenced = false;
     let mut lab_window: Option<ToolWindow> = None;
     let mut settings_window: Option<ToolWindow> = None;
+    let mut settings_mouse_down = true;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
     let mut presented = 0u64;
@@ -1025,12 +1026,29 @@ fn run_source_combined(
                 }
             }
             if let Some(panel) = ui.as_deref_mut() {
+                panel.observe_projection_size(window.get_size());
                 panel.set_microphone_state(source.microphone_state());
                 panel.set_microphone_peak(panel.visible().then(|| source.microphone_peak_percent()).flatten());
-                for (key, repeated) in setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| (k, false))
-                    .chain(setting_repeats.iter().map(|k| (k, true))) {
-                    let action = if repeated { panel.handle_key_repeat((*key).into()) }
-                        else { panel.handle_key((*key).into()) };
+                let mouse_action = if let Some(tool) = settings_window.as_ref() {
+                    let down=tool.window.get_mouse_down(MouseButton::Left);
+                    let action=if tool.focused() && down && !settings_mouse_down && !toggle_settings {
+                        tool.point().map_or(crate::ui::UiAction::None,|point|panel.click(ToolWindow::SIZE,point))
+                    } else { crate::ui::UiAction::None };
+                    settings_mouse_down=down;
+                    if tool.focused() {
+                        if let Some((_,dy))=tool.window.get_scroll_wheel() {
+                            if dy.is_finite() { panel.scroll_rows((-dy.round() as i32).clamp(-12,12)); }
+                        }
+                    }
+                    action
+                } else { crate::ui::UiAction::None };
+                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((k, false))))
+                    .chain(setting_repeats.iter().map(|k| Some((k, true)))) {
+                    let action=match input {
+                        None => mouse_action,
+                        Some((key,true)) => panel.handle_key_repeat((*key).into()),
+                        Some((key,false)) => panel.handle_key((*key).into()),
+                    };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
                         crate::ui::UiAction::SaveRequested => {
@@ -1107,7 +1125,7 @@ fn run_source_combined(
             if let Some(panel) = ui.as_deref_mut() {
                 if panel.visible() && settings_window.is_none() {
                     match ToolWindow::open("CatPlay - Settings") {
-                        Ok(tool) => settings_window = Some(tool),
+                        Ok(tool) => { settings_window = Some(tool); settings_mouse_down = true; }
                         Err(e) => { eprintln!("settings: cannot open window: {e}"); panel.toggle(); }
                     }
                 }

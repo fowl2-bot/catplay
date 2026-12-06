@@ -44,6 +44,7 @@ pub enum UiAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Resolution,
+    MatchWindow,
     Fps,
     Aspect,
     PerformancePreset,
@@ -64,8 +65,9 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 18] = [
+    const ALL: [Field; 19] = [
         Field::Resolution,
+        Field::MatchWindow,
         Field::Fps,
         Field::Aspect,
         Field::PerformancePreset,
@@ -88,6 +90,7 @@ impl Field {
     fn label(self) -> &'static str {
         match self {
             Field::Resolution => "Resolution *",
+            Field::MatchWindow => "Match projection *",
             Field::Fps => "FPS *",
             Field::Aspect => "Aspect ratio *",
             Field::PerformancePreset => "Preset *",
@@ -109,7 +112,34 @@ impl Field {
     }
 }
 
-const RESOLUTIONS: [(u16, u16); 5] = [(800, 480), (1024, 600), (1280, 720), (1920, 720), (1920, 1080)];
+const RESOLUTIONS: &[(u16, u16)] = &[(640, 480), (800, 480), (800, 600), (960, 540), (1024, 600), (1024, 768), (1152, 648), (1280, 480), (1280, 720), (1280, 800), (1366, 768), (1440, 900), (1600, 900), (1600, 1000), (1920, 720), (1920, 800), (1920, 1080)];
+
+// Fit within the existing negotiated display limits, retaining aspect as closely
+// as even pixels allow. Do not upscale a minimized/unsupported tiny window.
+fn matched_resolution((w,h): (usize,usize)) -> Option<(u16,u16)> {
+    use crate::settings::{MIN_WIDTH,MIN_HEIGHT,MAX_WIDTH,MAX_HEIGHT};
+    if w == 0 || h == 0 { return None; }
+    let scale = (f64::from(MAX_WIDTH) / w as f64).min(f64::from(MAX_HEIGHT) / h as f64).min(1.0);
+    let even = |n:usize| ((n as f64 * scale).floor() as u16) & !1;
+    let (w,h) = (even(w),even(h));
+    (w >= MIN_WIDTH && h >= MIN_HEIGHT).then_some((w,h))
+}
+
+#[derive(Clone, Copy)]
+struct PanelLayout { scale:usize, x:usize, y:usize, width:usize, height:usize, rows:usize, first:usize }
+impl PanelLayout {
+    fn new(width:usize,height:usize,selected:usize) -> Option<Self> {
+        if width < 280 || height < 240 { return None; }
+        let scale=(width.saturating_mul(1000)/800).min(height.saturating_mul(1000)/480).clamp(1000,8000);
+        let (w,h)=(width.saturating_mul(1000)/scale,height.saturating_mul(1000)/scale);
+        let pw=w.min(720).saturating_sub(40).max(280).min(w);
+        let ph=h.min(520).saturating_sub(40).max(240).min(h);
+        let rows=(ph.saturating_sub(112)/20).max(1);
+        Some(Self { scale, x:(w-pw)/2, y:(h-ph)/2, width:pw, height:ph, rows,
+            first:selected.saturating_sub(rows-1).min(Field::ALL.len().saturating_sub(rows)) })
+    }
+}
+
 const WINDOW_SIZES: [(u32, u32); 6] = [(640, 480), (800, 480), (1024, 600), (1280, 720), (1600, 900), (1920, 1080)];
 const FPS_OPTIONS: [u16; 4] = [30, 60, 45, 24];
 
@@ -126,6 +156,7 @@ pub struct SettingsPanel {
     dirty: bool,
     reconnect_required: bool,
     active_display: Option<(u16, u16, u32)>,
+    projection_size: Option<(u16,u16)>,
     status: String,
     audio_devices: Vec<String>,
     microphone_devices: Vec<String>,
@@ -145,6 +176,7 @@ impl SettingsPanel {
             dirty: false,
             reconnect_required: false,
             active_display: None,
+            projection_size: None,
             status: String::new(),
             audio_devices: Vec::new(),
             microphone_devices: Vec::new(),
@@ -274,6 +306,28 @@ impl SettingsPanel {
         }
     }
 
+    pub fn observe_projection_size(&mut self, size:(usize,usize)) {
+        self.projection_size=matched_resolution(size);
+    }
+
+    pub fn scroll_rows(&mut self, steps:i32) {
+        if self.visible { self.selected=(self.selected as i32 + steps.clamp(-12,12)).clamp(0,Field::ALL.len() as i32-1) as usize; }
+    }
+
+    pub fn click(&mut self, size:(usize,usize), point:(usize,usize)) -> UiAction {
+        if !self.visible || point.0 >= size.0 || point.1 >= size.1 { return UiAction::None; }
+        let Some(l)=PanelLayout::new(size.0,size.1,self.selected) else { return UiAction::None; };
+        let (x,y)=(point.0*1000/l.scale,point.1*1000/l.scale);
+        if x < l.x+8 || x >= l.x+l.width-8 || y < l.y+50 { return UiAction::None; }
+        let row=(y-(l.y+50))/20;
+        if row >= l.rows || (y-(l.y+50))%20 >= 18 { return UiAction::None; }
+        let Some(field)=Field::ALL.get(l.first+row).copied() else { return UiAction::None; };
+        self.selected=l.first+row;
+        if x < l.x+l.width/2 { return UiAction::None; }
+        if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) { return self.activate(); }
+        if x < l.x+l.width/2+24 { self.adjust(-1) } else { self.adjust(1) }
+    }
+
     fn adjust(&mut self, dir: i32) -> UiAction {
         let field = Field::ALL[self.selected];
         let prev = self.settings.clone();
@@ -378,7 +432,7 @@ impl SettingsPanel {
                 self.settings.log_level = self.settings.log_level.step(dir);
             }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
-            Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
+            Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
@@ -396,6 +450,18 @@ impl SettingsPanel {
 
     fn activate(&mut self) -> UiAction {
         match Field::ALL[self.selected] {
+            Field::MatchWindow => {
+                let Some((w,h))=self.projection_size else { self.status="Projection window size unsupported".into(); return UiAction::None; };
+                let prev=self.settings.clone();
+                self.settings.display_width=w;
+                self.settings.display_height=h;
+                self.settings.aspect_ratio=AspectRatio::Native;
+                if self.settings==prev { return UiAction::None; }
+                self.dirty=true;
+                self.reconnect_required |= self.settings.reconnect_required_for(&prev);
+                self.status=format!("Staged projection size {w}x{h}; reconnect to apply");
+                UiAction::SettingsChanged
+            }
             Field::Microphone => match self.microphone_state {
                 crate::MicrophoneState::Unavailable => {
                     self.status = "Microphone unavailable in this build".into();
@@ -466,15 +532,9 @@ impl SettingsPanel {
         }
         // Layout in logical units, scaling proportionally to the available
         // raster. Use both axes to avoid clipping on ultrawide displays.
-        let scale = (width.saturating_mul(1000) / 800)
-            .min(height.saturating_mul(1000) / 480).clamp(1000, 8000);
-        let mut canvas = Canvas { buf, width, height, scale, alpha };
-        let width = width.saturating_mul(1000) / scale;
-        let height = height.saturating_mul(1000) / scale;
-        let panel_w = width.min(720).saturating_sub(40).max(280).min(width);
-        let panel_h = height.min(520).saturating_sub(40).max(240).min(height);
-        let x0 = (width - panel_w) / 2;
-        let y0 = (height - panel_h) / 2;
+        let Some(l)=PanelLayout::new(width,height,self.selected) else { return; };
+        let mut canvas=Canvas { buf,width,height,scale:l.scale,alpha };
+        let (x0,y0,panel_w,panel_h)=(l.x,l.y,l.width,l.height);
         // dim background
         for px in &mut canvas.buf[..canvas.width * canvas.height] {
             *px = if alpha { 0xbf000000 } else { dim(*px, 2) };
@@ -484,8 +544,7 @@ impl SettingsPanel {
         canvas.draw_text(x0 + 12, y0 + 10, "CatPlay Desktop Settings", 0x00FFFFFF);
         canvas.draw_text(x0 + 12, y0 + 28, "F1 close | Arrows/Enter | * reconnect", 0x0090A8C0);
         let mut y = y0 + 52;
-        let rows = ((panel_h.saturating_sub(112)) / 20).max(1);
-        let first = self.selected.saturating_sub(rows - 1).min(Field::ALL.len().saturating_sub(rows));
+        let (rows,first)=(l.rows,l.first);
         for (i, field) in Field::ALL.iter().enumerate().skip(first).take(rows) {
             let selected = i == self.selected;
             let fg = if selected { 0x00001018 } else { 0x00E0E8F0 };
@@ -495,7 +554,14 @@ impl SettingsPanel {
             }
             let value = self.field_value(*field);
             canvas.draw_text(x0 + 12, y, field.label(), fg);
-            canvas.draw_text(x0 + panel_w / 2, y, &truncate(&value, (panel_w / 2 - 12) / 6), fg);
+            let vx=x0+panel_w/2;
+            if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) {
+                canvas.draw_text(vx,y,&truncate(&format!("[{}]",value),(panel_w/2-12)/6),fg);
+            } else {
+                canvas.draw_text(vx,y,"[-]",fg);
+                canvas.draw_text(vx+24,y,&truncate(&value,(panel_w/2).saturating_sub(56)/6),fg);
+                canvas.draw_text(x0+panel_w-27,y,"[+]",fg);
+            }
             y += 20;
         }
         let status_y = y0 + panel_h - 52;
@@ -519,6 +585,7 @@ impl SettingsPanel {
                 let d = self.settings.negotiated_display();
                 format!("{}x{}", d.width, d.height)
             }
+            Field::MatchWindow => self.projection_size.map_or_else(||"Unavailable".into(),|(w,h)|format!("Use {w}x{h}")),
             Field::Fps => format!("{}", self.settings.fps),
             Field::Aspect => self.settings.aspect_ratio.label().into(),
             Field::PerformancePreset => match self.settings.performance_preset() {
@@ -766,13 +833,32 @@ mod tests {
     }
 
     #[test]
+    fn match_projection_size_is_explicit_even_bounded_and_clickable() {
+        assert_eq!(matched_resolution((1001,751)),Some((1000,750)));
+        assert_eq!(matched_resolution((3840,2160)),Some((1920,1080)));
+        assert_eq!(matched_resolution((0,0)),None);
+        assert_eq!(matched_resolution((200,200)),None);
+        let mut p=SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        p.observe_projection_size((1001,751));
+        let l=PanelLayout::new(960,640,p.selected).unwrap();
+        let point=((l.x+l.width/2+30)*l.scale/1000,(l.y+52+20)*l.scale/1000);
+        assert_eq!(p.click((960,640),point),UiAction::SettingsChanged);
+        assert_eq!((p.settings.display_width,p.settings.display_height),(1000,750));
+        assert_eq!(p.settings.aspect_ratio,AspectRatio::Native);
+        assert!(p.reconnect_required());
+        p.observe_projection_size((1280,720));
+        assert_eq!((p.settings.display_width,p.settings.display_height),(1000,750));
+    }
+
+    #[test]
     fn toggle_and_adjust_resolution() {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         assert!(!p.visible());
         p.handle_key(Key::F1);
         assert!(p.visible());
         p.handle_key(Key::Right); // resolution default 800x480 -> next
-        assert_ne!(p.settings().display_width, 800);
+        assert_ne!((p.settings().display_width, p.settings().display_height), (800, 480));
         assert!(p.dirty());
         assert!(p.reconnect_required());
     }
@@ -783,18 +869,18 @@ mod tests {
         p.observe_active_display(Some((800, 480, 30)));
         p.toggle();
         assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
-        assert_eq!((p.settings().display_width, p.settings().display_height), (1024, 600));
+        assert_eq!((p.settings().display_width, p.settings().display_height), (800, 600));
         assert!(p.reconnect_required());
         assert_eq!(p.active_display_label(), "Active: 800x480 @ 30 FPS max");
         p.observe_active_display(None);
         assert!(p.reconnect_required());
         assert_eq!(p.active_display_label(), "Active: no confirmed screen");
-        p.observe_active_display(Some((1024, 600, 24)));
+        p.observe_active_display(Some((800, 600, 24)));
         assert!(p.reconnect_required(), "FPS mismatch is not confirmation");
-        p.observe_active_display(Some((1024, 600, 30)));
+        p.observe_active_display(Some((800, 600, 30)));
         assert!(!p.reconnect_required());
         assert!(p.dirty(), "negotiation must not imply settings were saved");
-        assert_eq!(p.active_display_label(), "Active: 1024x600 @ 30 FPS max");
+        assert_eq!(p.active_display_label(), "Active: 800x600 @ 30 FPS max");
     }
 
     #[test]
