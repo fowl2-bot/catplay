@@ -20,6 +20,12 @@ pub enum Pulse {
 }
 
 impl Action {
+    /// Held-key repeat is only safe for continuous navigation/rotary actions.
+    /// One-shot actions (select/home/back/media) must not repeat on key hold.
+    pub fn repeatable(self) -> bool {
+        matches!(self, Self::Move(_, _) | Self::Rotate(_))
+    }
+
     pub fn pulse(self) -> Pulse {
         let neutral = KnobReport::new(false, false, false, 0, 0, 0).to_bytes();
         let report = match self {
@@ -218,6 +224,22 @@ impl NativeControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_navigation_and_rotary_actions_repeat_on_hold() {
+        assert!(Action::Move(-127, 0).repeatable());
+        assert!(Action::Move(127, 0).repeatable());
+        assert!(Action::Move(0, -127).repeatable());
+        assert!(Action::Move(0, 127).repeatable());
+        assert!(Action::Rotate(-1).repeatable());
+        assert!(Action::Rotate(1).repeatable());
+        assert!(!Action::Select.repeatable());
+        assert!(!Action::Home.repeatable());
+        assert!(!Action::Back.repeatable());
+        assert!(!Action::Media(MediaButton::PlayPause).repeatable());
+        assert!(!Action::Media(MediaButton::NextTrack).repeatable());
+        assert!(!Action::Media(MediaButton::PrevTrack).repeatable());
+    }
+
     #[test]
     fn native_virtual_keys_match_default_map_and_reserve_overlay() {
         let map = Keymap::default();

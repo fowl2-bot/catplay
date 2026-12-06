@@ -258,14 +258,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
                 // minifb consumes WM_KEYDOWN, so intercept supported media VKs
                 // directly; suppress repeated keydowns and duplicate translation.
                 0x0100 | 0x0104 => {
+                    let repeat = lparam as usize & (1 << 30) != 0;
                     if let Some(action) = media_virtual_key(wparam) {
-                        if lparam as usize & (1 << 30) != 0 { return 0; }
+                        if repeat { return 0; }
                         Some(action)
                     } else {
                         // Do not synthesize projection navigation from shortcuts.
                         let modified = [0x10,0x11,0x12,0x5b,0x5c].iter().any(|&vk| unsafe { GetKeyState(vk) } < 0);
-                        if !modified && msg == 0x0100 && lparam as usize & (1 << 30) == 0 {
-                            crate::input::virtual_key_name(wparam).and_then(|name| guard.keymap.get(&name))
+                        if !modified && msg == 0x0100 {
+                            crate::input::virtual_key_name(wparam)
+                                .and_then(|name| guard.keymap.get(&name))
+                                .filter(|action| !repeat || action.repeatable())
                         } else { None }
                     }
                 }
