@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeSet,
     fs, io,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -49,6 +51,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     invites_blocked: bool,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     last_mac: Option<MacAddr6>,
+    #[cfg(windows)]
+    last_bound_snapshot: Option<BoundSnapshot>,
     #[cfg(windows)]
     allowed_peer: Option<MacAddr6>,
     #[cfg(target_os = "linux")]
@@ -102,6 +106,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 admission: Arc::new(|| true),
                 last_mac: None,
                 #[cfg(windows)]
+                last_bound_snapshot: None,
+                #[cfg(windows)]
                 allowed_peer: None,
                 #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
@@ -132,6 +138,13 @@ pub enum CarPlayWirelessGadgetError {
     InterfaceNotRunning { iface: String },
     #[error("IPv6 multicast readiness was lost: {iface}: {reason}")]
     MulticastLost { iface: String, reason: String },
+    #[cfg(any(windows, test))]
+    #[error("Bound listener set changed on {iface}: {prev:?} -> {current:?}")]
+    BoundSetChanged {
+        iface: String,
+        prev: BoundSnapshot,
+        current: BoundSnapshot,
+    },
     #[error("Unexpected state")]
     UnexpectedState,
 }
@@ -163,6 +176,49 @@ fn check_network_health(iface: &str, running: io::Result<bool>, multicast: io::R
     multicast.map_err(|err| CarPlayWirelessGadgetError::MulticastLost {
         iface: iface.into(),
         reason: err.to_string(),
+    })
+}
+
+/// Exact adapter identity plus the scoped bound-set snapshot of the running
+/// AirPlay listener. Addresses are a set: enumeration order is never part of
+/// the identity, and duplicates cannot mask a renumbering.
+#[cfg(any(windows, test))]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct BoundSnapshot {
+    pub adapter_id: String,
+    pub addresses: BTreeSet<SocketAddr>,
+}
+
+#[cfg(any(windows, test))]
+impl BoundSnapshot {
+    /// Fresh probe of the adapter identity and advertisable scoped addresses.
+    /// Fails closed on vanished, ambiguous, or otherwise unresolvable adapters.
+    #[cfg(windows)]
+    fn probe(iface: &str, port: u16) -> io::Result<Self> {
+        Ok(Self {
+            adapter_id: catplay_netif::adapter_id(iface)?,
+            addresses: catplay_netif::local_addresses(iface, port)?
+                .into_iter()
+                .collect(),
+        })
+    }
+}
+
+// Link, IPv6 multicast, and MAC health all stay green across a same-MAC/index
+// IPv4 renumbering, so only a drift between the exact bound snapshot and a
+// fresh probe exposes it. Probe errors fail closed.
+#[cfg(any(windows, test))]
+fn bound_snapshot_health(iface: &str, prev: &BoundSnapshot, probe: io::Result<BoundSnapshot>) -> Result<(), CarPlayWirelessGadgetError> {
+    let current = probe.map_err(|err| {
+        CarPlayWirelessGadgetError::InterfaceGone(io::Error::new(err.kind(), format!("bound-set probe failed on {iface}: {err}")).into())
+    })?;
+    if prev == &current {
+        return Ok(());
+    }
+    Err(CarPlayWirelessGadgetError::BoundSetChanged {
+        iface: iface.into(),
+        prev: prev.clone(),
+        current,
     })
 }
 
@@ -229,6 +285,7 @@ impl From<LocalState> for LocalStatus {
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
     const MULTICAST_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+    const SERVER_BIND_PORT: u16 = 5000;
 
     pub fn get_bt_last_connect(&mut self) -> Option<MacAddr6> {
         if let Some(bt) = self.bluetooth.as_mut() {
@@ -402,6 +459,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
             self.last_multicast_check = None;
             self.last_mac.take();
+            #[cfg(windows)]
+            {
+                self.last_bound_snapshot = None;
+            }
         }
 
         self.poll_delay = poll_interval(&new);
@@ -481,6 +542,35 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return Err(LocalError::InterfaceGone(err.into()));
                 }
                 _ => {}
+            }
+        }
+
+        // A same-MAC/index IPv4 renumbering keeps link, IPv6 multicast, and MAC
+        // health green while the listener stays bound at dead addresses. Compare
+        // the exact bound snapshot with a fresh probe and restart listener and
+        // advertisement atomically on drift. An active session on this interface
+        // is left alone; the drift is re-evaluated on a later tick once it ends.
+        #[cfg(windows)]
+        if self.server.is_some()
+            && self.find_active_session().is_none()
+            && let Some(prev) = self.last_bound_snapshot.clone()
+        {
+            let probe = BoundSnapshot::probe(&self.iface, Self::SERVER_BIND_PORT);
+            if let Err(err) = bound_snapshot_health(&self.iface, &prev, probe) {
+                info!("Restarting AirPlay listener and advertisement after bound-set drift: {err}");
+                if let Some(mut server) = self.server.take() {
+                    server.shutdown().await;
+                }
+                self.last_bound_snapshot = None;
+                self.last_multicast_check = None;
+                if let Some(mac) = self.last_mac {
+                    return LocalState::StartingServer {
+                        iface: self.iface.clone(),
+                        mac,
+                    }
+                    .into();
+                }
+                return LocalError::UnexpectedState.into();
             }
         }
 
@@ -610,11 +700,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
 
             LocalState::StartingServer { iface, mac } => {
-                const SERVER_BIND_PORT: u16 = 5000;
-
                 let sink = self.sink.clone();
                 let mut server = AirPlayServer::new(
-                    SERVER_BIND_PORT,
+                    Self::SERVER_BIND_PORT,
                     *mac,
                     iface,
                     self.homekit.clone(),
@@ -632,6 +720,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 server
                     .start_advertise()
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
+                // Track the exact adapter identity and scoped bound set the
+                // listener was started with, so a later same-MAC renumbering is
+                // detected against a fresh probe instead of passing unnoticed.
+                #[cfg(windows)]
+                match BoundSnapshot::probe(iface, Self::SERVER_BIND_PORT) {
+                    Ok(snapshot) => self.last_bound_snapshot = Some(snapshot),
+                    Err(err) => return LocalError::InterfaceGone(err.into()).into(),
+                }
                 self.server.replace(server);
 
                 if let Some(peer_mac) = cached_peer_to_page(self.invites_blocked, self.last_bt_peer) {
@@ -901,5 +997,92 @@ mod runtime_readiness_recovery_tests {
         assert_eq!(reconnect_peer_on_session_end(true, false, false, Some(peer)), Some(peer));
         assert_eq!(reconnect_peer_on_session_end(false, false, false, Some(peer)), None);
         assert_eq!(reconnect_peer_on_session_end(true, false, true, Some(peer)), None);
+    }
+}
+
+#[cfg(test)]
+mod bound_set_recovery_tests {
+    use super::*;
+
+    fn snapshot(adapter_id: &str, addresses: &[SocketAddr]) -> BoundSnapshot {
+        BoundSnapshot {
+            adapter_id: adapter_id.into(),
+            addresses: addresses.iter().copied().collect(),
+        }
+    }
+
+    fn v4(ip: &str) -> SocketAddr {
+        format!("{ip}:5000").parse().unwrap()
+    }
+
+    fn v6(ip: &str, scope: u32) -> SocketAddr {
+        format!("[{ip}%{scope}]:5000").parse().unwrap()
+    }
+
+    fn bound_set() -> Vec<SocketAddr> {
+        vec![v4("192.0.2.2"), v6("fe80::1", 12)]
+    }
+
+    #[test]
+    fn unchanged_bound_set_is_stable_regardless_of_enumeration_order() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let mut reordered = bound_set();
+        reordered.reverse();
+        assert_eq!(bound_snapshot_health("wlan0", &prev, Ok(snapshot("{guid-a}", &reordered))), Ok(()));
+    }
+
+    #[test]
+    fn same_mac_index_ipv4_renumber_is_detected() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let current = snapshot("{guid-a}", &[v4("192.0.2.9"), v6("fe80::1", 12)]);
+        let err = bound_snapshot_health("wlan0", &prev, Ok(current.clone())).unwrap_err();
+        assert_eq!(
+            err,
+            CarPlayWirelessGadgetError::BoundSetChanged {
+                iface: "wlan0".into(),
+                prev,
+                current,
+            }
+        );
+    }
+
+    #[test]
+    fn scoped_ipv6_identity_change_is_detected() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let current = snapshot("{guid-a}", &[v4("192.0.2.2"), v6("fe80::1", 13)]);
+        assert!(matches!(
+            bound_snapshot_health("wlan0", &prev, Ok(current)),
+            Err(CarPlayWirelessGadgetError::BoundSetChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn adapter_identity_change_with_equal_addresses_is_detected() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let current = snapshot("{guid-b}", &bound_set());
+        assert!(matches!(
+            bound_snapshot_health("wlan0", &prev, Ok(current)),
+            Err(CarPlayWirelessGadgetError::BoundSetChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn ambiguous_adapter_probe_fails_closed() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let probe: io::Result<BoundSnapshot> = Err(io::Error::new(io::ErrorKind::InvalidInput, "adapter \"Wi-Fi\" is ambiguous"));
+        let err = bound_snapshot_health("wlan0", &prev, probe).unwrap_err();
+        assert!(matches!(err, CarPlayWirelessGadgetError::InterfaceGone(_)));
+        assert_eq!(
+            err.to_string(),
+            "InterfaceGone: I/O error: bound-set probe failed on wlan0: adapter \"Wi-Fi\" is ambiguous"
+        );
+    }
+
+    #[test]
+    fn vanished_adapter_probe_fails_closed() {
+        let prev = snapshot("{guid-a}", &bound_set());
+        let probe: io::Result<BoundSnapshot> = Err(io::Error::from(io::ErrorKind::NotFound));
+        let err = bound_snapshot_health("wlan0", &prev, probe).unwrap_err();
+        assert!(matches!(err, CarPlayWirelessGadgetError::InterfaceGone(_)));
     }
 }
