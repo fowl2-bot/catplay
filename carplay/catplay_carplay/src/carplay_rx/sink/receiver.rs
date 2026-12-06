@@ -39,7 +39,7 @@ use crate::{
     },
     pairing::PairingHelperRx,
     rtp::RtpReceiver,
-    rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspMethod::*, RtspQueue, RtspRequest, RtspResponse, RtspResult},
+    rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspMethod, RtspMethod::*, RtspQueue, RtspRequest, RtspResponse, RtspResult},
     rtsp_session::{RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
     screen::rx::ScreenReceiverSession,
 };
@@ -448,6 +448,16 @@ impl AirPlayReceiver {
         Ok(())
     }
 
+    /// Routes an unpaired request (no encrypted session) may reach on the CarPlay profile.
+    ///
+    /// `GET`/`POST /info` is unauthenticated discovery, so senders can read capabilities before
+    /// pairing. While `ALLOW_PAIR_SETUP_DOWNGRADE` is set, other unpaired routes stay open except
+    /// `/command`, which drives the head unit and always requires an encrypted session.
+    fn unpaired_route_allowed(method: RtspMethod, url: &str) -> bool {
+        let discovery = matches!(method, Get | Post) && url == "/info";
+        discovery || (Self::ALLOW_PAIR_SETUP_DOWNGRADE && url != "/command")
+    }
+
     pub async fn process_request(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
         let (method, url) = (req.method, req.url.clone());
 
@@ -503,7 +513,7 @@ impl AirPlayReceiver {
             };
         }
 
-        if !Self::ALLOW_PAIR_SETUP_DOWNGRADE && self.features.contains(AirPlayFeature::CAR) && !self.pairing.allow_unpaired(req) {
+        if self.features.contains(AirPlayFeature::CAR) && !self.pairing.allow_unpaired(req) && !Self::unpaired_route_allowed(method, &url) {
             return Err(RtspError::NotEncrypted);
         }
 
@@ -1294,5 +1304,77 @@ impl AirPlayReceiver {
     fn is_idle(&self) -> bool {
         let s = &self.streams;
         s.main_audio.is_none() && s.alt_audio.is_none() && s.screen.is_none() && s.alt_screen.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{carplay_rx::AirPlayReceiverSink, pairing::PairingStateRx};
+    use async_trait::async_trait;
+    use bytes::BytesMut;
+    use catplay_hap::HomekitStorageFile;
+
+    struct NullSink;
+
+    impl AsyncShutdown for NullSink {}
+    impl EventSleeper for NullSink {}
+    impl EventReconciler for NullSink {
+        type Error = RtspError;
+    }
+
+    #[async_trait]
+    impl AirPlayReceiverSink for NullSink {}
+
+    fn carplay_receiver() -> AirPlayReceiver {
+        AirPlayReceiver::new(
+            "fake_iface",
+            MacAddr6::default(),
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            Box::new(NullSink),
+            AirPlayReceiverProfile::CarPlay,
+        )
+    }
+
+    async fn send(receiver: &mut AirPlayReceiver, req: RtspRequest) -> (RtspResult<()>, HttpStatus) {
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        let result = receiver.process_request(&req, &mut resp).await;
+        (result, resp.status)
+    }
+
+    #[tokio::test]
+    async fn unpaired_get_info_stays_available_for_discovery() {
+        let mut receiver = carplay_receiver();
+        let (result, status) = send(&mut receiver, RtspRequest::new(RtspMethod::Get, "/info")).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(status, HttpStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn unpaired_post_info_stays_available_for_discovery() {
+        let mut receiver = carplay_receiver();
+        let (result, status) = send(&mut receiver, RtspRequest::post("/info", BytesMut::new())).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(status, HttpStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn unpaired_post_command_is_rejected_with_not_encrypted() {
+        let mut receiver = carplay_receiver();
+        let (result, _) = send(&mut receiver, RtspRequest::post("/command", BytesMut::new())).await;
+        assert_eq!(result, Err(RtspError::NotEncrypted));
+        assert_eq!(RtspError::NotEncrypted.to_code(), HttpStatus::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn paired_post_command_reaches_handler() {
+        let mut receiver = carplay_receiver();
+        receiver.pairing.state = PairingStateRx::Encrypted { key: [0; 32] };
+        // An empty payload is not a valid command, so the handler itself answers 400.
+        let (result, status) = send(&mut receiver, RtspRequest::post("/command", BytesMut::new())).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(status, HttpStatus::BadRequest);
     }
 }
