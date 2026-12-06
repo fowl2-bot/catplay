@@ -1395,7 +1395,7 @@ mod native {
                 }
                 if nmhdr.code == windows::Win32::UI::Controls::LVN_ITEMCHANGED {
                     let changed = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMLISTVIEW) };
-                    let state_changed = (changed.uChanged & 0x00000008 /*LVIF_STATE*/) != 0;
+                    let state_changed = changed.uChanged.contains(windows::Win32::UI::Controls::LVIF_STATE);
                     let selected = (changed.uNewState & 0x0002 /*LVIS_SELECTED*/) != 0;
                     if state_changed && selected { pause_follow(h); }
                     return 0;
