@@ -1058,7 +1058,12 @@ impl CarManager {
 
     pub fn on_negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         let car_features = self.car_state.enabled_features();
-        let enabled = negotiate_proxied_features(offered, car_features);
+        let mut enabled = negotiate_proxied_features(offered, car_features);
+        // Phase 1 (#629): do not echo the viewAreas feature bit unless the dual gate is enabled.
+        // Default off: nothing is advertised unless explicitly opted in.
+        if !catplay_carplay::msg::view_area_declaration_enabled(false) {
+            enabled.retain(|f| *f != ControllerFeature::ViewAreas);
+        }
 
         info!("Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, enabled: {enabled:?}");
         self.iphone_features = enabled.clone();
@@ -1113,7 +1118,7 @@ impl CarManager {
                 restrict_to_main_display(&mut other);
             }
 
-            InfoMessageResponse {
+            let mut merged = InfoMessageResponse {
                 hid_devices: other.hid_devices,
                 hid_languages: other.hid_languages,
                 right_hand_drive: other.right_hand_drive,
@@ -1134,7 +1139,14 @@ impl CarManager {
                 features: other.features,
 
                 ..info_clone
+            };
+            // Phase 1 (#629): do not advertise view-area declaration unless the dual gate is enabled.
+            if !catplay_carplay::msg::view_area_declaration_enabled(false) {
+                for display in &mut merged.displays {
+                    display.clear_view_area_declaration();
+                }
             }
+            merged
         };
         *info = info_patched;
         info!("CarPlay info returned to iPhone (merged): {info:?}");

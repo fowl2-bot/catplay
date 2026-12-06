@@ -155,6 +155,9 @@ plist_struct! {
         pub zoom_factor: Option<f64>,
         /// Index into `view_areas` of the view area that is active when the session starts.
         pub initial_view_area: Option<u64>,
+        /// Indices adjacent to the initial/active view area that may be switched to at runtime.
+        /// Empty or absent means no runtime switching is declared.
+        pub adjacent_view_areas: Option<Vec<u64>>,
         pub view_areas: Option<Vec<ViewArea>>,
         /// Set when the display has more than one view area to switch between.
         pub view_area_transition_control: Option<FlexBool>,
@@ -199,6 +202,159 @@ impl Display {
         };
 
         dpi.clamp(MIN_DPI, MAX_DPI)
+    }
+}
+
+/// Dual-gate for Phase 1 view-area declaration (catplay #629).
+///
+/// Both gates must be on before any view-area capability is advertised:
+/// - env/setting gate: `CATPLAY_VIEW_AREAS_EXPERIMENTAL=1`
+/// - explicit opt-in: caller provides explicit opt-in (`CATPLAY_VIEW_AREAS_EXPLICIT_OPT_IN=1` or code opt-in)
+///
+/// Default is off (both gates false).
+pub const VIEW_AREA_DECLARATION_ENV: &str = "CATPLAY_VIEW_AREAS_EXPERIMENTAL";
+pub const VIEW_AREA_DECLARATION_OPT_IN_ENV: &str = "CATPLAY_VIEW_AREAS_EXPLICIT_OPT_IN";
+
+pub fn view_area_declaration_env_enabled() -> bool {
+    matches!(std::env::var(VIEW_AREA_DECLARATION_ENV).as_deref(), Ok("1") | Ok("true"))
+}
+
+pub fn view_area_declaration_opt_in_env_enabled() -> bool {
+    matches!(std::env::var(VIEW_AREA_DECLARATION_OPT_IN_ENV).as_deref(), Ok("1") | Ok("true"))
+}
+
+/// Pure dual-gate check. Both must be true.
+pub fn view_area_declaration_gates_enabled(explicit_opt_in: bool, env_gate: bool) -> bool {
+    explicit_opt_in && env_gate
+}
+
+/// Convenience: env gate AND (code opt-in OR explicit opt-in env).
+pub fn view_area_declaration_enabled(explicit_opt_in: bool) -> bool {
+    view_area_declaration_gates_enabled(
+        explicit_opt_in || view_area_declaration_opt_in_env_enabled(),
+        view_area_declaration_env_enabled(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewAreaDeclaration {
+    pub view_areas: Vec<ViewArea>,
+    pub initial_view_area: u64,
+    pub adjacent_view_areas: Vec<u64>,
+    /// Per C15: enables the in-CarPlay resize affordance when true; receiver remains authority.
+    /// Declared per display for the Phase 1 declaration.
+    pub view_area_transition_control: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewAreaValidationError {
+    Empty,
+    InitialOutOfRange,
+    AdjacentOutOfRange(u64),
+    AdjacentContainsInitial(u64),
+    DuplicateAdjacent(u64),
+    OddOrNegative { field: &'static str, value: i32 },
+    ZeroOrTooSmall { field: &'static str, value: i32 },
+    SafeAreaOutOfBounds,
+    SafeAreaOddOrNegative { field: &'static str, value: i32 },
+}
+
+fn validate_even_positive(name: &'static str, value: i32, min: i32) -> Result<(), ViewAreaValidationError> {
+    if value < 0 || value % 2 != 0 {
+        return Err(ViewAreaValidationError::OddOrNegative { field: name, value });
+    }
+    if value < min {
+        return Err(ViewAreaValidationError::ZeroOrTooSmall { field: name, value });
+    }
+    Ok(())
+}
+
+fn validate_even_non_negative(name: &'static str, value: i32) -> Result<(), ViewAreaValidationError> {
+    if value < 0 || value % 2 != 0 {
+        return Err(ViewAreaValidationError::OddOrNegative { field: name, value });
+    }
+    Ok(())
+}
+
+impl ViewArea {
+    pub fn validate(&self) -> Result<(), ViewAreaValidationError> {
+        validate_even_non_negative("origin_x_pixels", self.origin_x_pixels)?;
+        validate_even_non_negative("origin_y_pixels", self.origin_y_pixels)?;
+        // C16: odd pixel values tear the session down; zero dimensions are invalid.
+        // Minimum 2px (smallest even positive) is enforced defensively.
+        validate_even_positive("width_pixels", self.width_pixels, 2)?;
+        validate_even_positive("height_pixels", self.height_pixels, 2)?;
+        if let Some(safe) = &self.safe_area {
+            validate_even_non_negative("safe_area.origin_x_pixels", safe.origin_x_pixels)?;
+            validate_even_non_negative("safe_area.origin_y_pixels", safe.origin_y_pixels)?;
+            validate_even_positive("safe_area.width_pixels", safe.width_pixels, 2)?;
+            validate_even_positive("safe_area.height_pixels", safe.height_pixels, 2)?;
+            let origin_ok = safe.origin_x_pixels >= self.origin_x_pixels && safe.origin_y_pixels >= self.origin_y_pixels;
+            let end_ok = safe.origin_x_pixels.saturating_add(safe.width_pixels)
+                <= self.origin_x_pixels.saturating_add(self.width_pixels)
+                && safe.origin_y_pixels.saturating_add(safe.height_pixels)
+                    <= self.origin_y_pixels.saturating_add(self.height_pixels);
+            if !origin_ok || !end_ok {
+                return Err(ViewAreaValidationError::SafeAreaOutOfBounds);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ViewAreaDeclaration {
+    pub fn validate(&self) -> Result<(), ViewAreaValidationError> {
+        if self.view_areas.is_empty() {
+            return Err(ViewAreaValidationError::Empty);
+        }
+        let len = self.view_areas.len() as u64;
+        if self.initial_view_area >= len {
+            return Err(ViewAreaValidationError::InitialOutOfRange);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &idx in &self.adjacent_view_areas {
+            if idx >= len {
+                return Err(ViewAreaValidationError::AdjacentOutOfRange(idx));
+            }
+            if idx == self.initial_view_area {
+                return Err(ViewAreaValidationError::AdjacentContainsInitial(idx));
+            }
+            if !seen.insert(idx) {
+                return Err(ViewAreaValidationError::DuplicateAdjacent(idx));
+            }
+        }
+        for area in &self.view_areas {
+            area.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Display {
+    /// Applies a validated view-area declaration when the dual gate is enabled.
+    /// Returns `true` if the declaration was applied, `false` if gated off or invalid
+    /// (fail closed to single-area / no declaration).
+    pub fn apply_view_area_declaration(&mut self, declaration: &ViewAreaDeclaration, explicit_opt_in: bool) -> bool {
+        if !view_area_declaration_enabled(explicit_opt_in) {
+            return false;
+        }
+        if declaration.validate().is_err() {
+            // Fail closed to single-area: do not advertise an invalid declaration.
+            self.clear_view_area_declaration();
+            return false;
+        }
+        self.initial_view_area = Some(declaration.initial_view_area);
+        self.adjacent_view_areas = Some(declaration.adjacent_view_areas.clone());
+        self.view_areas = Some(declaration.view_areas.clone());
+        self.view_area_transition_control = Some(FlexBool::from(declaration.view_area_transition_control));
+        true
+    }
+
+    pub fn clear_view_area_declaration(&mut self) {
+        self.initial_view_area = None;
+        self.adjacent_view_areas = None;
+        self.view_areas = None;
+        self.view_area_transition_control = None;
     }
 }
 
@@ -470,6 +626,7 @@ mod display_tests {
             "initialURL",
             "zoomFactor",
             "initialViewArea",
+            "adjacentViewAreas",
             "viewAreas",
             "viewAreaTransitionControl",
             "cornerMasks",
@@ -477,7 +634,184 @@ mod display_tests {
             assert!(display_entry.get(key).is_none(), "unexpected key {key}");
         }
     }
+
+    fn sample_view_area(width: i32, height: i32, origin_x: i32, origin_y: i32) -> ViewArea {
+        ViewArea {
+            origin_x_pixels: origin_x,
+            origin_y_pixels: origin_y,
+            width_pixels: width,
+            height_pixels: height,
+            safe_area: Some(SafeArea {
+                origin_x_pixels: origin_x,
+                origin_y_pixels: origin_y,
+                width_pixels: width,
+                height_pixels: height,
+            }),
+            view_area_status_bar_edge: Some(0),
+        }
+    }
+
+    fn sample_declaration() -> ViewAreaDeclaration {
+        ViewAreaDeclaration {
+            view_areas: vec![
+                sample_view_area(1920, 720, 0, 0),
+                sample_view_area(1200, 720, 0, 0),
+            ],
+            initial_view_area: 0,
+            adjacent_view_areas: vec![1],
+            view_area_transition_control: true,
+        }
+    }
+
+    #[test]
+    fn view_area_declaration_gates_are_off_by_default() {
+        assert!(!view_area_declaration_gates_enabled(false, false));
+        assert!(!view_area_declaration_gates_enabled(true, false));
+        assert!(!view_area_declaration_gates_enabled(false, true));
+        assert!(view_area_declaration_gates_enabled(true, true));
+    }
+
+    #[test]
+    fn view_area_declaration_round_trips_with_adjacent_view_areas() {
+        let decl = sample_declaration();
+        decl.validate().unwrap();
+
+        let mut display = Display {
+            width_pixels: 1920,
+            height_pixels: 720,
+            width_physical: 292,
+            height_physical: 110,
+            features: crate::msg::DisplayFeature::default(),
+            uuid: "e5f7a68d-7b0f-4305-984b-974f677a150b".into(),
+            ..Default::default()
+        };
+        // Directly set fields as a gated-on declaration would.
+        display.initial_view_area = Some(decl.initial_view_area);
+        display.adjacent_view_areas = Some(decl.adjacent_view_areas.clone());
+        display.view_areas = Some(decl.view_areas.clone());
+        display.view_area_transition_control = Some(FlexBool::from(decl.view_area_transition_control));
+
+        let mut binary = Vec::new();
+        to_writer_binary(&mut binary, &display).unwrap();
+        let Value::Dictionary(encoded) = from_bytes::<Value>(&binary).unwrap() else {
+            panic!("expected a dictionary");
+        };
+        assert_eq!(encoded.get("initialViewArea"), Some(&Value::from(0u64)));
+        assert_eq!(
+            encoded.get("adjacentViewAreas"),
+            Some(&Value::Array(vec![Value::from(1u64)]))
+        );
+        assert_eq!(encoded.get("viewAreaTransitionControl"), Some(&Value::Boolean(true)));
+        let Some(Value::Array(areas)) = encoded.get("viewAreas") else {
+            panic!("expected viewAreas array");
+        };
+        assert_eq!(areas.len(), 2);
+        let Value::Dictionary(area0) = &areas[0] else { panic!("area dict") };
+        assert_eq!(area0.get("widthPixels"), Some(&Value::from(1920u64)));
+        assert_eq!(area0.get("heightPixels"), Some(&Value::from(720u64)));
+        assert_eq!(area0.get("originXPixels"), Some(&Value::from(0u64)));
+        assert_eq!(area0.get("originYPixels"), Some(&Value::from(0u64)));
+        let Some(Value::Dictionary(safe)) = area0.get("safeArea") else { panic!("safeArea") };
+        assert_eq!(safe.get("widthPixels"), Some(&Value::from(1920u64)));
+    }
+
+    #[test]
+    fn view_area_validation_rejects_odd_width_per_c16() {
+        let mut decl = sample_declaration();
+        decl.view_areas[1].width_pixels = 1201; // odd width
+        let err = decl.validate().unwrap_err();
+        assert!(matches!(err, ViewAreaValidationError::OddOrNegative { field: "width_pixels", value: 1201 }));
+    }
+
+    #[test]
+    fn view_area_validation_rejects_odd_origin_and_height() {
+        let mut area = sample_view_area(1920, 720, 0, 0);
+        area.origin_x_pixels = 1;
+        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "origin_x_pixels", .. }));
+        let mut area = sample_view_area(1920, 720, 0, 0);
+        area.height_pixels = 721;
+        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "height_pixels", .. }));
+    }
+
+    #[test]
+    fn view_area_validation_rejects_zero_or_negative_dimensions() {
+        let area = sample_view_area(0, 720, 0, 0);
+        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::ZeroOrTooSmall { field: "width_pixels", .. }));
+        let mut area = sample_view_area(1920, -2, 0, 0);
+        area.height_pixels = -2;
+        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "height_pixels", .. }));
+    }
+
+    #[test]
+    fn view_area_validation_rejects_out_of_range_initial_and_adjacent() {
+        let mut decl = sample_declaration();
+        decl.initial_view_area = 2;
+        assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::InitialOutOfRange));
+        let mut decl = sample_declaration();
+        decl.adjacent_view_areas = vec![9];
+        assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::AdjacentOutOfRange(9)));
+        let mut decl = sample_declaration();
+        decl.adjacent_view_areas = vec![0];
+        assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::AdjacentContainsInitial(0)));
+    }
+
+    #[test]
+    fn view_area_validation_rejects_safe_area_out_of_bounds() {
+        let mut area = sample_view_area(1920, 720, 0, 0);
+        area.safe_area = Some(SafeArea {
+            origin_x_pixels: 100,
+            origin_y_pixels: 100,
+            width_pixels: 2000,
+            height_pixels: 700,
+        });
+        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::SafeAreaOutOfBounds));
+    }
+
+    #[test]
+    fn apply_view_area_declaration_fails_closed_when_not_gated() {
+        let mut display = Display {
+            width_pixels: 1920,
+            height_pixels: 720,
+            width_physical: 292,
+            height_physical: 110,
+            features: crate::msg::DisplayFeature::default(),
+            uuid: "main".into(),
+            ..Default::default()
+        };
+        let decl = sample_declaration();
+        // explicit_opt_in false and env gate is not set in test process => must not apply
+        let applied = display.apply_view_area_declaration(&decl, false);
+        assert!(!applied);
+        assert!(display.view_areas.is_none());
+        assert!(display.initial_view_area.is_none());
+        assert!(display.adjacent_view_areas.is_none());
+        assert!(display.view_area_transition_control.is_none());
+    }
+
+    #[test]
+    fn clear_view_area_declaration_removes_all_fields() {
+        let mut display = Display {
+            width_pixels: 1920,
+            height_pixels: 720,
+            width_physical: 292,
+            height_physical: 110,
+            features: crate::msg::DisplayFeature::default(),
+            uuid: "main".into(),
+            ..Default::default()
+        };
+        let decl = sample_declaration();
+        display.initial_view_area = Some(decl.initial_view_area);
+        display.adjacent_view_areas = Some(decl.adjacent_view_areas.clone());
+        display.view_areas = Some(decl.view_areas.clone());
+        display.view_area_transition_control = Some(FlexBool::from(true));
+        display.clear_view_area_declaration();
+        assert!(display.view_areas.is_none());
+        assert!(display.initial_view_area.is_none());
+        assert!(display.adjacent_view_areas.is_none());
+        assert!(display.view_area_transition_control.is_none());
+    }
 }
+
 
 plist_struct! {
     pub struct HidDevice {

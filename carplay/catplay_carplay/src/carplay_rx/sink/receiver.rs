@@ -871,6 +871,14 @@ impl AirPlayReceiver {
         self.sink.on_info(&mut r).await;
         self.modes = AirPlayModeState::new(&r.modes);
 
+        // Phase 1 (#629): default-off dual gate. Never advertise view-area declaration unless
+        // both env gate and explicit opt-in are enabled.
+        if !crate::msg::view_area_declaration_enabled(false) {
+            for display in &mut r.displays {
+                display.clear_view_area_declaration();
+            }
+        }
+
         if self.features.contains(AirPlayFeature::CAR) && Self::CARPLAY_FORCE_HEVC {
             r.hevc_info.replace(HevcInfo::default());
         }
@@ -1228,6 +1236,10 @@ impl AirPlayReceiver {
         // Never enable a feature that the device did not offer
         let mut enabled_features = self.sink.negotiate_features(&data.features).await;
         enabled_features.retain(|feature| data.features.contains(feature));
+        // Phase 1 (#629): default-off dual gate for viewAreas feature echo.
+        if !crate::msg::view_area_declaration_enabled(false) {
+            enabled_features.retain(|feature| *feature != ControllerFeature::ViewAreas);
+        }
         info!("Enabled controller features: {enabled_features:?}");
 
         let mut r = InitialSetupResponse {
@@ -1392,6 +1404,89 @@ mod tests {
         assert_eq!(result, Err(RtspError::NotEncrypted));
         assert_eq!(RtspError::NotEncrypted.to_code(), HttpStatus::Forbidden);
     }
+
+    struct ViewAreaSink;
+
+    impl AsyncShutdown for ViewAreaSink {}
+    impl EventSleeper for ViewAreaSink {}
+    impl EventReconciler for ViewAreaSink {
+        type Error = RtspError;
+    }
+
+    #[async_trait]
+    impl AirPlayReceiverSink for ViewAreaSink {
+        async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+            use crate::msg::{Display, DisplayFeature, SafeArea, ViewArea};
+            info.displays.push(Display {
+                uuid: "main".into(),
+                features: DisplayFeature::default(),
+                width_pixels: 1920,
+                height_pixels: 720,
+                width_physical: 292,
+                height_physical: 110,
+                initial_view_area: Some(0),
+                adjacent_view_areas: Some(vec![1]),
+                view_areas: Some(vec![
+                    ViewArea {
+                        origin_x_pixels: 0,
+                        origin_y_pixels: 0,
+                        width_pixels: 1920,
+                        height_pixels: 720,
+                        safe_area: Some(SafeArea { origin_x_pixels: 0, origin_y_pixels: 0, width_pixels: 1920, height_pixels: 720 }),
+                        view_area_status_bar_edge: Some(0),
+                    },
+                    ViewArea {
+                        origin_x_pixels: 0,
+                        origin_y_pixels: 0,
+                        width_pixels: 1200,
+                        height_pixels: 720,
+                        safe_area: Some(SafeArea { origin_x_pixels: 0, origin_y_pixels: 0, width_pixels: 1200, height_pixels: 720 }),
+                        view_area_status_bar_edge: Some(2),
+                    },
+                ]),
+                view_area_transition_control: Some(catplay_plist::FlexBool::from(true)),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn carplay_receiver_with_sink(sink: Box<dyn AirPlayReceiverSink>) -> AirPlayReceiver {
+        AirPlayReceiver::new(
+            "fake_iface",
+            MacAddr6::default(),
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            sink,
+            AirPlayReceiverProfile::CarPlay,
+        )
+    }
+
+    #[tokio::test]
+    async fn info_strips_view_area_declaration_when_gate_is_off() {
+        // Ensure env gate is off for this test.
+        // SAFETY: test-only env mutation; no other test sets these vars.
+        unsafe {
+            std::env::remove_var(crate::msg::VIEW_AREA_DECLARATION_ENV);
+            std::env::remove_var(crate::msg::VIEW_AREA_DECLARATION_OPT_IN_ENV);
+        }
+
+        let mut receiver = carplay_receiver_with_sink(Box::new(ViewAreaSink));
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        let result = receiver.process_request(&RtspRequest::new(RtspMethod::Get, "/info"), &mut resp).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(resp.status, HttpStatus::Ok);
+
+        let body = resp.payload.to_vec();
+        let info: InfoMessageResponse = catplay_plist::from_bytes(&body).unwrap();
+        assert_eq!(info.displays.len(), 1);
+        let d = &info.displays[0];
+        assert!(d.view_areas.is_none(), "viewAreas must not be advertised when gate is off");
+        assert!(d.initial_view_area.is_none());
+        assert!(d.adjacent_view_areas.is_none());
+        assert!(d.view_area_transition_control.is_none());
+    }
+
 
     #[tokio::test]
     async fn paired_post_command_reaches_handler() {
