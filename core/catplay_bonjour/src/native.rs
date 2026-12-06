@@ -6,7 +6,7 @@ use std::{
     ptr::{NonNull, null, null_mut},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
