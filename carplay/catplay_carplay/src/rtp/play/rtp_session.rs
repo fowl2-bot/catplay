@@ -296,17 +296,34 @@ mod tests {
     }
 
     /// Offline fixture (issue #641): synthetic RTP audio + RTCP time-sync
-    /// response + /feedback request. Asserts the normal-audio timebase policy:
-    /// arrival-time latency-buffer pacing for audio, media clock usable where
-    /// negotiated, unsynchronized remote clock input fails closed, and feedback
-    /// timestamps are parseable diagnostics (not audio PTS).
-    #[test]
-    fn normal_audio_timebase_policy_fixture() {
+    /// response + POST /feedback request against the receiver route. Asserts
+    /// the normal-audio timebase policy: arrival-time latency-buffer pacing
+    /// for audio, media clock usable where negotiated, unsynchronized remote
+    /// clock input fails closed, and feedback is accepted on the route as
+    /// diagnostics (not audio PTS), with or without a parseable payload.
+    #[tokio::test]
+    async fn normal_audio_timebase_policy_fixture() {
         use crate::{
+            carplay_rx::{
+                AirPlayReceiverProfile, AirPlayReceiverSink,
+                sink::{AirPlayReceiver, AirPlayServerShared},
+            },
             clock::{MediaClock, MediaClockProxy, MediaClockSession, NtpU64, RtcpTimeSyncPacket},
             msg::{StreamFeedback, StreamType},
+            rtsp_frame::{HttpStatus, RtspMethod, RtspRequest, RtspResponse},
         };
+        use catplay_hap::HomekitStorageFile;
+        use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+        use macaddr::MacAddr6;
         use std::sync::{Arc, Mutex};
+
+        struct RouteSink;
+        impl AsyncShutdown for RouteSink {}
+        impl EventSleeper for RouteSink {}
+        impl EventReconciler for RouteSink {
+            type Error = RtspError;
+        }
+        impl AirPlayReceiverSink for RouteSink {}
 
         // --- synthetic RTP audio (arrival-time pacing, no media-clock PTS) ---
         let playback = Arc::new(Mutex::new(Playback::default()));
@@ -350,7 +367,7 @@ mod tests {
         assert!(clock.is_synchronized(), "media clock synchronizes after RTCP time-sync responses");
         assert!(clock.decode_remote(NtpU64(1_005_000_000)).is_some(), "synchronized clock decodes remote timestamps");
 
-        // --- /feedback request (diagnostics-only; not used for audio PTS mapping) ---
+        // --- POST /feedback route (diagnostics-only; not used for audio PTS mapping) ---
         let feedback = StreamFeedback {
             sr: Some(44100.0),
             stream_type: StreamType::MainAudio,
@@ -359,11 +376,37 @@ mod tests {
             timestamp: Some(1_234_567),
             timestamp_raw_ns: Some(9_000_000_000),
         };
-        // The normal audio path accepts feedback as diagnostics; it does not map
-        // these timestamps into audio PTS scheduling.
         assert_eq!(feedback.stream_connection_id, 42);
         assert_eq!(feedback.sample_time, Some(48_000));
         assert_eq!(feedback.timestamp_raw_ns, Some(9_000_000_000));
+
+        // The normal audio path accepts feedback as diagnostics via the
+        // POST /feedback route; it does not map these timestamps into audio
+        // PTS scheduling.
+        let mut receiver = AirPlayReceiver::new(
+            "lo",
+            MacAddr6::from([0; 6]),
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            Box::new(RouteSink),
+            AirPlayReceiverProfile::CarPlay,
+        );
+
+        // Parseable StreamFeedback plist payload is accepted with 200.
+        let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+        req.set_plist(feedback).unwrap();
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        assert_eq!(resp.status, HttpStatus::Ok);
+
+        // Unparseable payload is still accepted with 200.
+        let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+        req.payload.extend_from_slice(b"not-a-binary-plist");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        receiver.process_request(&req, &mut resp).await.unwrap();
+        assert_eq!(resp.status, HttpStatus::Ok);
+
         assert!(session.player.as_ref().unwrap().start_deadline().is_some());
     }
 }
