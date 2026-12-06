@@ -8,7 +8,7 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandType, ControllerFeature, InfoMessageResponse},
+    msg::{Command, CommandType, ControllerFeature, InfoMessageResponse, negotiate_proxied_features},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -1353,18 +1353,6 @@ impl CarManager {
     }
 }
 
-/// Returns the controller features to enable towards the iPhone.
-///
-/// These features are proxied as-is, so they can only be enabled if the iPhone has offered them and the car has enabled them too.
-fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[ControllerFeature]) -> Vec<ControllerFeature> {
-    const PROXIED_FEATURES: [ControllerFeature; 2] = [ControllerFeature::AltScreen, ControllerFeature::ViewAreas];
-
-    PROXIED_FEATURES
-        .into_iter()
-        .filter(|feature| offered.contains(feature) && car_enabled.contains(feature))
-        .collect()
-}
-
 /// Keeps only the main display while preserving the car's complete HID list.
 fn restrict_to_main_display(info: &mut InfoMessageResponse) {
     info.displays.truncate(1);
@@ -1385,15 +1373,6 @@ impl Drop for CarManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Subset of the features offered by the iPhone in the logs of issue #40.
-    const IPHONE_OFFERED: [ControllerFeature; 5] = [
-        ControllerFeature::UiContext,
-        ControllerFeature::ViewAreas,
-        ControllerFeature::CornerMasks,
-        ControllerFeature::H264Level51,
-        ControllerFeature::AltScreen,
-    ];
 
     const MAIN_UUID: &str = "e5f7a68d-7b0f-4305-984b-974f677a150b";
     const CLUSTER_UUID: &str = "b7e6c5a0-2222-4000-8000-000000000002";
@@ -1443,50 +1422,6 @@ mod tests {
 
         assert_eq!(info.displays, vec![display(MAIN_UUID)]);
         assert_eq!(info.hid_devices, vec![main_hid, synthetic_hid]);
-    }
-
-    #[test]
-    fn negotiation_enables_features_offered_by_iphone_and_enabled_by_car() {
-        let car_enabled = [ControllerFeature::ViewAreas, ControllerFeature::AltScreen];
-
-        assert_eq!(
-            negotiate_proxied_features(&IPHONE_OFFERED, &car_enabled),
-            vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas]
-        );
-    }
-
-    #[test]
-    fn negotiation_does_not_enable_alt_screen_if_car_did_not_enable_it() {
-        let car_enabled = [ControllerFeature::ViewAreas];
-
-        assert_eq!(
-            negotiate_proxied_features(&IPHONE_OFFERED, &car_enabled),
-            vec![ControllerFeature::ViewAreas]
-        );
-    }
-
-    #[test]
-    fn negotiation_does_not_enable_alt_screen_if_iphone_did_not_offer_it() {
-        let offered = [ControllerFeature::UiContext, ControllerFeature::ViewAreas];
-        let car_enabled = [ControllerFeature::ViewAreas, ControllerFeature::AltScreen];
-
-        assert_eq!(
-            negotiate_proxied_features(&offered, &car_enabled),
-            vec![ControllerFeature::ViewAreas]
-        );
-    }
-
-    #[test]
-    fn negotiation_never_enables_features_that_are_not_proxied() {
-        // Both sides support these features, but CatPlay cannot proxy them as-is.
-        let both = [ControllerFeature::UiContext, ControllerFeature::H264Level51];
-
-        assert!(negotiate_proxied_features(&both, &both).is_empty());
-    }
-
-    #[test]
-    fn negotiation_enables_nothing_without_car_features() {
-        assert!(negotiate_proxied_features(&IPHONE_OFFERED, &[]).is_empty());
     }
 }
 

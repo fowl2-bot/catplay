@@ -248,21 +248,6 @@ impl AirPlayTransmitterBootstrapSession {
         result_tx: BootstrapResultSender,
         controller_features: Vec<ControllerFeature>,
     ) -> Self {
-        let _features = [
-            ControllerFeature::UiContext,
-            ControllerFeature::ViewAreas,
-            ControllerFeature::CornerMasks,
-            ControllerFeature::FocusTransfer,
-            ControllerFeature::H264Level51,
-            ControllerFeature::MainBuffered,
-            ControllerFeature::AltScreen,
-            ControllerFeature::EnhancedSiri,
-            ControllerFeature::Hevc,
-            ControllerFeature::SessionManagement,
-            ControllerFeature::LogTransfer,
-            ControllerFeature::IApChannel,
-        ];
-
         Self {
             homekit,
             remote_uuid,
