@@ -19,7 +19,10 @@ fn audio_latency_diagnostics_enabled() -> bool {
 }
 
 /// Cheap, allocation-free snapshot for audio latency diagnosis (default-off logging).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// Not `PartialEq`/`Eq`: the embedded `RingStats` (from `catplay_ring`) implements
+/// neither, and no consumer compares whole snapshots.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RtpPlayerStats {
     pub buffer_ms: u64,
     pub started: bool,
