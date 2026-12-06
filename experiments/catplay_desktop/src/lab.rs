@@ -988,8 +988,8 @@ mod render {
                         row("Main PCM underrun events", d.main_pcm_underrun_events.to_string());
                         row("Alt PCM underrun events", d.alt_pcm_underrun_events.to_string());
                         row("PCM lock misses", d.pcm_lock_misses.to_string());
-                        row("Main ring readable/cap/ovf", format!("{}/{}", d.main_ring_readable_samples, d.main_ring_capacity_samples, d.main_ring_overflow_samples));
-                        row("Alt ring readable/cap/ovf", format!("{}/{}", d.alt_ring_readable_samples, d.alt_ring_capacity_samples, d.alt_ring_overflow_samples));
+                        row("Main ring readable/cap/ovf", format!("{}/{}/{}", d.main_ring_readable_samples, d.main_ring_capacity_samples, d.main_ring_overflow_samples));
+                        row("Alt ring readable/cap/ovf", format!("{}/{}/{}", d.alt_ring_readable_samples, d.alt_ring_capacity_samples, d.alt_ring_overflow_samples));
                     }
                 }
                 Page::Capabilities => {

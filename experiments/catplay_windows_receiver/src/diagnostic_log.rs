@@ -356,9 +356,9 @@ mod tests {
     fn recent_snapshot_and_summary_exclude_untrusted_export_content() {
         let dir = std::env::temp_dir().join(format!("catplay-export-test-{}-{}", std::process::id(), now_ms()));
         let mut log = Rotating::new(&dir, LIMIT, KEEP).unwrap();
-        log.line("stderr", "RECEIVER_PHASE=receiving").unwrap();
-        log.line("stderr", "RECEIVER_PHASE=receiving private-suffix").unwrap();
-        log.line("stderr", "network=private-ssid key=private-key lat=-34.9876").unwrap();
+        log.line("stderr", "RECEIVER_PHASE=receiving", now_ms()).unwrap();
+        log.line("stderr", "RECEIVER_PHASE=receiving private-suffix", now_ms()).unwrap();
+        log.line("stderr", "network=private-ssid key=private-key lat=-34.9876", now_ms()).unwrap();
         std::fs::write(dir.join("credentials.txt"), "private-file").unwrap();
         let snapshot = recent_text(&dir).unwrap();
         assert!(snapshot.contains("private-key"));
