@@ -6,6 +6,25 @@ Native build, from the repository root in an x64 MSVC developer shell:
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
 ```
 
+## Dev iteration profile
+
+The dev profile builds the vendored native codec sources (FDK-AAC, OpenH264,
+Opus) at opt-level 3, so iteration stays on a single profile:
+
+```powershell
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
+.\target\x86_64-pc-windows-msvc\debug\catplay-windows-receiver.exe
+```
+
+Rebuilds touch only the workspace crates; the native dependencies keep their
+previous artifacts. Switching to `--release` recompiles every native
+dependency from scratch, so use `--release` only for packaging. On Windows,
+`vendored-native` builds Opus bundled and dynamically linked; the build stages
+the freshly built `opus.dll` beside `catplay-windows-receiver.exe`
+automatically. If staging reports no `opus.dll`, check that `LIBOPUS_STATIC`
+is not set for the dev build, or link Opus statically by setting
+`LIBOPUS_STATIC=1` (no DLL is then required or staged).
+
 ## Portable Windows x64 package
 
 Build the release executable in an x64 MSVC developer shell and package it with
