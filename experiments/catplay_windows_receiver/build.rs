@@ -86,21 +86,88 @@ fn stage_dynamic_opus_dll() {
 }
 
 /// Return the most recently built `opus.dll` under
-/// `<build_dir>/libopus_sys-*/out/lib`, if any.
+/// `<build_dir>/libopus_sys-*/out/{bin,lib}`, if any.
+///
+/// libopus-sys installs with CMake, which places the DLL in `CMAKE_INSTALL_BINDIR`
+/// (`bin`) on Windows. The import library stays in `lib`, so both are searched.
 fn newest_opus_dll(build_dir: &Path) -> Option<PathBuf> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in fs::read_dir(build_dir).ok()?.flatten() {
-        let candidate = entry.path().join("out").join("lib").join("opus.dll");
-        let Ok(metadata) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
-            newest = Some((modified, candidate));
+        for subdir in ["bin", "lib"] {
+            let candidate = entry.path().join("out").join(subdir).join("opus.dll");
+            let Ok(metadata) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+                newest = Some((modified, candidate));
+            }
         }
     }
     newest.map(|(_, path)| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newest_opus_dll;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("catplay-opus-stage-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn place_dll(build_dir: &Path, package: &str, subdir: &str) -> PathBuf {
+        let out = build_dir.join(package).join("out").join(subdir);
+        fs::create_dir_all(&out).unwrap();
+        let dll = out.join("opus.dll");
+        fs::write(&dll, b"MZ").unwrap();
+        dll
+    }
+
+    #[test]
+    fn finds_dll_in_cmake_bin_directory() {
+        let build = scratch("bin");
+        let dll = place_dll(&build, "libopus_sys-0.3.3-abc", "bin");
+        assert_eq!(newest_opus_dll(&build), Some(dll));
+        let _ = fs::remove_dir_all(build);
+    }
+
+    #[test]
+    fn finds_dll_in_lib_directory() {
+        let build = scratch("lib");
+        let dll = place_dll(&build, "libopus_sys-0.3.3-abc", "lib");
+        assert_eq!(newest_opus_dll(&build), Some(dll));
+        let _ = fs::remove_dir_all(build);
+    }
+
+    #[test]
+    fn prefers_the_newest_dll_across_layouts() {
+        let build = scratch("newest");
+        let old = place_dll(&build, "libopus_sys-old", "lib");
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let new = place_dll(&build, "libopus_sys-new", "bin");
+        assert_eq!(newest_opus_dll(&build), Some(new));
+        let _ = fs::remove_dir_all(build);
+    }
+
+    #[test]
+    fn returns_none_without_a_dll() {
+        let build = scratch("none");
+        fs::create_dir_all(build.join("libopus_sys-0.3.3-abc").join("out").join("bin")).unwrap();
+        assert_eq!(newest_opus_dll(&build), None);
+        let _ = fs::remove_dir_all(build);
+    }
 }
