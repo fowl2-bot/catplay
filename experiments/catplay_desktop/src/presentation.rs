@@ -55,7 +55,7 @@ impl PresentationSource for VolumeSource {
 
 enum Output {
     /// Dormant CPAL stream built but NOT playing; no source reads until `activate`.
-    Cpal { stream: cpal::Stream, failed: Arc<AtomicBool>, session_epoch: u64 },
+    Cpal { stream: cpal::Stream, failed: Arc<AtomicBool>, session_epoch: u64, callback_count: Arc<std::sync::atomic::AtomicU64> },
     #[cfg(target_os = "linux")]
     Session(crate::audio_session::SessionOutput),
 }
@@ -234,11 +234,31 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
         callback_failed.store(true, Ordering::Release);
     };
     let config = selected.config.clone();
+    if crate::diagnostics::audio() || crate::diagnostics::audio_latency() {
+        eprintln!(
+            "[catplay-audio] cpal output setup: src={}ch@{} dst={}ch@{} fmt={:?} buffer={:?} device={}",
+            src.channels,
+            src.rate,
+            dst.channels,
+            dst.rate,
+            selected.sample_format,
+            config.buffer_size,
+            device_name.unwrap_or("default")
+        );
+    }
+    let diag_latency = crate::diagnostics::audio_latency();
+    let callback_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let callback_count_i16 = callback_count.clone();
+    let callback_count_f32 = callback_count.clone();
+    let callback_count_u16 = callback_count.clone();
     let stream = match selected.sample_format {
         cpal::SampleFormat::I16 => {
             device.build_output_stream(
                 &config,
-                move |out: &mut [i16], _| {
+                move |out: &mut [i16], _info: &cpal::OutputCallbackInfo| {
+                    if diag_latency {
+                        callback_count_i16.fetch_add(1, Ordering::Relaxed);
+                    }
                     fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, out);
                 },
                 err,
@@ -249,7 +269,10 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
             device.build_output_stream(
                 &config,
-                move |out: &mut [f32], _| {
+                move |out: &mut [f32], _info: &cpal::OutputCallbackInfo| {
+                    if diag_latency {
+                        callback_count_f32.fetch_add(1, Ordering::Relaxed);
+                    }
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
                         fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
@@ -270,7 +293,10 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
             let mut i16_scratch = vec![0i16; CALLBACK_SCRATCH_FRAMES * dst.channels as usize];
             device.build_output_stream(
                 &config,
-                move |out: &mut [u16], _| {
+                move |out: &mut [u16], _info: &cpal::OutputCallbackInfo| {
+                    if diag_latency {
+                        callback_count_u16.fetch_add(1, Ordering::Relaxed);
+                    }
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
                         fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
@@ -291,7 +317,7 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
     };
     // DORMANT (review251): stream built but NOT playing; no source reads until
     // `Output::activate` after controller matching acceptance.
-    Ok(Output::Cpal { stream, failed, session_epoch })
+    Ok(Output::Cpal { stream, failed, session_epoch, callback_count })
 }
 
 fn open_audio(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64) -> Result<Output, Box<dyn Error>> {
