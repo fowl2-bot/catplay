@@ -101,6 +101,19 @@ link-local IPv6. Browse and address-change/removal events feed the existing
 `BonjourMeta` and live-cache contracts. The browser bridge holds only a weak
 backend reference so it cannot keep its own daemon/sender alive in a cycle.
 
+`mdns-sd` 0.22.0 has no `Drop` shutdown for `ServiceDaemon` and its daemon
+thread holds an internal command sender, so dropping handles alone leaks the
+thread and its IPv4/IPv6 sockets (issue #716). The portable backend therefore
+shuts the daemon down explicitly and boundedly (2 s acknowledgement wait) when
+the last backend owner drops, when reconcile failure disables the backend
+(fail-closed, after graceful unregister/browse-stop), and when daemon
+configuration partially fails. A daemon still shared via `with_bonjour` is not
+disturbed until that last owner is gone. Verify on Windows with `netstat`
+(count distinct `:5353` UDP bindings for the process; do not rely on
+`Get-NetUDPEndpoint`, which collapses duplicates) across receiver reconnects:
+the count must return to its pre-session baseline, with no live reconnect
+required for the offline regression tests.
+
 `mdns-sd` owns announcement refresh and TTL; the compatibility `reannounce`
 hook validates the registration token but does not manufacture a goodbye/new
 registration cycle.
