@@ -33,6 +33,22 @@ windows = { version = "0.58", features = ["Foundation_Collections", "Networking_
 fdk-aac-sys = { path = "../../vendor/fdk-aac-sys" }
 libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288ba2a280011367a493c1" }
 
+# Dev iteration keeps workspace code unoptimized but compiles the vendored
+# native codec sources (FDK-AAC, OpenH264, Opus) at opt-level 3. Their C/C++
+# builds read OPT_LEVEL from the Cargo profile, so this keeps dev builds
+# usable for live reception and lets iteration stay on a single profile
+# instead of switching to --release, which would recompile every native
+# dependency from scratch. OpenSSL needs no override: it is never built for
+# Windows targets (catplay_hap uses the ring/SRP fallback there).
+[profile.dev.package.fdk-aac-sys]
+opt-level = 3
+
+[profile.dev.package.libopus_sys]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
 [[bin]]
 name = "catplay-windows-receiver"
 path = "src/main.rs"
