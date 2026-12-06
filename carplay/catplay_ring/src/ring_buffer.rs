@@ -209,7 +209,7 @@ unsafe impl Zeroable for f32 {}
 pub struct RingProducer<T: Copy + Default>(Arc<RingBuffer<T>>);
 pub struct RingConsumer<T: Copy + Default>(Arc<RingBuffer<T>>);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingStats {
     pub capacity: usize,
     pub written: usize,
