@@ -270,3 +270,26 @@ Apple documents vehicle GNSS and speed flowing to iPhone over iAP2, with iPhone 
 The transmitter's disabled location probe models the phone asking the head unit for vehicle data. It provides no evidence of a subscription for iPhone coordinates, speed, or heading. Apple documents iPhone-to-vehicle turn-by-turn guidance metadata as a separate capability. A device-time message likewise carries clock and zone information, with no position fix. A reverse GNSS path remains unverified.
 
 A future source needs separate operator opt-in and permission, and may collect only during the session's active subscription. Windows requires requesting geolocation access in the foreground on the UI thread. Linux gpsd reports can omit position, time or velocity, and USB serial NMEA needs an explicitly chosen source and checksum validation. Source readiness, fresh valid fixes, requested sentence types and intervals, and cancellation on disconnect or permission revocation need verification with synthetic fixtures and an authorized bench session. Keep diagnostics limited to source and subscription state plus aggregate counters. [Microsoft geolocation permission](https://learn.microsoft.com/en-us/windows/apps/develop/maps-and-location/get-location) · [gpsd JSON protocol](https://gpsd.io/gpsd_json.html)
+
+
+### Managed Wi-Fi Direct hotspot (experimental)
+
+In setup, select **Managed Wi-Fi Direct hotspot** to use a Windows-owned
+legacy AP rather than an already-connected WLAN. Use interface `auto`
+(recommended), or a specific Wi-Fi Direct virtual adapter, and enter the
+hotspot SSID. Stop Windows Mobile Hotspot and other active Wi-Fi Direct
+groups first. Leave the password blank to generate/reuse the private
+receiver-state WPA passphrase, or provide an 8–63 printable ASCII
+passphrase. The existing-LAN password and phone-picker options are not
+used in hotspot mode. Switching modes resets the interface/SSID inputs;
+use Detect Wi-Fi on returning to existing LAN. Check readiness only
+inspects local prerequisites, never starts the AP; actual adapter,
+channel, legacy iPhone association and reconnect remain hardware gates.
+
+CLI equivalent: `--live default auto CatPlay --local-mfi-dir DIR --state-dir DIR --wifi-direct`.
+The AP is owned by the receiver worker, retained during transport
+reconnect and explicitly stopped after the transport shuts down.
+If the virtual adapter cannot be uniquely identified, or its scoped
+addresses change, the receiver fails closed. Teardown uncertainty is
+reported, not silently treated as success. This mode is experimental;
+native radio behaviour is not established by offline tests.

@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS},
 };
 
-use crate::adapter::{Adapter, select};
+use crate::adapter::{Adapter, select, wifi_direct_description};
 
 /// Stable Windows adapter GUID, used to correlate an explicitly selected
 /// interface with its active WLAN connection profile.
@@ -55,6 +55,33 @@ pub fn is_mdns_v6_stable(selector: &str) -> io::Result<()> {
 /// IPv6 addresses carry the selected adapter's IPv6 interface index.
 pub fn local_addresses(selector: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     select(selector, &adapters(selector)?)?.local_addresses(port)
+}
+
+/// Read-only inventory of recognizable Wi-Fi Direct virtual interfaces, including
+/// down interfaces. Addresses are present only when usable by CatPlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiDirectAdapter {
+    pub id: String,
+    pub name: String,
+    pub up: bool,
+    pub addresses: Option<Vec<SocketAddr>>,
+}
+
+pub fn wifi_direct_adapters() -> io::Result<Vec<WifiDirectAdapter>> {
+    Ok(adapters("wifi-direct-inventory")?.into_iter()
+        .filter(|a| wifi_direct_description(&a.description))
+        .map(|a| WifiDirectAdapter {
+            addresses: a.local_addresses(0).ok(),
+            id: a.id, name: a.name, up: a.up,
+        }).collect())
+}
+
+/// Return true only if the selected adapter uniquely owns the local IPv4
+/// address in the current native inventory. No routing or address changes.
+pub fn uniquely_owns_ipv4(id: &str, ip: Ipv4Addr) -> io::Result<bool> {
+    let entries = adapters("wifi-direct-peer-correlation")?;
+    let mut matching = entries.iter().filter(|a| a.addresses.iter().any(|(addr, _)| *addr == IpAddr::V4(ip)));
+    Ok(matching.next().is_some_and(|a| a.id == id) && matching.next().is_none())
 }
 
 fn adapters(selector: &str) -> io::Result<Vec<Adapter>> {
@@ -101,6 +128,13 @@ unsafe fn read_adapters(mut current: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adap
             String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(adapter.FriendlyName, len) })
         };
 
+        let description = if adapter.Description.is_null() {
+            String::new()
+        } else {
+            let mut len = 0;
+            while unsafe { *adapter.Description.add(len) } != 0 { len += 1; }
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(adapter.Description, len) })
+        };
         let mac = (adapter.PhysicalAddressLength == 6).then(|| {
             let [a, b, c, d, e, f, ..] = adapter.PhysicalAddress;
             MacAddr6::new(a, b, c, d, e, f)
@@ -115,6 +149,7 @@ unsafe fn read_adapters(mut current: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adap
         }
         adapters.push(Adapter {
             name,
+            description,
             id,
             up: adapter.OperStatus == IfOperStatusUp,
             multicast: unsafe { adapter.Anonymous2.Flags } & IP_ADAPTER_NO_MULTICAST == 0,

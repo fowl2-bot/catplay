@@ -9,6 +9,7 @@ use macaddr::MacAddr6;
 #[derive(Debug)]
 pub(crate) struct Adapter {
     pub name: String,
+    pub description: String,
     pub id: String,
     pub up: bool,
     pub multicast: bool,
@@ -32,6 +33,16 @@ pub(crate) fn select<'a>(selector: &str, adapters: &'a [Adapter]) -> io::Result<
         ));
     }
     Ok(adapter)
+}
+
+/// Conservative Windows virtual miniport description check. This is a
+/// correlation hint, not a publisher-to-interface OS identity guarantee.
+/// Unknown/localized descriptions must fail closed.
+pub(crate) fn wifi_direct_description(description: &str) -> bool {
+    let base = "Microsoft Wi-Fi Direct Virtual Adapter";
+    if description.eq_ignore_ascii_case(base) { return true; }
+    let Some((prefix, suffix)) = description.rsplit_once(" #") else { return false; };
+    prefix.eq_ignore_ascii_case(base) && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Adapter {
@@ -112,6 +123,7 @@ mod tests {
     fn adapter(id: &str) -> Adapter {
         Adapter {
             name: "Wi-Fi".into(),
+            description: "Physical Wi-Fi".into(),
             id: id.into(),
             up: true,
             multicast: true,
@@ -119,6 +131,16 @@ mod tests {
             ipv6_index: 12,
             addresses: vec![("192.0.2.2".parse().unwrap(), 0), ("fe80::1".parse().unwrap(), 12)],
         }
+    }
+
+    #[test]
+    fn virtual_adapter_description_is_conservative() {
+        assert!(wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter"));
+        assert!(wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter #12"));
+        assert!(!wifi_direct_description("Intel Wi-Fi Direct Virtual Adapter"));
+        assert!(!wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter #"));
+        assert!(!wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter extra"));
+        assert!(!wifi_direct_description("Microsoft Hosted Network Virtual Adapter"));
     }
 
     #[test]

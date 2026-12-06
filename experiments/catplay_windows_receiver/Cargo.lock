@@ -681,6 +681,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "catplay_wifi_direct"
+version = "0.1.0"
+dependencies = [
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "catplay_windows_receiver"
 version = "0.1.0"
 dependencies = [
@@ -693,6 +700,7 @@ dependencies = [
  "catplay_mfi",
  "catplay_netif",
  "catplay_util",
+ "catplay_wifi_direct",
  "macaddr",
  "serde_json",
  "tokio",

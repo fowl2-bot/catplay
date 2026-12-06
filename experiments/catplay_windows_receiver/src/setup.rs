@@ -4,6 +4,7 @@ use std::{error::Error, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
+    managed_hotspot: bool,
     adapter: String,
     iface: String,
     ssid: String,
@@ -22,6 +23,7 @@ impl Default for Config {
         let state = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
             .unwrap_or_else(|| home.join("AppData").join("Local")).join("CatPlay").join("receiver");
         Self {
+            managed_hotspot: false,
             adapter: "default".into(), iface: "WiFi".into(), ssid: String::new(),
             mfi: home.join("catplay-certs").join("mfi").to_string_lossy().into_owned(),
             state: state.to_string_lossy().into_owned(),
@@ -45,7 +47,9 @@ impl Config {
         }
         let mut args = vec!["--live".into(), self.adapter.clone(), self.iface.clone(), self.ssid.clone(),
             "--local-mfi-dir".into(), self.mfi.clone(), "--state-dir".into(), self.state.clone(),
-            "--existing-lan".into(), "--gui-phone-picker".into()];
+            if self.managed_hotspot { "--wifi-direct".into() } else { "--existing-lan".into() }];
+        if !self.managed_hotspot {
+        args.push("--gui-phone-picker".into());
         if let Some(ref profile) = self.phone_profile {
             let validated = crate::phone_profiles::validate_profile_name(profile)?;
             if !self.choose_phone && !self.all_paired {
@@ -53,10 +57,11 @@ impl Config {
                 args.push(validated);
             }
         }
-        if self.microphone { args.push("--microphone".into()); }
-        if self.multitouch { args.push("--multitouch".into()); }
         if self.choose_phone { args.push("--choose-phone".into()); }
         if self.all_paired { args.push("--all-paired-peers".into()); }
+        }
+        if self.microphone { args.push("--microphone".into()); }
+        if self.multitouch { args.push("--multitouch".into()); }
         super::parse_args(&args)?;
         Ok(args)
     }
@@ -82,7 +87,11 @@ impl Config {
                 Some(crate::phone_profiles::validate_profile_name(raw)?)
             }
         };
-        Ok(Self { adapter: string("adapter")?, iface: string("iface")?, ssid: string("ssid")?,
+        let managed_hotspot = match v.get("managed_hotspot") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("Invalid setup field: managed_hotspot")?,
+        };
+        Ok(Self { managed_hotspot, adapter: string("adapter")?, iface: string("iface")?, ssid: string("ssid")?,
             mfi: string("mfi")?, state: string("state")?, phone_profile,
             microphone: boolean("microphone")?, multitouch: boolean("multitouch")?,
             choose_phone: false, all_paired: false })
@@ -90,7 +99,7 @@ impl Config {
 
     fn save(&self, path: &Path) -> Result<(), Box<dyn Error>> {
         let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1, "adapter": self.adapter, "iface": self.iface, "ssid": self.ssid,
+            "version": 1, "managed_hotspot": self.managed_hotspot, "adapter": self.adapter, "iface": self.iface, "ssid": self.ssid,
             "mfi": self.mfi, "state": self.state, "phone_profile": self.phone_profile,
             "microphone": self.microphone, "multitouch": self.multitouch,
         }))?;
@@ -191,6 +200,9 @@ mod native {
     const PHONE_PROFILE: i32 = 127;
     const PICK_PROFILE: i32 = 128;
     const FORGET_PHONE: i32 = 129;
+    const HOTSPOT: i32 = 130;
+    const MODE_HELP: i32 = 131;
+    const PASSWORD_HELP: i32 = 132;
     static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     const START: i32 = 1;
     const CANCEL: i32 = 2;
@@ -203,7 +215,7 @@ mod native {
     const EDIT_CLASS: u16 = 0x81;
     const BUTTON_CLASS: u16 = 0x80;
 
-    struct Launch { args: Vec<String>, password: String }
+    struct Launch { args: Vec<String>, password: String, managed_hotspot: bool }
 
     enum Preflight {
         Check,
@@ -301,8 +313,14 @@ mod native {
             secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
             let secrets = Arc::new(secrets);
             let mut cmd=Command::new(std::env::current_exe()?);
+            cmd.env_remove("CATPLAY_LAN_WIFI_PASSWORD")
+                .env_remove("CATPLAY_LAB_WIFI_PASSWORD");
+            if launch.managed_hotspot {
+                if !launch.password.is_empty() { cmd.env("CATPLAY_LAB_WIFI_PASSWORD", &launch.password); }
+            } else {
+                cmd.env("CATPLAY_LAN_WIFI_PASSWORD", &launch.password);
+            }
             cmd.args(launch.args)
-                .env("CATPLAY_LAN_WIFI_PASSWORD",launch.password)
                 .env(control::ENABLED,"1")
                 .env("CATPLAY_LOG_FRAMED","1")
                 .env_remove("CATPLAY_NATIVE_LOG_CHILD")
@@ -410,7 +428,8 @@ mod native {
         let mut item = |id, class, style, rect, text| {
             control(&mut v, id, class, style, rect, text); count += 1;
         };
-        item(-1, STATIC, CHILD, [10,8,345,16], "Connect your PC and paired iPhone to the same trusted Wi-Fi network.");
+        item(HOTSPOT,BUTTON_CLASS,CHECK,[10,6,345,12],"Managed Wi-Fi Direct hotspot (experimental)");
+        item(MODE_HELP, STATIC, CHILD, [10,19,345,10], "Existing LAN: use the same trusted Wi-Fi network.");
         for (i,(id,label)) in [(ADAPTER,"Bluetooth adapter"),(IFACE,"Network interface"),
             (SSID,"Wi-Fi network (SSID)"),(MFI,"MFi credential directory"),
             (STATE,"Receiver state directory"),(PASSWORD,"Wi-Fi password (optional)")].into_iter().enumerate() {
@@ -429,7 +448,7 @@ mod native {
         item(MULTI,BUTTON_CLASS,CHECK,[183,194,172,14],"Experimental multitouch");
         item(CHOOSE,BUTTON_CLASS,CHECK,[10,213,345,14],"Choose a different paired phone");
         item(ALL,BUTTON_CLASS,CHECK,[10,230,345,14],"Show all paired devices (if iPhone is not listed)");
-        item(-1,STATIC,CHILD,[10,247,345,14],"Leave password blank to use the saved Windows WLAN passphrase.");
+        item(PASSWORD_HELP,STATIC,CHILD,[10,247,345,14],"Leave password blank to use the saved Windows WLAN passphrase.");
         item(STATUS,STATIC,CHILD,[10,265,345,17],"Stopped. Ready to configure.");
         item(START,BUTTON_CLASS,BUTTON|1,[10,292,85,15],"Save and start");
         item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,292,65,15],"Stop");
@@ -487,8 +506,9 @@ mod native {
     }
 
     fn collect(h: HWND) -> Result<Config, Box<dyn Error>> {
-        let choose_phone = checked(h, CHOOSE);
-        let all_paired = checked(h, ALL);
+        let managed_hotspot = checked(h, HOTSPOT);
+        let choose_phone = !managed_hotspot && checked(h, CHOOSE);
+        let all_paired = !managed_hotspot && checked(h, ALL);
         let raw_profile = get(h, PHONE_PROFILE)?;
         let phone_profile = if choose_phone || all_paired || raw_profile.trim().is_empty() {
             None
@@ -496,6 +516,7 @@ mod native {
             Some(crate::phone_profiles::validate_profile_name(&raw_profile)?)
         };
         Ok(Config {
+            managed_hotspot,
             adapter: get(h, ADAPTER)?,
             iface: get(h, IFACE)?,
             ssid: get(h, SSID)?,
@@ -514,7 +535,11 @@ mod native {
         lines.push("Readiness checks (non-invasive; no radio/network changes, no microphone capture, no port reservation):".into());
 
         // WLAN/signer/phone are validated by prepare() before this report is built.
-        lines.push("WLAN: OK (selected interface/SSID snapshot read).".into());
+        lines.push(if c.managed_hotspot {
+            "Hotspot: no active recognized Wi-Fi Direct AP; driver and interface readiness require Start.".into()
+        } else {
+            "WLAN: OK (selected interface/SSID snapshot read).".into()
+        });
         lines.push("Local signer: OK (MFi credentials readable).".into());
 
         // Audio output endpoint (enumeration only; no stream opened, no mic capture).
@@ -561,10 +586,12 @@ mod native {
 
         // Listener/port requirements: cannot probe without reserving ports.
         // Read-only check of the OS listener table. Nothing is bound or listened on.
-        lines.push(
-            crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT)
-                .report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT),
-        );
+        if c.managed_hotspot {
+            lines.push("Listener: scoped AP address and port availability require live Start.".into());
+        } else {
+            lines.push(crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT)
+                .report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT));
+        }
         lines.push(format!("State directory: {}", c.state));
         lines.push("No radio/network changes were made and no microphone was captured.".into());
         lines
@@ -577,7 +604,11 @@ mod native {
         unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;}
         let _apartment=Apartment;
         let args = c.args()?;
-        crate::lan::snapshot(&c.iface, &c.ssid)?;
+        if c.managed_hotspot {
+            crate::wifi_direct::preflight(&c.iface)?;
+        } else {
+            crate::lan::snapshot(&c.iface, &c.ssid)?;
+        }
         let signer = crate::open_signer(&crate::Signer::LocalDir(PathBuf::from(&c.mfi)))
             .map_err(|_| "Cannot open local MFi credentials. Check the selected directory and read permissions.")?;
         if signer.read_certificate().map_err(|_| "Cannot read the local MFi certificate. Check the credential files.")?.is_empty() {
@@ -585,6 +616,10 @@ mod native {
         }
         let Preflight::Start(manual) = operation else {
             let mut report = readiness_report(&c);
+            if c.managed_hotspot {
+                report.insert(3, "Phone pairing and AP association require live Start; no radio activation attempted.".into());
+                return Ok(Prepared::Checked(report.join("\n")));
+            }
             if let Some(ref profile_name) = c.phone_profile {
                 if !c.choose_phone && !c.all_paired {
                     let paths = catplay_carplay_rx_gadget::WirelessIdentityPaths::new(c.state.as_str());
@@ -601,12 +636,18 @@ mod native {
             report.insert(3, "Paired phone candidate: OK (at least one candidate available)".into());
             return Ok(Prepared::Checked(report.join("\n")));
         };
+        if c.managed_hotspot {
+            if !manual.is_empty() && (!(8..=63).contains(&manual.len()) || !manual.bytes().all(|b| (32..=126).contains(&b))) {
+                return Err("Hotspot passphrase must contain 8-63 printable ASCII bytes".into());
+            }
+            return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true }));
+        }
         let listener = crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT);
         if listener.blocks_start() {
             return Err(listener.report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT).into());
         }
         let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
-        Ok(Prepared::Launch(c, Launch { args, password }))
+        Ok(Prepared::Launch(c, Launch { args, password, managed_hotspot: false }))
     }
     fn detect(h: HWND) -> Result<(),Box<dyn Error>> {
         use windows::Networking::Connectivity::{NetworkInformation,NetworkConnectivityLevel};
@@ -653,9 +694,15 @@ mod native {
         }
     }
     fn controls(h:HWND,running:bool,stopping:bool) {
-        for id in [ADAPTER,IFACE,SSID,MFI,STATE,PASSWORD,PHONE_PROFILE,PICK_PROFILE,FORGET_PHONE,MULTI,CHOOSE,ALL,DETECT,BROWSE_MFI,BROWSE_STATE,START,READINESS] {
+        let hotspot = checked(h,HOTSPOT);
+        for id in [ADAPTER,IFACE,SSID,MFI,STATE,PASSWORD,HOTSPOT,MULTI,BROWSE_MFI,BROWSE_STATE,START,READINESS] {
             enable(h,id,!running);
         }
+        for id in [PHONE_PROFILE,PICK_PROFILE,FORGET_PHONE,CHOOSE,ALL,DETECT] {
+            enable(h,id,!running&&!hotspot);
+        }
+        set(h,MODE_HELP,if hotspot { "Hotspot: use auto or a Wi-Fi Direct virtual adapter; stop Mobile Hotspot first." } else { "Existing LAN: use the same trusted Wi-Fi network." });
+        set(h,PASSWORD_HELP,if hotspot { "Blank: reuse or generate a private hotspot passphrase." } else { "Leave password blank to use the saved Windows WLAN passphrase." });
         enable(h,MIC,!running&&cfg!(feature="desktop-mic"));
         enable(h,STOP,running&&!stopping);
         enable(h,RECONNECT,running&&!stopping);
@@ -705,7 +752,7 @@ mod native {
                         CURRENT.with(|cell|if let Some(d)=cell.borrow_mut().as_mut(){d.preparing=Some(rx);d.cancel_prepare=false;});
                         controls(h,true,true);
                         enable(h,STOP,true);
-                        receiver_status(h, if checking { "Checking WLAN, signer and paired devices..." } else { "Validating network and credentials..." });
+                        receiver_status(h, if checking { "Checking network mode, signer and device readiness..." } else { "Validating network and credentials..." });
                     }
                     Err(e)=>alert(h,&format!("Cannot start validation: {e}")),
                 }
@@ -889,10 +936,12 @@ mod native {
                     let c=&d.config;
                     for (id,value) in [(ADAPTER,&c.adapter),(IFACE,&c.iface),(SSID,&c.ssid),(MFI,&c.mfi),(STATE,&c.state)] {set(h,id,value);}
                     set(h, PHONE_PROFILE, c.phone_profile.as_deref().unwrap_or(""));
+                    check(h,HOTSPOT,c.managed_hotspot);
                     check(h,MIC,c.microphone && cfg!(feature="desktop-mic"));
                     check(h,MULTI,c.multitouch);
                     if !cfg!(feature="desktop-mic") {set(h,MIC,"Microphone unavailable in this build");}
                 });
+                controls(h,false,false);
                 install_tray(h);
                 match tray::login_enabled() {
                     Ok(enabled) => check(h, LOGIN, enabled),
@@ -911,6 +960,22 @@ mod native {
             tray::MESSAGE => { tray_command(h, l.0 as u32); 1 }
             win::WM_TIMER=>{tick(h);1}
             win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
+                HOTSPOT => {
+                    let idle=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d| d.running.is_none()&&d.preparing.is_none()&&!d.closing));
+                    if idle {
+                        set(h,PASSWORD,"");
+                        if checked(h,HOTSPOT) {
+                            set(h,IFACE,"auto");
+                            set(h,SSID,"CatPlay");
+                            check(h,CHOOSE,false); check(h,ALL,false);
+                        } else {
+                            set(h,IFACE,"WiFi");
+                            set(h,SSID,"");
+                        }
+                        controls(h,false,false);
+                    }
+                    1
+                }
                 START => {start(h);1}
                 READINESS => {begin_preflight(h, Preflight::Check);1}
                 HIDE => { unsafe { let _ = win::ShowWindow(h, win::SW_HIDE); } 1 }
@@ -1664,6 +1729,30 @@ mod tests {
         assert!(c.args().is_err());
         c.phone_profile=None;
         c.ssid="".into(); assert!(c.args().is_err());
+    }
+    #[test]
+    fn managed_hotspot_args_are_exclusive_and_settings_persist() {
+        let mut c=Config::default();
+        c.managed_hotspot=true;
+        c.iface="auto".into();
+        c.ssid="CatPlay".into();
+        let root=std::env::temp_dir().join(format!("catplay-setup-hotspot-{}",std::process::id()));
+        c.state=root.join("state").to_string_lossy().into_owned();
+        c.mfi=root.join("mfi").to_string_lossy().into_owned();
+        c.phone_profile=Some("Work iPhone".into());
+        c.choose_phone=true;
+        c.all_paired=true;
+        let args=c.args().unwrap();
+        assert_eq!(&args[..4], &["--live","default","auto","CatPlay"]);
+        assert!(args.iter().any(|a|a=="--wifi-direct"));
+        for excluded in ["--existing-lan","--phone","--choose-phone","--all-paired-peers","--gui-phone-picker"] {
+            assert!(!args.iter().any(|a|a==excluded));
+        }
+        let path=root.join("setup.json");
+        c.save(&path).unwrap();
+        c.choose_phone=false; c.all_paired=false;
+        assert_eq!(Config::load(&path).unwrap(),c);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn config_loads_legacy_setup_without_phone_profile_and_roundtrips_profile() {

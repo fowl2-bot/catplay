@@ -26,6 +26,7 @@ use catplay_mfi::{MfiDeficeRef, MfiDeviceLocal, server::MfiDeviceRemoteClient};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 mod lan;
+mod wifi_direct;
 mod diagnostic_log;
 mod log_server;
 mod control;
@@ -44,6 +45,7 @@ mod setup;
 enum NetworkMode {
     Hotspot,
     ExistingLan,
+    WifiDirect,
 }
 
 fn signer_address(value: &str) -> Result<SocketAddr, Box<dyn Error>> {
@@ -90,13 +92,13 @@ fn open_signer(signer: &Signer) -> Result<MfiDeficeRef, Box<dyn Error>> {
 fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option<PathBuf>, bool, NetworkMode, bool, lan::PeerOptions), Box<dyn Error>> {
     if args.len() < 5 || args[0] != "--live" {
         return Err(
-            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan] [--multitouch] [--choose-phone | --forget-phone | --phone NAME] [--profile-name NAME] [--all-paired-peers] [--gui-phone-picker] [--no-file-log]\n\
+            "usage: catplay-windows-receiver --live BT_ADAPTER IFACE SSID (LOOPBACK_MFI_ADDR | --local-mfi-dir DIR) [--state-dir DIR] [--microphone] [--existing-lan | --wifi-direct] [--multitouch] [--choose-phone | --forget-phone | --phone NAME] [--profile-name NAME] [--all-paired-peers] [--gui-phone-picker] [--no-file-log]\n\
              BT_ADAPTER: Windows Bluetooth adapter identifier/name accepted by catplay_bt.\n\
              IFACE: explicit preconfigured Wi-Fi/network interface name.\n\
              LOOPBACK_MFI_ADDR: numeric loopback signer endpoint, e.g. 127.0.0.1:19002.\n\
              --local-mfi-dir DIR: read authorised certificate.p7b and identity.pk8 locally; no listener.\n\
              --existing-lan: select a paired Bluetooth device by name; use an already-connected WLAN; explicit CATPLAY_LAN_WIFI_PASSWORD required (never persisted).\n\
-             Otherwise CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for hotspot passphrase."
+             --wifi-direct: start a managed experimental Windows Wi-Fi Direct AP; IFACE=auto or explicit virtual adapter. Otherwise CATPLAY_LAB_WIFI_PASSWORD or --state-dir required for hotspot passphrase."
                 .into(),
         );
     }
@@ -115,6 +117,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
                 state_dir = Some(PathBuf::from(dir));
             }
             "--existing-lan" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::ExistingLan,
+            "--wifi-direct" if network_mode == NetworkMode::Hotspot => network_mode = NetworkMode::WifiDirect,
             "--choose-phone" if !peer_options.choose && !peer_options.forget => peer_options.choose = true,
             "--forget-phone" if !peer_options.choose && !peer_options.forget => peer_options.forget = true,
             "--phone" => {
@@ -168,13 +171,16 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
     {
         return Err("--forget-phone, --phone, and --profile-name require --state-dir".into());
     }
+    if network_mode == NetworkMode::WifiDirect && (args[2].trim().is_empty() || args[3].is_empty() || args[3].len() > 32) {
+        return Err("Wi-Fi Direct requires IFACE (or auto) and a 1-32 byte SSID".into());
+    }
     Ok((args[1].clone(), args[2].clone(), args[3].clone(), signer, state_dir, microphone, network_mode, multitouch, peer_options))
 }
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
     if let Ok(password) = std::env::var("CATPLAY_LAB_WIFI_PASSWORD") {
-        if !(8..=63).contains(&password.len()) {
-            return Err("expected WPA passphrase of 8-63 bytes".into());
+        if !(8..=63).contains(&password.len()) || !password.bytes().all(|b| (32..=126).contains(&b)) {
+            return Err("expected WPA passphrase of 8-63 printable ASCII bytes".into());
         }
         if let Some(dir) = state_dir {
             WirelessIdentityPaths::new(dir).save_wifi_passphrase(&password)?;
@@ -220,6 +226,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     control::start(shutdown.clone(),reconnect.clone())?;
 
     let (bt_adapter, iface, ssid, signer, state_dir, microphone, network_mode, multitouch, peer_options) = parse_args(args)?;
+    if network_mode == NetworkMode::WifiDirect && !cfg!(windows) {
+        return Err("Wi-Fi Direct AP is supported only on Windows".into());
+    }
     // Validate credentials before creating persistent identity or starting radio work.
     let mfi = open_signer(&signer)?;
     if mfi.read_certificate()?.is_empty() {
@@ -232,7 +241,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             eprintln!("Existing LAN preflight passed; no network configuration changes");
             Some(snapshot)
         }
-        NetworkMode::Hotspot => None,
+        NetworkMode::Hotspot | NetworkMode::WifiDirect => None,
     };
     let default_config_path = settings::default_settings_path();
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
@@ -245,7 +254,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             eprintln!("Active phone profile: {}", resolved.profile_name);
             (Some(resolved.mac), resolved.settings_path, resolved.settings)
         }
-        NetworkMode::Hotspot => {
+        NetworkMode::Hotspot | NetworkMode::WifiDirect => {
             let initial = match &default_config_path {
                 Some(path) => settings::load_settings_or_default(path)?,
                 None => DesktopSettings::default(),
@@ -258,7 +267,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         NetworkMode::ExistingLan => lan::validate_password(
             std::env::var("CATPLAY_LAN_WIFI_PASSWORD").ok()
         )?,
-        NetworkMode::Hotspot => resolve_password(state_dir.as_ref())?,
+        NetworkMode::Hotspot | NetworkMode::WifiDirect => resolve_password(state_dir.as_ref())?,
     };
 
     let homekit = match &state {
@@ -271,7 +280,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
     let bt_cache = match network_mode {
         NetworkMode::ExistingLan => None,
-        NetworkMode::Hotspot => state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned()),
+        NetworkMode::Hotspot | NetworkMode::WifiDirect => state.as_ref().map(|p| p.bt_last_connect().to_string_lossy().into_owned()),
     };
 
     catplay_desktop::diagnostics::set_level(initial.log_level);
@@ -303,7 +312,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         rt.block_on(async move {
             // Recreate the transport only after the previous instance has
             // completed shutdown. Keep the same pairing identity and cache.
-            let bound_iface = lan_snapshot.as_ref().map_or_else(|| iface.clone(), |lan| lan.adapter_id().to_owned());
+            let mut ap = if network_mode == NetworkMode::WifiDirect {
+                Some(wifi_direct::ApSession::start(&iface, &ssid, &password, &worker_shutdown).await?)
+            } else { None };
+            let bound_iface = if let Some(ap) = &ap {
+                ap.interface().to_owned()
+            } else {
+                lan_snapshot.as_ref().map_or_else(|| iface.clone(), |lan| lan.adapter_id().to_owned())
+            };
             let make_receiver = || {
                 let sink_desktop = sink_desktop.clone();
                 let mut gadget = CarPlayWirelessGadget::new(
@@ -336,10 +352,20 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut last_iteration = last_lan_check;
             let mut recovery = lan_snapshot.map(lan::Recovery::new);
             let mut lan_failure = None;
+            let mut last_ap_check = Instant::now();
             let mut waiting_since: Option<Instant> = None;
             let mut manual_pending = false;
             while !worker_shutdown.load(Ordering::Acquire) {
                 let now = Instant::now();
+                if let Some(ap) = ap.as_mut() {
+                    if now.duration_since(last_ap_check) >= Duration::from_millis(200) {
+                        last_ap_check = now;
+                        if let Err(e) = ap.check() {
+                            lan_failure = Some(e);
+                            break;
+                        }
+                    }
+                }
                 manual_pending |= worker_reconnect.swap(false, Ordering::AcqRel);
                 if waiting_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(120)) {
                     lan_failure = Some("Configured WLAN did not stabilize within two minutes; check Wi-Fi and start again".into());
@@ -441,7 +467,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
             }
             if let Some(mut receiver) = receiver { receiver.shutdown().await; }
-            lan_failure.map_or(Ok(()), Err)
+            let cleanup = ap.take().map_or(Ok(()), |a| a.cleanup());
+            match (lan_failure, cleanup) {
+                (Some(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
+                (Some(error), Ok(())) => Err(error),
+                (None, result) => result,
+            }
         })
     }) {
         Ok(worker) => worker,
