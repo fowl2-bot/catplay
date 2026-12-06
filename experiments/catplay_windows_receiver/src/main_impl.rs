@@ -791,6 +791,19 @@ mod signer_tests {
     }
 
     #[test]
+    fn microphone_cli_remains_explicit_opt_in_and_fail_closed() {
+        let base = ["--live", "adapter", "WiFi", "Lab", "127.0.0.1:19002"];
+        assert!(!parse_args(&args(&base)).unwrap().5);
+        let mut opted_in = args(&base);
+        opted_in.push("--microphone".into());
+        if cfg!(feature = "desktop-mic") {
+            assert!(parse_args(&opted_in).unwrap().5);
+        } else {
+            assert!(parse_args(&opted_in).is_err());
+        }
+    }
+
+    #[test]
     fn existing_loopback_syntax_still_works() {
         let (signer, consumed) = parse_signer(&args(&["127.0.0.1:19002"])).unwrap();
         assert_eq!(signer, Signer::Remote("127.0.0.1:19002".parse().unwrap()));

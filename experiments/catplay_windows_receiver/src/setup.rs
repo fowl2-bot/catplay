@@ -28,7 +28,12 @@ impl Default for Config {
             mfi: home.join("catplay-certs").join("mfi").to_string_lossy().into_owned(),
             state: state.to_string_lossy().into_owned(),
             phone_profile: None,
-            microphone: false, multitouch: false, choose_phone: false, all_paired: false,
+            // Fresh setup enables the available input options the operator
+            // asked for. Microphone stays fail-closed in builds without the
+            // desktop-mic feature, and a saved explicit false always wins.
+            microphone: cfg!(feature = "desktop-mic"),
+            multitouch: true,
+            choose_phone: false, all_paired: false,
         }
     }
 }
@@ -107,6 +112,64 @@ impl Config {
         catplay_desktop::settings::atomic_save(path, &bytes)?;
         Ok(())
     }
+}
+
+/// Persisted display filters for the log-viewer window.
+///
+/// This is deliberately separate from the receiver's producer logging preset
+/// (the projection Settings "Logging" value or `CATPLAY_LOG_LEVEL`): those
+/// control which records the receiver emits, while these only filter records
+/// already present in the shared bounded ring.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ViewerState {
+    level: catplay_desktop::diagnostics::Level,
+    /// Empty means all components.
+    component: String,
+}
+
+impl ViewerState {
+    const VERSION: u64 = 1;
+
+    fn from_json(bytes: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else { return Self::default(); };
+        if value.get("version").and_then(|v| v.as_u64()) != Some(Self::VERSION) { return Self::default(); }
+        let level = value.get("level").and_then(|v| v.as_str())
+            .and_then(catplay_desktop::diagnostics::Level::parse).unwrap_or_default();
+        let component = value.get("component").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        Self { level, component }
+    }
+
+    fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": Self::VERSION,
+            "level": self.level.label(),
+            "component": if self.component.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(self.component.clone()) },
+        })).unwrap_or_default()
+    }
+}
+
+/// One viewer row predicate: level, component and text search are independent
+/// filters combined with AND. Search matches component or message text.
+fn row_matches(record: &crate::log_server::Record, level: catplay_desktop::diagnostics::Level, component: &str, search: &str) -> bool {
+    let level_ok = match level {
+        catplay_desktop::diagnostics::Level::Normal => record.level == crate::log_server::Level::Normal,
+        catplay_desktop::diagnostics::Level::Diagnostic => record.level != crate::log_server::Level::Trace,
+        catplay_desktop::diagnostics::Level::Trace => true,
+    };
+    if !level_ok { return false; }
+    if !component.is_empty() && record.component != component { return false; }
+    if search.is_empty() { return true; }
+    let needle = search.to_ascii_lowercase();
+    record.component.to_ascii_lowercase().contains(&needle) || record.message.to_ascii_lowercase().contains(&needle)
+}
+
+/// Sorted, unique component names observed in a ring snapshot. The combo box
+/// only offers components that can actually match a retained row.
+fn component_options<'a>(components: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = components.filter(|name| !name.is_empty()).map(str::to_owned).collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Bounded window for abnormal child-status polling failures. While the setup
@@ -1094,7 +1157,15 @@ mod native {
                 _=>0,
             },
             win::WM_CLOSE => {stop(h,true);1}
-            win::WM_DESTROY => {tray::remove(h);unsafe{let _=win::KillTimer(h,1);}1}
+            win::WM_DESTROY => {
+                // The viewer is modeless but owned by setup's lifetime; close
+                // it before the parent handle goes away.
+                let viewer = LOG_WINDOW.with(|cell| cell.get());
+                if !viewer.is_invalid() { unsafe { let _ = win::DestroyWindow(viewer); } }
+                tray::remove(h);
+                unsafe{let _=win::KillTimer(h,1);}
+                1
+            }
             _=>0,
         }
     }
@@ -1103,6 +1174,7 @@ mod native {
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
         level: catplay_desktop::diagnostics::Level,
+        component: String,
         filter: String,
         follow: bool,
         rows: Vec<u64>, // stable record IDs
@@ -1110,7 +1182,11 @@ mod native {
         last_base_id: u64,
     }
 
-    thread_local! { static LOG_VIEWER: RefCell<Option<LogViewer>> = const { RefCell::new(None) }; }
+    thread_local! {
+        static LOG_VIEWER: RefCell<Option<LogViewer>> = const { RefCell::new(None) };
+        static LOG_WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+        static LOG_CLOSED: Cell<bool> = const { Cell::new(false) };
+    }
 
     const LOG_LIST: i32 = 118;
     const LOG_SEARCH: i32 = 119;
@@ -1121,20 +1197,25 @@ mod native {
     const LOG_FOLDER_ID: i32 = 124;
     const LOG_EXPORT_ID: i32 = 125;
     const LOG_REFRESH_ID: i32 = 126;
+    const LOG_COMPONENT: i32 = 127;
 
     fn log_template() -> Vec<u32> {
         let mut words = Vec::new();
         dword(&mut words, 0x90c808c4); // popup, caption, sysmenu, thickframe, modal frame, set font, center
         dword(&mut words, 0);
-        words.extend([11, 0, 0, 560, 300, 0, 0]);
+        words.extend([13, 0, 0, 560, 300, 0, 0]);
         words.extend(wide("CatPlay - Receiver logs"));
         words.push(9);
         words.extend(wide("Segoe UI"));
         control(&mut words, -1, STATIC, CHILD, [8, 8, 30, 10], "Search:");
-        control(&mut words, LOG_SEARCH, EDIT_CLASS, EDIT, [42, 6, 150, 14], "");
-        control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [198, 6, 72, 14], "Level: Normal");
-        control(&mut words, LOG_PAUSE, BUTTON_CLASS, BUTTON, [274, 6, 56, 14], "Pause");
-        control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [334, 6, 48, 14], "Refresh");
+        control(&mut words, LOG_SEARCH, EDIT_CLASS, EDIT, [40, 6, 104, 14], "");
+        control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [148, 6, 64, 14], "Level: Normal");
+        control(&mut words, -1, STATIC, CHILD, [216, 8, 52, 10], "Component:");
+        control_named(&mut words, LOG_COMPONENT, "COMBOBOX",
+            CHILD | TAB | 0x0003 /*CBS_DROPDOWNLIST*/ | 0x00200000 /*WS_VSCROLL*/,
+            [270, 6, 108, 120], "");
+        control(&mut words, LOG_PAUSE, BUTTON_CLASS, BUTTON, [382, 6, 50, 14], "Pause");
+        control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [436, 6, 48, 14], "Refresh");
         control_named(&mut words, LOG_LIST, "SysListView32",
             CHILD | TAB | 0x0001 /*LVS_REPORT*/ | 0x1000 /*LVS_OWNERDATA*/ | 0x0008 /*LVS_SHOWSELALWAYS*/ | 0x00800000 /*WS_BORDER*/,
             [8, 26, 544, 244], "");
@@ -1169,24 +1250,12 @@ mod native {
         }
     }
 
-    fn row_matches(record: &crate::log_server::Record, level: catplay_desktop::diagnostics::Level, filter: &str) -> bool {
-        let level_ok = match level {
-            catplay_desktop::diagnostics::Level::Normal => record.level == crate::log_server::Level::Normal,
-            catplay_desktop::diagnostics::Level::Diagnostic => record.level != crate::log_server::Level::Trace,
-            catplay_desktop::diagnostics::Level::Trace => true,
-        };
-        if !level_ok { return false; }
-        if filter.is_empty() { return true; }
-        let needle = filter.to_ascii_lowercase();
-        record.component.to_ascii_lowercase().contains(&needle) || record.message.to_ascii_lowercase().contains(&needle)
-    }
-
     fn rebuild_rows_from_snapshot(viewer: &mut LogViewer, snap: Vec<(u64, crate::log_server::Record)>, base: u64, next: u64) {
         viewer.last_base_id = base;
         viewer.last_next_id = next;
         viewer.rows.clear();
         for (id, r) in snap {
-            if row_matches(&r, viewer.level, &viewer.filter) { viewer.rows.push(id); }
+            if super::row_matches(&r, viewer.level, &viewer.component, &viewer.filter) { viewer.rows.push(id); }
         }
     }
 
@@ -1201,6 +1270,52 @@ mod native {
             let _ = win::SendMessageW(list, 0x1000 + 43 /*LVM_SETITEMSTATE*/, WPARAM(usize::MAX), LPARAM(&state as *const _ as isize));
         }
     }
+
+    fn refresh_component_combo(h: HWND) {
+        let (options, selected) = LOG_VIEWER.with(|cell| {
+            let st = cell.borrow();
+            let Some(v) = st.as_ref() else { return (Vec::new(), String::new()); };
+            let selected = v.component.clone();
+            let mut options = match v.ring.lock() {
+                Ok(ring) => super::component_options(ring.iter().map(|r| r.component.as_str())),
+                Err(_) => Vec::new(),
+            };
+            // Keep a persisted filter visible even if its records were evicted;
+            // otherwise the combo would show "all" while still filtering.
+            if !selected.is_empty() && !options.iter().any(|name| *name == selected) {
+                options.push(selected.clone());
+                options.sort();
+            }
+            (options, selected)
+        });
+        let Ok(combo) = (unsafe { win::GetDlgItem(h, LOG_COMPONENT) }) else { return; };
+        unsafe {
+            win::SendMessageW(combo, 0x014B /*CB_RESETCONTENT*/, WPARAM(0), LPARAM(0));
+            let all = wide("(all components)");
+            win::SendMessageW(combo, 0x0143 /*CB_ADDSTRING*/, WPARAM(0), LPARAM(all.as_ptr() as isize));
+            let mut selection = 0usize;
+            for (index, name) in options.iter().enumerate() {
+                let text = wide(name);
+                win::SendMessageW(combo, 0x0143 /*CB_ADDSTRING*/, WPARAM(0), LPARAM(text.as_ptr() as isize));
+                if *name == selected { selection = index + 1; }
+            }
+            win::SendMessageW(combo, 0x014E /*CB_SETCURSEL*/, WPARAM(selection), LPARAM(0));
+        }
+    }
+
+    fn selected_component(h: HWND) -> String {
+        // 0 is the "(all components)" entry.
+        let Ok(combo) = (unsafe { win::GetDlgItem(h, LOG_COMPONENT) }) else { return String::new(); };
+        let index = unsafe { win::SendMessageW(combo, 0x0147 /*CB_GETCURSEL*/, WPARAM(0), LPARAM(0)).0 };
+        if index <= 0 { return String::new(); }
+        let len = unsafe { win::SendMessageW(combo, 0x0149 /*CB_GETLBTEXTLEN*/, WPARAM(index as usize), LPARAM(0)).0 };
+        if len <= 0 || len > 256 { return String::new(); }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { win::SendMessageW(combo, 0x0148 /*CB_GETLBTEXT*/, WPARAM(index as usize), LPARAM(buf.as_mut_ptr() as isize)).0 };
+        if copied <= 0 { return String::new(); }
+        String::from_utf16_lossy(&buf[..(copied as usize).min(len as usize)])
+    }
+
 
     fn sync_log_view(h: HWND, rebuild: bool) {
         let list = log_list(h);
@@ -1232,7 +1347,7 @@ mod native {
             drop(ring);
             for (id, r) in snap {
                 if id >= prev_next {
-                    if row_matches(&r, v.level, &v.filter) { v.rows.push(id); }
+                    if super::row_matches(&r, v.level, &v.component, &v.filter) { v.rows.push(id); }
                 }
             }
             (v.follow, v.rows.len(), false)
@@ -1240,6 +1355,9 @@ mod native {
 
         if clear_sel { lv_clear_selection(list); }
         lv_set_count(list, count);
+        // Owner-data rows are cached on screen; force a paint even when the
+        // filtered row count is unchanged (e.g. typing in the search box).
+        unsafe { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true); }
         if follow {
             let count = unsafe { win::SendMessageW(list, 0x1000 + 4 /*LVM_GETITEMCOUNT*/, WPARAM(0), LPARAM(0)).0 as isize };
             if count > 0 {
@@ -1365,6 +1483,7 @@ mod native {
                 tray::set_window_icon(h);
                 lv_set_columns(log_list(h));
                 layout_log_view(h);
+                refresh_component_combo(h);
                 sync_log_view(h, true);
                 unsafe { let _ = win::SetTimer(h, 2, 250, None); }
                 return 1;
@@ -1422,9 +1541,16 @@ mod native {
             win::WM_COMMAND => {
                 let code = (w.0 >> 16) as u32;
                 let id = (w.0 & 0xffff) as i32;
-                if code == 0x0100 /*EN_CHANGE*/ && id == LOG_SEARCH {
+                // EN_CHANGE (0x0300), not EN_SETFOCUS (0x0100): apply on every edit.
+                if code == 0x0300 /*EN_CHANGE*/ && id == LOG_SEARCH {
                     let filter = get(h, LOG_SEARCH).unwrap_or_default();
                     LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.filter = filter; });
+                    sync_log_view(h, true);
+                    return 1;
+                }
+                if code == 1 /*CBN_SELCHANGE*/ && id == LOG_COMPONENT {
+                    let component = selected_component(h);
+                    LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.component = component; });
                     sync_log_view(h, true);
                     return 1;
                 }
@@ -1456,7 +1582,12 @@ mod native {
                         lv_clear_selection(log_list(h));
                         lv_set_count(log_list(h), 0); return 1;
                     }
-                    LOG_REFRESH_ID => { LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.dirty.store(true, Ordering::Release); }); sync_log_view(h, true); return 1; }
+                    LOG_REFRESH_ID => {
+                        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.dirty.store(true, Ordering::Release); });
+                        refresh_component_combo(h);
+                        sync_log_view(h, true);
+                        return 1;
+                    }
                     LOG_FOLDER_ID => {
                         // ShellExecuteW can dispatch nested window messages. Never hold a
                         // RefCell borrow while entering the shell (or showing an alert).
@@ -1492,12 +1623,16 @@ mod native {
                         if let Some(message)=result { alert(h, &message); }
                         return 1;
                     }
-                    CANCEL => { unsafe { let _ = win::EndDialog(h, 0); } return 1; }
+                    CANCEL => { unsafe { let _ = win::DestroyWindow(h); } return 1; }
                     _ => {}
                 }
             }
-            win::WM_CLOSE => { unsafe { let _ = win::EndDialog(h, 0); } return 1; }
-            win::WM_DESTROY => { unsafe { let _ = win::KillTimer(h, 2); } return 1; }
+            win::WM_CLOSE => { unsafe { let _ = win::DestroyWindow(h); } return 1; }
+            win::WM_DESTROY => {
+                LOG_CLOSED.with(|closed| closed.set(true));
+                unsafe { let _ = win::KillTimer(h, 2); }
+                return 1;
+            }
             _ => {}
         }
         0
@@ -1509,8 +1644,40 @@ mod native {
         unsafe { let _ = InitCommonControlsEx(&icc); }
     }
 
+    fn viewer_state_path() -> Option<PathBuf> {
+        catplay_desktop::settings::default_config_dir().map(|dir| dir.join("windows-log-viewer.json"))
+    }
+
+    fn load_viewer_state() -> ViewerState {
+        viewer_state_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| ViewerState::from_json(&bytes))
+            .unwrap_or_default()
+    }
+
+    fn save_viewer_state(state: &ViewerState) {
+        let Some(path) = viewer_state_path() else { return; };
+        let bytes = state.to_json();
+        if bytes.is_empty() { return; }
+        // Best effort: viewer filters must never block closing the window.
+        let _ = catplay_desktop::settings::atomic_save(&path, &bytes);
+    }
+
+    /// Open (or raise) the single modeless log-viewer window. The nested
+    /// message loop keeps both this viewer and the setup dialog responsive,
+    /// and `IsDialogMessageW` preserves keyboard navigation for whichever
+    /// window owns focus.
     fn show_logs(parent: HWND, dir: PathBuf) -> Result<(), Box<dyn Error>> {
-        let _modal = ModalGuard::enter(true);
+        if LOG_VIEWER.with(|cell| cell.borrow().is_some()) {
+            let existing = LOG_WINDOW.with(|cell| cell.get());
+            if !existing.is_invalid() {
+                unsafe {
+                    let _ = win::ShowWindow(existing, win::SW_RESTORE);
+                    let _ = win::SetForegroundWindow(existing);
+                }
+            }
+            return Ok(());
+        }
         let (ring, dirty) = CURRENT.with(|cell| {
             let cell = cell.borrow();
             let d = cell.as_ref().ok_or("missing dialog state")?;
@@ -1526,19 +1693,47 @@ mod native {
                 dirty.store(true, Ordering::Release);
             }
         }
+        let state = load_viewer_state();
         LOG_VIEWER.with(|cell| *cell.borrow_mut() = Some(LogViewer {
             dir, ring, dirty,
-            level: catplay_desktop::diagnostics::Level::Normal,
+            level: state.level,
+            component: state.component,
             filter: String::new(), follow: true, rows: Vec::new(), last_next_id: 0, last_base_id: 0,
         }));
         ensure_common_controls();
         let template = log_template();
-        let result = unsafe { win::DialogBoxIndirectParamW(
+        let window = match unsafe { win::CreateDialogIndirectParamW(
             windows::Win32::Foundation::HINSTANCE::default(), template.as_ptr().cast(),
             parent, Some(log_proc), LPARAM(0),
-        ) };
+        ) } {
+            Ok(window) => window,
+            Err(e) => {
+                LOG_VIEWER.with(|cell| { cell.borrow_mut().take(); });
+                return Err(e.into());
+            }
+        };
+        LOG_WINDOW.with(|cell| cell.set(window));
+        LOG_CLOSED.with(|cell| cell.set(false));
+        let mut msg = win::MSG::default();
+        let mut quit = false;
+        loop {
+            if LOG_CLOSED.with(|cell| cell.get()) { break; }
+            let ret = unsafe { win::GetMessageW(&mut msg, HWND::default(), 0, 0) };
+            if ret.0 <= 0 { quit = ret.0 == 0; break; }
+            let handled = unsafe { win::IsDialogMessageW(window, &msg).as_bool() }
+                || (unsafe { win::IsWindow(parent).as_bool() } && unsafe { win::IsDialogMessageW(parent, &msg).as_bool() });
+            if !handled {
+                unsafe { let _ = win::TranslateMessage(&msg); win::DispatchMessageW(&msg); }
+            }
+        }
+        if quit { unsafe { win::PostQuitMessage(msg.wParam.0 as i32); } }
+        LOG_WINDOW.with(|cell| cell.set(HWND::default()));
+        let final_state = LOG_VIEWER.with(|cell| cell.borrow().as_ref().map(|v| ViewerState {
+            level: v.level,
+            component: v.component.clone(),
+        }));
+        if let Some(state) = final_state { save_viewer_state(&state); }
         LOG_VIEWER.with(|cell| { cell.borrow_mut().take(); });
-        if result == -1 { return Err(std::io::Error::last_os_error().into()); }
         Ok(())
     }
 
@@ -1702,6 +1897,92 @@ mod tests {
     }
 
     #[test]
+    fn fresh_setup_defaults_enable_supported_inputs() {
+        let c=Config::default();
+        // Microphone is on only where capture is compiled in; multitouch has
+        // no build gate. Unsupported builds stay fail-closed.
+        assert_eq!(c.microphone,cfg!(feature="desktop-mic"));
+        #[cfg(feature="desktop-mic")]
+        assert!(c.microphone);
+        #[cfg(not(feature="desktop-mic"))]
+        assert!(!c.microphone);
+        assert!(c.multitouch);
+        // No saved setup file means fresh defaults, not legacy false values.
+        let missing=std::env::temp_dir().join(format!("catplay-setup-fresh-{}-missing.json",std::process::id()));
+        let _=std::fs::remove_file(&missing);
+        assert_eq!(Config::load(&missing).unwrap(),c);
+    }
+
+    #[test]
+    fn explicit_disabled_inputs_roundtrip_and_enabled_values_stay_enabled() {
+        let dir=std::env::temp_dir().join(format!("catplay-setup-inputs-{}",std::process::id()));
+        let path=dir.join("setup.json");
+        let mut c=Config::default();
+        c.ssid="Fixture Wi-Fi".into();
+        // An explicit saved false must never be turned back into the new default.
+        c.microphone=false; c.multitouch=false;
+        c.save(&path).unwrap();
+        let loaded=Config::load(&path).unwrap();
+        assert!(!loaded.microphone);
+        assert!(!loaded.multitouch);
+        // Existing enabled values remain enabled across save/load too.
+        c.microphone=cfg!(feature="desktop-mic");
+        c.multitouch=true;
+        c.save(&path).unwrap();
+        let loaded=Config::load(&path).unwrap();
+        assert_eq!(loaded.microphone,c.microphone);
+        assert!(loaded.multitouch);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_filter_state_roundtrips_without_touching_producer_preset() {
+        let state=ViewerState{ level: catplay_desktop::diagnostics::Level::Diagnostic, component:"wifi_direct.error".into() };
+        let bytes=state.to_json();
+        let value: serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["version"].as_u64(),Some(1));
+        assert_eq!(value["level"].as_str(),Some("Diagnostic"));
+        assert_eq!(value["component"].as_str(),Some("wifi_direct.error"));
+        // The viewer store must not carry the receiver producer logging preset.
+        assert!(value.get("log_level").is_none());
+        assert!(value.get("producer").is_none());
+        assert_eq!(ViewerState::from_json(&bytes),state);
+        // Corrupt, unknown-version or partial state falls back to Normal/all,
+        // never to a producer preset.
+        assert_eq!(ViewerState::from_json(br#"{"version":99,"level":"Trace"}"#),ViewerState::default());
+        assert_eq!(ViewerState::from_json(b"not json"),ViewerState::default());
+        assert_eq!(ViewerState::from_json(br#"{"version":1,"level":"bogus","component":null}"#),ViewerState::default());
+    }
+
+    #[test]
+    fn viewer_filters_combine_level_component_and_search_independently() {
+        let record=|line:&str| crate::log_server::parse_emitted_line(line,0,crate::log_server::Stream::Stdout);
+        let normal=record("1 [stdout] lifecycle: ready");
+        let diagnostic=record("2 [stdout] source: video");
+        let trace=record("3 [stdout] video_input: packet");
+        let wifi=record("4 [stderr] WIFI_DIRECT_ERROR stage=association");
+        use catplay_desktop::diagnostics::Level as ViewerLevel;
+        assert!(row_matches(&normal,ViewerLevel::Normal,"",""));
+        assert!(!row_matches(&diagnostic,ViewerLevel::Normal,"",""));
+        assert!(row_matches(&diagnostic,ViewerLevel::Diagnostic,"",""));
+        assert!(!row_matches(&trace,ViewerLevel::Diagnostic,"",""));
+        assert!(row_matches(&trace,ViewerLevel::Trace,"",""));
+        // Component filter is exact and independent from text search.
+        assert!(row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.error",""));
+        assert!(!row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.phase",""));
+        assert!(row_matches(&wifi,ViewerLevel::Normal,"","association"));
+        assert!(row_matches(&wifi,ViewerLevel::Normal,"","wifi_direct"));
+        assert!(!row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.error","no-match"));
+    }
+
+    #[test]
+    fn viewer_component_options_are_sorted_unique_observed_names() {
+        let names=component_options(["receiver","wifi_direct.phase","receiver","(text)"].into_iter());
+        assert_eq!(names,vec!["(text)".to_string(),"receiver".to_string(),"wifi_direct.phase".to_string()]);
+        assert!(component_options(std::iter::empty::<&str>()).is_empty());
+    }
+
+    #[test]
     fn config_roundtrip_excludes_one_shot_choices_and_secrets() {
         let dir=std::env::temp_dir().join(format!("catplay-setup-{}",std::process::id()));
         let path=dir.join("setup.json");
@@ -1764,6 +2045,9 @@ mod tests {
         let legacy_path=dir.join("legacy-setup.json");
         let mut expected=Config::default();
         expected.ssid="Home WLAN".into();
+        // Legacy file explicitly persisted both inputs as disabled.
+        expected.microphone=false;
+        expected.multitouch=false;
         let legacy_json=serde_json::to_vec_pretty(&serde_json::json!({
             "version":1,"adapter":expected.adapter,"iface":expected.iface,"ssid":expected.ssid,
             "mfi":expected.mfi,"state":expected.state,"microphone":false,"multitouch":false

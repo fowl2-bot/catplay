@@ -108,6 +108,19 @@ pub fn classify_level(message: &str) -> Level {
 }
 
 fn component_of(message: &str) -> String {
+    // Structured Wi-Fi Direct supervisor lines (`WIFI_DIRECT_PHASE=...`,
+    // `WIFI_DIRECT_PEER=...`, `WIFI_DIRECT_ERROR ...`,
+    // `WIFI_DIRECT_CLEANUP=...`) have no `component:` prefix. Give each
+    // category a stable, filterable component instead of `(text)`.
+    if let Some(rest) = message.strip_prefix("WIFI_DIRECT_") {
+        let category: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !category.is_empty() {
+            return format!("wifi_direct.{}", category.to_ascii_lowercase());
+        }
+    }
     // Prefer the first token before ':' when it looks like a component.
     if let Some((head, _)) = message.split_once(':') {
         if !head.is_empty()
@@ -337,6 +350,28 @@ mod tests {
         let json = r.to_json_line();
         assert!(!json.contains(secret));
         assert!(json.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn wifi_direct_lines_get_stable_component_categories() {
+        for (line, expected) in [
+            ("WIFI_DIRECT_PHASE=starting", "wifi_direct.phase"),
+            ("WIFI_DIRECT_PHASE=publisher_started; waiting for virtual interface", "wifi_direct.phase"),
+            ("WIFI_DIRECT_PEER=endpoint_correlated", "wifi_direct.peer"),
+            ("WIFI_DIRECT_ERROR stage=association status=Failed", "wifi_direct.error"),
+            ("WIFI_DIRECT_ERROR stage=peer_ipv4_ownership: access denied", "wifi_direct.error"),
+            ("WIFI_DIRECT_CLEANUP=uncertain: close failed", "wifi_direct.cleanup"),
+        ] {
+            let r = parse_emitted_line(line, 0, Stream::Stderr);
+            assert_eq!(r.component, expected, "{line}");
+            assert_ne!(r.component, "(text)", "{line}");
+        }
+        // Unrelated unstructured supervisor text keeps the conservative fallback.
+        let plain = parse_emitted_line("plain supervisor note", 0, Stream::Stderr);
+        assert_eq!(plain.component, "(text)");
+        // The category is derived from a bounded prefix, never the whole line.
+        let long = parse_emitted_line(&format!("WIFI_DIRECT_ERROR stage={}", "x".repeat(5000)), 0, Stream::Stderr);
+        assert_eq!(long.component, "wifi_direct.error");
     }
 
     #[test]

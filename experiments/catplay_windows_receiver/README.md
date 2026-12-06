@@ -64,8 +64,10 @@ control window requests shutdown and waits for receiver exit. The status
 distinguishes a ready receiver from an active CarPlay projection. Select **Detect Wi-Fi** to discover a usable connected WLAN, or enter
 the interface and exact SSID. Choose your authorised local MFi directory and
 persistent state directory using Browse, leave the password blank to use the
-Windows saved passphrase (or enter it manually if unavailable), and opt in to
-microphone or experimental multitouch if desired. **Save and start** validates
+Windows saved passphrase (or enter it manually if unavailable). Fresh setup
+selects microphone (when this build supports capture) and experimental
+multitouch; clear either checkbox to opt out, and the explicit choice is saved.
+**Save and start** validates
 the credential and WLAN before starting the existing live receiver. Closing before Start does not start networking or change configuration. The iPhone must already be
 paired in Windows Bluetooth settings; a native phone picker appears when necessary. No phone is selected automatically
 except a previously explicitly remembered, still-paired device.
@@ -107,7 +109,9 @@ catplay-windows-receiver-cli --live BT_ADAPTER IFACE SSID --local-mfi-dir DIR --
 The actual AP must use the same passphrase as the receiver's persistent lab identity;
 alternatively supply the matching passphrase in the process environment as
 `CATPLAY_LAB_WIFI_PASSWORD`. The receiver does not configure the AP in this entry point.
-Opt in to microphone capture with `--microphone` only when needed.
+Direct CLI invocation keeps microphone capture as an explicit `--microphone`
+opt-in (and `--multitouch` for multitouch); the setup window's on-by-default
+checkboxes do not change unattended CLI consent.
 
 Existing numeric loopback signer addresses remain supported in place of
 `--local-mfi-dir DIR`. The direct local mode opens no signer listener.
@@ -244,6 +248,13 @@ overrides the saved preset; existing per-channel `CATPLAY_VIDEO_TRACE=1`,
 `CATPLAY_BT_DIAGNOSTICS=1` overrides remain available. Raw upstream protocol
 packet dumps are deliberately not enabled by these presets: they can contain
 personal metadata or authentication/network material.
+
+The receiver **Logs** window is a single modeless viewer with its own
+lifecycle, so setup and receiver controls stay usable while it is open. Its
+level and component filters are display-only: they never change the producer
+preset above. Viewer filters persist across close/reopen and app restart in
+`windows-log-viewer.json` next to `windows-setup.json`, while the receiver
+preset remains in the per-phone/projection settings (or `CATPLAY_LOG_LEVEL`).
 
 ### Projection and setup controls
 
