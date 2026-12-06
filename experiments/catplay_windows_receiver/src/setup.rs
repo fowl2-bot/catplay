@@ -1,6 +1,6 @@
 //! First-run configuration. Only non-secret launch choices are persisted.
 //! Live startup still uses the same CLI, preflight and logging paths.
-use std::{error::Error, path::{Path, PathBuf}};
+use std::{error::Error, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
@@ -100,6 +100,55 @@ impl Config {
     }
 }
 
+/// Bounded window for abnormal child-status polling failures. While the setup
+/// window supervises the receiver child, a `try_wait` error must never wedge
+/// the dialog in a permanently disabled state: stop is requested immediately
+/// (the child sees EOF on the control pipe), the dialog waits within this
+/// window, and then recovers to an idle, restart-capable state with an
+/// actionable status instead of staying disabled forever.
+pub(crate) const POLL_FAILURE_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
+
+/// Outcome of one child-status poll of the supervised receiver process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildPoll {
+    Exited(bool),
+    Running,
+    Unavailable,
+}
+
+/// Bounded-recovery decision for one supervision tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildTick {
+    Exited(bool),
+    Running,
+    /// Polling failed; stop was requested and the bounded window is open.
+    Unconfirmed,
+    /// Polling is still failing after the bounded window; recover the dialog.
+    Unrecoverable,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ChildWatch {
+    unavailable_since: Option<Instant>,
+}
+
+impl ChildWatch {
+    pub(crate) fn tick(&mut self, poll: ChildPoll, now: Instant) -> ChildTick {
+        match poll {
+            ChildPoll::Exited(success) => { self.unavailable_since = None; ChildTick::Exited(success) }
+            ChildPoll::Running => { self.unavailable_since = None; ChildTick::Running }
+            ChildPoll::Unavailable => {
+                let since = *self.unavailable_since.get_or_insert(now);
+                if now.duration_since(since) >= POLL_FAILURE_RECOVERY_WINDOW {
+                    ChildTick::Unrecoverable
+                } else {
+                    ChildTick::Unconfirmed
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -171,6 +220,7 @@ mod native {
         show_control: Arc<AtomicBool>,
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
+        watch: super::ChildWatch,
     }
     fn redact_line(mut value: String, secrets: &[String]) -> String {
         for secret in secrets {
@@ -287,7 +337,7 @@ mod native {
                     drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
                 }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
             }
-            Ok(Self{child,input,phase,stopping:None,show_control,ring,dirty})
+            Ok(Self{child,input,phase,stopping:None,show_control,ring,dirty,watch:super::ChildWatch::default()})
         }
         fn stop(&mut self) {
             if self.stopping.is_none() {
@@ -656,7 +706,7 @@ mod native {
         }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Failed(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Failed,Abandoned(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
@@ -671,18 +721,37 @@ mod native {
                 return Action::Prepared(result,d.path.clone());
             }
             let Some(r)=d.running.as_mut() else{return Action::None};
-            match r.child.try_wait() {
-                Ok(Some(status))=>{d.running=None;Action::Exited(status.success(),d.closing)},
+            // Classify the poll first, then decide; failed polls request stop
+            // immediately (EOF shutdown) and are bounded by ChildWatch.
+            enum Outcome {Exited(bool),Running(&'static str),Unconfirmed,Unrecoverable}
+            let outcome=match r.child.try_wait() {
+                Ok(Some(status))=>{
+                    r.watch.tick(super::ChildPoll::Exited(status.success()),Instant::now());
+                    Outcome::Exited(status.success())
+                },
                 Ok(None)=>{
-                    if let Some(at)=r.stopping {
-                        Action::Status(if at.elapsed()>Duration::from_secs(10) {
+                    r.watch.tick(super::ChildPoll::Running,Instant::now());
+                    Outcome::Running(if let Some(at)=r.stopping {
+                        if at.elapsed()>Duration::from_secs(10) {
                             "Still stopping. Restart disabled until receiver exits."
-                        }else{"Stopping receiver..."})
+                        }else{"Stopping receiver..."}
                     }else {
-                        Action::Status(r.phase.lock().map(|p|p.label()).unwrap_or("Receiver running; status unavailable"))
+                        r.phase.lock().map(|p|p.label()).unwrap_or("Receiver running; status unavailable")
+                    })
+                },
+                Err(_)=>{
+                    r.stop();
+                    match r.watch.tick(super::ChildPoll::Unavailable,Instant::now()) {
+                        super::ChildTick::Unrecoverable=>Outcome::Unrecoverable,
+                        _=>Outcome::Unconfirmed,
                     }
                 },
-                Err(_)=>{r.stop();Action::Failed(d.closing)},
+            };
+            match outcome {
+                Outcome::Exited(success)=>{d.running=None;Action::Exited(success,d.closing)},
+                Outcome::Running(msg)=>Action::Status(msg),
+                Outcome::Unconfirmed=>{if d.closing {d.running=None;Action::Abandoned(true)}else{Action::Failed}},
+                Outcome::Unrecoverable=>{d.running=None;Action::Abandoned(d.closing)},
             }
         });
         let show=CURRENT.with(|cell|cell.borrow().as_ref().and_then(|d|d.running.as_ref()).is_some_and(|r|r.show_control.swap(false,Ordering::AcqRel)));
@@ -734,11 +803,20 @@ mod native {
                     receiver_status(h, if success {"Stopped. Ready to start."}else{"Receiver exited with an error. Check diagnostic logs, then retry."});
                 }
             },
-            Action::Failed(close)=>{
+            Action::Failed=>{
                 controls(h,true,true);
-                set(h,STATUS,"Cannot query receiver; stop requested. Restart disabled.");
+                set(h,STATUS,"Cannot query receiver status; stop requested. Waiting for receiver exit...");
+            },
+            Action::Abandoned(close)=>{
+                // Bounded recovery reached: the supervised child handle stopped
+                // answering status polls and was asked to stop via pipe EOF.
+                // Return the dialog to an idle state instead of staying
+                // disabled forever; restarting stays a deliberate user action.
+                controls(h,false,false);
+                const MESSAGE:&'static str="Receiver exit could not be confirmed; a stop was requested. Verify no CatPlay receiver is still running (system tray or Task Manager) before starting again.";
+                receiver_status(h,MESSAGE);
                 if close {
-                    alert(h,"Cannot confirm receiver exit. The stop pipe is closed; verify the old receiver has exited before launching again.");
+                    alert(h,MESSAGE);
                     unsafe{let _=win::EndDialog(h,0);}
                 }
             },
@@ -1508,6 +1586,41 @@ pub fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {nati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_watch_requests_stop_then_recovers_after_bounded_window() {
+        let mut watch=ChildWatch::default();
+        let t0=Instant::now();
+        // Early poll failures stay within the bounded wait (stop already requested).
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0),ChildTick::Unconfirmed);
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+Duration::from_secs(5)),ChildTick::Unconfirmed);
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+POLL_FAILURE_RECOVERY_WINDOW-Duration::from_millis(1)),ChildTick::Unconfirmed);
+        // Past the window the dialog must recover instead of staying disabled.
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+POLL_FAILURE_RECOVERY_WINDOW),ChildTick::Unrecoverable);
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+POLL_FAILURE_RECOVERY_WINDOW*2),ChildTick::Unrecoverable);
+    }
+
+    #[test]
+    fn child_watch_resets_when_status_polling_recovers() {
+        let mut watch=ChildWatch::default();
+        let t0=Instant::now();
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0),ChildTick::Unconfirmed);
+        assert_eq!(watch.tick(ChildPoll::Running,t0+Duration::from_secs(9)),ChildTick::Running);
+        // A later failure opens a fresh bounded window instead of recovering immediately.
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+Duration::from_secs(9)),ChildTick::Unconfirmed);
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+Duration::from_secs(9)+POLL_FAILURE_RECOVERY_WINDOW),ChildTick::Unrecoverable);
+    }
+
+    #[test]
+    fn child_watch_child_exit_clears_poll_failure_state() {
+        let mut watch=ChildWatch::default();
+        let t0=Instant::now();
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0),ChildTick::Unconfirmed);
+        assert_eq!(watch.tick(ChildPoll::Exited(false),t0+Duration::from_secs(1)),ChildTick::Exited(false));
+        assert_eq!(watch.tick(ChildPoll::Exited(true),t0+Duration::from_secs(2)),ChildTick::Exited(true));
+        assert_eq!(watch.tick(ChildPoll::Unavailable,t0+Duration::from_secs(3)),ChildTick::Unconfirmed);
+    }
+
     #[test]
     fn config_roundtrip_excludes_one_shot_choices_and_secrets() {
         let dir=std::env::temp_dir().join(format!("catplay-setup-{}",std::process::id()));
