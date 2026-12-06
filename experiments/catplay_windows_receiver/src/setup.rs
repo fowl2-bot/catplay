@@ -1220,7 +1220,7 @@ mod native {
             win::WM_TIMER => { if w.0 == 2 { sync_log_view(h, false); } return 1; }
             win::WM_NOTIFY => {
                 let nmhdr = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMHDR) };
-                if nmhdr.code == 0xFFFF_FF4Bu32 { // LVN_GETDISPINFOW
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_GETDISPINFOW {
                     let disp = unsafe { &mut *(l.0 as *mut windows::Win32::UI::Controls::NMLVDISPINFOW) };
                     let item = unsafe { &mut disp.item };
                     if (item.mask.0 & 0x0001 /*LVIF_TEXT*/) != 0 {
@@ -1235,16 +1235,20 @@ mod native {
                     }
                     return 0;
                 }
-                // Pause follow when the user inspects old rows via keyboard or selection.
-                if nmhdr.code == 0xFFFF_FFD3u32 /*LVN_KEYDOWN*/ {
+                // Pause follow when the user inspects old rows via keyboard, selection, or scrollbar.
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_KEYDOWN {
                     pause_follow(h);
                     return 0;
                 }
-                if nmhdr.code == 0xFFFF_FF9Bu32 /*LVN_ITEMCHANGED*/ {
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_ITEMCHANGED {
                     let changed = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::NMLISTVIEW) };
                     let state_changed = (changed.uChanged & 0x00000008 /*LVIF_STATE*/) != 0;
                     let selected = (changed.uNewState & 0x0002 /*LVIS_SELECTED*/) != 0;
                     if state_changed && selected { pause_follow(h); }
+                    return 0;
+                }
+                if nmhdr.code == windows::Win32::UI::Controls::LVN_BEGINSCROLL {
+                    pause_follow(h);
                     return 0;
                 }
                 return 0;
@@ -1379,6 +1383,83 @@ mod native {
         LOG_VIEWER.with(|cell| { cell.borrow_mut().take(); });
         if result == -1 { return Err(std::io::Error::last_os_error().into()); }
         Ok(())
+    }
+
+    // The chooser only sees sanitized display names and returns an index.
+    // The caller owns the enumerated identities and re-verifies the selected
+    // peer before saving it. No device is preselected.
+    struct ListPicker {
+        names: Vec<String>,
+        empty_hint: String,
+    }
+    thread_local! { static LIST_PICKER: RefCell<Option<ListPicker>> = const { RefCell::new(None) }; }
+    unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
+        match msg {
+            win::WM_INITDIALOG => {
+                let populated=if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
+                    LIST_PICKER.with(|picker| picker.borrow().as_ref().is_some_and(|p| p.names.iter().enumerate().all(|(index,name)| {
+                        let text=wide(&format!("{}. {}",index+1,name));
+                        unsafe{win::SendMessageW(list,0x0180,WPARAM(0),LPARAM(text.as_ptr() as isize)).0==index as isize}
+                    })))
+                } else {false};
+                if !populated || unsafe{win::SetTimer(h,2,250,None)}==0 {
+                    alert(h,"Could not populate the selection list.");
+                    unsafe{let _=win::EndDialog(h,0);}
+                }
+                1
+            }
+            win::WM_TIMER=>{if catplay_desktop::bootstrap::shutdown_requested(){unsafe{let _=win::EndDialog(h,0);}}1}
+            win::WM_DESTROY=>{unsafe{let _=win::KillTimer(h,2);}1}
+            win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
+                START => {
+                    if let Ok(list)=unsafe{win::GetDlgItem(h,PHONE_LIST)} {
+                        let index=unsafe{win::SendMessageW(list,0x0188,WPARAM(0),LPARAM(0)).0};
+                        if index>=0 {unsafe{let _=win::EndDialog(h,index+1);}}
+                        else {
+                            let hint = LIST_PICKER.with(|picker| picker.borrow().as_ref().map(|p| p.empty_hint.clone()).unwrap_or_else(|| "Select an item before continuing.".into()));
+                            alert(h, &hint);
+                        }
+                    }
+                    1
+                },
+                CANCEL => {unsafe{let _=win::EndDialog(h,0);} 1},
+                _=>0,
+            },
+            win::WM_CLOSE => {unsafe{let _=win::EndDialog(h,0);} 1}
+            _=>0,
+        }
+    }
+    fn pick_from_list(
+        parent: HWND,
+        title: &str,
+        prompt: &str,
+        ok_label: &str,
+        empty_hint: &str,
+        names: &[String],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        let _modal = ModalGuard::enter(parent != HWND::default());
+        let mut v=Vec::new();
+        dword(&mut v,0x80c808c0);dword(&mut v,0);
+        v.extend([4,0,0,280,160,0,0]);v.extend(wide(title));
+        v.push(9);v.extend(wide("Segoe UI"));
+        control(&mut v,-1,STATIC,CHILD,[10,8,260,22],prompt);
+        control(&mut v,PHONE_LIST,0x83,CHILD|TAB|0x00800000|0x00200000|1,[10,32,260,99],"");
+        control(&mut v,START,BUTTON_CLASS,BUTTON|1,[155,139,62,15],ok_label);
+        control(&mut v,CANCEL,BUTTON_CLASS,BUTTON,[222,139,48,15],"Cancel");
+        if v.len()%2!=0{v.push(0);}
+        let t:Vec<u32>=v.chunks_exact(2).map(|w|u32::from(w[0])|(u32::from(w[1])<<16)).collect();
+        LIST_PICKER.with(|picker| *picker.borrow_mut() = Some(ListPicker {
+            names: names.to_vec(),
+            empty_hint: empty_hint.to_owned(),
+        }));
+        let result=unsafe{win::DialogBoxIndirectParamW(windows::Win32::Foundation::HINSTANCE::default(),
+            t.as_ptr().cast::<DLGTEMPLATE>(),parent,Some(phone_proc),LPARAM(0))};
+        LIST_PICKER.with(|picker| { picker.borrow_mut().take(); });
+        if result<0{return Err(std::io::Error::last_os_error().into());}
+        if result==0{return Ok(None);}
+        let index=(result-1) as usize;
+        if index>=names.len(){return Err("Invalid selection".into());}
+        Ok(Some(index))
     }
     pub(super) fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {
         pick_from_list(
