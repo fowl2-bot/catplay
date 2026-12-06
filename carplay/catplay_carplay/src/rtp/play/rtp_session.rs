@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(ring.written, 4);
         assert_eq!(ring.readable, 4);
         assert!(ring.capacity >= 4);
-        assert_eq!(ring.overflow.total(), 0);
+        assert_eq!(ring.overflow, 0);
     }
 
     #[tokio::test]

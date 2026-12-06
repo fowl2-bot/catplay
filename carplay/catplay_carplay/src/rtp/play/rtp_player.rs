@@ -184,9 +184,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
         if ts < last_decoded_ts {
             // This is informative for modern streams (supports_high_accuracy_timestamps) but super spammy for legacy streams
             // where iOS spams us with retransmissions constantly as a redundancy
-            if self.diag {
-                self.late_packets = self.late_packets.saturating_add(1);
-            }
+            self.late_packets = self.late_packets.saturating_add(1);
             if self.is_legacy_buffering_stream {
                 debug!("Ignored late packet: {ts} vs {last_decoded_ts}");
             } else {
@@ -200,9 +198,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
             // we need to write a silence frame, repeated by the size of the gap.
             if ts_delta > 0 {
                 debug!("Before decoding, fill gap of {ts_delta}");
-                if self.diag {
-                    self.gap_frames_total = self.gap_frames_total.saturating_add(ts_delta as u64);
-                }
+                self.gap_frames_total = self.gap_frames_total.saturating_add(ts_delta as u64);
                 self.write_silence_gap(ts_delta as _);
             } else {
                 trace!("No gap fill required");
@@ -234,9 +230,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
 
         match decoded {
             Err(err) => {
-                if self.diag {
-                    self.decode_errors = self.decode_errors.saturating_add(1);
-                }
+                self.decode_errors = self.decode_errors.saturating_add(1);
                 warn!("Ignoring packet ts={ts}, failed decode: {err}");
             }
             Ok((decoded_samples, consumed)) => {
@@ -280,10 +274,8 @@ impl<T: AudioDecoder> RtpPlayer<T> {
                         }
                     }
                 }
-                if self.diag {
-                    self.decoded_packets = self.decoded_packets.saturating_add(1);
-                    self.decoded_samples_total = self.decoded_samples_total.saturating_add(decoded_samples as u64);
-                }
+                self.decoded_packets = self.decoded_packets.saturating_add(1);
+                self.decoded_samples_total = self.decoded_samples_total.saturating_add(decoded_samples as u64);
 
                 let stat = self.ring.stat().as_audio_stats(
                     self.decoder.output_type().sample_rate as _,
@@ -297,9 +289,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
                 );
 
                 if !stat.overflow.is_zero() {
-                    if self.diag {
-                        self.overflow_events = self.overflow_events.saturating_add(1);
-                    }
+                    self.overflow_events = self.overflow_events.saturating_add(1);
                     warn!("RTP player queue overflown after decode, is remote flooding us? Is audio player keeping up? {stat:?}");
                 }
 

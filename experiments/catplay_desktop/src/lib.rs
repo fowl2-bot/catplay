@@ -53,20 +53,15 @@ pub struct SourceDiagnostics {
     pub video_queue_residence_max_us: u64,
     pub main_pcm_short_frames: u64,
     pub alt_pcm_short_frames: u64,
+    pub main_pcm_underrun_events: u64,
+    pub alt_pcm_underrun_events: u64,
     pub pcm_lock_misses: u64,
-    // Audio latency / xrun instrumentation (default-off; counters are cheap/always-on).
-    pub main_pcm_underrun_frames: u64,
-    pub alt_pcm_underrun_frames: u64,
     pub main_ring_readable_samples: u64,
     pub alt_ring_readable_samples: u64,
     pub main_ring_capacity_samples: u64,
     pub alt_ring_capacity_samples: u64,
     pub main_ring_overflow_samples: u64,
     pub alt_ring_overflow_samples: u64,
-    pub output_callback_count: u64,
-    pub output_callback_short_frames: u64,
-    pub output_underrun_callbacks: u64,
-    pub output_stream_error_count: u64,
 }
 
 /// Permission/lease status, including capture gate running (not a signal-quality claim).

@@ -769,12 +769,10 @@ fn sample_json(s: &Sample) -> Value {
             "queue_pts_span_us":d.video_queue_pts_span_us,"queue_residence_max_us":d.video_queue_residence_max_us,
             "overflows":d.video_overflows,"awaiting_keyframe":d.video_awaiting_keyframe,"invalid_timestamps":d.video_invalid_timestamps,
             "pcm_main_short_frames":d.main_pcm_short_frames,"pcm_alt_short_frames":d.alt_pcm_short_frames,"pcm_lock_misses":d.pcm_lock_misses,
-            "pcm_main_underrun_frames":d.main_pcm_underrun_frames,"pcm_alt_underrun_frames":d.alt_pcm_underrun_frames,
+            "pcm_main_underrun_events":d.main_pcm_underrun_events,"pcm_alt_underrun_events":d.alt_pcm_underrun_events,
             "main_ring_readable_samples":d.main_ring_readable_samples,"alt_ring_readable_samples":d.alt_ring_readable_samples,
             "main_ring_capacity_samples":d.main_ring_capacity_samples,"alt_ring_capacity_samples":d.alt_ring_capacity_samples,
-            "main_ring_overflow_samples":d.main_ring_overflow_samples,"alt_ring_overflow_samples":d.alt_ring_overflow_samples,
-            "output_callback_count":d.output_callback_count,"output_callback_short_frames":d.output_callback_short_frames,
-            "output_underrun_callbacks":d.output_underrun_callbacks,"output_stream_error_count":d.output_stream_error_count})),
+            "main_ring_overflow_samples":d.main_ring_overflow_samples,"alt_ring_overflow_samples":d.alt_ring_overflow_samples})),
         "session":s.session.map(|x|json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
             "active_display":x.active_display,"main":x.main,"alt":x.alt,"main_owned":x.main_owned,"alt_owned":x.alt_owned,
             "microphone_enabled":x.microphone_enabled,"microphone_negotiated":x.microphone_negotiated,"generation":x.generation,
@@ -987,15 +985,11 @@ mod render {
                     if let Some(d) = d {
                         row("Main PCM short frames", d.main_pcm_short_frames.to_string());
                         row("Alt PCM short frames", d.alt_pcm_short_frames.to_string());
-                        row("Main PCM underrun frames", d.main_pcm_underrun_frames.to_string());
-                        row("Alt PCM underrun frames", d.alt_pcm_underrun_frames.to_string());
+                        row("Main PCM underrun events", d.main_pcm_underrun_events.to_string());
+                        row("Alt PCM underrun events", d.alt_pcm_underrun_events.to_string());
                         row("PCM lock misses", d.pcm_lock_misses.to_string());
-                        row("Main ring readable/cap/ovf", format!("{}/{}/{}", d.main_ring_readable_samples, d.main_ring_capacity_samples, d.main_ring_overflow_samples));
-                        row("Alt ring readable/cap/ovf", format!("{}/{}/{}", d.alt_ring_readable_samples, d.alt_ring_capacity_samples, d.alt_ring_overflow_samples));
-                        row("Output callback count", d.output_callback_count.to_string());
-                        row("Output callback short frames", d.output_callback_short_frames.to_string());
-                        row("Output underrun callbacks", d.output_underrun_callbacks.to_string());
-                        row("Output stream errors", d.output_stream_error_count.to_string());
+                        row("Main ring readable/cap/ovf", format!("{}/{}", d.main_ring_readable_samples, d.main_ring_capacity_samples, d.main_ring_overflow_samples));
+                        row("Alt ring readable/cap/ovf", format!("{}/{}", d.alt_ring_readable_samples, d.alt_ring_capacity_samples, d.alt_ring_overflow_samples));
                     }
                 }
                 Page::Capabilities => {
