@@ -133,6 +133,12 @@ impl AirPlayServer {
     }
 
     pub fn start_inviting(&mut self) -> bool {
+        self.start_inviting_to(None)
+    }
+
+    /// A pinned invitation uses the selected Bluetooth peer as a routing hint.
+    /// This is not a substitute for authenticated session admission.
+    pub fn start_inviting_to(&mut self, target_peer: Option<MacAddr6>) -> bool {
         let Some(bonjour) = self.bonjour.as_ref() else {
             return false;
         };
@@ -140,12 +146,12 @@ impl AirPlayServer {
             return false;
         };
 
-        if self.inviter.is_some() {
+        if self.inviter.as_ref().is_some_and(|inviter| inviter.target_peer() == target_peer) {
             return true;
         }
 
-        self.inviter
-            .replace(CarPlayInviter::with_bonjour(bonjour, self.mac_addr, bonjour_entry.clone()));
+        self.inviter.take();
+        self.inviter = Some(CarPlayInviter::with_target(bonjour, self.mac_addr, bonjour_entry.clone(), target_peer));
         true
     }
 

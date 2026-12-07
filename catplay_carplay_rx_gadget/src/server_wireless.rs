@@ -829,6 +829,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::Passive.into();
                 }
 
+                #[cfg(windows)]
+                server.start_inviting_to(self.allowed_peer);
+                #[cfg(not(windows))]
                 server.start_inviting();
                 LocalState::Inviting.into()
             }
