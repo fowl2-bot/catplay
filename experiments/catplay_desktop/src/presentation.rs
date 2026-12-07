@@ -44,6 +44,11 @@ impl ToolWindow {
     fn edges(&self) -> Vec<Key> {
         if self.focused() { self.window.get_keys_pressed(KeyRepeat::No) } else { Vec::new() }
     }
+    fn key_with_modifiers(&self, key: Key) -> crate::ui::UiKey {
+        if key == Key::Tab && self.focused()
+            && (self.window.is_key_down(Key::LeftShift) || self.window.is_key_down(Key::RightShift))
+        { crate::ui::UiKey::BackTab } else { key.into() }
+    }
     fn repeats(&self, edges: &[Key]) -> Vec<Key> {
         if !self.focused() { return Vec::new(); }
         self.window.get_keys_pressed(KeyRepeat::Yes).into_iter()
@@ -1085,12 +1090,12 @@ fn run_source_combined(
                     }
                     action
                 } else { crate::ui::UiAction::None };
-                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((k, false))))
+                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((settings_window.as_ref().map_or_else(|| (*k).into(), |tool| tool.key_with_modifiers(**k)), false))))
                     .chain(setting_repeats.iter().map(|k| Some((k, true)))) {
                     let action=match input {
                         None => mouse_action,
                         Some((key,true)) => panel.handle_key_repeat((*key).into()),
-                        Some((key,false)) => panel.handle_key((*key).into()),
+                        Some((key,false)) => panel.handle_key(key),
                     };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {
