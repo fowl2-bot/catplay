@@ -1860,6 +1860,52 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_desktops_isolate_same_numeric_ids_and_revocation() {
+        let a = Desktop::new();
+        let b = Desktop::new();
+        let session_a = setup_session(&a);
+        let session_b = setup_session(&b);
+        // Numeric IDs are intentionally allowed to overlap across receivers.
+        assert_eq!(session_a, session_b);
+        let setup_screen = |d: &Desktop| {
+            let mut s = d.0.lock().unwrap();
+            s.configured = true;
+            let id = s.next();
+            s.screen = Some(id);
+            s.reset_video();
+            s.video_generation.unwrap()
+        };
+        let generation_a = setup_screen(&a);
+        let generation_b = setup_screen(&b);
+        assert_eq!(generation_a, generation_b);
+        let (_, audio_a, mut player_a, mut pcm_a) = open_player(&a, AudioRole::Main, StreamType::MainAudio, pcm(48000,2), 16);
+        let (_, audio_b, mut player_b, mut pcm_b) = open_player(&b, AudioRole::Main, StreamType::MainAudio, pcm(48000,2), 16);
+        assert_eq!(audio_a,audio_b);
+        player_a.on_event(AudioPlayerEvent::Start);
+        player_b.on_event(AudioPlayerEvent::Start);
+        pcm_a.write(&[1,2,3,4]);
+        pcm_b.write(&[5,6,7,8]);
+        let mut out = [0;4];
+        a.read_pcm(audio_a,&mut out);
+        assert_eq!(out,[1,2,3,4]);
+        b.read_pcm(audio_b,&mut out);
+        assert_eq!(out,[5,6,7,8]);
+        assert!(a.is_projection_active() && b.is_projection_active());
+        a.decoder_failed(generation_a);
+        assert!(!a.is_current(generation_a));
+        assert!(b.is_current(generation_b));
+        let mut receiver_a = Receiver { desktop:a.clone(), id:Some(session_a) };
+        receiver_a.stop();
+        assert!(!a.is_projection_active());
+        assert!(b.is_projection_active() && b.is_current(generation_b));
+        pcm_b.write(&[9,10,11,12]);
+        a.read_pcm(audio_a,&mut out);
+        assert_eq!(out,[0;4]);
+        b.read_pcm(audio_b,&mut out);
+        assert_eq!(out,[9,10,11,12]);
+    }
+
+    #[test]
     fn closed_session_never_presents_or_sends_input() {
         let d = Desktop::new();
         assert!(d.pop_video().is_none());
