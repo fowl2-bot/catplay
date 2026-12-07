@@ -90,3 +90,26 @@ impl Drop for RestrictedSessionGuard {
         self.0.store(false, Ordering::Release);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_reservations_are_instance_scoped() {
+        let a = AirPlayServerShared::new();
+        let a_alias = a.clone();
+        let b = AirPlayServerShared::new();
+        let first = a.lock_restricted().expect("first receiver");
+        let second = b.lock_restricted().expect("independent receiver");
+        assert!(a_alias.lock_restricted().is_none());
+        assert!(b.lock_restricted().is_none());
+        drop(first);
+        let replacement = a.lock_restricted().expect("first receiver released");
+        assert!(b.lock_restricted().is_none());
+        drop(second);
+        assert!(b.lock_restricted().is_some());
+        assert!(a_alias.lock_restricted().is_none());
+        drop(replacement);
+    }
+}
