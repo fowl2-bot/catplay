@@ -160,6 +160,12 @@ impl TcpSession for ScreenReceiverSession {
 
                 if let Some(stats) = self.bitstream.as_mut() {
                     if let Some(chunks) = frame.nal_offsets.as_ref() {
+                        for c in chunks {
+                            if let Some(nal) = c.prefix_start.checked_add(c.prefix_len)
+                                .and_then(|start| start.checked_add(c.data_size).and_then(|end| frame.data.get(start..end))) {
+                                stats.observe_nal(nal);
+                            }
+                        }
                         stats.observe(chunks.iter().filter_map(|c| {
                             let start = c.prefix_start.checked_add(c.prefix_len)?;
                             let end = start.checked_add(c.data_size)?;
@@ -189,6 +195,15 @@ impl TcpSession for ScreenReceiverSession {
                     eprintln!("video_wire_config: codec={} width={} height={} parameter_set_bytes={} nal_length_size={}",
                         if config.hevc {"hevc"} else {"h264"}, config.width, config.height,
                         config.avcc.sps_pps.len(), config.avcc.nal_size_len);
+                    // Limit config inspection independently of the video parser.
+                    // No payloads or per-slice logs, and no extra work when disabled.
+                    for chunk in crate::video::AnnexBIter::annexb(&config.avcc.sps_pps).take(64) {
+                        let Ok(c) = chunk else { break; };
+                        if let Some(nal) = c.prefix_start.checked_add(c.prefix_len)
+                            .and_then(|start| start.checked_add(c.data_size).and_then(|end| config.avcc.sps_pps.get(start..end))) {
+                            crate::video::topology::log_parameter_set(config.hevc, nal);
+                        }
+                    }
                     self.bitstream = Some(BitstreamStats::new(config.hevc));
                 }
                 self.sink.set_avcc_config(config.clone()).await?;

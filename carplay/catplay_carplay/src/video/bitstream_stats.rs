@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct BitstreamStats {
     hevc: bool,
+    topology: super::topology::Topology,
     frames: u64,
     bytes: u64,
     nals: [u64; 64],
@@ -19,10 +20,14 @@ pub(crate) struct BitstreamStats {
 impl BitstreamStats {
     pub(crate) fn new(hevc: bool) -> Self {
         Self {
-            hevc, frames: 0, bytes: 0, nals: [0; 64], multi_vcl: 0, max_vcl: 0,
+            hevc, topology: Default::default(), frames: 0, bytes: 0, nals: [0; 64], multi_vcl: 0, max_vcl: 0,
             invalid_headers: 0, last_random_access: None, min_gap: None,
             max_gap: None, logged: None,
         }
+    }
+
+    pub(crate) fn observe_nal(&mut self, nal: &[u8]) {
+        self.topology.observe(self.hevc, nal);
     }
 
     pub(crate) fn observe(&mut self, nal_headers: impl Iterator<Item = (u8, Option<u8>)>, bytes: usize, pts: Instant) {
@@ -56,9 +61,9 @@ impl BitstreamStats {
             return;
         }
         self.logged = Some(now);
-        eprintln!("video_wire_bitstream: codec={} access_units={} bytes={} multi_vcl={} max_vcl={} invalid_headers={} nal_counts_by_type={:?} random_access_gap_min_ms={:?} random_access_gap_max_ms={:?}",
+        eprintln!("video_wire_bitstream: codec={} access_units={} bytes={} multi_vcl={} max_vcl={} invalid_headers={} nal_counts_by_type={:?} random_access_gap_min_ms={:?} random_access_gap_max_ms={:?} topology={:?}",
             if self.hevc {"hevc"} else {"h264"}, self.frames, self.bytes, self.multi_vcl, self.max_vcl, self.invalid_headers,
-            &self.nals[..if self.hevc {64} else {32}], self.min_gap.map(|d|d.as_millis()), self.max_gap.map(|d|d.as_millis()));
+            &self.nals[..if self.hevc {64} else {32}], self.min_gap.map(|d|d.as_millis()), self.max_gap.map(|d|d.as_millis()), self.topology);
     }
 }
 
