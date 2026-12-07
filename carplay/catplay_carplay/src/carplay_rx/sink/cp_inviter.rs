@@ -13,6 +13,7 @@ pub struct CarPlayInviter {
     _bonjour: Bonjour,
     _entry: BonjourEntryHandle,
     _mac_addr: MacAddr6,
+    target_peer: Option<MacAddr6>,
     _task: AbortOnDropHandle<()>,
 }
 
@@ -23,17 +24,24 @@ impl CarPlayInviter {
     }
 
     pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) -> Self {
-        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone()));
+        Self::with_target(bonjour, mac_addr, entry, None)
+    }
+
+    pub(super) fn with_target(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, target_peer: Option<MacAddr6>) -> Self {
+        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone(), target_peer));
 
         Self {
             _bonjour: bonjour.clone(),
             _task: task,
             _mac_addr: mac_addr,
+            target_peer,
             _entry: entry,
         }
     }
 
-    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) {
+    pub(super) fn target_peer(&self) -> Option<MacAddr6> { self.target_peer }
+
+    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, target_peer: Option<MacAddr6>) {
         const TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_ATTEMPTS: usize = 5;
         const RETRY_DELAY: Duration = Duration::from_millis(1000);
@@ -45,10 +53,9 @@ impl CarPlayInviter {
 
         // Possibly sleep here after watch is started to differentiate between 1 vs >1 phones on first iteration?
 
-        loop {
-            let b = recv.borrow().clone();
-            // Forcefully select first phone for now
-            let phone = b.iter().next();
+        'discover: loop {
+            let b = recv.borrow_and_update().clone();
+            let phone = select_peer(b.iter(), target_peer, |phone| phone.1.entry.data.id.as_str());
 
             if let Some(phone) = phone {
                 // For some reason, iPhone often loses or discards our initial Bonjour advertisement
@@ -70,11 +77,15 @@ impl CarPlayInviter {
                 let client = CarPlayCtrlClient::new(&phone.1.entry);
                 let hostname = &phone.1.entry.meta.hostname;
 
-                // Note that id is guaranteed to be a Bluetooth ID of the phone
-                let _id = &phone.1.entry.data.id;
+                // The Bonjour ID is a routing hint, not authenticated identity.
                 for i in 0..MAX_ATTEMPTS {
                     debug!("Inviting client(attempt {}/{}): {:?}", i + 1, MAX_ATTEMPTS, hostname);
                     select! {
+                        biased;
+                        changed = recv.changed() => {
+                            if changed.is_err() { return; }
+                            continue 'discover;
+                        }
                         result = client.connect(&mac_addr, TIMEOUT) => {
                             match result {
                                 Ok(_) => { debug!("Invite accepted by {}", hostname); break },
@@ -84,17 +95,14 @@ impl CarPlayInviter {
                             }
                         }
 
-                        Ok(_) = recv.changed() => {
-                            debug!("Interrupting, because a change was detected");
-                        }
                     }
                 }
             }
 
             select! {
                 _ = sleep(RETRY_DELAY) => {}
-                Ok(_) = recv.changed() => {
-                    debug!("Interrupting, because a change was detected");
+                changed = recv.changed() => {
+                    if changed.is_err() { return; }
                 }
             }
         }
@@ -104,5 +112,34 @@ impl CarPlayInviter {
 impl Drop for CarPlayInviter {
     fn drop(&mut self) {
         debug!("Dropped CarPlayInviter!");
+    }
+}
+
+// Preserve existing unpinned discovery, but never fall back to another peer
+// for a pinned receiver. Multiple entries claiming the same ID are ambiguous.
+fn select_peer<'a, T: 'a>(
+    mut entries: impl Iterator<Item = T>,
+    target: Option<MacAddr6>,
+    id: impl Fn(&T) -> &'a str,
+) -> Option<T> {
+    let Some(target) = target else { return entries.next(); };
+    let mut matches = entries.filter(|entry| id(entry).parse::<MacAddr6>().ok() == Some(target));
+    let first = matches.next()?;
+    if matches.next().is_some() { return None; }
+    Some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selected_peer_never_falls_back_or_accepts_ambiguous_id() {
+        let target: MacAddr6 = "02:11:22:33:44:55".parse().unwrap();
+        let choose = |entries: &[&'static str], target| select_peer(entries.iter().copied(), target, |id| *id);
+        assert_eq!(choose(&["02:11:22:33:44:66","02:11:22:33:44:55"], Some(target)), Some("02:11:22:33:44:55"));
+        assert_eq!(choose(&["invalid","02:11:22:33:44:66"], Some(target)), None);
+        assert_eq!(choose(&["02:11:22:33:44:55","02:11:22:33:44:55"], Some(target)), None);
+        assert_eq!(choose(&["02:11:22:33:44:66","02:11:22:33:44:55"], None), Some("02:11:22:33:44:66"));
+        assert_eq!(choose(&[], Some(target)), None);
     }
 }
