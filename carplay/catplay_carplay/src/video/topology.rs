@@ -31,6 +31,14 @@ impl Bits {
         }
         Some(v)
     }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.pos = self.pos.checked_add(n)?;
+        (self.pos <= self.len*8).then_some(())
+    }
+    fn se(&mut self) -> Option<i64> {
+        let code = i64::from(self.ue()?);
+        Some(if code % 2 == 0 { -(code/2) } else { (code+1)/2 })
+    }
     fn bit(&mut self) -> Option<bool> { Some(self.read(1)? != 0) }
     fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
@@ -40,6 +48,90 @@ impl Bits {
         }
         ((1u32<<zeros)-1).checked_add(self.read(zeros)?)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AvcSps {
+    pub profile: u32,
+    pub constraints: u32,
+    pub level: u32,
+    pub sps: u32,
+    pub chroma: u32,
+    pub separate_colour_plane: bool,
+    pub luma_bits: u32,
+    pub chroma_bits: u32,
+    pub frame_num_bits: u32,
+    pub poc_type: u32,
+    pub poc_lsb_bits: Option<u32>,
+    pub max_refs: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub frame_only: bool,
+    pub mbaff: bool,
+}
+fn skip_avc_scaling_list(b: &mut Bits, size: usize) -> Option<()> {
+    let mut last = 8i64;
+    let mut next = 8i64;
+    for _ in 0..size {
+        if next != 0 { next = (last + b.se()?).rem_euclid(256); }
+        if next != 0 { last = next; }
+    }
+    Some(())
+}
+pub(crate) fn avc_sps(nal: &[u8]) -> Option<AvcSps> {
+    if nal.first()? & 0x9f != 7 { return None; }
+    let mut b = Bits::from_ebsp(&nal[1..])?;
+    let profile = b.read(8)?;
+    let constraints = b.read(8)?;
+    let level = b.read(8)?;
+    let sps = b.ue()?;
+    if sps > 31 { return None; }
+    let (mut chroma, mut separate_colour_plane, mut luma_bits, mut chroma_bits) = (1,false,8,8);
+    if matches!(profile, 44|83|86|100|110|118|122|128|134|135|138|139|144|244) {
+        chroma = b.ue()?;
+        if chroma > 3 { return None; }
+        if chroma == 3 { separate_colour_plane = b.bit()?; }
+        luma_bits = b.ue()?.checked_add(8)?;
+        chroma_bits = b.ue()?.checked_add(8)?;
+        if luma_bits > 14 || chroma_bits > 14 { return None; }
+        b.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if b.bit()? {
+            for i in 0..if chroma == 3 {12} else {8} {
+                if b.bit()? { skip_avc_scaling_list(&mut b, if i<6 {16} else {64})?; }
+            }
+        }
+    } else if !matches!(profile, 66|77|88) {
+        return None; // unknown profile: do not assume baseline syntax
+    }
+    let frame_num_bits = b.ue()?.checked_add(4)?;
+    if frame_num_bits > 16 { return None; }
+    let poc_type = b.ue()?;
+    let mut poc_lsb_bits = None;
+    match poc_type {
+        0 => {
+            let n = b.ue()?.checked_add(4)?;
+            if n > 16 { return None; }
+            poc_lsb_bits = Some(n);
+        }
+        1 => {
+            b.bit()?; b.se()?; b.se()?;
+            let cycle = b.ue()?;
+            if cycle > 255 { return None; }
+            for _ in 0..cycle { b.se()?; }
+        }
+        2 => {}
+        _ => return None,
+    }
+    let max_refs = b.ue()?;
+    if max_refs > 16 { return None; }
+    b.bit()?; // gaps_in_frame_num_value_allowed_flag
+    let coded_width = b.ue()?.checked_add(1)?.checked_mul(16)?;
+    let map_height = b.ue()?.checked_add(1)?.checked_mul(16)?;
+    let frame_only = b.bit()?;
+    let mbaff = if !frame_only { b.bit()? } else { false };
+    let coded_height = map_height.checked_mul(if frame_only {1} else {2})?;
+    Some(AvcSps {profile,constraints,level,sps,chroma,separate_colour_plane,luma_bits,chroma_bits,
+        frame_num_bits,poc_type,poc_lsb_bits,max_refs,coded_width,coded_height,frame_only,mbaff})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +175,75 @@ fn hevc_kind(nal: &[u8]) -> Option<u8> {
     // Only base layer; do not interpret multilayer extension headers.
     if first&0x81 != 0 || second&0xf8 != 0 || second&7 == 0 { return None; }
     Some((first>>1)&63)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HevcSps {
+    pub profile_space: u32,
+    pub profile: u32,
+    pub tier: bool,
+    pub level: u32,
+    pub sps: u32,
+    pub chroma: u32,
+    pub separate_colour_plane: bool,
+    pub luma_bits: u32,
+    pub chroma_bits: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub poc_lsb_bits: u32,
+    pub temporal_layers: u32,
+    pub max_dpb_pictures: u32,
+    pub max_reorder_pictures: u32,
+    pub ctb_size: u32,
+}
+pub(crate) fn hevc_sps(nal: &[u8]) -> Option<HevcSps> {
+    if hevc_kind(nal)? != 33 { return None; }
+    let mut b = Bits::from_ebsp(&nal[2..])?;
+    b.skip(4)?; // sps_video_parameter_set_id
+    let layers_minus_one = b.read(3)?;
+    if layers_minus_one > 6 { return None; }
+    b.bit()?; // temporal_id_nesting_flag
+    let profile_space = b.read(2)?;
+    let tier = b.bit()?;
+    let profile = b.read(5)?;
+    b.skip(32+48)?; // compatibility and constraint flags
+    let level = b.read(8)?;
+    let mut flags = [(false,false);7];
+    for item in flags.iter_mut().take(layers_minus_one as usize) {
+        *item = (b.bit()?,b.bit()?);
+    }
+    if layers_minus_one>0 { b.skip((8-layers_minus_one as usize)*2)?; }
+    for &(profile_present,level_present) in flags.iter().take(layers_minus_one as usize) {
+        if profile_present { b.skip(88)?; }
+        if level_present { b.skip(8)?; }
+    }
+    let sps = b.ue()?;
+    let chroma = b.ue()?;
+    if sps>15 || chroma>3 { return None; }
+    let separate_colour_plane = chroma==3 && b.bit()?;
+    let coded_width = b.ue()?;
+    let coded_height = b.ue()?;
+    if coded_width==0 || coded_height==0 { return None; }
+    if b.bit()? { for _ in 0..4 { b.ue()?; } } // conformance window
+    let luma_bits = b.ue()?.checked_add(8)?;
+    let chroma_bits = b.ue()?.checked_add(8)?;
+    let poc_lsb_bits = b.ue()?.checked_add(4)?;
+    if luma_bits>16 || chroma_bits>16 || poc_lsb_bits>16 { return None; }
+    let all_layers = b.bit()?;
+    let (mut max_dpb_pictures,mut max_reorder_pictures)=(0,0);
+    for _ in if all_layers {0} else {layers_minus_one}..=layers_minus_one {
+        let dpb = b.ue()?.checked_add(1)?;
+        let reorder = b.ue()?;
+        b.ue()?; // max_latency_increase_plus1
+        if dpb>16 || reorder>=dpb { return None; }
+        max_dpb_pictures=max_dpb_pictures.max(dpb);
+        max_reorder_pictures=max_reorder_pictures.max(reorder);
+    }
+    let min_cb_log2 = b.ue()?.checked_add(3)?;
+    let ctb_log2 = min_cb_log2.checked_add(b.ue()?)?;
+    if min_cb_log2>6 || !(4..=6).contains(&ctb_log2) { return None; }
+    let ctb_size=1u32<<ctb_log2;
+    Some(HevcSps {profile_space,profile,tier,level,sps,chroma,separate_colour_plane,luma_bits,chroma_bits,
+        coded_width,coded_height,poc_lsb_bits,temporal_layers:layers_minus_one+1,max_dpb_pictures,max_reorder_pictures,ctb_size})
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HevcSlice { pub first: bool, pub pps: u32 }
@@ -162,20 +323,12 @@ pub(crate) fn log_parameter_set(hevc:bool,nal:&[u8]) {
     if hevc {
         if hevc_kind(nal)==Some(34) {eprintln!("video_wire_hevc_pps: {:?}",hevc_pps(nal));}
         if hevc_kind(nal)==Some(33) {
-            // SPS begins with vps id, max sublayers, nesting, profile space/tier/idc.
-            let info=Bits::from_ebsp(&nal[2..]).and_then(|mut b| {
-                b.read(8)?;
-                let profile=b.read(8)?;
-                b.read(32)?; b.read(32)?; b.read(16)?;
-                Some((profile&31,(profile>>5)&1,b.read(8)?))
-            });
-            eprintln!("video_wire_hevc_sps: profile_idc_tier_level={info:?}");
+            eprintln!("video_wire_hevc_sps: {:?}",hevc_sps(nal));
         }
     } else {
         if first&0x9f==8 {eprintln!("video_wire_avc_pps: {:?}",avc_pps(nal));}
         if first&0x9f==7 {
-            let info=Bits::from_ebsp(&nal[1..]).and_then(|mut b| Some((b.read(8)?,b.read(8)?,b.read(8)?)));
-            eprintln!("video_wire_avc_sps: profile_constraints_level={info:?}");
+            eprintln!("video_wire_avc_sps: {:?}",avc_sps(nal));
         }
     }
 }
@@ -201,6 +354,39 @@ mod tests {
         assert!(hevc_slice(&[2,9,0xff]).is_none());
         assert_eq!(hevc_pps(&[0x44,1,0xc0,0x71,0x81,0x12]),Some(HevcPps{pps:0,sps:0,dependent_segments:false,wavefront:false,tiles:None}));
     }
+    #[test]
+    fn hevc_sps_from_native_decode_fixture() {
+        let hex = "42010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1";
+        let bytes: Vec<u8>=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();
+        let s=hevc_sps(&bytes).unwrap();
+        assert_eq!((s.profile,s.chroma,s.luma_bits,s.chroma_bits,s.coded_width,s.coded_height),(1,1,8,8,64,64));
+        assert_eq!(s.max_reorder_pictures,0);
+        assert!(matches!(s.ctb_size,16|32|64));
+        for len in 0..10 { assert!(hevc_sps(&bytes[..len]).is_none()); }
+    }
+    #[test]
+    fn avc_baseline_sps_prefix() {
+        // Original constructed baseline prefix: 40x30 macroblocks, one reference.
+        let mut bits=Vec::new();
+        let mut put=|n:u32,width:usize| { for i in (0..width).rev() { bits.push(((n>>i)&1) as u8); } };
+        put(66,8); put(0,8); put(30,8);
+        // SPS id=0, log2 frame num minus4=0, POC type=0, log2 POC minus4=0.
+        put(0b1111,4);
+        put(0b010,3); // max_num_ref_frames=1
+        put(0,1); // no frame num gaps
+        put(40,11); // ue(39)
+        put(30,9); // ue(29)
+        put(1,1); // frame_mbs_only
+        drop(put);
+        while bits.len()%8!=0 { bits.push(0); }
+        let mut nal=vec![0x67];
+        for chunk in bits.chunks(8) { nal.push(chunk.iter().fold(0u8,|v,&b|(v<<1)|b)); }
+        let s=avc_sps(&nal).unwrap();
+        assert_eq!((s.profile,s.coded_width,s.coded_height,s.max_refs,s.poc_lsb_bits),(66,640,480,1,Some(4)));
+        assert!(s.frame_only && !s.mbaff);
+        assert!(avc_sps(&nal[..4]).is_none());
+    }
+
     #[test]
     fn malformed_and_bounded() {
         assert!(Bits::from_ebsp(&[0,0,3,4]).is_none());
