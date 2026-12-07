@@ -647,18 +647,50 @@ impl SettingsPanel {
     }
 }
 
-/// Draw a static status view using the settings overlay font.
-#[cfg(feature = "desktop")]
-pub(crate) fn render_idle(pixels: &mut [u32], (width, height): (usize, usize), disconnected: bool, has_settings: bool) {
+/// Desktop adaptation of the dongle's native pages and card geometry.
+/// Only report receiver state actually known on the disconnected surface.
+pub(crate) fn render_dashboard(pixels: &mut [u32], (width,height):(usize,usize), disconnected:bool, has_settings:bool, page:crate::dashboard::menu::Page, focus:usize) {
+    use crate::dashboard::{layout::{Geometry,ROWS,BACK,Rect},menu::Page};
     pixels.fill(0xff101820);
-    let scale = (width / 320).min(height / 180).clamp(1, 4);
-    let mut canvas = Canvas { buf: pixels, width, height, scale: scale * 1000, alpha: true };
-    let title = if disconnected { "Projection disconnected" } else { "Waiting for CarPlay" };
-    let hint = if has_settings { "F1 Settings   Esc Exit" } else { "Esc Exit" };
-    let center = |text: &str| (width / scale).saturating_sub(text.chars().count() * 6) / 2;
-    let top = (height / scale).saturating_sub(27) / 2;
-    canvas.draw_text(center(title), top, title, 0xffedf3fa);
-    canvas.draw_text(center(hint), top + 18, hint, 0xff9eb5ce);
+    let Ok(w) = u32::try_from(width) else { return; };
+    let Ok(h) = u32::try_from(height) else { return; };
+    let Some(g) = Geometry::new(w,h,0,0,w,h) else {return;};
+    let scale = (width / 320).min(height / 240).clamp(1,4);
+    let mut canvas = Canvas { buf:pixels,width,height,scale:1000,alpha:true };
+    let text = |canvas: &mut Canvas<'_>, x:usize, y:usize, value:&str, color:u32| {
+        canvas.scale = scale * 1000;
+        canvas.draw_text(x/scale,y/scale,value,color);
+        canvas.scale = 1000;
+    };
+    let title = match page { Page::Home=>"CatPlay", Page::Connections=>"Connections", Page::Diagnostics=>"Diagnostics", Page::About=>"About" };
+    let subtitle = if disconnected { "Projection disconnected" } else { "Waiting for CarPlay" };
+    text(&mut canvas,width*6/100,height*5/100,title,0xffedf3fa);
+    text(&mut canvas,width*6/100,height*14/100,subtitle,0xff9eb5ce);
+    let rows = match page {
+        Page::Home => [("Connections","Projection idle"),("Diagnostics","Receiver status"),("About","CatPlay desktop")],
+        Page::Connections => [("Projection","Not active"),("Phone link","Unknown"),("Wi-Fi / Bluetooth","Unknown")],
+        Page::Diagnostics => [("Screen ownership","Idle"),("Phone transport","Unavailable"),("Receiver Lab","F2")],
+        Page::About => [("Receiver","CatPlay desktop"),("Version",env!("CARGO_PKG_VERSION")),("UI","Native dashboard")],
+    };
+    for (i, (label,value)) in rows.into_iter().enumerate() {
+        let rect = if page==Page::Home { ROWS[i] } else { Rect { x:60,y:220+i as u16*170,w:880,h:150 } };
+        if let Some((x,y,w,h)) = g.pixels(rect) {
+            let (x,y,w,h)=(x as usize,y as usize,w as usize,h as usize);
+            canvas.fill_rect(x,y,w,h,0xff203342);
+            if page==Page::Home && i==focus {canvas.fill_rect(x,y,4.min(w),h,0xff4ac9bb);}
+            text(&mut canvas,x+8*scale,y+h/4,label,0xffedf3fa);
+            text(&mut canvas,x+8*scale,y+h/2,value,0xff9eb5ce);
+        }
+    }
+    if page!=Page::Home {
+        if let Some((x,y,w,h))=g.pixels(BACK) {
+            let (x,y,w,h)=(x as usize,y as usize,w as usize,h as usize);
+            canvas.fill_rect(x,y,w,h,0xff334b60);
+            text(&mut canvas,x+8*scale,y+h/3,"Back",0xffedf3fa);
+        }
+    } else {
+        text(&mut canvas,width*6/100,height*88/100,if has_settings {"F1 Settings  F2 Lab  Enter Select"} else {"F2 Lab  Enter Select"},0xff9eb5ce);
+    }
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -806,17 +838,23 @@ pub(crate) fn glyph(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "desktop")]
     #[test]
     fn idle_views_are_distinct_and_opaque() {
         let size = (320, 180);
         let mut waiting = vec![0; size.0 * size.1];
         let mut disconnected = waiting.clone();
-        super::render_idle(&mut waiting, size, false, true);
-        super::render_idle(&mut disconnected, size, true, true);
+        super::render_dashboard(&mut waiting, size, false, true, crate::dashboard::menu::Page::Home, 0);
+        super::render_dashboard(&mut disconnected, size, true, true, crate::dashboard::menu::Page::Home, 0);
         assert_ne!(waiting, disconnected);
         assert!(waiting.iter().all(|pixel| pixel >> 24 == 0xff));
         assert!(disconnected.iter().all(|pixel| pixel >> 24 == 0xff));
+        let mut focused = waiting.clone();
+        super::render_dashboard(&mut focused, size, false, true, crate::dashboard::menu::Page::Home, 1);
+        assert_ne!(waiting, focused);
+        let mut detail = waiting.clone();
+        super::render_dashboard(&mut detail, size, false, true, crate::dashboard::menu::Page::Connections, 1);
+        assert_ne!(waiting, detail);
+
     }
 
 

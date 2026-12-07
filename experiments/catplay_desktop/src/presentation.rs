@@ -998,6 +998,7 @@ fn run_source_combined(
         let mut projected_before = false;
         let mut idle_pixels = Vec::new();
         let mut idle_stamp = None;
+        let mut dashboard = crate::dashboard::Dashboard::default();
         while window.is_open() && limit.is_none_or(|d| start.elapsed() < d) && !shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             // Each surface owns its own focus and key edges. A tool being open
             // does not block the projection when the projection has focus.
@@ -1591,7 +1592,27 @@ fn run_source_combined(
                 .filter(|_| source.display_size() == (dw, dh))
                 .filter(|f| source.is_current(f.generation) || source.can_retain(f.ownership_epoch))
                 .filter(|f| geometry.accepts_raster(f.width, f.height, f.raster_len()));
-            let idle = source_frame.is_none() && shown.is_none() && !active_projection;
+            let idle = source_frame.is_none() && shown.is_none() && !active_projection && !source.is_projection_active();
+            // Dashboard owns only the idle surface. Reuse the same normalized
+            // menu and half-open pointer geometry as the dongle.
+            let dashboard_focused = window.is_active() && !ui_visible && !modified;
+            dashboard.update(idle, dashboard_focused, mouse_down,
+                window.get_unscaled_mouse_pos(MouseMode::Discard)
+                    .and_then(|p| crate::dashboard::point(window.get_size(),p)));
+            if idle && dashboard_focused {
+                use crate::dashboard::menu::Input;
+                for key in &keys {
+                    if let Some(input) = match key {
+                        Key::Up | Key::Left => Some(Input::Previous),
+                        Key::Down | Key::Right => Some(Input::Next),
+                        Key::Enter => Some(Input::Select),
+                        Key::Backspace => Some(Input::Back),
+                        Key::Home => Some(Input::Home),
+                        _ => None,
+                    } { dashboard.key(input); }
+                }
+            }
+            let (dashboard_page,dashboard_focus) = dashboard.view();
             let mut gpu_handled = false;
             let mut submitted = false;
             let mut submitted_fresh = false;
@@ -1601,13 +1622,13 @@ fn run_source_combined(
                 use crate::gpu_present::Content;
                 let size = window.get_size();
                 let content = if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
-                    else if idle { Content::Idle { disconnected: projected_before } }
+                    else if idle { Content::Idle { disconnected: projected_before, page: dashboard_page as u8, focus: dashboard_focus } }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
                     let ui_pixels = if matches!(content, Content::Idle { .. }) && size.0 > 0 && size.1 > 0 {
                         if size.0 > 7680 || size.1 > 4320 { return Err("projection window too large".into()); }
                         overlay_buf.resize(size.0 * size.1, 0);
-                        crate::ui::render_idle(&mut overlay_buf, size, projected_before, ui.is_some());
+                        crate::ui::render_dashboard(&mut overlay_buf, size, projected_before, ui.is_some(), dashboard_page, dashboard_focus);
                         Some(overlay_buf.as_slice())
                     } else { None };
                     let frame = source_frame.and_then(|f| f.gpu.as_ref());
@@ -1653,10 +1674,10 @@ fn run_source_combined(
                     window.update();
                 } else {
                     if width > 7680 || height > 4320 { return Err("projection window too large".into()); }
-                    let stamp = (width, height, projected_before);
+                    let stamp = (width, height, projected_before, dashboard_page, dashboard_focus);
                     if idle_stamp != Some(stamp) {
                         idle_pixels.resize(width * height, 0);
-                        crate::ui::render_idle(&mut idle_pixels, (width, height), projected_before, ui.is_some());
+                        crate::ui::render_dashboard(&mut idle_pixels, (width, height), projected_before, ui.is_some(), dashboard_page, dashboard_focus);
                         idle_stamp = Some(stamp);
                     }
                     window.update_with_buffer(&idle_pixels, width, height)?;

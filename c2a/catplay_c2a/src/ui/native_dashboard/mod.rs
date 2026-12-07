@@ -1,5 +1,7 @@
 pub mod hid;
+#[path = "../../../../../carplay/native_dashboard_shared/layout.rs"]
 pub mod layout;
+#[path = "../../../../../carplay/native_dashboard_shared/menu.rs"]
 pub mod menu;
 pub mod render_policy;
 

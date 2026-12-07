@@ -125,7 +125,7 @@ pub(crate) struct Presenter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Content {
     Black,
-    Idle { disconnected: bool },
+    Idle { disconnected: bool, page: u8, focus: usize },
     Video { generation: u64, serial: u64 },
     Settings,
     Lab { revision: u64 },

@@ -26,6 +26,7 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+pub mod dashboard;
 #[cfg(target_os = "linux")]
 pub mod audio_pulse;
 pub mod audio_session;
