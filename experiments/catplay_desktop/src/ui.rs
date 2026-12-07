@@ -47,6 +47,7 @@ enum Field {
     MatchWindow,
     Fps,
     Aspect,
+    DriverSide,
     InitialAppearance,
     PerformancePreset,
     WindowMode,
@@ -66,11 +67,12 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 20] = [
+    const ALL: [Field; 21] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
         Field::Aspect,
+        Field::DriverSide,
         Field::InitialAppearance,
         Field::PerformancePreset,
         Field::WindowMode,
@@ -95,6 +97,7 @@ impl Field {
             Field::MatchWindow => "Match projection *",
             Field::Fps => "FPS *",
             Field::Aspect => "Aspect ratio *",
+            Field::DriverSide => "Driver side *",
             Field::InitialAppearance => "Initial appearance *",
             Field::PerformancePreset => "Preset *",
             Field::WindowMode => "Window mode",
@@ -354,6 +357,7 @@ impl SettingsPanel {
                 idx = (idx + dir).rem_euclid(opts.len() as i32);
                 self.settings.aspect_ratio = opts[idx as usize];
             }
+            Field::DriverSide => { self.settings.right_hand_drive = !self.settings.right_hand_drive; }
             Field::InitialAppearance => {
                 let values = [None, Some(false), Some(true)];
                 let index = values.iter().position(|v| *v == self.settings.initial_night_mode).unwrap();
@@ -596,6 +600,7 @@ impl SettingsPanel {
             Field::MatchWindow => self.projection_size.map_or_else(||"Unavailable".into(),|(w,h)|format!("Use {w}x{h}")),
             Field::Fps => format!("{}", self.settings.fps),
             Field::Aspect => self.settings.aspect_ratio.label().into(),
+            Field::DriverSide => if self.settings.right_hand_drive { "RHD" } else { "LHD" }.into(),
             Field::InitialAppearance => match self.settings.initial_night_mode { None => "Unspecified", Some(false) => "Day", Some(true) => "Night" }.into(),
             Field::PerformancePreset => match self.settings.performance_preset() {
                 Some(p) => format!("{} (q={})", p.display_name(), self.settings.video_queue_frames),
@@ -830,7 +835,7 @@ mod tests {
         p.settings.volume_percent = 50;
         assert_eq!(p.handle_key_repeat(Key::Right), UiAction::SettingsChanged);
         assert_eq!(p.settings.volume_percent, 55);
-        for field in [Field::InitialAppearance, Field::WindowMode, Field::AutoReconnect, Field::Microphone, Field::Reconnect, Field::Save, Field::Close] {
+        for field in [Field::DriverSide, Field::InitialAppearance, Field::WindowMode, Field::AutoReconnect, Field::Microphone, Field::Reconnect, Field::Save, Field::Close] {
             p.selected = Field::ALL.iter().position(|f| *f == field).unwrap();
             let before = p.settings.clone();
             for key in [Key::Right, Key::Left, Key::Enter, Key::Space, Key::Escape, Key::F1] {

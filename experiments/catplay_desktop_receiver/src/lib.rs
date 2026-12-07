@@ -190,6 +190,8 @@ struct DisplayConfig {
     width: u16,
     height: u16,
     fps: u32,
+    right_hand_drive: bool,
+    initial_night_mode: Option<bool>,
 }
 
 impl Default for DisplayConfig {
@@ -198,6 +200,8 @@ impl Default for DisplayConfig {
             width: 800,
             height: 480,
             fps: 30,
+            right_hand_drive: false,
+            initial_night_mode: None,
         }
     }
 }
@@ -251,8 +255,6 @@ struct State {
     hid: HidDevice,
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
-    initial_night_mode: Option<bool>,
-    requested_initial_night_mode: Option<bool>,
     lab_advertised: Option<catplay_desktop::lab::Advertised>,
     lab_protocol: Option<Arc<catplay_desktop::lab::ProtocolDetails>>,
     lab_input_caps: catplay_desktop::lab::InputCapabilities,
@@ -380,7 +382,6 @@ impl State {
         if let Some(next) = self.pending_display.take() {
             self.display = next;
         }
-        self.initial_night_mode = self.requested_initial_night_mode;
         self.info_sent = false;
         self.multi_advertised = false;
         self.hid = hid_for_display(&self.display, false);
@@ -438,6 +439,8 @@ impl Desktop {
             width: width.clamp(320, 1920),
             height: height.clamp(240, 1080),
             fps: fps.clamp(1, 120),
+            right_hand_drive: false,
+            initial_night_mode: None,
         };
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
@@ -450,8 +453,6 @@ impl Desktop {
             hid: hid_for_display(&display, false),
             display,
             pending_display: None,
-            initial_night_mode: None,
-            requested_initial_night_mode: None,
             lab_advertised: None,
             lab_protocol: None,
             lab_input_caps: Default::default(),
@@ -494,8 +495,8 @@ impl Desktop {
         let desktop = Self::with_display_config(display.width, display.height, u32::from(display.fps));
         {
             let mut s = desktop.0.lock().unwrap();
-            s.initial_night_mode = settings.initial_night_mode;
-            s.requested_initial_night_mode = settings.initial_night_mode;
+            s.display.right_hand_drive = settings.right_hand_drive;
+            s.display.initial_night_mode = settings.initial_night_mode;
             let _ = s.queue.reconfigure_limits(
                 settings.effective_video_queue_frames(),
                 settings.video_queue_bytes(),
@@ -602,12 +603,20 @@ impl Desktop {
     /// config is staged and an explicit reconnect is required before it is
     /// advertised to the controller.
     pub fn set_negotiated_display(&self, width: u16, height: u16, fps: u32) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let current = s.pending_display.as_ref().unwrap_or(&s.display);
+        let (right_hand_drive, initial_night_mode) = (current.right_hand_drive, current.initial_night_mode);
+        Self::stage_display(&mut s, width, height, fps, right_hand_drive, initial_night_mode)
+    }
+
+    fn stage_display(s: &mut State, width: u16, height: u16, fps: u32, right_hand_drive: bool, initial_night_mode: Option<bool>) -> bool {
         let next = DisplayConfig {
             width: width.clamp(320, 1920),
             height: height.clamp(240, 1080),
             fps: fps.clamp(1, 120),
+            right_hand_drive,
+            initial_night_mode,
         };
-        let mut s = self.0.lock().unwrap();
         if s.display == next {
             s.pending_display = None;
             s.reconnect_required = false;
@@ -628,8 +637,7 @@ impl Desktop {
     }
 
     pub fn reconnect_required(&self) -> bool {
-        let s = self.0.lock().unwrap();
-        s.reconnect_required || s.initial_night_mode != s.requested_initial_night_mode
+        self.0.lock().unwrap().reconnect_required
     }
 
     pub fn negotiated_display(&self) -> (u16, u16, u32) {
@@ -651,10 +659,6 @@ impl Desktop {
         let max_bytes = settings.video_queue_bytes();
         {
             let mut s = self.0.lock().unwrap();
-            s.requested_initial_night_mode = settings.initial_night_mode;
-            if s.session.is_none() && s.screen.is_none() && s.handle.is_none() {
-                s.initial_night_mode = s.requested_initial_night_mode;
-            }
             if s.screen.is_some() {
                 // Keep the negotiated stream's byte limit until it closes: rejecting
                 // an AU against a newly lowered setting would terminate the TCP loop.
@@ -665,8 +669,7 @@ impl Desktop {
             }
         }
         let d = settings.negotiated_display();
-        self.set_negotiated_display(d.width, d.height, u32::from(d.fps));
-        self.reconnect_required()
+        Self::stage_display(&mut self.0.lock().unwrap(), d.width, d.height, u32::from(d.fps), settings.right_hand_drive, settings.initial_night_mode)
     }
     /// Absolute monotonic presentation deadline, plus generation-tagged packet.
     pub fn pop_video(&self) -> Option<(Instant, Frame)> {
@@ -1064,7 +1067,7 @@ impl PresentationSource for Desktop {
             microphone_enabled: s.microphone_factory.is_some(),
             microphone_negotiated: s.microphone.upgrade().is_some(),
             generation: s.video_generation,
-            reconnect_required: s.reconnect_required || s.initial_night_mode != s.requested_initial_night_mode,
+            reconnect_required: s.reconnect_required,
             input: s.lab_input_caps,
         };
         Some(catplay_desktop::lab::Observation {
@@ -1342,7 +1345,8 @@ impl AirPlayReceiverSink for Receiver {
             s.hid = hid_for_display(&s.display, s.multi_advertised);
             s.info_sent = true;
         }
-        info.night_mode = s.initial_night_mode.map(Into::into);
+        info.right_hand_drive = s.display.right_hand_drive.into();
+        info.night_mode = s.display.initial_night_mode.map(Into::into);
         info.displays.push(Display {
             features: if s.multi_advertised { DisplayFeature::HIGHFI_TOUCH } else { DisplayFeature::default() },
             primary_input_device: s.multi_advertised.then_some(PrimaryInputDevice::TouchScreen),
@@ -2008,6 +2012,63 @@ mod tests {
         assert!(d.apply_desktop_settings(&settings));
         settings.initial_night_mode = Some(true);
         assert!(!d.apply_desktop_settings(&settings));
+    }
+
+    #[test]
+    fn driver_side_advertised_only_on_new_session() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert!(!*info.right_hand_drive);
+        let mut settings = catplay_desktop::settings::DesktopSettings::default();
+        settings.right_hand_drive = true;
+        assert!(d.apply_desktop_settings(&settings));
+        assert!(d.reconnect_required());
+        let mut repeated = InfoMessageResponse::default();
+        block_on(r.on_info(&mut repeated));
+        assert!(!*repeated.right_hand_drive);
+        assert!(d.set_negotiated_display(1280, 720, 60));
+        r.stop();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut next = InfoMessageResponse::default();
+        block_on(r.on_info(&mut next));
+        assert!(*next.right_hand_drive);
+        assert_eq!(next.displays.last().unwrap().width_pixels, 1280);
+        assert!(!d.reconnect_required());
+    }
+
+    #[test]
+    fn combined_vehicle_settings_survive_geometry_change_and_partial_revert() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut settings = catplay_desktop::settings::DesktopSettings::default();
+        settings.right_hand_drive = true;
+        settings.initial_night_mode = Some(true);
+        assert!(d.apply_desktop_settings(&settings));
+        settings.initial_night_mode = None;
+        assert!(d.apply_desktop_settings(&settings)); // driver side still pending
+        settings.initial_night_mode = Some(false);
+        assert!(d.apply_desktop_settings(&settings));
+        assert!(d.set_negotiated_display(1280, 720, 60));
+        let mut current = InfoMessageResponse::default();
+        block_on(r.on_info(&mut current));
+        assert!(!*current.right_hand_drive);
+        assert!(current.night_mode.is_none());
+        r.stop();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut next = InfoMessageResponse::default();
+        block_on(r.on_info(&mut next));
+        assert!(*next.right_hand_drive);
+        assert_eq!(next.night_mode.as_ref().map(|v| **v), Some(false));
+        assert_eq!(next.displays.last().unwrap().width_pixels, 1280);
+        assert!(!d.reconnect_required());
     }
 
     #[test]
