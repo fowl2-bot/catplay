@@ -772,7 +772,8 @@ fn sample_json(s: &Sample) -> Value {
             "pcm_main_underrun_events":d.main_pcm_underrun_events,"pcm_alt_underrun_events":d.alt_pcm_underrun_events,
             "main_ring_readable_samples":d.main_ring_readable_samples,"alt_ring_readable_samples":d.alt_ring_readable_samples,
             "main_ring_capacity_samples":d.main_ring_capacity_samples,"alt_ring_capacity_samples":d.alt_ring_capacity_samples,
-            "main_ring_overflow_samples":d.main_ring_overflow_samples,"alt_ring_overflow_samples":d.alt_ring_overflow_samples})),
+            "main_ring_overflow_samples":d.main_ring_overflow_samples,"alt_ring_overflow_samples":d.alt_ring_overflow_samples,
+            "main_recovery_skipped_samples":d.main_recovery_skipped_samples,"alt_recovery_skipped_samples":d.alt_recovery_skipped_samples})),
         "session":s.session.map(|x|json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
             "active_display":x.active_display,"main":x.main,"alt":x.alt,"main_owned":x.main_owned,"alt_owned":x.alt_owned,
             "microphone_enabled":x.microphone_enabled,"microphone_negotiated":x.microphone_negotiated,"generation":x.generation,
@@ -989,6 +990,7 @@ mod render {
                         row("Alt PCM underrun events", d.alt_pcm_underrun_events.to_string());
                         row("PCM lock misses", d.pcm_lock_misses.to_string());
                         row("Main ring readable/cap/ovf", format!("{}/{}/{}", d.main_ring_readable_samples, d.main_ring_capacity_samples, d.main_ring_overflow_samples));
+                        row("Recovery skipped samples (main/alt)", format!("{}/{}", d.main_recovery_skipped_samples, d.alt_recovery_skipped_samples));
                         row("Alt ring readable/cap/ovf", format!("{}/{}/{}", d.alt_ring_readable_samples, d.alt_ring_capacity_samples, d.alt_ring_overflow_samples));
                     }
                 }

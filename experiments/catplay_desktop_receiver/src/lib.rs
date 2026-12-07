@@ -90,16 +90,11 @@ fn saturating_mix_i16(dst: &mut [i16], src: &[i16], gain_q15: i32) {
 
 fn drain_ring(ring: Option<&mut RingConsumer<i16>>) {
     let Some(ring) = ring else { return; };
-    let mut remaining = {
-        let st = ring.stat();
-        st.readable.min(st.capacity)
-    };
-    let mut buf = [0i16; 1024];
-    while remaining > 0 {
-        let n = remaining.min(buf.len());
-        let _ = ring.read(&mut buf[..n]);
-        remaining -= n;
-    }
+    // The state lock serializes consumer access. Advance only over the
+    // observed timeline, including overwritten samples; never drain future
+    // producer writes or spend callback time copying discarded PCM.
+    let readable = ring.stat().readable;
+    ring.read_commit(readable);
 }
 
 /// Categorical counters for offline diagnosis. No payloads, addresses, keys
@@ -130,6 +125,8 @@ pub struct DesktopTelemetry {
     pub alt_ring_capacity_samples: u64,
     pub main_ring_overflow_samples: u64,
     pub alt_ring_overflow_samples: u64,
+    pub main_recovery_skipped_samples: u64,
+    pub alt_recovery_skipped_samples: u64,
     pub pcm_lock_misses: u64,
 }
 
@@ -141,6 +138,7 @@ struct Audio {
     _stream_type: StreamType,
     _audio_type: AudioType,
     format: AudioStreamBasicDescription,
+    latency: Duration,
     ring: Option<RingConsumer<i16>>,
     playing: bool,
     converter: AudioConverter,
@@ -156,6 +154,30 @@ impl Audio {
             && self.ring.is_some()
             && self.format.channels_per_frame != 0
             && self.format.sample_rate != 0
+    }
+
+    /// Recover only after actual overflow, rather than continuously dropping
+    /// samples to chase a nominal latency. Leave negotiated buffering where
+    /// possible and reserve half the ring for producer bursts.
+    fn recover_overflow(&mut self) -> usize {
+        let channels = self.format.channels_per_frame as usize;
+        if !matches!(channels, 1 | 2) {
+            return 0;
+        }
+        let Some(ring) = self.ring.as_mut() else { return 0; };
+        let st = ring.stat();
+        if st.overflow == 0 {
+            return 0;
+        }
+        let target_frames = (u128::from(self.format.sample_rate)
+            * self.latency.as_millis().clamp(32, 2000)).div_ceil(1000) as usize;
+        let target_frames = target_frames.min(st.capacity / channels / 2);
+        let skipped = (st.readable.saturating_sub(target_frames * channels) / channels) * channels;
+        if skipped != 0 {
+            ring.read_commit(skipped);
+            self.converter.reset();
+        }
+        skipped
     }
 
     fn is_prompt_active(&self) -> bool {
@@ -799,6 +821,8 @@ impl Desktop {
         let mut alt_short = 0u64;
         let mut main_underrun = 0u64; // underrun events, not frames (see Telemetry docs)
         let mut alt_underrun = 0u64;
+        let mut main_recovery_skipped = 0u64;
+        let mut alt_recovery_skipped = 0u64;
         while offset_frames < total_frames {
             let chunk_frames = (total_frames - offset_frames).min(MIX_FRAMES);
             let out_chunk = &mut out[offset_frames * dc..(offset_frames + chunk_frames) * dc];
@@ -813,6 +837,7 @@ impl Desktop {
                     if a.is_ready() {
                         let sc = a.format.channels_per_frame as usize;
                         if sc > 0 && sc <= 2 {
+                            alt_recovery_skipped += a.recover_overflow() as u64;
                             let want_src = a
                                 .converter
                                 .needed_new_frames_for(chunk_frames)
@@ -875,6 +900,7 @@ impl Desktop {
                     if a.is_ready() {
                         let sc = a.format.channels_per_frame as usize;
                         if sc > 0 && sc <= 2 {
+                            main_recovery_skipped += a.recover_overflow() as u64;
                             let want_src = a
                                 .converter
                                 .needed_new_frames_for(chunk_frames)
@@ -935,6 +961,8 @@ impl Desktop {
         s.telemetry.alt_pcm_short_frames = s.telemetry.alt_pcm_short_frames.saturating_add(alt_short);
         s.telemetry.main_pcm_underrun_events = s.telemetry.main_pcm_underrun_events.saturating_add(main_underrun);
         s.telemetry.alt_pcm_underrun_events = s.telemetry.alt_pcm_underrun_events.saturating_add(alt_underrun);
+        s.telemetry.main_recovery_skipped_samples = s.telemetry.main_recovery_skipped_samples.saturating_add(main_recovery_skipped);
+        s.telemetry.alt_recovery_skipped_samples = s.telemetry.alt_recovery_skipped_samples.saturating_add(alt_recovery_skipped);
         // Snapshot ring occupancy/overflow for diagnostics (cheap; no allocation).
         if let Some(st) = s.main_audio.as_mut().and_then(|a| a.ring.as_mut()).map(|r| r.stat()) {
             s.telemetry.main_ring_readable_samples = st.readable as u64;
@@ -1137,6 +1165,8 @@ impl PresentationSource for Desktop {
             alt_ring_capacity_samples: t.alt_ring_capacity_samples,
             main_ring_overflow_samples: t.main_ring_overflow_samples,
             alt_ring_overflow_samples: t.alt_ring_overflow_samples,
+            main_recovery_skipped_samples: t.main_recovery_skipped_samples,
+            alt_recovery_skipped_samples: t.alt_recovery_skipped_samples,
         })
     }
     fn microphone_peak_percent(&self) -> Option<u8> {
@@ -1479,6 +1509,7 @@ impl AirPlayReceiverSink for Receiver {
             _stream_type: stream,
             _audio_type: _audio_type,
             format,
+            latency,
             ring: None,
             playing: false,
             converter,
@@ -1797,6 +1828,7 @@ mod tests {
             _stream_type: stream,
             _audio_type: AudioType::Default,
             format,
+            latency: Duration::from_millis(250),
             ring: None,
             playing: false,
             converter,
@@ -1984,6 +2016,67 @@ mod tests {
         r.stop();
         assert_eq!(d.display_size(), (800, 480));
         assert_eq!(d.active_display(), None, "disconnect is not an active confirmation");
+    }
+
+    #[test]
+    fn overflow_recovery_skips_stale_timeline_and_keeps_latest_pcm() {
+        for (role, stream, channels) in [
+            (AudioRole::Main, StreamType::MainAudio, 2),
+            (AudioRole::Alt, StreamType::AltAudio, 1),
+        ] {
+            let d = Desktop::new();
+            setup_session(&d);
+            let (_, out_id, mut player, mut producer) =
+                open_player(&d, role, stream, pcm(48000, channels), 256);
+            player.on_event(AudioPlayerEvent::Start);
+            let capacity = producer.capacity();
+            let mut out = [0i16; 4];
+            producer.write(&vec![1200; 8 * channels as usize]);
+            d.read_pcm(out_id, &mut out);
+            assert_eq!(out, [1200; 4]);
+            let before = d.0.lock().unwrap().telemetry_snapshot();
+            assert_eq!(before.main_recovery_skipped_samples, 0);
+            assert_eq!(before.alt_recovery_skipped_samples, 0);
+
+            // Large timestamp gap followed by intact current audio. A normal
+            // read would spend callbacks emitting silence on the old timeline.
+            producer.advance_timeline(capacity * 3);
+            producer.write(&vec![2300; capacity]);
+            d.read_pcm(out_id, &mut out);
+            assert_eq!(out, [2300; 4]);
+            let after = d.0.lock().unwrap().telemetry_snapshot();
+            let skipped = match role {
+                AudioRole::Main => after.main_recovery_skipped_samples,
+                AudioRole::Alt => after.alt_recovery_skipped_samples,
+            };
+            assert!(skipped >= (capacity * 3) as u64);
+            assert_eq!(skipped % u64::from(channels), 0);
+            let readable = match role {
+                AudioRole::Main => after.main_ring_readable_samples,
+                AudioRole::Alt => after.alt_ring_readable_samples,
+            };
+            assert!(readable <= (capacity / 2) as u64);
+            d.read_pcm(out_id, &mut out);
+            let final_snapshot = d.0.lock().unwrap().telemetry_snapshot();
+            assert_eq!(final_snapshot.main_recovery_skipped_samples, after.main_recovery_skipped_samples);
+            assert_eq!(final_snapshot.alt_recovery_skipped_samples, after.alt_recovery_skipped_samples);
+        }
+    }
+
+    #[test]
+    fn ownership_drain_discards_full_overflowed_timeline() {
+        let (mut producer, mut ring) = RingBuffer::<i16>::spsc(256);
+        let capacity = producer.capacity();
+        producer.advance_timeline(capacity * 3);
+        producer.write(&vec![1; capacity]);
+        assert!(ring.stat().overflow > 0);
+        drain_ring(Some(&mut ring));
+        assert_eq!(ring.stat().readable, 0);
+        assert_eq!(ring.stat().overflow, 0);
+        producer.write(&[4, 5]);
+        let mut out = [0; 2];
+        assert!(ring.read(&mut out).is_ok());
+        assert_eq!(out, [4, 5]);
     }
 
     #[test]

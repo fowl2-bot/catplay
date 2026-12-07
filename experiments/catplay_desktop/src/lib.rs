@@ -62,6 +62,9 @@ pub struct SourceDiagnostics {
     pub alt_ring_capacity_samples: u64,
     pub main_ring_overflow_samples: u64,
     pub alt_ring_overflow_samples: u64,
+    /// Timeline samples skipped by explicit overflow recovery, not a count of intact PCM.
+    pub main_recovery_skipped_samples: u64,
+    pub alt_recovery_skipped_samples: u64,
 }
 
 /// Permission/lease status, including capture gate running (not a signal-quality claim).
