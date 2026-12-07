@@ -251,6 +251,8 @@ struct State {
     hid: HidDevice,
     display: DisplayConfig,
     pending_display: Option<DisplayConfig>,
+    initial_night_mode: Option<bool>,
+    requested_initial_night_mode: Option<bool>,
     lab_advertised: Option<catplay_desktop::lab::Advertised>,
     lab_protocol: Option<Arc<catplay_desktop::lab::ProtocolDetails>>,
     lab_input_caps: catplay_desktop::lab::InputCapabilities,
@@ -378,6 +380,7 @@ impl State {
         if let Some(next) = self.pending_display.take() {
             self.display = next;
         }
+        self.initial_night_mode = self.requested_initial_night_mode;
         self.info_sent = false;
         self.multi_advertised = false;
         self.hid = hid_for_display(&self.display, false);
@@ -447,6 +450,8 @@ impl Desktop {
             hid: hid_for_display(&display, false),
             display,
             pending_display: None,
+            initial_night_mode: None,
+            requested_initial_night_mode: None,
             lab_advertised: None,
             lab_protocol: None,
             lab_input_caps: Default::default(),
@@ -489,6 +494,8 @@ impl Desktop {
         let desktop = Self::with_display_config(display.width, display.height, u32::from(display.fps));
         {
             let mut s = desktop.0.lock().unwrap();
+            s.initial_night_mode = settings.initial_night_mode;
+            s.requested_initial_night_mode = settings.initial_night_mode;
             let _ = s.queue.reconfigure_limits(
                 settings.effective_video_queue_frames(),
                 settings.video_queue_bytes(),
@@ -621,7 +628,8 @@ impl Desktop {
     }
 
     pub fn reconnect_required(&self) -> bool {
-        self.0.lock().unwrap().reconnect_required
+        let s = self.0.lock().unwrap();
+        s.reconnect_required || s.initial_night_mode != s.requested_initial_night_mode
     }
 
     pub fn negotiated_display(&self) -> (u16, u16, u32) {
@@ -643,6 +651,10 @@ impl Desktop {
         let max_bytes = settings.video_queue_bytes();
         {
             let mut s = self.0.lock().unwrap();
+            s.requested_initial_night_mode = settings.initial_night_mode;
+            if s.session.is_none() && s.screen.is_none() && s.handle.is_none() {
+                s.initial_night_mode = s.requested_initial_night_mode;
+            }
             if s.screen.is_some() {
                 // Keep the negotiated stream's byte limit until it closes: rejecting
                 // an AU against a newly lowered setting would terminate the TCP loop.
@@ -653,7 +665,8 @@ impl Desktop {
             }
         }
         let d = settings.negotiated_display();
-        self.set_negotiated_display(d.width, d.height, u32::from(d.fps))
+        self.set_negotiated_display(d.width, d.height, u32::from(d.fps));
+        self.reconnect_required()
     }
     /// Absolute monotonic presentation deadline, plus generation-tagged packet.
     pub fn pop_video(&self) -> Option<(Instant, Frame)> {
@@ -1051,7 +1064,7 @@ impl PresentationSource for Desktop {
             microphone_enabled: s.microphone_factory.is_some(),
             microphone_negotiated: s.microphone.upgrade().is_some(),
             generation: s.video_generation,
-            reconnect_required: s.reconnect_required,
+            reconnect_required: s.reconnect_required || s.initial_night_mode != s.requested_initial_night_mode,
             input: s.lab_input_caps,
         };
         Some(catplay_desktop::lab::Observation {
@@ -1329,6 +1342,7 @@ impl AirPlayReceiverSink for Receiver {
             s.hid = hid_for_display(&s.display, s.multi_advertised);
             s.info_sent = true;
         }
+        info.night_mode = s.initial_night_mode.map(Into::into);
         info.displays.push(Display {
             features: if s.multi_advertised { DisplayFeature::HIGHFI_TOUCH } else { DisplayFeature::default() },
             primary_input_device: s.multi_advertised.then_some(PrimaryInputDevice::TouchScreen),
@@ -1966,6 +1980,34 @@ mod tests {
             assert!(!valid_multi_report(&bad, 800, 480));
         }
         assert!(!Desktop::new().send_multitouch(0, good));
+    }
+
+    #[test]
+    fn initial_appearance_frozen_until_reconnect() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert!(info.night_mode.is_none());
+        let mut settings = catplay_desktop::settings::DesktopSettings::default();
+        settings.initial_night_mode = Some(true);
+        assert!(d.apply_desktop_settings(&settings));
+        let mut repeated = InfoMessageResponse::default();
+        block_on(r.on_info(&mut repeated));
+        assert!(repeated.night_mode.is_none());
+        assert!(d.reconnect_required());
+        r.stop();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut next = InfoMessageResponse::default();
+        block_on(r.on_info(&mut next));
+        assert_eq!(next.night_mode.as_ref().map(|v| **v), Some(true));
+        settings.initial_night_mode = Some(false);
+        assert!(d.apply_desktop_settings(&settings));
+        settings.initial_night_mode = Some(true);
+        assert!(!d.apply_desktop_settings(&settings));
     }
 
     #[test]

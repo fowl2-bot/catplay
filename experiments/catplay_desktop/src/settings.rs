@@ -238,6 +238,8 @@ pub struct DesktopSettings {
     pub display_height: u16,
     pub fps: u16,
     pub aspect_ratio: AspectRatio,
+    /// None omits the initial nightMode field (not an ambient sensor).
+    pub initial_night_mode: Option<bool>,
     /// Maximum buffered encoded video frames before keyframe-resync reset.
     pub video_queue_frames: u8,
     pub window_mode: WindowMode,
@@ -263,6 +265,7 @@ impl Default for DesktopSettings {
             display_height: DEFAULT_HEIGHT,
             fps: DEFAULT_FPS,
             aspect_ratio: AspectRatio::Auto,
+            initial_night_mode: None,
             video_queue_frames: DEFAULT_VIDEO_QUEUE_FRAMES,
             window_mode: WindowMode::Windowed,
             window_width: 1280,
@@ -491,7 +494,7 @@ impl DesktopSettings {
     }
 
     pub fn reconnect_required_for(&self, other: &Self) -> bool {
-        self.display_negotiation_changed(other)
+        self.display_negotiation_changed(other) || self.initial_night_mode != other.initial_night_mode
     }
 
     pub fn change_from(&self, previous: DesktopSettings) -> SettingsChange {
@@ -511,6 +514,7 @@ impl DesktopSettings {
             "display_height": self.display_height,
             "fps": self.fps,
             "aspect_ratio": self.aspect_ratio.label(),
+            "initial_night_mode": self.initial_night_mode,
             "video_queue_frames": self.video_queue_frames,
             "window_mode": self.window_mode.label(),
             "window_width": self.window_width,
@@ -537,6 +541,9 @@ impl DesktopSettings {
         if let Some(x) = obj.get("aspect_ratio") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("aspect_ratio must be string".into()))?;
             s.aspect_ratio = AspectRatio::parse(raw).ok_or_else(|| SettingsError::Invalid(format!("unknown aspect_ratio: {raw}")))?;
+        }
+        if let Some(x) = obj.get("initial_night_mode") {
+            s.initial_night_mode = if x.is_null() { None } else { Some(x.as_bool().ok_or_else(|| SettingsError::Invalid("initial_night_mode must be boolean or null".into()))?) };
         }
         if let Some(x) = obj.get("video_queue_frames") {
             s.video_queue_frames = json_u8(x, "video_queue_frames")?;
@@ -998,6 +1005,20 @@ mod tests {
         assert_eq!(s.video_queue_frames, DEFAULT_VIDEO_QUEUE_FRAMES);
         assert_eq!(s.video_queue_bytes(), VIDEO_QUEUE_BYTES_STANDARD);
         assert_eq!(s.performance_preset(), None);
+    }
+
+    #[test]
+    fn initial_appearance_roundtrip_and_reconnect() {
+        let original = DesktopSettings::from_json_value(&serde_json::json!({})).unwrap();
+        assert_eq!(original.initial_night_mode, None);
+        for value in [None, Some(false), Some(true)] {
+            let mut settings = original.clone();
+            settings.initial_night_mode = value;
+            assert_eq!(DesktopSettings::from_json_value(&settings.to_json_value()).unwrap(), settings);
+            assert_eq!(settings.reconnect_required_for(&original), value.is_some());
+            assert!(!settings.display_negotiation_changed(&original));
+        }
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({"initial_night_mode":"auto"})).is_err());
     }
 
     #[test]

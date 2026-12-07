@@ -47,6 +47,7 @@ enum Field {
     MatchWindow,
     Fps,
     Aspect,
+    InitialAppearance,
     PerformancePreset,
     WindowMode,
     WindowSize,
@@ -65,11 +66,12 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 19] = [
+    const ALL: [Field; 20] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
         Field::Aspect,
+        Field::InitialAppearance,
         Field::PerformancePreset,
         Field::WindowMode,
         Field::WindowSize,
@@ -93,6 +95,7 @@ impl Field {
             Field::MatchWindow => "Match projection *",
             Field::Fps => "FPS *",
             Field::Aspect => "Aspect ratio *",
+            Field::InitialAppearance => "Initial appearance *",
             Field::PerformancePreset => "Preset *",
             Field::WindowMode => "Window mode",
             Field::WindowSize => "Window size",
@@ -351,6 +354,11 @@ impl SettingsPanel {
                 idx = (idx + dir).rem_euclid(opts.len() as i32);
                 self.settings.aspect_ratio = opts[idx as usize];
             }
+            Field::InitialAppearance => {
+                let values = [None, Some(false), Some(true)];
+                let index = values.iter().position(|v| *v == self.settings.initial_night_mode).unwrap();
+                self.settings.initial_night_mode = values[(index as i32 + dir.signum()).rem_euclid(3) as usize];
+            }
             Field::PerformancePreset => {
                 let next = match self.settings.performance_preset() {
                     Some(cur) => {
@@ -438,7 +446,7 @@ impl SettingsPanel {
             self.dirty = true;
             if self.settings.reconnect_required_for(&prev) {
                 self.reconnect_required = true;
-                self.status = "Display negotiation changed: explicit reconnect required".into();
+                self.status = "Receiver configuration changed: explicit reconnect required".into();
             } else {
                 self.status = "Settings changed (not saved)".into();
             }
@@ -588,6 +596,7 @@ impl SettingsPanel {
             Field::MatchWindow => self.projection_size.map_or_else(||"Unavailable".into(),|(w,h)|format!("Use {w}x{h}")),
             Field::Fps => format!("{}", self.settings.fps),
             Field::Aspect => self.settings.aspect_ratio.label().into(),
+            Field::InitialAppearance => match self.settings.initial_night_mode { None => "Unspecified", Some(false) => "Day", Some(true) => "Night" }.into(),
             Field::PerformancePreset => match self.settings.performance_preset() {
                 Some(p) => format!("{} (q={})", p.display_name(), self.settings.video_queue_frames),
                 None => format!("Custom (q={})", self.settings.video_queue_frames),
@@ -821,7 +830,7 @@ mod tests {
         p.settings.volume_percent = 50;
         assert_eq!(p.handle_key_repeat(Key::Right), UiAction::SettingsChanged);
         assert_eq!(p.settings.volume_percent, 55);
-        for field in [Field::WindowMode, Field::AutoReconnect, Field::Microphone, Field::Reconnect, Field::Save, Field::Close] {
+        for field in [Field::InitialAppearance, Field::WindowMode, Field::AutoReconnect, Field::Microphone, Field::Reconnect, Field::Save, Field::Close] {
             p.selected = Field::ALL.iter().position(|f| *f == field).unwrap();
             let before = p.settings.clone();
             for key in [Key::Right, Key::Left, Key::Enter, Key::Space, Key::Escape, Key::F1] {
