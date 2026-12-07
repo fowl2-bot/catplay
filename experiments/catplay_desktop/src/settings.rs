@@ -238,6 +238,8 @@ pub struct DesktopSettings {
     pub display_height: u16,
     pub fps: u16,
     pub aspect_ratio: AspectRatio,
+    /// Advertised driver side; false preserves legacy left-hand-drive default.
+    pub right_hand_drive: bool,
     /// Maximum buffered encoded video frames before keyframe-resync reset.
     pub video_queue_frames: u8,
     pub window_mode: WindowMode,
@@ -263,6 +265,7 @@ impl Default for DesktopSettings {
             display_height: DEFAULT_HEIGHT,
             fps: DEFAULT_FPS,
             aspect_ratio: AspectRatio::Auto,
+            right_hand_drive: false,
             video_queue_frames: DEFAULT_VIDEO_QUEUE_FRAMES,
             window_mode: WindowMode::Windowed,
             window_width: 1280,
@@ -491,7 +494,7 @@ impl DesktopSettings {
     }
 
     pub fn reconnect_required_for(&self, other: &Self) -> bool {
-        self.display_negotiation_changed(other)
+        self.display_negotiation_changed(other) || self.right_hand_drive != other.right_hand_drive
     }
 
     pub fn change_from(&self, previous: DesktopSettings) -> SettingsChange {
@@ -511,6 +514,7 @@ impl DesktopSettings {
             "display_height": self.display_height,
             "fps": self.fps,
             "aspect_ratio": self.aspect_ratio.label(),
+            "right_hand_drive": self.right_hand_drive,
             "video_queue_frames": self.video_queue_frames,
             "window_mode": self.window_mode.label(),
             "window_width": self.window_width,
@@ -537,6 +541,9 @@ impl DesktopSettings {
         if let Some(x) = obj.get("aspect_ratio") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("aspect_ratio must be string".into()))?;
             s.aspect_ratio = AspectRatio::parse(raw).ok_or_else(|| SettingsError::Invalid(format!("unknown aspect_ratio: {raw}")))?;
+        }
+        if let Some(x) = obj.get("right_hand_drive") {
+            s.right_hand_drive = x.as_bool().ok_or_else(|| SettingsError::Invalid("right_hand_drive must be boolean".into()))?;
         }
         if let Some(x) = obj.get("video_queue_frames") {
             s.video_queue_frames = json_u8(x, "video_queue_frames")?;
@@ -998,6 +1005,18 @@ mod tests {
         assert_eq!(s.video_queue_frames, DEFAULT_VIDEO_QUEUE_FRAMES);
         assert_eq!(s.video_queue_bytes(), VIDEO_QUEUE_BYTES_STANDARD);
         assert_eq!(s.performance_preset(), None);
+    }
+
+    #[test]
+    fn driver_side_persists_and_requires_reconnect() {
+        let left = DesktopSettings::from_json_value(&serde_json::json!({})).unwrap();
+        assert!(!left.right_hand_drive);
+        let mut right = left.clone();
+        right.right_hand_drive = true;
+        assert!(right.reconnect_required_for(&left));
+        assert!(!right.display_negotiation_changed(&left));
+        assert_eq!(DesktopSettings::from_json_value(&right.to_json_value()).unwrap(), right);
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({"right_hand_drive":"yes"})).is_err());
     }
 
     #[test]

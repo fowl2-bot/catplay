@@ -168,6 +168,7 @@ struct DisplayConfig {
     width: u16,
     height: u16,
     fps: u32,
+    right_hand_drive: bool,
 }
 
 impl Default for DisplayConfig {
@@ -176,6 +177,7 @@ impl Default for DisplayConfig {
             width: 800,
             height: 480,
             fps: 30,
+            right_hand_drive: false,
         }
     }
 }
@@ -413,6 +415,7 @@ impl Desktop {
             width: width.clamp(320, 1920),
             height: height.clamp(240, 1080),
             fps: fps.clamp(1, 120),
+            right_hand_drive: false,
         };
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
@@ -467,6 +470,7 @@ impl Desktop {
         let desktop = Self::with_display_config(display.width, display.height, u32::from(display.fps));
         {
             let mut s = desktop.0.lock().unwrap();
+            s.display.right_hand_drive = settings.right_hand_drive;
             let _ = s.queue.reconfigure_limits(
                 settings.effective_video_queue_frames(),
                 settings.video_queue_bytes(),
@@ -573,12 +577,18 @@ impl Desktop {
     /// config is staged and an explicit reconnect is required before it is
     /// advertised to the controller.
     pub fn set_negotiated_display(&self, width: u16, height: u16, fps: u32) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let right_hand_drive = s.pending_display.as_ref().unwrap_or(&s.display).right_hand_drive;
+        Self::stage_display(&mut s, width, height, fps, right_hand_drive)
+    }
+
+    fn stage_display(s: &mut State, width: u16, height: u16, fps: u32, right_hand_drive: bool) -> bool {
         let next = DisplayConfig {
             width: width.clamp(320, 1920),
             height: height.clamp(240, 1080),
             fps: fps.clamp(1, 120),
+            right_hand_drive,
         };
-        let mut s = self.0.lock().unwrap();
         if s.display == next {
             s.pending_display = None;
             s.reconnect_required = false;
@@ -631,7 +641,7 @@ impl Desktop {
             }
         }
         let d = settings.negotiated_display();
-        self.set_negotiated_display(d.width, d.height, u32::from(d.fps))
+        Self::stage_display(&mut self.0.lock().unwrap(), d.width, d.height, u32::from(d.fps), settings.right_hand_drive)
     }
     /// Absolute monotonic presentation deadline, plus generation-tagged packet.
     pub fn pop_video(&self) -> Option<(Instant, Frame)> {
@@ -1299,6 +1309,7 @@ impl AirPlayReceiverSink for Receiver {
             s.hid = hid_for_display(&s.display, s.multi_advertised);
             s.info_sent = true;
         }
+        info.right_hand_drive = s.display.right_hand_drive.into();
         info.displays.push(Display {
             features: if s.multi_advertised { DisplayFeature::HIGHFI_TOUCH } else { DisplayFeature::default() },
             primary_input_device: s.multi_advertised.then_some(PrimaryInputDevice::TouchScreen),
@@ -1934,6 +1945,33 @@ mod tests {
             assert!(!valid_multi_report(&bad, 800, 480));
         }
         assert!(!Desktop::new().send_multitouch(0, good));
+    }
+
+    #[test]
+    fn driver_side_advertised_only_on_new_session() {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert!(!*info.right_hand_drive);
+        let mut settings = catplay_desktop::settings::DesktopSettings::default();
+        settings.right_hand_drive = true;
+        assert!(d.apply_desktop_settings(&settings));
+        assert!(d.reconnect_required());
+        let mut repeated = InfoMessageResponse::default();
+        block_on(r.on_info(&mut repeated));
+        assert!(!*repeated.right_hand_drive);
+        assert!(d.set_negotiated_display(1280, 720, 60));
+        r.stop();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        let mut next = InfoMessageResponse::default();
+        block_on(r.on_info(&mut next));
+        assert!(*next.right_hand_drive);
+        assert_eq!(next.displays.last().unwrap().width_pixels, 1280);
+        assert!(!d.reconnect_required());
     }
 
     #[test]
