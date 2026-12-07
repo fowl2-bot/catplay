@@ -935,14 +935,16 @@ fn run_source_combined(
         #[cfg(not(target_os = "linux"))]
         inhibitor.set_window_hint(title, None);
     }
-    let mut decoder = LiveDecoder::new((dw, dh))?;
+    let allow_hevc = ui.as_deref().is_none_or(|p| p.settings().allow_hevc)
+        && std::env::var_os("CATPLAY_HEVC").is_none_or(|v| v != "0");
+    let mut decoder = LiveDecoder::new((dw, dh), allow_hevc)?;
     // Revocation also runs on early error returns, not just normal exit.
     struct HevcReadyGuard<'a>(&'a dyn PresentationSource);
     impl Drop for HevcReadyGuard<'_> {
         fn drop(&mut self) { self.0.hevc_decoder_ready(false); }
     }
     let _hevc_ready_guard = HevcReadyGuard(source.as_ref());
-    source.hevc_decoder_ready(decoder.enable_hevc_if_requested());
+    source.hevc_decoder_ready(decoder.enable_hevc_if_available(allow_hevc));
     eprintln!("video_backend: {}", decoder.backend());
     #[cfg(windows)]
     let mut gpu_presenter = decoder.presenter(windows::Win32::Foundation::HWND(window.get_window_handle()), window.get_size())?;

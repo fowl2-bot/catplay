@@ -325,6 +325,8 @@ impl Decoder {
         let (transform, layout) = make_transform(codec, dimensions, gpu.as_ref())?;
         Ok(Self {transform, codec, allow_hevc: codec == Codec::HevcMain, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
     }
+    pub(crate) fn hevc_enabled(&self) -> bool { self.allow_hevc }
+
     pub(crate) fn enable_hevc(&mut self) -> Result<()> {
         if self.gpu.is_none() { return Err("HEVC requires the D3D11 backend".into()); }
         probe_hevc(self.direct_present)?;

@@ -34,8 +34,18 @@ pub(crate) enum LiveDecoder {
 }
 
 impl LiveDecoder {
-    pub(crate) fn new(_dimensions: (u16, u16)) -> Result<Self> {
+    pub(crate) fn new(_dimensions: (u16, u16), allow_hevc: bool) -> Result<Self> {
         let requested = std::env::var("CATPLAY_VIDEO_DECODER").unwrap_or_else(|_| "auto".into());
+        // Automatic mode may use DXGI when it can actually decode HEVC.
+        // Preserve the previous H264 MF / OpenH264 fallback on any failure.
+        #[cfg(windows)]
+        if requested == "auto" && allow_hevc {
+            match crate::media_foundation::Decoder::new(_dimensions, true, false)
+                .and_then(|mut decoder| { decoder.enable_hevc()?; Ok(decoder) }) {
+                Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
+                Err(error) => eprintln!("video_backend: automatic HEVC unavailable: {error}; retaining H264 fallback"),
+            }
+        }
         match requested.as_str() {
             "openh264" => Ok(Self::Software(H264Decoder::new()?)),
             "auto" | "media-foundation" | "media-foundation-d3d11" | "media-foundation-d3d11-present" => {
@@ -56,12 +66,13 @@ impl LiveDecoder {
         }
     }
 
-    /// Explicit experiment; the H.264 default remains unchanged. No capability
-    /// is published until the selected DXGI decoder path has decoded the probe.
-    pub(crate) fn enable_hevc_if_requested(&mut self) -> bool {
-        if std::env::var_os("CATPLAY_HEVC").is_none_or(|v| v != "1") { return false; }
+    /// No capability is published until the selected DXGI decoder path has
+    /// decoded the probe. Explicit backend selection still takes precedence.
+    pub(crate) fn enable_hevc_if_available(&mut self, allowed: bool) -> bool {
+        if !allowed { return false; }
         #[cfg(windows)]
         if let Self::MediaFoundation(decoder) = self {
+            if decoder.hevc_enabled() { return true; }
             return match decoder.enable_hevc() {
                 Ok(()) => true,
                 Err(error) => { eprintln!("video_backend: HEVC disabled: {error}"); false }
