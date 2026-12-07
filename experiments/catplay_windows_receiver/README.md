@@ -265,6 +265,12 @@ connection credentials or pairing choices; no second receiver is launched.
 Resolution, FPS and aspect ratio are marked with an asterisk and require a
 CarPlay reconnect. Physical display, window size and logging are independent
 of that negotiation and apply immediately. F2 opens the Receiver Laboratory.
+F10 opens a separate native Media window: previous, play/pause, next, local
+playback volume and mute/restore. Mouse buttons or F7/F8/F9, Up/Down and M
+work while this tool has focus. Phone commands require the current configured
+projection and advertised media HID capability; a dispatched request does not
+confirm the phone's playback state. Local volume is shared with F1 settings;
+use Save settings to persist it.
 
 Select **Physical display** in F1 settings to choose a connected Windows
 monitor or automatic nearest-monitor behavior. Save settings remembers the
