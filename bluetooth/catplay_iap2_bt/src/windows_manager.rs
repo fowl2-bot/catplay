@@ -19,7 +19,7 @@ use macaddr::MacAddr6;
 use tokio::io::duplex;
 use windows::core::GUID;
 
-use super::{registration_admitted, while_registration_live};
+use super::{registration_admitted, while_registration_live, peer_routes::PeerRoutes};
 
 #[derive(thiserror::Error, Debug)]
 pub enum BluetoothError {
@@ -35,7 +35,37 @@ pub enum BluetoothError {
 
 pub type BluetoothResult<T> = Result<T, BluetoothError>;
 
-type ConnectionHandler = Arc<dyn Fn(WindowsRfcommStream) -> bool + Send + Sync>;
+type ConnectionHandler = Arc<dyn Fn(WindowsRfcommStream, Option<MacAddr6>) -> bool + Send + Sync>;
+
+/// Explicit route for an operator-selected Bluetooth peer. The socket address
+/// is a routing key, not a substitute for iAP2 authentication.
+#[derive(Clone)]
+pub struct BluetoothPeerRoute {
+    peer: MacAddr6,
+    csm: CsmSessionCallback,
+    live: tokio::sync::watch::Sender<bool>,
+    last_connect: Arc<Mutex<Option<MacAddr6>>>,
+}
+
+impl BluetoothPeerRoute {
+    pub fn new<T: CsmSession, F: Fn() -> T + Send + Sync + 'static>(peer: MacAddr6, csm: F) -> Self {
+        Self {
+            peer,
+            csm: Arc::new(move || Box::new(csm())),
+            live: tokio::sync::watch::channel(true).0,
+            last_connect: Default::default(),
+        }
+    }
+
+    pub fn peer(&self) -> MacAddr6 { self.peer }
+
+    /// One-way deactivation; existing sessions are cancelled without restarting
+    /// the shared registration. A new route is required to reactivate.
+    pub fn deactivate(&self) { self.live.send_replace(false); }
+    pub fn is_active(&self) -> bool { *self.live.borrow() }
+    pub fn last_connected(&self) -> Option<MacAddr6> { *self.last_connect.lock().unwrap() }
+}
+
 
 // Opt-in, fixed stage labels only. Never emit addresses or packet contents.
 fn bt_trace(stage: &str) {
@@ -63,6 +93,7 @@ pub struct BluetoothManager {
     registration_live: tokio::sync::watch::Sender<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     allowed_peer: Option<MacAddr6>,
+    routes: Option<PeerRoutes<BluetoothPeerRoute>>,
     service: Option<WindowsRfcommService>,
     accept_task: Option<tokio::task::JoinHandle<()>>,
     handler: Option<ConnectionHandler>,
@@ -87,6 +118,7 @@ impl BluetoothManager {
             registration_live: tokio::sync::watch::channel(false).0,
             admission: Arc::new(|| true),
             allowed_peer: None,
+            routes: None,
             service: None,
             accept_task: None,
             handler: None,
@@ -183,7 +215,7 @@ impl BluetoothManager {
                                 drop(stream);
                                 continue;
                             }
-                            let _ = handler(stream);
+                            let _ = handler(stream, None);
                         }
                     }
                 }
@@ -200,11 +232,12 @@ impl BluetoothManager {
         let admission = self.admission.clone();
         let csm = self.csm.clone();
         let allowed_peer = self.allowed_peer;
+        let routes = self.routes.clone();
         let server = self.server;
         let handle = tokio::runtime::Handle::current();
         let last_connect = self.last_connect.clone();
         let permits = Arc::new(tokio::sync::Semaphore::new(8));
-        Arc::new(move |stream| {
+        Arc::new(move |stream, expected_peer| {
             if !registration_admitted(&registration, admission.as_ref()) {
                 return false;
             }
@@ -222,30 +255,43 @@ impl BluetoothManager {
             if !registration_admitted(&registration, admission.as_ref()) {
                 return false;
             }
-            if allowed_peer.is_some_and(|allowed| allowed != peer) {
+            if expected_peer.is_some_and(|expected| expected != peer) || allowed_peer.is_some_and(|allowed| allowed != peer) {
                 bt_trace("peer_rejected");
                 warn!("Rejected RFCOMM peer outside explicit LAN peer allowlist");
                 return false;
             }
+            // Strict routing: resolve the socket's actual peer before constructing
+            // any identity-bearing iAP2 session. Never use the default factory.
+            let route = match routes.as_ref() {
+                Some(routes) => match routes.get(peer).filter(|r| r.is_active()) {
+                    Some(route) => Some(route.clone()),
+                    None => return false,
+                },
+                None => None,
+            };
             bt_trace("peer_admitted");
             info!("New Bluetooth iAP2 conn from peer: {}", peer);
-            last_connect.lock().unwrap().replace(peer);
 
             let registration = registration.clone();
             let admission = admission.clone();
-            let csm = csm.clone();
+            let csm = route.as_ref().map_or_else(|| csm.clone(), |r| r.csm.clone());
+            let last_connect = route.as_ref().map_or_else(|| last_connect.clone(), |r| r.last_connect.clone());
+            let route_live = route.as_ref().map(|r| r.live.subscribe());
+            if route_live.is_none() { last_connect.lock().unwrap().replace(peer); }
             handle.spawn(async move {
                 let _permit = permit;
-                if !registration_admitted(&registration, admission.as_ref()) {
+                if !registration_admitted(&registration, admission.as_ref())
+                    || route_live.as_ref().is_some_and(|live| !*live.borrow()) {
                     return;
                 }
+                if route_live.is_some() { last_connect.lock().unwrap().replace(peer); }
                 let (app, rfcomm) = duplex(64 * 1024);
                 let bridge = tokio::spawn(async move { stream.bridge(rfcomm).await });
                 let session = (csm)();
                 let task = AsyncClient::new(server, CsmRemote::bluetooth(peer, local), session);
                 let mut t = AsyncClientStream::new(task.0, task.1, app);
                 bt_trace("iap2_session_started");
-                while_registration_live(registration, async {
+                let drive = async {
                     loop {
                         if !admission() {
                             return;
@@ -257,8 +303,12 @@ impl BluetoothManager {
                         }
                         event_select!(t);
                     }
-                })
-                .await;
+                };
+                if let Some(live) = route_live {
+                    while_registration_live(registration, while_registration_live(live, drive)).await;
+                } else {
+                    while_registration_live(registration, drive).await;
+                }
                 bt_trace("rfcomm_session_closing");
                 bridge.abort();
                 match bridge.await {
@@ -273,6 +323,8 @@ impl BluetoothManager {
     }
 
     pub fn get_last_connected(&mut self) -> Option<MacAddr6> {
+        // A shared registration has no single "last phone".
+        if self.routes.is_some() { return None; }
         *self.last_connect.lock().unwrap()
     }
 
@@ -284,6 +336,7 @@ impl BluetoothManager {
         Some(BluetoothPager {
             adapter: self.adapter.clone(),
             allowed_peer: self.allowed_peer,
+            routes: self.routes.clone(),
             registration: self.registration_live.subscribe(),
             admission: self.admission.clone(),
             handler: Some(handler),
@@ -306,6 +359,16 @@ impl BluetoothManager {
         self.allowed_peer = Some(peer);
     }
 
+    /// Configure before registration. The legacy pin, if present, still
+    /// restricts admission; it never expands a strict route set.
+    pub fn set_peer_routes(&mut self, routes: Vec<BluetoothPeerRoute>) -> BluetoothResult<()> {
+        if self.enabled || self.service.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "peer routes require stopped registration").into());
+        }
+        self.routes = Some(PeerRoutes::new(routes.into_iter().map(|route| (route.peer(), route)))?);
+        Ok(())
+    }
+
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
         self.admission = Arc::new(admission);
     }
@@ -325,6 +388,7 @@ impl Drop for BluetoothManager {
 pub struct BluetoothPager {
     adapter: String,
     allowed_peer: Option<MacAddr6>,
+    routes: Option<PeerRoutes<BluetoothPeerRoute>>,
     registration: tokio::sync::watch::Receiver<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
     handler: Option<ConnectionHandler>,
@@ -337,7 +401,8 @@ impl BluetoothPager {
         }
         let peer = MacAddr6::from_str(addr)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Bluetooth peer address"))?;
-        if self.allowed_peer.is_some_and(|allowed| allowed != peer) {
+        if self.allowed_peer.is_some_and(|allowed| allowed != peer)
+            || self.routes.as_ref().is_some_and(|routes| !routes.get(peer).is_some_and(|route| route.is_active())) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth peer is outside explicit LAN peer allowlist").into());
         }
         if !registration_admitted(&self.registration, self.admission.as_ref()) || !admit() {
@@ -350,7 +415,7 @@ impl BluetoothPager {
         if !registration_admitted(&self.registration, self.admission.as_ref()) || !admit() {
             return Err(BluetoothError::ProfileLost);
         }
-        if !handler(stream) {
+        if !handler(stream, Some(peer)) {
             return Err(BluetoothError::ProfileLost);
         }
         Ok(())

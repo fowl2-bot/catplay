@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod peer_routes;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
