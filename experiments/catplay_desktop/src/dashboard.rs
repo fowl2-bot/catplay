@@ -6,17 +6,21 @@ pub mod menu;
 
 use menu::{Context, Event, Input, Menu, Owner, Page};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePhase { Down, Move, Up, Cancel }
+
 pub struct Dashboard {
     menu: Menu,
     context: Context,
     visible: bool,
     armed: bool,
     pressed: bool,
+    native_contact: Option<u32>,
 }
 impl Default for Dashboard {
     fn default() -> Self {
         let context = Context { owner: Owner::Dashboard, epoch: 1, display: 0, device: 0 };
-        Self { menu: Menu::new(context), context, visible:false, armed:false, pressed:false }
+        Self { menu: Menu::new(context), context, visible:false, armed:false, pressed:false, native_contact:None }
     }
 }
 impl Dashboard {
@@ -28,17 +32,20 @@ impl Dashboard {
             self.visible = visible;
             self.armed = false;
             self.pressed = false;
+            self.native_contact = None;
         }
         if !visible || !focused {
             self.send(Input::Cancel);
             self.armed = false;
             self.pressed = false;
+            self.native_contact = None;
             return;
         }
         if !self.armed {
             self.armed = !down;
             return;
         }
+        if self.native_contact.is_some() { return; }
         let input = match (self.pressed,down,point) {
             (false,true,Some((x,y))) => Some(Input::Down(x,y)),
             (true,true,Some((x,y))) => Some(Input::Move(x,y)),
@@ -48,6 +55,31 @@ impl Dashboard {
         };
         if let Some(input) = input { self.send(input); }
         self.pressed = down;
+    }
+    /// Consume exactly one native pointer contact, separately from polled mouse input.
+    pub fn native_ready(&self) -> bool { self.visible && self.armed }
+    pub fn native_cancel(&mut self) {
+        self.native_contact = None;
+        self.send(Input::Cancel);
+    }
+    pub fn native(&mut self, id:u32, phase:NativePhase, point:Option<(u16,u16)>) {
+        if !self.native_ready() { return; }
+        match phase {
+            NativePhase::Down if self.native_contact.is_none() => {
+                self.native_contact = Some(id);
+                if let Some((x,y)) = point { self.send(Input::Down(x,y)); }
+            }
+            NativePhase::Move if self.native_contact == Some(id) => {
+                if let Some((x,y)) = point { self.send(Input::Move(x,y)); }
+                else { self.send(Input::Cancel); }
+            }
+            NativePhase::Up if self.native_contact == Some(id) => {
+                if let Some((x,y)) = point { self.send(Input::Up(x,y)); }
+                self.native_cancel();
+            }
+            NativePhase::Cancel if self.native_contact == Some(id) => self.native_cancel(),
+            _ => {}
+        }
     }
     pub fn key(&mut self, input: Input) {
         if self.visible && self.armed { self.send(input); }
@@ -75,6 +107,27 @@ mod tests {
         d.update(false,true,true,row);
         d.update(true,true,true,row);
         d.update(true,true,false,row);
+        assert_eq!(d.view().0,Page::Home);
+    }
+    #[test]
+    fn native_contact_cannot_cross_focus_or_ownership() {
+        let mut d = Dashboard::default();
+        let row=Some((100,300));
+        d.update(true,true,false,None);
+        d.native(1,NativePhase::Down,row);
+        d.native(2,NativePhase::Up,row);
+        assert_eq!(d.view().0,Page::Home);
+        d.update(true,false,false,None);
+        d.update(true,true,false,None);
+        d.native(1,NativePhase::Up,row);
+        assert_eq!(d.view().0,Page::Home);
+        d.native(3,NativePhase::Down,row);
+        d.update(true,true,false,None);
+        d.native(3,NativePhase::Up,row);
+        assert_eq!(d.view().0,Page::Connections);
+        d.update(false,true,false,None);
+        d.update(true,true,false,None);
+        d.native(3,NativePhase::Up,row);
         assert_eq!(d.view().0,Page::Home);
     }
     #[test]

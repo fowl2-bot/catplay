@@ -29,7 +29,10 @@ struct ToolWindow {
 impl ToolWindow {
     const SIZE: (usize, usize) = (960, 640);
     fn open(title: &str) -> Result<Self, minifb::Error> {
-        let mut window = Window::new(title, Self::SIZE.0, Self::SIZE.1, WindowOptions {
+        Self::open_sized(title, Self::SIZE)
+    }
+    fn open_sized(title: &str, size: (usize,usize)) -> Result<Self, minifb::Error> {
+        let mut window = Window::new(title, size.0, size.1, WindowOptions {
             resize: true, scale_mode: ScaleMode::Stretch, ..Default::default()
         })?;
         window.set_target_fps(0);
@@ -968,6 +971,9 @@ fn run_source_combined(
     let mut projection_mouse_fenced = false;
     let mut lab_window: Option<ToolWindow> = None;
     let mut settings_window: Option<ToolWindow> = None;
+    let mut media_window: Option<ToolWindow> = None;
+    let mut media = crate::media::Panel::default();
+    let mut media_mouse_armed = false;
     let mut settings_mouse_down = true;
     let mut last_trace = Instant::now();
     let mut last_presented = 0u64;
@@ -1010,6 +1016,12 @@ fn run_source_combined(
                 settings_window = None;
                 if let Some(panel) = ui.as_deref_mut() { if panel.visible() { panel.toggle(); } }
             }
+            if media_window.as_ref().is_some_and(|tool| !tool.window.is_open()) {
+                media_window = None;
+                media.observe(None);
+                media_mouse_armed = false;
+            }
+            let media_keys = media_window.as_ref().map(ToolWindow::edges).unwrap_or_default();
             let keys = if window.is_active() { window.get_keys_pressed(KeyRepeat::No) } else { Vec::new() };
             let lab_keys = lab_window.as_ref().map(ToolWindow::edges).unwrap_or_default();
             let setting_keys = settings_window.as_ref().map(ToolWindow::edges).unwrap_or_default();
@@ -1019,6 +1031,19 @@ fn run_source_combined(
             let settings_was_open = settings_window.is_some();
             let toggle_lab = keys.contains(&Key::F2) || lab_keys.contains(&Key::F2) || setting_keys.contains(&Key::F2);
             let toggle_settings = keys.contains(&Key::F1) || lab_keys.contains(&Key::F1) || setting_keys.contains(&Key::F1);
+            let toggle_media = keys.contains(&Key::F10) || media_keys.contains(&Key::F10)
+                || setting_keys.contains(&Key::F10) || lab_keys.contains(&Key::F10);
+            if toggle_media || media_keys.contains(&Key::Escape) {
+                media_mouse_armed = false;
+                media.observe(None);
+                if media_window.is_some() { media_window = None; }
+                else if toggle_media {
+                    match ToolWindow::open_sized("CatPlay - Media", (480,320)) {
+                        Ok(tool) => media_window = Some(tool),
+                        Err(e) => eprintln!("media: cannot open window: {e}"),
+                    }
+                }
+            }
             if toggle_lab { lab.toggle(); }
             if toggle_settings {
                 if let Some(panel) = ui.as_deref_mut() { panel.toggle(); }
@@ -1177,11 +1202,56 @@ fn run_source_combined(
                     eprintln!("settings: window update failed: {e}"); panel.toggle();
                 }
             }
+            if let Some(tool) = media_window.as_mut() {
+                use crate::media::{Action, Target};
+                let down = tool.window.get_mouse_down(MouseButton::Left);
+                let focused = tool.focused();
+                let click = if focused && media_mouse_armed && down && !toggle_media {
+                    tool.point().and_then(|p| crate::media::hit(p, ToolWindow::SIZE))
+                } else { None };
+                // A held pointer across focus or window creation is never a click.
+                media_mouse_armed = focused && !down;
+                let key = if focused && !toggle_media {
+                    media_keys.iter().find_map(|key| match key {
+                        Key::F7 => Some(Action::Previous),
+                        Key::F8 => Some(Action::PlayPause),
+                        Key::F9 => Some(Action::Next),
+                        Key::Down => Some(Action::Quieter),
+                        Key::Up => Some(Action::Louder),
+                        Key::M => Some(Action::Mute),
+                        _ => None,
+                    })
+                } else { None };
+                if let Some(action) = click.or(key) {
+                    let volume = ui.as_deref().map(|p| p.settings().volume_percent);
+                    if let Target::LocalVolume(volume) = media.dispatch(&*source, action, volume) {
+                        if let Some(panel) = ui.as_deref_mut() {
+                            if panel.settings().volume_percent != volume {
+                                panel.set_local_volume(volume);
+                                if let Some(cb) = on_action.as_deref_mut() {
+                                    if let Some(msg) = cb(crate::ui::UiAction::SettingsChanged, panel.settings()) {
+                                        panel.set_status(msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let volume = ui.as_deref().map(|p| p.settings().volume_percent);
+                if let Err(e) = tool.paint(|pixels,w,h| {
+                    media.observe(source.lab_observation().map(|o| o.session));
+                    crate::ui::render_media(&media,volume,pixels,w,h);
+                }) {
+                    eprintln!("media: window update failed: {e}");
+                    media_window = None;
+                    media.observe(None);
+                }
+            }
             let mut scroll_wheel = 0i32;
             if let Some((_,dy)) = window.get_scroll_wheel() {
                 if dy.is_finite() && dy != 0.0 { scroll_wheel = (-dy.round() as i32).clamp(-12,12); }
             }
-            let ui_visible = !window.is_active() || toggle_lab || toggle_settings;
+            let ui_visible = !window.is_active() || toggle_lab || toggle_settings || toggle_media;
             // Fence any press across focus changes, not merely because a tool exists.
             if ui_visible || panel_was_visible { projection_mouse_fenced = true; }
             else if !mouse_down { projection_mouse_fenced=false; }
@@ -1449,10 +1519,19 @@ fn run_source_combined(
             }
 
             let mut pointer_handled = false;
+            #[cfg(windows)]
+            let mut dashboard_native = None;
+
             #[cfg(target_os = "windows")]
             {
                 if let Some(cap) = win_capture.as_ref() {
                     let (reset, mut events) = cap.drain();
+                    // Capture the same native queue used by projection, never a second
+                    // mouse synthesis path. Only a previously idle/focused dashboard
+                    // can consume queued contacts; the final ownership check is below.
+                    if !active_projection && shown.is_none() && dashboard.native_ready() {
+                        dashboard_native = Some((reset, events.clone()));
+                    }
                     let generation = shown.as_ref().filter(|_| active).map(|f| f.generation);
                     let next_multi = generation.filter(|g| source.multitouch_active(*g));
                     if next_multi != multi_generation {
@@ -1596,9 +1675,31 @@ fn run_source_combined(
             // Dashboard owns only the idle surface. Reuse the same normalized
             // menu and half-open pointer geometry as the dongle.
             let dashboard_focused = window.is_active() && !ui_visible && !modified;
-            dashboard.update(idle, dashboard_focused, mouse_down,
-                window.get_unscaled_mouse_pos(MouseMode::Discard)
-                    .and_then(|p| crate::dashboard::point(window.get_size(),p)));
+            #[cfg(windows)]
+            let dashboard_uses_native = win_capture.is_some();
+            #[cfg(not(windows))]
+            let dashboard_uses_native = false;
+            dashboard.update(idle, dashboard_focused, if dashboard_uses_native { false } else { mouse_down },
+                if dashboard_uses_native { None } else { window.get_unscaled_mouse_pos(MouseMode::Discard)
+                    .and_then(|p| crate::dashboard::point(window.get_size(),p)) });
+            #[cfg(windows)]
+            if idle && dashboard_focused {
+                if let Some((reset,events)) = dashboard_native {
+                    use crate::{dashboard::NativePhase, win_pointer::PointerPhase};
+                    if reset { dashboard.native_cancel(); }
+                    else {
+                        for ev in events {
+                            let phase = match ev.phase {
+                                PointerPhase::Down => NativePhase::Down,
+                                PointerPhase::Update => NativePhase::Move,
+                                PointerPhase::Up => NativePhase::Up,
+                                PointerPhase::Cancel => NativePhase::Cancel,
+                            };
+                            dashboard.native(ev.id, phase, crate::dashboard::point(window.get_size(),(ev.x as f32,ev.y as f32)));
+                        }
+                    }
+                }
+            }
             if idle && dashboard_focused {
                 use crate::dashboard::menu::Input;
                 for key in &keys {

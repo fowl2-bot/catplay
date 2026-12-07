@@ -242,6 +242,14 @@ impl SettingsPanel {
     pub fn visible(&self) -> bool { self.visible }
     pub fn settings(&self) -> &DesktopSettings { &self.settings }
     pub fn dirty(&self) -> bool { self.dirty }
+    pub fn set_local_volume(&mut self, volume: u8) {
+        let volume = volume.min(100);
+        if self.settings.volume_percent != volume {
+            self.settings.volume_percent = volume;
+            self.dirty = true;
+            self.status = "Local playback volume changed (not saved)".into();
+        }
+    }
     pub fn reconnect_required(&self) -> bool { self.reconnect_required }
 
     pub fn set_reconnect_required(&mut self, value: bool) {
@@ -702,6 +710,28 @@ fn dim(px: u32, shift: u32) -> u32 {
     let g = ((px >> 8) & 0xFF) >> shift;
     let b = (px & 0xFF) >> shift;
     (r << 16) | (g << 8) | b
+}
+
+/// Native media tool uses the existing bitmap font and shared hit geometry.
+pub(crate) fn render_media(panel: &crate::media::Panel, volume: Option<u8>, buf: &mut [u32], width: usize, height: usize) {
+    if width < 480 || height < 320 || buf.len() < width.saturating_mul(height) { return; }
+    let scale = (width * 1000 / 480).min(height * 1000 / 320);
+    let mut canvas = Canvas { buf, width, height, scale, alpha: false };
+    canvas.fill_rect(0, 0, 480, 320, 0x00101820);
+    canvas.draw_text(24, 20, "CatPlay Media", 0x00FFFFFF);
+    canvas.draw_text(24, 42, if panel.transport_available() { "Phone controls available" } else { "Phone transport unavailable" }, 0x0090A8C0);
+    canvas.draw_text(24, 162, &volume.map_or("Local volume unavailable".into(), |v| format!("Local playback volume: {v}%")), 0x00E0E8F0);
+    for (action, (x,y,w,h), label) in crate::media::BUTTONS {
+        let active = match action {
+            crate::media::Action::Previous | crate::media::Action::PlayPause | crate::media::Action::Next => panel.transport_available(),
+            _ => volume.is_some(),
+        };
+        canvas.fill_rect(x,y,w,h,if active {0x00334B60} else {0x00202830});
+        canvas.border_rect(x,y,w,h,if active {0x0090C8FF} else {0x00404C54});
+        canvas.draw_text(x+8,y+20,label,if active {0x00FFFFFF} else {0x006C7880});
+    }
+    canvas.draw_text(24, 262, panel.status, 0x0090A8C0);
+    canvas.draw_text(24, 292, "F7/F8/F9 transport | Up/Down volume | M mute | F10 close", 0x0090A8C0);
 }
 
 struct Canvas<'a> {
