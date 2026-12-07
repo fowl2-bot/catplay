@@ -1463,6 +1463,8 @@ impl AirPlayReceiverSink for Receiver {
             desktop: self.desktop.clone(),
             id,
             config: None,
+            structure: Default::default(),
+            structure_logged: None,
         }))
     }
     async fn open_audio(
@@ -1585,7 +1587,49 @@ impl AirPlayReceiverSink for Receiver {
 
 }
 
+// Bounded, payload-free structure summary. NAL counts alone do not establish
+// compressed-domain composition compatibility.
+#[derive(Default)]
+struct H264Structure {
+    frames: u64,
+    nals: [u64; 32],
+    multi_slice: u64,
+    max_slices: u64,
+    bytes: u64,
+    last_idr_pts: Option<u64>,
+    min_idr_gap_us: Option<u64>,
+    max_idr_gap_us: u64,
+}
+impl H264Structure {
+    fn observe(&mut self, headers: impl Iterator<Item = u8>, bytes: usize, pts: u64) {
+        let mut slices = 0u64;
+        let mut idr = false;
+        for header in headers {
+            let kind = usize::from(header & 31);
+            self.nals[kind] = self.nals[kind].saturating_add(1);
+            if (1..=5).contains(&kind) { slices += 1; }
+            idr |= kind == 5;
+        }
+        self.frames = self.frames.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.multi_slice += u64::from(slices > 1);
+        self.max_slices = self.max_slices.max(slices);
+        if idr {
+            if let Some(gap) = self.last_idr_pts.and_then(|last| pts.checked_sub(last)) {
+                self.min_idr_gap_us = Some(self.min_idr_gap_us.map_or(gap, |min| min.min(gap)));
+                self.max_idr_gap_us = self.max_idr_gap_us.max(gap);
+            }
+            self.last_idr_pts = Some(pts);
+        }
+    }
+    fn log(&self) {
+        eprintln!("video_bitstream: codec=h264 access_units={} bytes={} multi_slice={} max_slices={} nal_counts_by_type_0_to_31={:?} idr_gap_min_us={:?} idr_gap_max_us={}", self.frames, self.bytes, self.multi_slice, self.max_slices, self.nals, self.min_idr_gap_us, self.max_idr_gap_us);
+    }
+}
+
 struct Screen {
+    structure: H264Structure,
+    structure_logged: Option<Instant>,
     desktop: Desktop,
     id: u64,
     config: Option<AvccConfigExtended>,
@@ -1647,6 +1691,11 @@ impl ScreenReceiverSink for Screen {
         s.reset_video();
         s.configured = true;
         s.lab_event("Video configuration changed");
+        if catplay_desktop::diagnostics::video() {
+            eprintln!("video_bitstream_config: codec=h264 width={} height={} parameter_set_bytes={} nal_length_size={}", config.width, config.height, config.avcc.sps_pps.len(), config.avcc.nal_size_len);
+        }
+        self.structure = Default::default();
+        self.structure_logged = None;
         self.config = Some(config);
         if let Some(h) = s.handle.as_ref() {
             h.request_keyframe();
@@ -1697,6 +1746,17 @@ impl ScreenReceiverSink for Screen {
             .saturating_duration_since(s.origin)
             .as_micros()
             .min(u64::MAX as u128) as u64;
+        if catplay_desktop::diagnostics::video() {
+            self.structure.observe(chunks.iter().filter_map(|c| frame.data.get(c.prefix_start + c.prefix_len).copied()), frame.data.len(), pts);
+            let now = Instant::now();
+            if self.structure_logged.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
+                self.structure.log();
+                self.structure_logged = Some(now);
+            }
+        } else {
+            // Do not bridge a disabled diagnostic interval when measuring GOP gaps.
+            if self.structure_logged.take().is_some() { self.structure = Default::default(); }
+        }
         let generation = s.video_generation.ok_or(RtspError::Closed)?;
         let ownership_epoch = s.ownership_epoch;
         s.telemetry.video_received = s.telemetry.video_received.saturating_add(1);
@@ -1947,7 +2007,7 @@ mod tests {
             s.screen = Some(id);
             id
         };
-        let a = Screen { desktop: d.clone(), id: old, config: None };
+        let a = Screen { desktop: d.clone(), id: old, config: None, structure: Default::default(), structure_logged: None };
         let new = {
             let mut s = d.0.lock().unwrap();
             let id = s.next();
@@ -3114,5 +3174,21 @@ mod tests {
         let state = d.0.lock().unwrap();
         assert_eq!((state.queue.max_frames(), state.queue.max_bytes()), (4, VIDEO_QUEUE_BYTES_STANDARD));
         assert!(state.video_generation.is_none());
+    }
+}
+
+#[cfg(test)]
+mod bitstream_structure_tests {
+    use super::H264Structure;
+    #[test]
+    fn counts_slices_parameter_sets_and_idr_gaps_without_payloads() {
+        let mut s = H264Structure::default();
+        s.observe([0x67, 0x68, 0x65, 0x65].into_iter(), 100, 1000);
+        s.observe([0x41].into_iter(), 20, 2000);
+        s.observe([0x65].into_iter(), 50, 4000);
+        assert_eq!((s.frames, s.bytes, s.multi_slice, s.max_slices), (3, 170, 1, 2));
+        assert_eq!((s.nals[7], s.nals[8], s.nals[5], s.nals[1]), (1, 1, 3, 1));
+        assert_eq!(s.min_idr_gap_us, Some(3000));
+        assert_eq!(s.max_idr_gap_us, 3000);
     }
 }

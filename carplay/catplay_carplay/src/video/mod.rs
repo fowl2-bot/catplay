@@ -19,3 +19,5 @@ pub use nal::*;
 pub use pipeline::*;
 pub use pts::*;
 pub use video_frame::*;
+
+pub(crate) mod bitstream_stats;
