@@ -8,8 +8,17 @@ pub mod diagnostics;
 pub mod input;
 pub mod lab;
 
+/// Explicit access-unit codec; never infer the codec from payload bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    HevcMain,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    pub codec: VideoCodec,
     pub ownership_epoch: u64,
     pub generation: u64,
     pub pts_us: u64,
@@ -489,6 +498,7 @@ mod tests {
     use super::*;
     fn f(g: u64, pts: u64, key: bool) -> Frame {
         Frame {
+            codec: VideoCodec::H264,
             ownership_epoch: 1,
             generation: g,
             pts_us: pts,

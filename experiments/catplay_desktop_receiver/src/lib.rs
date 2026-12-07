@@ -1704,6 +1704,7 @@ impl ScreenReceiverSink for Screen {
         s.telemetry.video_nals = s.telemetry.video_nals.saturating_add(chunks.len() as u64);
         s.telemetry.video_bytes = s.telemetry.video_bytes.saturating_add(frame.data.len() as u64);
         match s.queue.push(Frame {
+            codec: catplay_desktop::VideoCodec::H264,
             ownership_epoch,
             generation,
             pts_us: pts,

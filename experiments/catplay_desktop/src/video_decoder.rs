@@ -94,7 +94,10 @@ impl LiveDecoder {
 
     pub(crate) fn decode(&mut self, deadline: Instant, packet: &Frame) -> Result<Option<Output>> {
         match self {
-            Self::Software(d) => Ok(d.decode(packet)?.map(|frame| (deadline, frame))),
+            Self::Software(d) => {
+                if packet.codec != crate::VideoCodec::H264 { return Err("OpenH264 cannot decode HEVC".into()); }
+                Ok(d.decode(packet)?.map(|frame| (deadline, frame)))
+            },
             #[cfg(windows)]
             Self::MediaFoundation(d) => d.decode(deadline, packet),
         }

@@ -13,8 +13,7 @@ use windows::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Output = (Instant, DecodedFrame);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Codec { H264, HevcMain }
+use crate::VideoCodec as Codec;
 
 /// Enumerate synchronous HEVC transforms from the installed Windows codec
 /// stack. Release each activation object and the COM-owned pointer array.
@@ -89,6 +88,7 @@ struct Layout {
 pub(crate) struct Decoder {
     transform: IMFTransform,
     codec: Codec,
+    allow_hevc: bool,
     layout: Layout,
     pending: VecDeque<Meta>,
     ready: VecDeque<Output>,
@@ -280,7 +280,7 @@ impl Decoder {
         let runtime = Runtime::new()?;
         let gpu = if d3d11 { Some(crate::mf_d3d11::Device::new()?) } else { None };
         let (transform, layout) = make_transform(codec, dimensions, gpu.as_ref())?;
-        Ok(Self {transform, codec, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
+        Ok(Self {transform, codec, allow_hevc: codec == Codec::HevcMain, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pending.clear();
@@ -313,9 +313,25 @@ impl Decoder {
     pub(crate) fn pop_ready(&mut self) -> Option<Output> { self.ready.pop_front() }
 
     pub(crate) fn decode(&mut self, deadline: Instant, packet: &Frame) -> Result<Option<Output>> {
+        if packet.codec == Codec::HevcMain && (!self.allow_hevc || self.gpu.is_none()) {
+            return Err("HEVC not enabled on this decoder".into());
+        }
+        if self.generation == Some(packet.generation) && self.codec != packet.codec {
+            return Err("codec changed within one video generation".into());
+        }
         if self.generation != Some(packet.generation) {
             if !packet.keyframe { return Ok(None); }
-            if self.generation.is_some() {
+            if self.codec != packet.codec {
+                // Retain the D3D11 device and presenter; discard all old
+                // outputs and start a fresh transform on the new codec.
+                self.pending.clear();
+                self.ready.clear();
+                self.generation = None;
+                let (transform, layout) = make_transform(packet.codec, self.dimensions, self.gpu.as_ref())?;
+                self.transform = transform;
+                self.layout = layout;
+                self.codec = packet.codec;
+            } else if self.generation.is_some() {
                 self.reset()?;
             }
             self.generation = Some(packet.generation);
@@ -498,7 +514,7 @@ mod tests {
         let mut count = 0;
         for (i, hex) in units.iter().enumerate() {
             let annex_b = (0..hex.len()).step_by(2).map(|j|u8::from_str_radix(&hex[j..j+2],16).unwrap()).collect();
-            let packet = Frame {ownership_epoch:1, generation:1, pts_us:i as u64*33333, keyframe:i==0, annex_b};
+            let packet = Frame {codec: Codec::HevcMain, ownership_epoch:1, generation:1, pts_us:i as u64*33333, keyframe:i==0, annex_b};
             let out = decoder.decode(Instant::now(), &packet).unwrap();
             for (_, frame) in out.into_iter().chain(std::iter::from_fn(||decoder.pop_ready())) {
                 assert_eq!((frame.width,frame.height),(64,64));

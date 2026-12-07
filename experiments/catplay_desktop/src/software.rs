@@ -126,6 +126,7 @@ impl SyntheticEncoder {
             return Ok(None);
         }
         Ok(Some(Frame {
+            codec: crate::VideoCodec::H264,
             ownership_epoch,
             generation,
             pts_us: (self.frame as u64).saturating_mul(33333) / 3,
