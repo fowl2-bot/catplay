@@ -1090,11 +1090,11 @@ fn run_source_combined(
                     }
                     action
                 } else { crate::ui::UiAction::None };
-                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((settings_window.as_ref().map_or_else(|| (*k).into(), |tool| tool.key_with_modifiers(**k)), false))))
-                    .chain(setting_repeats.iter().map(|k| Some((k, true)))) {
+                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((settings_window.as_ref().map_or_else(|| crate::ui::UiKey::from(*k), |tool| tool.key_with_modifiers(*k)), false))))
+                    .chain(setting_repeats.iter().map(|k| Some((crate::ui::UiKey::from(*k), true)))) {
                     let action=match input {
                         None => mouse_action,
-                        Some((key,true)) => panel.handle_key_repeat((*key).into()),
+                        Some((key,true)) => panel.handle_key_repeat(key),
                         Some((key,false)) => panel.handle_key(key),
                     };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
