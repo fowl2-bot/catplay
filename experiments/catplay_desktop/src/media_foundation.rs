@@ -270,6 +270,49 @@ fn sample_from_packet(packet: &Frame) -> Result<IMFSample> {
     }
 }
 
+/// Exercise the actual native codec and DXGI output path before advertisement.
+/// Original synthetic 64x64 Main-profile red frames; generated with:
+/// ffmpeg -f lavfi -i color=c=red:s=64x64:r=30 -frames:v 12 -pix_fmt yuv420p
+/// -c:v libx265 -preset ultrafast -tune zerolatency
+/// -x265-params pools=none:frame-threads=1:aud=1:repeat-headers=1:info=0:keyint=60:bframes=0 -f hevc
+fn probe_hevc(direct_present: bool) -> Result<()> {
+    let units = [
+            "000000014601100000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c07181120000012801ade0c7a7ff86abffbae29775b23ef2fe",
+            "000000014601300000010201d00978817c8fcc40",
+            "000000014601300000010201d011fe205d8fcc40",
+            "000000014601300000010201d019fe205d8fcc40",
+            "000000014601300000010201d021fe205f8fcc40",
+            "000000014601300000010201d029fe205d8fcc40",
+            "000000014601300000010201d031fe205f8fcc40",
+            "000000014601300000010201d039fe205d8fcc40",
+            "000000014601300000010201d041fe205d8fcc40",
+            "000000014601300000010201d049fe205f8fcc40",
+            "000000014601300000010201d051fe205d8fcc40",
+            "000000014601300000010201d059fe205f8fcc40",
+        ];
+
+    let mut decoder = Decoder::new_codec(Codec::HevcMain, (64,64), true, direct_present)?;
+    let mut count = 0;
+    for (i, hex) in units.iter().enumerate() {
+        let annex_b = (0..hex.len()).step_by(2).map(|j|u8::from_str_radix(&hex[j..j+2],16).expect("constant HEVC fixture")).collect();
+        let packet = Frame {codec: Codec::HevcMain, ownership_epoch:1, generation:1, pts_us:i as u64*33333, keyframe:i==0, annex_b};
+        let out = decoder.decode(Instant::now(), &packet)?;
+        for (_, frame) in out.into_iter().chain(std::iter::from_fn(||decoder.pop_ready())) {
+            if (frame.width,frame.height) != (64,64) || (direct_present && (frame.gpu.is_none() || !frame.pixels.is_empty()))
+                || (!direct_present && frame.pixels.len() != 64*64) {
+                return Err("HEVC probe returned an incompatible output".into());
+            }
+            count += 1;
+        }
+    }
+    let stats = decoder.take_stats();
+    if count != units.len() || stats.gpu_surfaces != count as u64 || stats.buffered != 0 {
+        return Err("HEVC probe did not deliver all GPU-backed frames".into());
+    }
+    eprintln!("native HEVC Main: inputs={} outputs={} GPU surfaces={} pending={}",units.len(),count,stats.gpu_surfaces,stats.buffered);
+    Ok(())
+}
+
 impl Decoder {
     pub(crate) fn new(dimensions: (u16, u16), d3d11: bool, direct_present: bool) -> Result<Self> {
         Self::new_codec(Codec::H264, dimensions, d3d11, direct_present)
@@ -282,6 +325,13 @@ impl Decoder {
         let (transform, layout) = make_transform(codec, dimensions, gpu.as_ref())?;
         Ok(Self {transform, codec, allow_hevc: codec == Codec::HevcMain, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
     }
+    pub(crate) fn enable_hevc(&mut self) -> Result<()> {
+        if self.gpu.is_none() { return Err("HEVC requires the D3D11 backend".into()); }
+        probe_hevc(self.direct_present)?;
+        self.allow_hevc = true;
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pending.clear();
         self.ready.clear();
@@ -496,36 +546,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed HEVC Media Foundation decoder and D3D11 device"]
     fn native_hevc_main_d3d11_synthetic() {
-        let units = [
-            "000000014601100000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c07181120000012801ade0c7a7ff86abffbae29775b23ef2fe",
-            "000000014601300000010201d00978817c8fcc40",
-            "000000014601300000010201d011fe205d8fcc40",
-            "000000014601300000010201d019fe205d8fcc40",
-            "000000014601300000010201d021fe205f8fcc40",
-            "000000014601300000010201d029fe205d8fcc40",
-            "000000014601300000010201d031fe205f8fcc40",
-            "000000014601300000010201d039fe205d8fcc40",
-            "000000014601300000010201d041fe205d8fcc40",
-            "000000014601300000010201d049fe205f8fcc40",
-            "000000014601300000010201d051fe205d8fcc40",
-            "000000014601300000010201d059fe205f8fcc40",
-        ];
-        let mut decoder = Decoder::new_codec(Codec::HevcMain, (64,64), true, true).unwrap();
-        let mut count = 0;
-        for (i, hex) in units.iter().enumerate() {
-            let annex_b = (0..hex.len()).step_by(2).map(|j|u8::from_str_radix(&hex[j..j+2],16).unwrap()).collect();
-            let packet = Frame {codec: Codec::HevcMain, ownership_epoch:1, generation:1, pts_us:i as u64*33333, keyframe:i==0, annex_b};
-            let out = decoder.decode(Instant::now(), &packet).unwrap();
-            for (_, frame) in out.into_iter().chain(std::iter::from_fn(||decoder.pop_ready())) {
-                assert_eq!((frame.width,frame.height),(64,64));
-                assert!(frame.gpu.is_some() && frame.pixels.is_empty());
-                count += 1;
-            }
-        }
-        let stats = decoder.take_stats();
-        assert!(count > 0, "HEVC transform did not deliver frames");
-        assert_eq!(stats.gpu_surfaces,count);
-        println!("native HEVC Main: inputs={} outputs={} GPU surfaces={} pending={}",units.len(),count,stats.gpu_surfaces,stats.buffered);
+        probe_hevc(true).unwrap();
     }
 
     #[test]

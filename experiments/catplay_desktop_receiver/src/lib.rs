@@ -10,7 +10,7 @@ use catplay_carplay::{
     audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::{AirPlayModeState, EntityEnum},
-    msg::{AudioFormat, AudioType, Display, DisplayFeature, HidDevice, InfoMessageResponse, PrimaryInputDevice, StreamType},
+    msg::{AudioFormat, AudioType, ControllerFeature, HevcInfo, Display, DisplayFeature, HidDevice, InfoMessageResponse, PrimaryInputDevice, StreamType},
     rtsp_frame::{RtspError, RtspResult},
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
@@ -266,6 +266,11 @@ struct State {
     reconnect_required: bool,
     pending_queue_limits: Option<(usize, usize)>,
     last_touch: Option<LastTouch>,
+    // Capability is published by the actual presentation decoder, not an
+    // assumption based on GPU model. Snapshot on session admission.
+    hevc_decoder_ready: bool,
+    hevc_session_ready: bool,
+    hevc_negotiated: bool,
     multi_requested: bool,
     capture_ready: bool,
     info_sent: bool,
@@ -384,6 +389,8 @@ impl State {
         }
         self.info_sent = false;
         self.multi_advertised = false;
+        self.hevc_session_ready = false;
+        self.hevc_negotiated = false;
         self.hid = hid_for_display(&self.display, false);
         self.reconnect_required = false;
         self.apply_pending_queue_limits();
@@ -464,6 +471,9 @@ impl Desktop {
             reconnect_required: false,
             pending_queue_limits: None,
             last_touch: None,
+            hevc_decoder_ready: false,
+            hevc_session_ready: false,
+            hevc_negotiated: false,
             multi_requested: false,
             capture_ready: false,
             info_sent: false,
@@ -1229,6 +1239,15 @@ impl PresentationSource for Desktop {
     fn send_control(&self, generation: u64, action: Action) -> bool {
         Desktop::send_control(self, generation, action)
     }
+    fn hevc_decoder_ready(&self, ready: bool) {
+        let mut s = self.0.lock().unwrap();
+        s.hevc_decoder_ready = ready;
+        if !ready {
+            // A lost presentation decoder invalidates existing permission.
+            s.hevc_session_ready = false;
+            s.hevc_negotiated = false;
+        }
+    }
     fn native_touch_capture_ready(&self, ready: bool) {
         let mut s = self.0.lock().unwrap();
         if !ready && s.capture_ready { s.release_touch(); }
@@ -1319,6 +1338,7 @@ impl AirPlayReceiverSink for Receiver {
         s.close();
         let id = s.next();
         s.session = Some(id);
+        s.hevc_session_ready = s.hevc_decoder_ready;
         s.lab_event("Session opened");
         self.id = Some(id);
         s.handle = Some(session);
@@ -1330,6 +1350,15 @@ impl AirPlayReceiverSink for Receiver {
         s.bump_audio_epoch();
         Ok(())
     }
+    async fn negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
+        let mut s = self.desktop.0.lock().unwrap();
+        if self.id.is_none() || s.session != self.id {
+            return vec![];
+        }
+        s.hevc_negotiated = s.hevc_session_ready && s.hevc_decoder_ready && offered.contains(&ControllerFeature::Hevc);
+        if s.hevc_negotiated { vec![ControllerFeature::Hevc] } else { vec![] }
+    }
+
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
         let mut s = self.desktop.0.lock().unwrap();
         if s.session != self.id || self.id.is_none() {
@@ -1345,6 +1374,7 @@ impl AirPlayReceiverSink for Receiver {
             s.hid = hid_for_display(&s.display, s.multi_advertised);
             s.info_sent = true;
         }
+        info.hevc_info = (s.hevc_session_ready && s.hevc_decoder_ready).then(HevcInfo::default);
         info.right_hand_drive = s.display.right_hand_drive.into();
         info.night_mode = s.display.initial_night_mode.map(Into::into);
         info.displays.push(Display {
@@ -1627,6 +1657,84 @@ impl H264Structure {
     }
 }
 
+/// Validate the actual SPS, not a potentially misleading hvcC profile hint.
+mod hevc_main {
+    struct Bits { data: Vec<u8>, pos: usize }
+    impl Bits {
+        fn read(&mut self, n: usize) -> Option<u32> {
+            if n > 32 || self.pos.checked_add(n)? > self.data.len()*8 { return None; }
+            let mut v = 0;
+            for _ in 0..n {
+                v = (v<<1) | u32::from((self.data[self.pos/8] >> (7-self.pos%8)) & 1);
+                self.pos += 1;
+            }
+            Some(v)
+        }
+        fn skip(&mut self, n: usize) -> Option<()> {
+            self.pos = self.pos.checked_add(n)?;
+            (self.pos <= self.data.len()*8).then_some(())
+        }
+        fn ue(&mut self) -> Option<u32> {
+            let mut zeros = 0;
+            while self.read(1)? == 0 {
+                zeros += 1;
+                if zeros > 31 { return None; }
+            }
+            ((1u32<<zeros)-1).checked_add(self.read(zeros)?)
+        }
+    }
+    pub(super) fn sps(nal: &[u8]) -> bool { inspect_sps(nal) == Some(()) }
+    fn inspect_sps(nal: &[u8]) -> Option<()> {
+        if !(3..=65536).contains(&nal.len()) || nal[0] != 66 || nal[1] != 1 { return None; }
+        let mut bits = Bits { data: Vec::with_capacity(nal.len()-2), pos: 0 };
+        let mut zeros = 0;
+        for (i,&byte) in nal[2..].iter().enumerate() {
+            if zeros >= 2 && byte == 3 {
+                if *nal.get(i+3)? > 3 { return None; }
+                zeros = 0;
+                continue;
+            }
+            bits.data.push(byte);
+            zeros = if byte==0 {zeros+1} else {0};
+        }
+        bits.skip(4)?;
+        let layers = bits.read(3)? as usize;
+        if layers > 6 { return None; }
+        bits.skip(1)?;
+        // Main profile only, general_profile_space=0; tier is irrelevant.
+        if bits.read(8)? & 0xdf != 1 { return None; }
+        bits.skip(32+48+8)?;
+        let mut flags = [(false,false);7];
+        for item in flags.iter_mut().take(layers) { *item=(bits.read(1)?!=0,bits.read(1)?!=0); }
+        if layers>0 { bits.skip((8-layers)*2)?; }
+        for &(profile,level) in flags.iter().take(layers) {
+            if profile { bits.skip(88)?; }
+            if level { bits.skip(8)?; }
+        }
+        bits.ue()?; // sps_seq_parameter_set_id
+        if bits.ue()? != 1 { return None; } // 4:2:0
+        if bits.ue()? == 0 || bits.ue()? == 0 { return None; }
+        if bits.read(1)? != 0 { for _ in 0..4 { bits.ue()?; } }
+        if bits.ue()? != 0 || bits.ue()? != 0 { return None; } // 8-bit luma/chroma
+        Some(())
+    }
+    pub(super) fn parameter_sets(config: &super::AvccConfigExtended) -> bool {
+        let data = &config.avcc.sps_pps;
+        let Ok(chunks) = super::AnnexBConverter::scan_only(data,config.avcc.nal_size_len,false) else { return false; };
+        let mut found = [false;3];
+        for c in chunks {
+            let Some(nal) = data.get(c.prefix_start+c.prefix_len..c.prefix_start+c.prefix_len+c.data_size) else { return false; };
+            if nal.len()<2 { return false; }
+            let kind = (nal[0]>>1)&63;
+            if (32..=34).contains(&kind) {
+                if kind==33 && !sps(nal) { return false; }
+                found[(kind-32) as usize]=true;
+            }
+        }
+        found.into_iter().all(|v|v)
+    }
+}
+
 struct Screen {
     structure: H264Structure,
     structure_logged: Option<Instant>,
@@ -1665,8 +1773,7 @@ impl ScreenReceiverSink for Screen {
         Ok(())
     }
     async fn set_avcc_config(&mut self, config: AvccConfigExtended) -> RtspResult<()> {
-        if config.hevc
-            || config.width == 0
+        if config.width == 0
             || config.height == 0
             || config.width > 1920
             || config.height > 1080
@@ -1678,6 +1785,9 @@ impl ScreenReceiverSink for Screen {
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
+        }
+        if config.hevc && (!s.hevc_negotiated || !s.hevc_decoder_ready || !hevc_main::parameter_sets(&config)) {
+            return Err(RtspError::NotSupported);
         }
         // The phone may repeat identical VideoConfig before IDRs. Treating
         // each repeat as a new screen epoch clears the presented raster and
@@ -1692,7 +1802,7 @@ impl ScreenReceiverSink for Screen {
         s.configured = true;
         s.lab_event("Video configuration changed");
         if catplay_desktop::diagnostics::video() {
-            eprintln!("video_bitstream_config: codec=h264 width={} height={} parameter_set_bytes={} nal_length_size={}", config.width, config.height, config.avcc.sps_pps.len(), config.avcc.nal_size_len);
+            eprintln!("video_bitstream_config: codec={} width={} height={} parameter_set_bytes={} nal_length_size={}", if config.hevc {"hevc"} else {"h264"}, config.width, config.height, config.avcc.sps_pps.len(), config.avcc.nal_size_len);
         }
         self.structure = Default::default();
         self.structure_logged = None;
@@ -1718,16 +1828,26 @@ impl ScreenReceiverSink for Screen {
         if chunks.is_empty() {
             return Err(RtspError::Empty);
         }
-        let key = chunks.iter().any(|c| {
-            frame
-                .data
-                .get(c.prefix_start + c.prefix_len)
-                .is_some_and(|b| NalType::from_byte(*b) == NalType::IdrSlice)
-        });
+        let mut key = false;
+        for c in &chunks {
+            let start = c.prefix_start + c.prefix_len;
+            let nal = frame.data.get(start..start+c.data_size).ok_or(RtspError::NotSupported)?;
+            let first = *nal.first().ok_or(RtspError::NotSupported)?;
+            if config.hevc {
+                if nal.len()<2 || nal[1]&7==0 || first&0x80!=0 { return Err(RtspError::NotSupported); }
+                let kind = (first>>1)&63;
+                if kind==33 && !hevc_main::sps(nal) { return Err(RtspError::NotSupported); }
+                // Only closed IDR pictures, not CRA with leading references.
+                key |= matches!(kind,19|20);
+            } else {
+                key |= NalType::from_byte(first)==NalType::IdrSlice;
+            }
+        }
         let mut s = self.desktop.0.lock().unwrap();
         if s.screen != Some(self.id) {
             return Err(RtspError::Closed);
         }
+        if config.hevc && (!s.hevc_negotiated || !s.hevc_decoder_ready) { return Err(RtspError::NotSupported); }
         let current_byte_limit = s.queue.max_bytes();
         if frame.data.len() > current_byte_limit {
             return Err(RtspError::NotSupported);
@@ -1746,7 +1866,7 @@ impl ScreenReceiverSink for Screen {
             .saturating_duration_since(s.origin)
             .as_micros()
             .min(u64::MAX as u128) as u64;
-        if catplay_desktop::diagnostics::video() {
+        if !config.hevc && catplay_desktop::diagnostics::video() {
             self.structure.observe(chunks.iter().filter_map(|c| frame.data.get(c.prefix_start + c.prefix_len).copied()), frame.data.len(), pts);
             let now = Instant::now();
             if self.structure_logged.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
@@ -1764,7 +1884,7 @@ impl ScreenReceiverSink for Screen {
         s.telemetry.video_nals = s.telemetry.video_nals.saturating_add(chunks.len() as u64);
         s.telemetry.video_bytes = s.telemetry.video_bytes.saturating_add(frame.data.len() as u64);
         match s.queue.push(Frame {
-            codec: catplay_desktop::VideoCodec::H264,
+            codec: if config.hevc { catplay_desktop::VideoCodec::HevcMain } else { catplay_desktop::VideoCodec::H264 },
             ownership_epoch,
             generation,
             pts_us: pts,
@@ -1888,6 +2008,7 @@ mod tests {
         s.alt_audio_visible = true;
         let id = s.next();
         s.session = Some(id);
+        s.hevc_session_ready = s.hevc_decoder_ready;
         s.output_audio_id = s.next();
         id
     }
@@ -2937,6 +3058,56 @@ mod tests {
         };
         block_on(screen.set_avcc_config(cfg)).unwrap();
         (r, screen)
+    }
+
+    #[test]
+    fn hevc_requires_verified_decoder_and_negotiation_per_session() {
+        use futures::executor::block_on;
+        use catplay_carplay::video::AvccConfig;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop:d.clone(), id:Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert!(info.hevc_info.is_none());
+        d.hevc_decoder_ready(true);
+        assert!(block_on(r.negotiate_features(&[ControllerFeature::Hevc])).is_empty());
+        r.stop();
+        let id = setup_session(&d);
+        let mut r = Receiver { desktop:d.clone(), id:Some(id) };
+        let mut info = InfoMessageResponse::default();
+        block_on(r.on_info(&mut info));
+        assert!(info.hevc_info.is_some());
+        assert!(block_on(r.negotiate_features(&[])).is_empty());
+        let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
+        let sets = "0000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c0718112";
+        let bytes: Vec<u8> = (0..sets.len()).step_by(2).map(|i|u8::from_str_radix(&sets[i..i+2],16).unwrap()).collect();
+        let config = AvccConfigExtended { hevc:true,width:64,height:64, video_latency:Duration::ZERO, respect_timestamps:true,
+            avcc:AvccConfig {nal_size_len:4,sps_pps:bytes} };
+        assert!(hevc_main::parameter_sets(&config));
+        assert!(block_on(screen.set_avcc_config(config.clone())).is_err());
+        assert_eq!(block_on(r.negotiate_features(&[ControllerFeature::Hevc])),vec![ControllerFeature::Hevc]);
+        block_on(screen.set_avcc_config(config)).unwrap();
+        let mut frame = make_encoded_frame(40,0);
+        frame.width=64; frame.height=64;
+        frame.data=bytes::BytesMut::from(&[0,0,0,1,40,1,0xad,0xe0][..]);
+        block_on(screen.process_frame(frame.clone())).unwrap();
+        let (_,queued)=d.pop_video().unwrap();
+        assert_eq!(queued.codec,catplay_desktop::VideoCodec::HevcMain);
+        assert!(queued.keyframe);
+        d.hevc_decoder_ready(false);
+        assert!(block_on(screen.process_frame(frame)).is_err());
+    }
+
+    #[test]
+    fn hevc_sps_parser_rejects_non_main_and_truncation() {
+        let main = "42010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1";
+        let bytes: Vec<u8> = (0..main.len()).step_by(2).map(|i|u8::from_str_radix(&main[i..i+2],16).unwrap()).collect();
+        assert!(hevc_main::sps(&bytes));
+        for len in 0..10 { assert!(!hevc_main::sps(&bytes[..len])); }
+        let mut not_main=bytes.clone();
+        not_main[3]=(not_main[3]&0xe0)|2;
+        assert!(!hevc_main::sps(&not_main));
     }
 
     #[test]

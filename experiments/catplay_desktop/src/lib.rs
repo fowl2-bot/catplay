@@ -120,6 +120,8 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn supports_controls(&self) -> bool { false }
     fn send_control(&self, _generation: u64, _action: input::Action) -> bool { false }
     /// Native capture must be installed before a receiver can advertise multitouch.
+    /// Receiver-instance decoder capability, set only after a successful probe.
+    fn hevc_decoder_ready(&self, _ready: bool) {}
     fn native_touch_capture_ready(&self, _ready: bool) {}
     /// True only for a current generation using the advertised two-slot descriptor.
     fn multitouch_active(&self, _generation: u64) -> bool { false }

@@ -56,6 +56,21 @@ impl LiveDecoder {
         }
     }
 
+    /// Explicit experiment; the H.264 default remains unchanged. No capability
+    /// is published until the selected DXGI decoder path has decoded the probe.
+    pub(crate) fn enable_hevc_if_requested(&mut self) -> bool {
+        if std::env::var_os("CATPLAY_HEVC").is_none_or(|v| v != "1") { return false; }
+        #[cfg(windows)]
+        if let Self::MediaFoundation(decoder) = self {
+            return match decoder.enable_hevc() {
+                Ok(()) => true,
+                Err(error) => { eprintln!("video_backend: HEVC disabled: {error}"); false }
+            };
+        }
+        eprintln!("video_backend: HEVC disabled: selected decoder does not support HEVC");
+        false
+    }
+
     pub(crate) fn backend(&self) -> &'static str {
         match self {
             Self::Software(_) => "openh264",
