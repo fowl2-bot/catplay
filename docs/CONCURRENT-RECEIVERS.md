@@ -54,3 +54,15 @@ restricted AirPlay listener slots. No physical devices or radio activation.
    phone, no cross-phone audio or microphone, no pairing ambiguity.
 4. Only then unblock #727 dual-phone layout. A native dashboard alongside one
    phone (#733) is independent.
+
+
+### Endpoint configuration (#770)
+
+The wireless gadget accepts an immutable `AirPlayEndpoint` (nonzero port,
+conservative ASCII DNS-SD instance label). Its default remains
+`5000 / carplay`. Bind, Windows address drift detection, and the SRV
+advertisement all use the configured port. The advertised service label is
+separate from the physical adapter MAC, HomeKit identity and Bluetooth peer.
+This is only an endpoint building block: a second listener on another port
+does not by itself establish independent authenticated identities or admission.
+No additional live endpoint is enabled by default.

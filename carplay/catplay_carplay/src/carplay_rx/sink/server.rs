@@ -17,8 +17,41 @@ use crate::{
     rtsp_session::RtspReceiver,
 };
 
+/// Listener/discovery endpoint only. This does not establish a distinct
+/// authenticated accessory identity or isolate phone admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AirPlayEndpoint {
+    port: std::num::NonZeroU16,
+    instance_name: String,
+}
+
+impl Default for AirPlayEndpoint {
+    fn default() -> Self {
+        Self { port: std::num::NonZeroU16::new(5000).unwrap(), instance_name: "carplay".into() }
+    }
+}
+
+impl AirPlayEndpoint {
+    pub fn new(port: u16, instance_name: &str) -> io::Result<Self> {
+        let port = std::num::NonZeroU16::new(port)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "AirPlay port must be nonzero"))?;
+        // Conservative single DNS-SD label; backend escaping and Unicode
+        // normalization are not needed for these experimental endpoint names.
+        if instance_name.is_empty() || instance_name.len() > 63
+            || !instance_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || instance_name.starts_with('-') || instance_name.ends_with('-') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid AirPlay service instance label"));
+        }
+        Ok(Self { port, instance_name: instance_name.into() })
+    }
+
+    pub fn port(&self) -> u16 { self.port.get() }
+    pub fn instance_name(&self) -> &str { &self.instance_name }
+}
+
 pub struct AirPlayServer {
     port: u16,
+    instance_name: String,
     mac_addr: MacAddr6,
     iface: String,
     homekit: HomekitStorageRef,
@@ -50,6 +83,7 @@ impl AirPlayServer {
     ) -> Self {
         Self {
             port,
+            instance_name: AirPlayEndpoint::default().instance_name,
             mac_addr,
             iface: iface.into(),
             homekit,
@@ -63,6 +97,21 @@ impl AirPlayServer {
             profile,
             sink: Arc::new(move || Box::new((sink)())),
         }
+    }
+
+    pub fn new_with_endpoint<T: AirPlayReceiverSink>(
+        endpoint: &AirPlayEndpoint,
+        mac_addr: MacAddr6,
+        iface: &str,
+        homekit: HomekitStorageRef,
+        mfi: Option<MfiDeficeRef>,
+        shared: AirPlayServerShared,
+        profile: AirPlayReceiverProfile,
+        sink: impl Fn() -> T + Send + Sync + 'static,
+    ) -> Self {
+        let mut server = Self::new(endpoint.port(), mac_addr, iface, homekit, mfi, shared, profile, sink);
+        server.instance_name = endpoint.instance_name().into();
+        server
     }
 
     pub async fn bind(&mut self) -> io::Result<()> {
@@ -112,7 +161,7 @@ impl AirPlayServer {
     pub fn start_advertise(&mut self) -> io::Result<()> {
         let bonjour = Bonjour::with_iface(&self.iface, BonjourType::Ipv6AndIpv4)?;
         let entry = AirPlayReceiver::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
-        let handle = bonjour.register::<AirPlayBonjourEntry>(entry, "carplay.local.", "carplay", self.port, &[])?;
+        let handle = bonjour.register::<AirPlayBonjourEntry>(entry, "carplay.local.", &self.instance_name, self.port, &[])?;
 
         self.bonjour_entry.replace(handle);
         self.bonjour.replace(bonjour);
@@ -174,5 +223,26 @@ impl AsyncShutdown for AirPlayServer {
 impl Drop for AirPlayServer {
     fn drop(&mut self) {
         debug!("AirPlayServer was dropped!");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_defaults_and_validation() {
+        let default = AirPlayEndpoint::default();
+        assert_eq!(default.port(), 5000);
+        assert_eq!(default.instance_name(), "carplay");
+        let other = AirPlayEndpoint::new(5001, "carplay-2").unwrap();
+        assert_eq!(other.port(), 5001);
+        assert_eq!(other.instance_name(), "carplay-2");
+        assert!(AirPlayEndpoint::new(0, "carplay").is_err());
+        for label in ["", ".", "a.b", "a/b", "a b", "-a", "a-", "a\\b", "é"] {
+            assert!(AirPlayEndpoint::new(5000, label).is_err(), "{label}");
+        }
+        assert!(AirPlayEndpoint::new(5000, &"a".repeat(63)).is_ok());
+        assert!(AirPlayEndpoint::new(5000, &"a".repeat(64)).is_err());
     }
 }

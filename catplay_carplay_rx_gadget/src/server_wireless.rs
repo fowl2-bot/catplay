@@ -8,7 +8,7 @@ use std::{
 
 use catplay_carplay::carplay_rx::{
     AirPlayReceiverHandleRef, AirPlayReceiverProfile, AirPlayReceiverSink,
-    sink::{AirPlayServer, AirPlayServerShared},
+    sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared},
 };
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_bt::{BluetoothError, BluetoothManager};
@@ -25,6 +25,7 @@ use crate::{CarPlayServerSession, CarPlaySessionIdentity};
 pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     // AirPlay server
     server: Option<AirPlayServer>,
+    endpoint: AirPlayEndpoint,
     // Bluetooth manager
     bluetooth: Option<BluetoothManager>,
     last_bt_peer: Option<MacAddr6>,
@@ -83,12 +84,36 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         bt_last_connect_cache_file: Option<&str>,
         sink: impl Fn() -> T + Send + Sync + 'static,
     ) -> Reconciler<Self> {
+        Self::new_with_endpoint(
+            homekit, mfi, shared, name, hci, iface, ssid, pass, wpa, channel,
+            bt_last_connect_cache_file, AirPlayEndpoint::default(), sink,
+        )
+    }
+
+    /// Endpoint is immutable for this gadget's lifetime. Its port is also
+    /// used for interface drift detection; the default constructor is unchanged.
+    pub fn new_with_endpoint(
+        homekit: HomekitStorageRef,
+        mfi: Option<MfiDeficeRef>,
+        shared: AirPlayServerShared,
+        name: &str,
+        hci: &str,
+        iface: &str,
+        ssid: &str,
+        pass: Option<&str>,
+        wpa: bool,
+        channel: Option<u8>,
+        bt_last_connect_cache_file: Option<&str>,
+        endpoint: AirPlayEndpoint,
+        sink: impl Fn() -> T + Send + Sync + 'static,
+    ) -> Reconciler<Self> {
         Reconciler::new(
             Self {
                 last_bt_peer: None,
                 last_bt_peer_task: None,
                 name: name.into(),
                 server: None,
+                endpoint,
                 bluetooth: None,
 
                 hci: hci.into(),
@@ -285,7 +310,6 @@ impl From<LocalState> for LocalStatus {
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     const RESTART_DELAY: Duration = Duration::from_millis(1000);
     const MULTICAST_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
-    const SERVER_BIND_PORT: u16 = 5000;
 
     pub fn get_bt_last_connect(&mut self) -> Option<MacAddr6> {
         if let Some(bt) = self.bluetooth.as_mut() {
@@ -555,7 +579,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             && self.find_active_session().is_none()
             && let Some(prev) = self.last_bound_snapshot.clone()
         {
-            let probe = BoundSnapshot::probe(&self.iface, Self::SERVER_BIND_PORT);
+            let probe = BoundSnapshot::probe(&self.iface, self.endpoint.port());
             if let Err(err) = bound_snapshot_health(&self.iface, &prev, probe) {
                 info!("Restarting AirPlay listener and advertisement after bound-set drift: {err}");
                 if let Some(mut server) = self.server.take() {
@@ -701,8 +725,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
             LocalState::StartingServer { iface, mac } => {
                 let sink = self.sink.clone();
-                let mut server = AirPlayServer::new(
-                    Self::SERVER_BIND_PORT,
+                let mut server = AirPlayServer::new_with_endpoint(
+                    &self.endpoint,
                     *mac,
                     iface,
                     self.homekit.clone(),
@@ -724,7 +748,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 // listener was started with, so a later same-MAC renumbering is
                 // detected against a fresh probe instead of passing unnoticed.
                 #[cfg(windows)]
-                match BoundSnapshot::probe(iface, Self::SERVER_BIND_PORT) {
+                match BoundSnapshot::probe(iface, self.endpoint.port()) {
                     Ok(snapshot) => self.last_bound_snapshot = Some(snapshot),
                     Err(err) => return LocalError::InterfaceGone(err.into()).into(),
                 }
