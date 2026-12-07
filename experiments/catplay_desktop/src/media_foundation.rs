@@ -434,6 +434,73 @@ mod tests {
         }
     }
 
+    /// Opt-in native benchmark: two independently encoded 720p streams, two
+    /// MFTs on independent COM threads, DXGI output retained on the GPU.
+    /// Surface delivery is not proof of video-engine utilization; no timing
+    /// threshold in CI and no radio, window, or external media.
+    #[test]
+    #[ignore = "requires a Windows D3D11 video device"]
+    fn dual_720p_d3d11_synthetic_decode() {
+        use openh264::{encoder::{Encoder, FrameType}, formats::{RgbSliceU8, YUVBuffer}};
+        use std::{sync::{Arc, Barrier}, thread};
+        const W: usize = 1280;
+        const H: usize = 720;
+        const N: usize = 120;
+
+        fn packets(id: u64) -> Vec<Frame> {
+            let mut encoder = Encoder::new().unwrap();
+            (0..N).filter_map(|t| {
+                let mut rgb = vec![0; W * H * 3];
+                for y in 0..H {
+                    for x in 0..W {
+                        let i = (y * W + x) * 3;
+                        rgb[i] = ((x + t * 3 + id as usize * 64) % 256) as u8;
+                        rgb[i + 1] = ((y + t * 5) % 256) as u8;
+                        rgb[i + 2] = (((x + t * 3) / 40 + y / 30) % 2 * 180) as u8;
+                    }
+                }
+                let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (W,H)));
+                let encoded = encoder.encode(&yuv).unwrap();
+                (encoded.frame_type() != FrameType::Skip).then(|| Frame {
+                    ownership_epoch: id, generation: id, pts_us: t as u64 * 33333,
+                    keyframe: encoded.frame_type() == FrameType::IDR, annex_b: encoded.to_vec(),
+                })
+            }).collect()
+        }
+
+        let sequences = [packets(1), packets(2)];
+        assert!(sequences.iter().all(|s| s.len() >= N / 2 && s[0].keyframe));
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = sequences.into_iter().enumerate().map(|(i, seq)| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                // Ensure both threads reach the start gate even on init failure.
+                let decoder = Decoder::new((W as u16,H as u16),true,true);
+                barrier.wait();
+                let mut decoder = decoder.unwrap();
+                let start = Instant::now();
+                let mut count = 0;
+                for packet in &seq {
+                    let output = decoder.decode(Instant::now(), packet).unwrap();
+                    for (_, frame) in output.into_iter().chain(std::iter::from_fn(|| decoder.pop_ready())) {
+                        assert_eq!((frame.ownership_epoch,frame.generation),(i as u64+1,i as u64+1));
+                        assert_eq!((frame.width,frame.height),(W,H));
+                        assert!(frame.gpu.is_some() && frame.pixels.is_empty());
+                        count += 1;
+                    }
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                let stats = decoder.take_stats();
+                assert_eq!(stats.gpu_surfaces, count as u64);
+                assert!(count >= seq.len() * 9 / 10, "too few outputs: {count}/{}",seq.len());
+                println!("dual_decode stream={} inputs={} outputs={} gpu_surfaces={} wall_s={:.3} delivered_fps={:.1} pending={} backend={}", i+1,seq.len(),count,stats.gpu_surfaces,elapsed,count as f64/elapsed,stats.buffered,decoder.backend());
+                (count, elapsed)
+            })
+        }).collect();
+        let totals: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        println!("dual_decode aggregate_delivered_fps={:.1}", (totals[0].0 + totals[1].0) as f64 / totals[0].1.max(totals[1].1));
+    }
+
     #[test]
     fn nv12_stride_and_truncation() {
         let layout = Layout {width:2,height:2,stride:4,aperture:None};
