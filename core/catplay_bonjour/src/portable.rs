@@ -1093,7 +1093,7 @@ mod imp {
             assert!(inner.registrations.lock().unwrap().is_empty());
             assert!(inner.browsers.lock().unwrap().is_empty(), "disable must stop/clear browse state");
             assert!(inner.observed.lock().unwrap().is_empty());
-            assert_eq!(token.load(Ordering::Acquire), RegistrationStatus::Closed as u8);
+            assert_eq!(crate::backend::status_of(&token), RegistrationStatus::Closed);
             let mut removed = Vec::new();
             while let Ok(BackendEvent::Removed { fullname, .. }) = event_rx.try_recv() {
                 removed.push(fullname);
