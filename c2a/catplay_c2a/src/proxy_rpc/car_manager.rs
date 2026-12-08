@@ -52,6 +52,8 @@ pub struct CarManager {
 
     iphone_peer: Option<IphonePeer>,
     phone_source: Option<PhoneSession>,
+    pending_phone_drain: Option<oneshot::Receiver<()>>,
+    pending_phone_admission: Option<(PhoneSession, AirPlayReceiverHandleRef, oneshot::Sender<RtspResult<()>>)>,
     /// Controller features enabled for the current iPhone session.
     iphone_features: Vec<ControllerFeature>,
     cmd_next: Option<CommandPending>,
@@ -249,6 +251,8 @@ impl CarManager {
             car_had_record: false,
             iphone_peer: None,
             phone_source: None,
+            pending_phone_drain: None,
+            pending_phone_admission: None,
             iphone_features: Default::default(),
             cmd_next: None,
             overlay,
@@ -364,6 +368,8 @@ impl CarManager {
         audio: Option<MirrorAudioAdmission>,
     ) -> Result<(), MirrorError> {
         if self.iphone_peer.is_some()
+            || self.pending_phone_drain.is_some()
+            || self.pending_phone_admission.is_some()
             || !self.car_had_record
             || !self.modes.has_screen()
             || self.pending_screen_setup.is_some()
@@ -727,6 +733,7 @@ impl CarManager {
             self.proxy_rx,
             self.pending_screen_setup,
             self.pending_mirror_drain,
+            self.pending_phone_drain,
             self.pending_mirror_setup,
             self.pending_audio_anchors,
             self.pending_mirror_cleanup,
@@ -771,6 +778,17 @@ impl CarManager {
 
         if let Some(err) = self.tx_closed.take() {
             return Err(CarManagerError::TxDisconnect(err));
+        }
+
+        if let Some(completion) = self.pending_phone_drain.as_mut()
+            && let Some(result) = completion.take()
+        {
+            self.pending_phone_drain.take();
+            // A dropped completion is not evidence of downstream teardown.
+            result.map_err(|_| CarManagerError::CarFailedToRespond(RtspError::Closed))?;
+            if let Some((source, handle, admitted)) = self.pending_phone_admission.take() {
+                self.admit_phone(source, handle, admitted);
+            }
         }
 
         if let Some(completion) = self.pending_mirror_drain.as_mut()
@@ -990,16 +1008,25 @@ impl CarManager {
                     let _ = admitted.send(result);
                     return;
                 }
-                if admitted.send(Ok(())).is_err() || source.retired() {
-                    source.retire();
-                    return;
+                if self.pending_phone_drain.is_some() {
+                    if self.pending_phone_admission.is_some() {
+                        source.retire();
+                        let _ = admitted.send(Err(RtspError::UnexpectedState("phone admission already pending".into())));
+                    } else {
+                        self.pending_phone_admission = Some((source, handle, admitted));
+                    }
+                } else {
+                    self.admit_phone(source, handle, admitted);
                 }
-                self.phone_source = Some(source);
-                self.on_peer_connected(handle);
                 return;
             }
             TxAdapterAction::IphoneDisconnected => {
-                if owns_output { self.on_peer_disconnect(); }
+                if owns_output {
+                    self.on_peer_disconnect();
+                } else if self.pending_phone_admission.as_ref().is_some_and(|(pending, _, _)| pending.same(&source)) {
+                    source.retire();
+                    self.pending_phone_admission.take();
+                }
                 return;
             }
             // /info is allowed before initial SETUP for the legacy path.
@@ -1012,6 +1039,20 @@ impl CarManager {
             _ if !owns_output || source.retired() => return,
             action => self.dispatch_owned_tx_action(source, action),
         }
+    }
+
+    fn admit_phone(
+        &mut self,
+        source: PhoneSession,
+        handle: AirPlayReceiverHandleRef,
+        admitted: oneshot::Sender<RtspResult<()>>,
+    ) {
+        if source.retired() || admitted.send(Ok(())).is_err() || source.retired() {
+            source.retire();
+            return;
+        }
+        self.phone_source = Some(source);
+        self.on_peer_connected(handle);
     }
 
     fn dispatch_owned_tx_action(&mut self, source: PhoneSession, action: TxAdapterAction) {
@@ -1103,7 +1144,7 @@ impl CarManager {
     }
 
     pub fn on_peer_disconnect(&mut self) {
-        if let Some(source) = self.phone_source.take() { source.retire(); }
+        let had_source = self.phone_source.take().map(|source| source.retire()).is_some();
         if let Some(status) = self.status.as_ref() {
             status.phone_disconnected();
         }
@@ -1119,11 +1160,24 @@ impl CarManager {
             warn!("modes.on_peer_disconnect()");
             self.modes.on_peer_disconnect();
         }
+        self.iphone_features.clear();
         self.overlay.set_iphone_peer_screen(None);
         self.overlay.set_iphone_peer(None);
 
         if let Some(screen) = self.alt_screen.reset() {
             self.schedule_alt_screen_teardown(screen);
+        }
+        if had_source {
+            // Serialize behind all old SETUP/command tasks. The main screen
+            // stays connected for the overlay; its source/keyframe gate is
+            // independently reset by the existing overlay manager.
+            let tx = self.car_state.clone();
+            let (done, completion) = oneshot::channel();
+            self.pending_phone_drain = Some(completion);
+            self.tx_queue.push_back(async move {
+                tx.drain_teardown_queue().await?;
+                done.send(()).map_err(|_| RtspError::Closed)
+            }.boxed());
         }
         self.publish_status();
     }
@@ -1404,6 +1458,7 @@ fn restrict_to_main_display(info: &mut InfoMessageResponse) {
 
 impl Drop for CarManager {
     fn drop(&mut self) {
+        if let Some((source, _, _)) = self.pending_phone_admission.take() { source.retire(); }
         if let Some(source) = self.phone_source.take() { source.retire(); }
         self.revoke_airplay();
         // TODO ensure closed in all cases

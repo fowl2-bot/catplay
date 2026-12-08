@@ -901,6 +901,10 @@ async fn relay_rejects_unselected_and_retired_phone_operations() {
     assert!(a.retired());
     let (admitted, result) = oneshot::channel();
     f.manager.dispatch_tx_op(op(&c, TxAdapterAction::IphoneConnected { handle: hc, admitted }));
+    assert!(f.manager.pending_phone_drain.is_some());
+    assert!(f.manager.pending_phone_admission.is_some());
+    assert!(f.manager.phone_source.is_none(), "replacement must wait for downstream drain");
+    drive(&mut f.manager, |m| m.pending_phone_drain.is_none()).await;
     assert!(result.await.unwrap().is_ok());
     f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneDisconnected));
     assert!(f.manager.phone_source.as_ref().unwrap().same(&c));
