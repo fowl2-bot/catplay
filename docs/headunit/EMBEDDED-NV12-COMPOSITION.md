@@ -71,3 +71,26 @@ DawnHA native host, 300 iterations (Orch op-6892-yfdrct):
 | Padded | 31.480 us | 32.211 us | 34.120 us | 34.759 us |
 
 These warm-cache heap-backed timings do not measure dongle performance, DMA synchronization, cold-cache behavior, CPU occupancy under codec load, or actual DRAM bandwidth. Qualify on a leased target separately. Benchmark fixture allocations are test-only.
+
+### V851SE cross-build (#879)
+
+Built the exact benchmark from CatPlay main e2d4450fe8ad22fc5a5245ab5aff91c7bdbfaa99 with Rust 1.100.0 (0ef1bc386059596dada8fb65b50425aab2ea637a), Zig 0.14.1 and a private ARM target sysroot. The official 2026-11-12 rust-std-1.100.0-armv7-unknown-linux-musleabihf.tar.xz matched SHA256 43b67e7d2d43f5097eb853b97718d1eae8836b66b1403ba95346093bc857f40b. No shared toolchain was modified.
+
+The private sysroot contains the extracted target rustlib directory and a symlink to the native x86_64 rustlib directory. The linker wrapper invokes Zig cc with -target arm-linux-musleabihf -mcpu=cortex_a7 and forwards all arguments. On DawnHA, from the checkout root:
+
+```sh
+b=/data/workspace/nv12-bench-879
+native=/data/workspace/v851se-runtime-tooling/rustup/toolchains/stable-x86_64-unknown-linux-gnu
+"$native/bin/rustc" --sysroot "$b/sysroot" \
+  --target armv7-unknown-linux-musleabihf --edition 2024 \
+  -C opt-level=3 -C target-cpu=cortex-a7 -C target-feature=+crt-static \
+  -C link-self-contained=no -C panic=abort -C strip=symbols \
+  -C linker="$b/arm-cc" c2a/catplay_fb/benchmarks/nv12_compose.rs \
+  -o "$b/nv12-compose-armv7-stripped"
+```
+
+The retained stripped binary is 367512 bytes, SHA256 dc29eb8b16ab34e093d56b67784ef2ba01741dcc1d39268f021728164dfaee3f. The unstripped binary is 5796528 bytes, SHA256 267fa06896a1693627f63142d3c7ded26b6ee73f8e096b893c27c073740cc019. Build evidence: Orch op-6919-1hg5ap and op-6925-a9cjzm.
+
+Readelf confirms ELF32 little-endian ARM EABI5 hard-float, Cortex-A7 ARMv7, Thumb2, VFPv4 and NEON, with no PT_INTERP or dynamic section. The stripped image requests a 16 MiB GNU_STACK extent; that is not measured resident memory. The alternate musl build is not proof of equivalence to the production Yocto toolchain. No target execution, device transfer, boot or persistent device change was performed.
+
+For a future approved, leased RAM-only target run, verify the retained binary hash, target ABI and available memory, then run the executable with 300 iterations and capture both JSON records and peak RSS. Coordinate with firmware #835 before acquiring the physical device. This qualifies CPU heap-buffer copy only, not DMA/codec concurrency.
