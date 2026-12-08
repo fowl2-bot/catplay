@@ -18,6 +18,7 @@ pub struct CarPlayRxSession {
     tx: Option<TxAdapter>,
     handle: Option<AirPlayReceiverHandleRef>,
     reject: bool,
+    admission: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl CarPlayRxSession {
@@ -26,6 +27,7 @@ impl CarPlayRxSession {
             tx: Some(tx),
             handle: None,
             reject: false,
+            admission: None,
         }
     }
 
@@ -34,15 +36,21 @@ impl CarPlayRxSession {
             tx: None,
             handle: None,
             reject: true,
+            admission: None,
         }
+    }
+
+    pub(crate) fn with_admission(mut self, admission: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.admission = Some(Box::new(admission));
+        self
     }
 
     fn tx(&mut self) -> &mut TxAdapter {
         self.tx.as_mut().expect("missing TX adapter")
     }
 
-    fn reject_if_needed(&mut self) -> RtspResult<()> {
-        if self.reject {
+    fn reject_if_needed(&self) -> RtspResult<()> {
+        if self.reject || self.admission.as_ref().is_some_and(|admit| !admit()) {
             return Err(RtspError::UnexpectedState("no TX session while RX has connected".into()));
         }
         Ok(())
@@ -95,7 +103,7 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     }
 
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
-        if self.reject {
+        if self.reject_if_needed().is_err() {
             return;
         }
 
@@ -108,7 +116,7 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     }
 
     async fn negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
-        if self.reject {
+        if self.reject_if_needed().is_err() {
             return vec![];
         }
 
@@ -131,6 +139,7 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     }
 
     async fn on_modes(&mut self, modes: &AirPlayModeState) {
+        if self.reject_if_needed().is_err() { return; }
         if let Some(tx) = self.tx.as_mut() {
             tx.on_modes(*modes).await
         }

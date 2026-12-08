@@ -23,7 +23,7 @@ use catplay_util::{
 use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
+use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp, WeakPhoneSession};
 
 pub struct ProdGadgetConfig {
     pub homekit_rx: HomekitStorageRef,
@@ -201,6 +201,7 @@ impl AsyncShutdown for ProdGadget {
 pub struct ProdGadgetSession {
     pub proxy_tx: mpsc::UnboundedSender<TxAdapterOp>,
     ready: Arc<AtomicBool>,
+    sources: Arc<Mutex<Vec<WeakPhoneSession>>>,
 }
 
 impl ProdGadgetSession {
@@ -208,6 +209,7 @@ impl ProdGadgetSession {
         Self {
             proxy_tx,
             ready: Arc::new(AtomicBool::new(true)),
+            sources: Default::default(),
         }
     }
 
@@ -216,7 +218,30 @@ impl ProdGadgetSession {
     }
 
     fn revoke(&self) {
+        let mut sources = self.sources.lock().unwrap();
         self.ready.store(false, Ordering::Release);
+        for source in sources.drain(..).filter_map(|s| s.upgrade()) {
+            source.retire();
+        }
+    }
+
+    /// Each invocation gets a fresh phone incarnation on this exact car
+    /// epoch. Both legacy and prepared shared receivers use this factory.
+    fn receiver_factory(&self) -> impl Fn() -> CarPlayRxSession + Send + Sync + 'static + use<> {
+        let car = self.clone();
+        move || {
+            // Serialize registration with car revocation; a sink that has
+            // already queued work must lose its phone token too.
+            let mut sources = car.sources.lock().unwrap();
+            if !car.is_live() {
+                return CarPlayRxSession::reject();
+            }
+            sources.retain(|s| s.upgrade().is_some());
+            let tx = TxAdapter::new(car.proxy_tx.clone());
+            sources.push(tx.source().downgrade());
+            let epoch = car.clone();
+            CarPlayRxSession::new(tx).with_admission(move || epoch.is_live())
+        }
     }
 }
 
@@ -357,7 +382,7 @@ impl Reconcilable for ProdGadget {
         if car_live {
             if self.rx.is_none() {
                 let car = car.unwrap();
-                let sink_car = car.clone();
+                let sink_factory = car.receiver_factory();
                 let mut rx = CarPlayWirelessGadget::new(
                     self.cfg.homekit_rx.clone(),
                     self.cfg.mfi.clone(),
@@ -370,12 +395,7 @@ impl Reconcilable for ProdGadget {
                     self.cfg.wpa,
                     self.cfg.channel,
                     Some(&self.cfg.bt_cache_file),
-                    move || {
-                        if !sink_car.is_live() {
-                            return CarPlayRxSession::reject();
-                        }
-                        CarPlayRxSession::new(TxAdapter::new(sink_car.proxy_tx.clone()))
-                    },
+                    sink_factory,
                 );
                 rx.child_mut()
                     .set_connection_admission(move || car.is_live());
@@ -459,6 +479,79 @@ mod reconnect_gating_tests {
         assert!(!old_callback.proxy_tx.is_closed());
         assert!(!tx_is_ready(&Ok(CarPlayUsbClientGadgetStatus::WaitingForInvite)));
         assert!(tx_is_ready(&Ok(CarPlayUsbClientGadgetStatus::Transmitting)));
+    }
+
+    #[tokio::test]
+    async fn receiver_factory_fences_created_and_future_sinks_on_car_revocation() {
+        use catplay_carplay::carplay_rx::AirPlayReceiverSink;
+        let (old_car, mut old_rx) = make_session();
+        let factory = old_car.receiver_factory();
+        let mut a = factory();
+        let mut b = factory();
+        assert!(a.on_record().await.is_ok());
+        assert!(b.on_record().await.is_ok());
+        let sources: Vec<_> = old_car.sources.lock().unwrap().iter().filter_map(|s| s.upgrade()).collect();
+        assert_eq!(sources.len(), 2);
+        assert!(!sources[0].same(&sources[1]));
+        old_car.revoke();
+        assert!(sources.iter().all(|s| s.retired()));
+        assert!(old_car.sources.lock().unwrap().is_empty());
+        let (new_car, _new_rx) = make_session();
+        assert!(new_car.is_live());
+        assert!(!old_car.proxy_tx.is_closed());
+        assert!(a.on_record().await.is_err());
+        assert!(b.on_initial_setup().await.is_err());
+        assert!(factory().on_record().await.is_err());
+        assert!(new_car.receiver_factory()().on_record().await.is_ok());
+
+        // Existing sinks still send their independent disconnect tokens for
+        // cleanup; the never-created rejected sink sends none.
+        drop(a);
+        drop(b);
+        old_rx.sleep().await;
+        let a = old_rx.take().unwrap();
+        old_rx.sleep().await;
+        let b = old_rx.take().unwrap();
+        assert!(!a.source.same(&b.source));
+        assert!(a.source.retired() && b.source.retired());
+    }
+
+    #[tokio::test]
+    async fn prepared_shared_receivers_use_same_car_epoch_factory_offline() {
+        use catplay_carplay::carplay_rx::sink::AirPlayEndpoint;
+        use catplay_carplay_rx_gadget::{CarPlaySessionIdentity, PreparedWirelessReceivers, SharedWirelessReceiverSpec};
+        use catplay_hap::HomekitStorageFile;
+        use macaddr::MacAddr6;
+
+        let (car, _rx) = make_session();
+        let mac = |n| MacAddr6::new(2, 1, 2, 3, 4, n);
+        let specs = (1u8..=2).map(|n| {
+            let store = HomekitStorageFile::memory();
+            store.add_paired(format!("00000000-0000-0000-0000-{n:012}").parse().unwrap(), [n;32]).unwrap();
+            SharedWirelessReceiverSpec {
+                peer: mac(n),
+                identity: CarPlaySessionIdentity {
+                    bt_mac: Some(mac(0)),
+                    serial_number: format!("relay-test-{n}"),
+                    ..Default::default()
+                },
+                homekit: store,
+                mfi: None,
+                endpoint: AirPlayEndpoint::new(5000 + u16::from(n), &format!("relay-{n}")).unwrap(),
+                iface: "fake-interface".into(),
+                network_mac: mac(n + 10),
+                sink: Box::new(car.receiver_factory()),
+            }
+        }).collect();
+        let mut group = PreparedWirelessReceivers::prepare("fake", mac(0), specs).unwrap();
+        assert_eq!(group.len(), 2);
+        assert!(!group.has_session(mac(1)));
+        assert!(!group.has_session(mac(2)));
+        car.revoke();
+        assert!(group.remove(mac(1)).await);
+        assert_eq!(group.len(), 1);
+        group.shutdown().await;
+        assert!(group.is_empty());
     }
 
     #[test]

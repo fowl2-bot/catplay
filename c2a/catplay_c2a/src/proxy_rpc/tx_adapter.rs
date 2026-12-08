@@ -1,4 +1,4 @@
-use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
@@ -30,7 +30,20 @@ struct PhoneSessionState {
     audio: Mutex<Vec<PcmProxyRevocation>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WeakPhoneSession(Weak<PhoneSessionState>);
+
+impl WeakPhoneSession {
+    pub(crate) fn upgrade(&self) -> Option<PhoneSession> {
+        self.0.upgrade().map(PhoneSession)
+    }
+}
+
 impl PhoneSession {
+    pub(crate) fn downgrade(&self) -> WeakPhoneSession {
+        WeakPhoneSession(Arc::downgrade(&self.0))
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
     pub(crate) fn retired(&self) -> bool { self.0.retired.load(Ordering::Acquire) }
 
@@ -107,6 +120,8 @@ impl TxAdapter {
             handle: None,
         }
     }
+
+    pub(crate) fn source(&self) -> &PhoneSession { &self.source }
 
     fn send(&self, action: TxAdapterAction) {
         let _ = self.car.unbounded_send(TxAdapterOp { source: self.source.clone(), action });
