@@ -47,6 +47,47 @@ pub fn start(shutdown: Arc<AtomicBool>, reconnect: Arc<AtomicBool>) -> io::Resul
     Ok(())
 }
 
+/// Scoped discovery evidence is deliberately separate from projection state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advertisement { Unavailable, NotObserved, Advertised, Ambiguous }
+
+impl Advertisement {
+    pub fn parse(line: &[u8]) -> Option<Self> {
+        match line.strip_suffix(b"\r").unwrap_or(line) {
+            b"RECEIVER_PHONE_ADVERTISEMENT=unavailable" => Some(Self::Unavailable),
+            b"RECEIVER_PHONE_ADVERTISEMENT=not_observed" => Some(Self::NotObserved),
+            b"RECEIVER_PHONE_ADVERTISEMENT=advertised" => Some(Self::Advertised),
+            b"RECEIVER_PHONE_ADVERTISEMENT=ambiguous" => Some(Self::Ambiguous),
+            _ => None,
+        }
+    }
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::NotObserved => "not_observed",
+            Self::Advertised => "advertised",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+pub const ADVERTISEMENT_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[derive(Default)]
+pub struct AdvertisementSample(Option<(Advertisement, std::time::Instant)>);
+impl AdvertisementSample {
+    pub fn update(&mut self, line: &[u8], now: std::time::Instant) {
+        if let Some(value) = Advertisement::parse(line) {
+            self.0 = Some((value, now));
+        }
+    }
+    pub fn clear(&mut self) { self.0 = None; }
+    pub fn current(&self, now: std::time::Instant) -> Option<Advertisement> {
+        self.0.filter(|(_, at)| now.saturating_duration_since(*at) < ADVERTISEMENT_FRESHNESS)
+            .map(|(value, _)| value)
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Phase { Starting, Waiting, WaitingTrustedLan, WaitingPairedPhone, Inviting, Ready, Connected, Error }
 
@@ -70,6 +111,19 @@ pub fn phase(line:&[u8],previous:Phase)->Phase {
 }
 
 impl Phase {
+    pub fn label_with_advertisement(self, evidence: Option<Advertisement>) -> &'static str {
+        // Do not overwrite connected, error, recovery or shutdown status.
+        if matches!(self, Self::Ready | Self::Inviting) {
+            match evidence {
+                Some(Advertisement::Advertised) => return "Selected phone advertised; waiting for projection...",
+                Some(Advertisement::NotObserved) => return "Selected phone not yet observed on this network.",
+                Some(Advertisement::Ambiguous) => return "Ambiguous phone advertisements; waiting for projection.",
+                Some(Advertisement::Unavailable) => return "Phone discovery unavailable; waiting for projection.",
+                None => {}
+            }
+        }
+        self.label()
+    }
     pub fn label(self)->&'static str {
         match self {
             Self::Starting=>"Starting receiver...",
@@ -120,5 +174,36 @@ mod switch_pin_tests {
         assert!(super::validate_expected_peer(Some("42"),42).is_ok());
         assert!(super::validate_expected_peer(Some("43"),42).is_err());
         assert!(super::validate_expected_peer(Some("bad"),42).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod advertisement_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn advertisement_is_not_projection_and_expires() {
+        let now = Instant::now();
+        let mut sample = AdvertisementSample::default();
+        sample.update(b"RECEIVER_PHONE_ADVERTISEMENT=advertised", now);
+        assert_eq!(sample.current(now), Some(Advertisement::Advertised));
+        assert_eq!(Phase::Connected.label_with_advertisement(sample.current(now)), Phase::Connected.label());
+        assert_eq!(Phase::WaitingPairedPhone.label_with_advertisement(sample.current(now)), Phase::WaitingPairedPhone.label());
+        assert_eq!(phase(b"RECEIVER_PHONE_ADVERTISEMENT=advertised", Phase::Ready), Phase::Ready);
+        sample.update(b"prefix RECEIVER_PHONE_ADVERTISEMENT=ambiguous", now);
+        assert_eq!(sample.current(now), Some(Advertisement::Advertised));
+        assert_eq!(sample.current(now + Duration::from_secs(6)), None);
+        sample.clear();
+        assert_eq!(sample.current(now), None);
+    }
+    #[test]
+    fn strict_evidence_roundtrip() {
+        for value in [Advertisement::Unavailable, Advertisement::NotObserved, Advertisement::Advertised, Advertisement::Ambiguous] {
+            let line = format!("RECEIVER_PHONE_ADVERTISEMENT={}", value.token());
+            assert_eq!(Advertisement::parse(line.as_bytes()), Some(value));
+        }
+        assert_eq!(Advertisement::parse(b"RECEIVER_PHONE_ADVERTISEMENT=offline"), None);
+        assert_ne!(Phase::Ready.label_with_advertisement(Some(Advertisement::NotObserved)), Phase::Connected.label());
     }
 }

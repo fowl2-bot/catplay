@@ -327,6 +327,7 @@ mod native {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
         password: String,
+        advertisement: Arc<Mutex<control::AdvertisementSample>>,
         show_control: Arc<AtomicBool>,
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
@@ -345,6 +346,7 @@ mod native {
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
         phase: Arc<Mutex<Phase>>,
+        advertisement: Arc<Mutex<control::AdvertisementSample>>,
         show: Arc<AtomicBool>,
         secrets: Arc<Vec<String>>,
     ) {
@@ -377,6 +379,9 @@ mod native {
                             if let Ok(mut state)=phase.lock() {
                                 *state=control::phase(control_msg.as_bytes(),*state);
                             }
+                            if let Ok(mut sample)=advertisement.lock() {
+                                sample.update(control_msg.as_bytes(),Instant::now());
+                            }
                             if let Ok(mut ring)=ring.lock() { ring.push(record); }
                             dirty.store(true,Ordering::Release);
                         }
@@ -396,6 +401,7 @@ mod native {
             let control_msg = record.message.clone();
             if control_msg == "RECEIVER_CONTROL=show" { show.store(true,Ordering::Release); }
             if let Ok(mut state)=phase.lock() { *state=control::phase(control_msg.as_bytes(),*state); }
+            if let Ok(mut sample)=advertisement.lock() { sample.update(control_msg.as_bytes(),Instant::now()); }
             if let Ok(mut ring)=ring.lock() { ring.push(record); }
             dirty.store(true,Ordering::Release);
         }
@@ -432,6 +438,7 @@ mod native {
             let output=child.stdout.take().ok_or("Missing receiver output pipe")?;
             let stderr=child.stderr.take().ok_or("Missing receiver stderr pipe")?;
             let phase=Arc::new(Mutex::new(Phase::Starting));
+            let advertisement=Arc::new(Mutex::new(control::AdvertisementSample::default()));
             let show_control=Arc::new(AtomicBool::new(false));
             // Drain supervisor stdout (framed JSON) and stderr (plain/redacted) into the
             // same bounded ring so startup/log-open/child failures are visible in the GUI.
@@ -439,23 +446,25 @@ mod native {
                 let ring_sink=ring.clone();
                 let dirty_sink=dirty.clone();
                 let phase_sink=phase.clone();
+                let advertisement_sink=advertisement.clone();
                 let show_sink=show_control.clone();
                 let secrets_sink=secrets.clone();
                 std::thread::Builder::new().name("catplay-supervisor-out".into()).spawn(move|| {
-                    drain_supervisor_output(output, crate::log_server::Stream::Stdout, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                    drain_supervisor_output(output, crate::log_server::Stream::Stdout, ring_sink, dirty_sink, phase_sink, advertisement_sink, show_sink, secrets_sink);
                 }).map_err(|e| format!("start supervisor stdout drain thread: {e}"))?;
             }
             {
                 let ring_sink=ring.clone();
                 let dirty_sink=dirty.clone();
                 let phase_sink=phase.clone();
+                let advertisement_sink=advertisement.clone();
                 let show_sink=show_control.clone();
                 let secrets_sink=secrets.clone();
                 std::thread::Builder::new().name("catplay-supervisor-err".into()).spawn(move|| {
-                    drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
+                    drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, advertisement_sink, show_sink, secrets_sink);
                 }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
             }
-            Ok(Self{child,input,phase,stopping:None,password:launch.password,show_control,ring,dirty,watch:super::ChildWatch::default()})
+            Ok(Self{child,input,phase,stopping:None,password:launch.password,advertisement,show_control,ring,dirty,watch:super::ChildWatch::default()})
         }
         fn stop(&mut self) {
             if self.stopping.is_none() {
@@ -467,6 +476,7 @@ mod native {
         fn reconnect(&mut self)->std::io::Result<()> {
             let input=self.input.as_mut().ok_or_else(||std::io::Error::other("Receiver is stopping"))?;
             input.write_all(b"R")?;
+            if let Ok(mut sample)=self.advertisement.lock() { sample.clear(); }
             if let Ok(mut phase) = self.phase.lock() {
                 if *phase != Phase::WaitingTrustedLan { *phase = Phase::Starting; }
             }
@@ -911,7 +921,8 @@ mod native {
                             "Still stopping. Restart disabled until receiver exits."
                         }else{"Stopping receiver..."}
                     }else {
-                        r.phase.lock().map(|p|p.label()).unwrap_or("Receiver running; status unavailable")
+                        let evidence=r.advertisement.lock().ok().and_then(|s|s.current(Instant::now()));
+                        r.phase.lock().map(|p|p.label_with_advertisement(evidence)).unwrap_or("Receiver running; status unavailable")
                     })
                 },
                 Err(_)=>{
