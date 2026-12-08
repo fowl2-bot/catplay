@@ -68,6 +68,7 @@ impl Harness {
             height,
             video_latency: Duration::ZERO,
             respect_timestamps: true,
+            view_rect: None,
             avcc: AvccConfig { nal_size_len: 4, sps_pps },
         };
         block_on(screen.set_avcc_config(cfg)).unwrap();

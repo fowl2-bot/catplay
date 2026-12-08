@@ -3011,7 +3011,7 @@ mod tests {
         let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
         block_on(screen.init()).unwrap();
         let cfg = AvccConfigExtended {
-            hevc: false, width: 800, height: 480, video_latency: Duration::ZERO, respect_timestamps: true,
+            hevc: false, width: 800, height: 480, video_latency: Duration::ZERO, respect_timestamps: true, view_rect: None,
             avcc: AvccConfig { nal_size_len: 4, sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce] },
         };
         block_on(screen.set_avcc_config(cfg.clone())).unwrap();
@@ -3088,6 +3088,7 @@ mod tests {
             height: 480,
             video_latency: Duration::ZERO,
             respect_timestamps: true,
+            view_rect: None,
             avcc: AvccConfig {
                 nal_size_len: 4,
                 sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
@@ -3119,7 +3120,7 @@ mod tests {
         let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
         let sets = "0000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c0718112";
         let bytes: Vec<u8> = (0..sets.len()).step_by(2).map(|i|u8::from_str_radix(&sets[i..i+2],16).unwrap()).collect();
-        let config = AvccConfigExtended { hevc:true,width:64,height:64, video_latency:Duration::ZERO, respect_timestamps:true,
+        let config = AvccConfigExtended { hevc:true,width:64,height:64, video_latency:Duration::ZERO, respect_timestamps:true, view_rect: None,
             avcc:AvccConfig {nal_size_len:4,sps_pps:bytes} };
         assert!(hevc_main::parameter_sets(&config));
         assert!(block_on(screen.set_avcc_config(config.clone())).is_err());
