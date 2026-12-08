@@ -1056,7 +1056,7 @@ impl CarManager {
                         if source.retired() { return Ok(()); }
                         let result = AudioProxyUtil::open_audio(
                             tx, latency, stream_type, audio_type, audio_format,
-                            pcm_format, duplex, audio_observer,
+                            pcm_format, duplex, audio_observer, &source,
                         ).await;
                         // A late completion must not hand a recorder to a retired phone.
                         if !source.retired() { let _ = response.send(result); }

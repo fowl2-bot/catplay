@@ -1,4 +1,4 @@
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
@@ -11,7 +11,7 @@ use catplay_carplay::{
 use catplay_util::{mpsc, oneshot};
 use log::{debug, info, warn};
 
-use crate::proxy_rpc::{ScreenProxyOp, proxy_screen::ScreenProxy};
+use crate::{proxy::pcm_proxy::PcmProxyRevocation, proxy_rpc::{ScreenProxyOp, proxy_screen::ScreenProxy}};
 
 pub struct TxAdapter {
     car: mpsc::UnboundedSender<TxAdapterOp>,
@@ -22,12 +22,34 @@ pub struct TxAdapter {
 
 /// Local session identity: cannot collide with a different receiver instance.
 #[derive(Clone, Default)]
-pub(crate) struct PhoneSession(Arc<AtomicBool>);
+pub(crate) struct PhoneSession(Arc<PhoneSessionState>);
+
+#[derive(Default)]
+struct PhoneSessionState {
+    retired: AtomicBool,
+    audio: Mutex<Vec<PcmProxyRevocation>>,
+}
 
 impl PhoneSession {
     pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
-    pub(crate) fn retired(&self) -> bool { self.0.load(Ordering::Acquire) }
-    pub(crate) fn retire(&self) { self.0.store(true, Ordering::Release); }
+    pub(crate) fn retired(&self) -> bool { self.0.retired.load(Ordering::Acquire) }
+
+    pub(crate) fn register_audio(&self, route: PcmProxyRevocation) -> RtspResult<()> {
+        let mut audio = self.0.audio.lock().unwrap();
+        if self.retired() {
+            route.revoke();
+            return Err(RtspError::Closed);
+        }
+        audio.retain(PcmProxyRevocation::alive);
+        audio.push(route);
+        Ok(())
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut audio = self.0.audio.lock().unwrap();
+        self.0.retired.store(true, Ordering::Release);
+        for route in audio.drain(..) { route.revoke(); }
+    }
 }
 
 pub struct TxAdapterOp {
