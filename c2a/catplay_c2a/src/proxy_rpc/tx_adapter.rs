@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
@@ -15,13 +15,30 @@ use crate::proxy_rpc::{ScreenProxyOp, proxy_screen::ScreenProxy};
 
 pub struct TxAdapter {
     car: mpsc::UnboundedSender<TxAdapterOp>,
+    source: PhoneSession,
     pending_mic: Option<AudioRecorderBox<i16>>,
     handle: Option<AirPlayReceiverHandleRef>,
 }
 
-pub enum TxAdapterOp {
+/// Local session identity: cannot collide with a different receiver instance.
+#[derive(Clone, Default)]
+pub(crate) struct PhoneSession(Arc<AtomicBool>);
+
+impl PhoneSession {
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+    pub(crate) fn retired(&self) -> bool { self.0.load(Ordering::Acquire) }
+    pub(crate) fn retire(&self) { self.0.store(true, Ordering::Release); }
+}
+
+pub struct TxAdapterOp {
+    pub(crate) source: PhoneSession,
+    pub(crate) action: TxAdapterAction,
+}
+
+pub(crate) enum TxAdapterAction {
     IphoneConnected {
         handle: AirPlayReceiverHandleRef,
+        admitted: oneshot::Sender<RtspResult<()>>,
     },
     IphoneDisconnected,
     ScreenChannel {
@@ -63,19 +80,24 @@ impl TxAdapter {
     pub fn new(car: mpsc::UnboundedSender<TxAdapterOp>) -> Self {
         Self {
             car,
+            source: PhoneSession::default(),
             pending_mic: None,
             handle: None,
         }
     }
 
+    fn send(&self, action: TxAdapterAction) {
+        let _ = self.car.unbounded_send(TxAdapterOp { source: self.source.clone(), action });
+    }
+
     pub async fn proxy_cmd_and_spy(&mut self, command: &Command) -> RtspResult<RtspResponse> {
         // Received over Wi-Fi; blocks RTSP thread
         let os = oneshot::channel();
-        let op = TxAdapterOp::Command {
+        let op = TxAdapterAction::Command {
             command: command.clone(),
             response: os.0,
         };
-        let _ = self.car.unbounded_send(op);
+        self.send(op);
         os.1.await.map_err(|_| RtspError::Closed)
     }
 
@@ -89,7 +111,7 @@ impl TxAdapter {
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
         let os = oneshot::channel();
-        let _ = self.car.unbounded_send(TxAdapterOp::SetupAudio {
+        self.send(TxAdapterAction::SetupAudio {
             latency,
             stream_type,
             audio_type,
@@ -100,6 +122,7 @@ impl TxAdapter {
         });
 
         let (player, pending_mic) = os.1.await.map_err(|_| RtspError::Closed)??;
+        if self.source.retired() { return Err(RtspError::Closed); }
         self.pending_mic = pending_mic;
         Ok(player)
     }
@@ -110,6 +133,10 @@ impl TxAdapter {
         audio_type: AudioType,
         _pcm_format: AudioStreamBasicDescription,
     ) -> RtspResult<AudioRecorderBox<i16>> {
+        if self.source.retired() {
+            self.pending_mic.take();
+            return Err(RtspError::Closed);
+        }
         match self.pending_mic.take() {
             Some(mic) => Ok(mic),
             None => {
@@ -126,7 +153,7 @@ impl TxAdapter {
 
     pub async fn proxy_info(&mut self, info: &mut InfoMessageResponse) {
         let os = oneshot::channel();
-        let _ = self.car.unbounded_send(TxAdapterOp::PatchInfo {
+        self.send(TxAdapterAction::PatchInfo {
             info: info.clone(),
             patched: os.0,
         });
@@ -143,24 +170,20 @@ impl TxAdapter {
     pub async fn proxy_screen(&mut self, _latency: Duration) -> RtspResult<ScreenReceiverSinkBox> {
         let screen = ScreenProxy::new(self.handle.clone().expect("handle missing"));
         let channel = screen.1;
-        let _ = self
-            .car
-            .unbounded_send(TxAdapterOp::ScreenChannel { channel });
+        self.send(TxAdapterAction::ScreenChannel { channel });
         Ok(Box::new(screen.0))
     }
 
     pub async fn proxy_alt_screen(&mut self, _latency: Duration, uuid: Option<String>) -> RtspResult<ScreenReceiverSinkBox> {
         let screen = ScreenProxy::new(self.handle.clone().expect("handle missing"));
         let channel = screen.1;
-        let _ = self
-            .car
-            .unbounded_send(TxAdapterOp::AltScreenChannel { channel, uuid });
+        self.send(TxAdapterAction::AltScreenChannel { channel, uuid });
         Ok(Box::new(screen.0))
     }
 
     pub async fn proxy_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         let os = oneshot::channel();
-        let _ = self.car.unbounded_send(TxAdapterOp::NegotiateFeatures {
+        self.send(TxAdapterAction::NegotiateFeatures {
             offered: offered.into(),
             enabled: os.0,
         });
@@ -168,25 +191,30 @@ impl TxAdapter {
     }
 
     pub fn on_init(&mut self, handle: AirPlayReceiverHandleRef) {
-        // TODO move to initial setup
-
-        let _ = self
-            .car
-            .unbounded_send(TxAdapterOp::IphoneConnected { handle: handle.clone() });
+        // Receiver::init precedes the shared AirPlay session lock. Do not
+        // claim the car here: a failed lock attempt must be side-effect free.
         self.handle.replace(handle);
+    }
+
+    pub async fn on_initial_setup(&mut self) -> RtspResult<()> {
+        let handle = self.handle.clone().ok_or(RtspError::Closed)?;
+        if self.source.retired() { return Err(RtspError::Closed); }
+        let (admitted, result) = oneshot::channel();
+        self.send(TxAdapterAction::IphoneConnected { handle, admitted });
+        result.await.map_err(|_| RtspError::Closed)?
     }
 
     pub async fn on_shutdown(&mut self) {}
 
     pub fn on_drop(&mut self) {
-        let _ = self.car.unbounded_send(TxAdapterOp::IphoneDisconnected {});
+        self.source.retire();
+        self.pending_mic.take();
+        self.send(TxAdapterAction::IphoneDisconnected {});
     }
 
     pub async fn on_modes(&mut self, modes: AirPlayModeState) {
         let os = oneshot::channel();
-        let _ = self
-            .car
-            .unbounded_send(TxAdapterOp::Modes { modes, consumed: os.0 });
+        self.send(TxAdapterAction::Modes { modes, consumed: os.0 });
         let _ = os.1.await;
     }
 }

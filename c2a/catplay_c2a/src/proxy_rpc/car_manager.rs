@@ -37,7 +37,7 @@ use crate::{
     airplay_owner_port::{AudioAnchorEvidence, AudioAnchorRequest, MirrorAudioAdmission, MirrorOwnerPort, MirrorOwnerRequest, SetupFence},
     audiov2::AudioProxyUtil,
     proxy_rpc::{
-        AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
+        AltScreenManager, ModesArbiter, TxAdapterOp, tx_adapter::{PhoneSession, TxAdapterAction}, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
     },
 };
 
@@ -51,6 +51,7 @@ pub struct CarManager {
     car_media_clock: MediaClockBox,
 
     iphone_peer: Option<IphonePeer>,
+    phone_source: Option<PhoneSession>,
     /// Controller features enabled for the current iPhone session.
     iphone_features: Vec<ControllerFeature>,
     cmd_next: Option<CommandPending>,
@@ -247,6 +248,7 @@ impl CarManager {
             car_media_clock,
             car_had_record: false,
             iphone_peer: None,
+            phone_source: None,
             iphone_features: Default::default(),
             cmd_next: None,
             overlay,
@@ -972,40 +974,71 @@ impl CarManager {
     }
 
     pub fn dispatch_tx_op(&mut self, op: TxAdapterOp) {
-        match op {
-            TxAdapterOp::IphoneConnected { handle } => {
+        let TxAdapterOp { source, action } = op;
+        let owns_output = self.phone_source.as_ref().is_some_and(|owner| owner.same(&source));
+        match action {
+            TxAdapterAction::IphoneConnected { handle, admitted } => {
+                // Do not implicitly switch the physical head unit. The
+                // receiver awaits this decision after acquiring its lock.
+                if source.retired() || self.iphone_peer.is_some() {
+                    if !owns_output { source.retire(); }
+                    let result = if owns_output && !source.retired() {
+                        Ok(())
+                    } else {
+                        Err(RtspError::UnexpectedState("relay output already owned or session retired".into()))
+                    };
+                    let _ = admitted.send(result);
+                    return;
+                }
+                if admitted.send(Ok(())).is_err() || source.retired() {
+                    source.retire();
+                    return;
+                }
+                self.phone_source = Some(source);
                 self.on_peer_connected(handle);
+                return;
             }
-            TxAdapterOp::IphoneDisconnected => {
-                self.on_peer_disconnect();
+            TxAdapterAction::IphoneDisconnected => {
+                if owns_output { self.on_peer_disconnect(); }
+                return;
             }
-            TxAdapterOp::ScreenChannel { channel } => {
+            // /info is allowed before initial SETUP for the legacy path.
+            // It is read-only with respect to CarManager phone ownership.
+            TxAdapterAction::PatchInfo { mut info, patched } if !source.retired() && (owns_output || self.iphone_peer.is_none()) => {
+                self.on_patch_info(&mut info);
+                let _ = patched.send(info);
+                return;
+            }
+            _ if !owns_output || source.retired() => return,
+            action => self.dispatch_owned_tx_action(source, action),
+        }
+    }
+
+    fn dispatch_owned_tx_action(&mut self, source: PhoneSession, action: TxAdapterAction) {
+        match action {
+            TxAdapterAction::IphoneConnected { .. } | TxAdapterAction::IphoneDisconnected | TxAdapterAction::PatchInfo { .. } => {}
+            TxAdapterAction::ScreenChannel { channel } => {
                 debug!("iPhone: screen");
                 self.overlay.set_iphone_peer_screen(Some(channel));
             }
-            TxAdapterOp::AltScreenChannel { channel, uuid } => {
+            TxAdapterAction::AltScreenChannel { channel, uuid } => {
                 debug!("iPhone: alt screen");
                 if let Some(screen) = self.alt_screen.set_iphone_screen(channel, uuid.clone()) {
                     self.schedule_alt_screen_teardown(screen);
                 }
                 self.schedule_alt_screen_setup(uuid);
             }
-            TxAdapterOp::NegotiateFeatures { offered, enabled } => {
+            TxAdapterAction::NegotiateFeatures { offered, enabled } => {
                 let _ = enabled.send(self.on_negotiate_features(&offered));
             }
-            TxAdapterOp::Modes { modes, .. } => {
+            TxAdapterAction::Modes { modes, .. } => {
                 warn!("Peer modes updated: {modes:?}");
                 self.modes.on_peer_modes_changed(&modes.serialize());
             }
-            TxAdapterOp::Command { command, response } => {
-                self.on_iphone_command(&command, response);
+            TxAdapterAction::Command { command, response } => {
+                self.on_iphone_command_owned(&command, response, source);
             }
-            TxAdapterOp::PatchInfo { mut info, patched } => {
-                // TODO reject conn if needed
-                self.on_patch_info(&mut info);
-                let _ = patched.send(info);
-            }
-            TxAdapterOp::SetupAudio {
+            TxAdapterAction::SetupAudio {
                 latency,
                 stream_type,
                 audio_type,
@@ -1018,20 +1051,15 @@ impl CarManager {
                 // This notification is only for actual RTP audio SETUP.
                 // Older detached callbacks are fenced to this car and stream.
                 let audio_observer = self.status.as_ref().and_then(|status| status.begin_audio());
-                let fut = AudioProxyUtil::open_audio(
-                    tx,
-                    latency,
-                    stream_type,
-                    audio_type,
-                    audio_format,
-                    pcm_format,
-                    duplex,
-                    audio_observer,
-                );
                 self.tx_queue.push_back(
                     async move {
-                        // Audio setup may fail, but don't treat it as full sanity error - let iPhone decide what it wants to do next
-                        let _ = response.send(fut.await);
+                        if source.retired() { return Ok(()); }
+                        let result = AudioProxyUtil::open_audio(
+                            tx, latency, stream_type, audio_type, audio_format,
+                            pcm_format, duplex, audio_observer,
+                        ).await;
+                        // A late completion must not hand a recorder to a retired phone.
+                        if !source.retired() { let _ = response.send(result); }
                         Ok(())
                     }
                     .boxed(),
@@ -1075,6 +1103,7 @@ impl CarManager {
     }
 
     pub fn on_peer_disconnect(&mut self) {
+        if let Some(source) = self.phone_source.take() { source.retire(); }
         if let Some(status) = self.status.as_ref() {
             status.phone_disconnected();
         }
@@ -1152,7 +1181,7 @@ impl CarManager {
         info!("CarPlay info returned to iPhone (merged): {info:?}");
     }
 
-    pub fn on_iphone_command(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>) {
+    fn on_iphone_command_owned(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>, source: PhoneSession) {
         // Received over Wi-Fi; blocks RX RTSP thread
 
         const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1164,7 +1193,9 @@ impl CarManager {
             CommandType::DisableBluetooth => {
                 let command = command.clone();
                 let adapter = self.bluetooth_adapter.clone();
+                let source = source.clone();
                 let task = spawn(async move {
+                    if source.retired() { return; }
                     let Command::DisableBluetooth(cmd) = command else {
                         return;
                     };
@@ -1185,13 +1216,14 @@ impl CarManager {
 
             self.tx_queue.push_back(
                 async move {
+                    if source.retired() { return Ok(()); }
                     // Send command over USB; blocks with 10s timeout
                     let start = Instant::now();
 
                     match car.send_command_noresp(&command, TIMEOUT)?.await {
                         Ok(resp) => {
                             info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
-                            let _ = response.send(resp);
+                            if !source.retired() { let _ = response.send(resp); }
                             Ok(())
                         }
                         Err(err) => {
@@ -1372,6 +1404,7 @@ fn restrict_to_main_display(info: &mut InfoMessageResponse) {
 
 impl Drop for CarManager {
     fn drop(&mut self) {
+        if let Some(source) = self.phone_source.take() { source.retire(); }
         self.revoke_airplay();
         // TODO ensure closed in all cases
         if let Some(phone) = self.iphone_peer.take() {

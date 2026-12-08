@@ -864,3 +864,69 @@ async fn manager_audio_anchor_timeout_drop_and_authority_revoke() {
         expect_screen_eof(&mut source.phone).await;
     }
 }
+
+#[tokio::test]
+async fn relay_rejects_unselected_and_retired_phone_operations() {
+    let mut f = fixture().await;
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, tasks_rx) = mpsc::unbounded();
+        let (close, close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+                None, clock, tasks, "lo", false, close,
+            ),
+        );
+        (handle, tasks_rx, close_rx)
+    };
+    let (ha, _ta, _ca) = make_handle();
+    let (hb, _tb, _cb) = make_handle();
+    let (hc, _tc, _cc) = make_handle();
+    let a = PhoneSession::default();
+    let b = PhoneSession::default();
+    let c = PhoneSession::default();
+    let op = |source: &PhoneSession, action| TxAdapterOp { source: source.clone(), action };
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneConnected { handle: ha, admitted }));
+    assert!(result.await.unwrap().is_ok());
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&a));
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(op(&b, TxAdapterAction::IphoneConnected { handle: hb, admitted }));
+    assert!(result.await.unwrap().is_err());
+    assert!(b.retired());
+    f.manager.dispatch_tx_op(op(&b, TxAdapterAction::IphoneDisconnected));
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&a));
+
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneDisconnected));
+    assert!(a.retired());
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(op(&c, TxAdapterAction::IphoneConnected { handle: hc, admitted }));
+    assert!(result.await.unwrap().is_ok());
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneDisconnected));
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&c));
+    let (enabled, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::NegotiateFeatures { offered: vec![], enabled }));
+    assert!(result.await.is_err(), "stale negotiation must not reach selected output");
+    assert!(f.manager.iphone_peer.is_some());
+}
+
+#[tokio::test]
+async fn relay_abandoned_admission_does_not_claim_output() {
+    let mut f = fixture().await;
+    let (_, clock) = TimingServer::new();
+    let (tasks, _tasks_rx) = mpsc::unbounded();
+    let (close, _close_rx) = mpsc::channel(1);
+    let handle = std::sync::Arc::new(catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+        None, clock, tasks, "lo", false, close,
+    ));
+    let source = PhoneSession::default();
+    let (admitted, result) = oneshot::channel();
+    drop(result);
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: source.clone(),
+        action: TxAdapterAction::IphoneConnected { handle, admitted },
+    });
+    assert!(source.retired());
+    assert!(f.manager.phone_source.is_none());
+    assert!(f.manager.iphone_peer.is_none());
+}

@@ -135,6 +135,7 @@ mod tests {
             zoom_factor: None,
             initial_view_area: None,
             view_areas: None,
+            adjacent_view_areas: None,
             view_area_transition_control: None,
             corner_masks: None,
         }
