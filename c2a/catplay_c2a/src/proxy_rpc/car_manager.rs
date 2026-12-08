@@ -977,14 +977,21 @@ impl CarManager {
         let TxAdapterOp { source, action } = op;
         let owns_output = self.phone_source.as_ref().is_some_and(|owner| owner.same(&source));
         match action {
-            TxAdapterAction::IphoneConnected { handle } => {
-                // Do not implicitly switch the physical head unit when another
-                // phone connects. Selection/handover requires explicit policy.
+            TxAdapterAction::IphoneConnected { handle, admitted } => {
+                // Do not implicitly switch the physical head unit. The
+                // receiver awaits this decision after acquiring its lock.
                 if source.retired() || self.iphone_peer.is_some() {
-                    if !owns_output {
-                        source.retire();
-                        handle.close(RtspError::UnexpectedState("relay output already owned or session retired".into()));
-                    }
+                    if !owns_output { source.retire(); }
+                    let result = if owns_output && !source.retired() {
+                        Ok(())
+                    } else {
+                        Err(RtspError::UnexpectedState("relay output already owned or session retired".into()))
+                    };
+                    let _ = admitted.send(result);
+                    return;
+                }
+                if admitted.send(Ok(())).is_err() || source.retired() {
+                    source.retire();
                     return;
                 }
                 self.phone_source = Some(source);

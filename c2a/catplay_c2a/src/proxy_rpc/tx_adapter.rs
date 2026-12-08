@@ -38,6 +38,7 @@ pub struct TxAdapterOp {
 pub(crate) enum TxAdapterAction {
     IphoneConnected {
         handle: AirPlayReceiverHandleRef,
+        admitted: oneshot::Sender<RtspResult<()>>,
     },
     IphoneDisconnected,
     ScreenChannel {
@@ -190,10 +191,17 @@ impl TxAdapter {
     }
 
     pub fn on_init(&mut self, handle: AirPlayReceiverHandleRef) {
-        // TODO move to initial setup
-
-        self.send(TxAdapterAction::IphoneConnected { handle: handle.clone() });
+        // Receiver::init precedes the shared AirPlay session lock. Do not
+        // claim the car here: a failed lock attempt must be side-effect free.
         self.handle.replace(handle);
+    }
+
+    pub async fn on_initial_setup(&mut self) -> RtspResult<()> {
+        let handle = self.handle.clone().ok_or(RtspError::Closed)?;
+        if self.source.retired() { return Err(RtspError::Closed); }
+        let (admitted, result) = oneshot::channel();
+        self.send(TxAdapterAction::IphoneConnected { handle, admitted });
+        result.await.map_err(|_| RtspError::Closed)?
     }
 
     pub async fn on_shutdown(&mut self) {}

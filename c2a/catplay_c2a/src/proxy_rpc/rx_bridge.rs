@@ -104,8 +104,7 @@ impl AirPlayReceiverSink for CarPlayRxSession {
 
     async fn on_initial_setup(&mut self) -> RtspResult<()> {
         self.reject_if_needed()?;
-        // TODO check busy status
-        Ok(())
+        self.tx().on_initial_setup().await
     }
 
     async fn negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
