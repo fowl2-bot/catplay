@@ -74,16 +74,26 @@ pub(super) async fn await_advertisements(
 /// leaving a partially started group available for retry.
 #[cfg(test)]
 async fn transaction<B: Backend>(mut backend: B, steps: Vec<Step>) -> io::Result<B> {
+    let expected_registrations = steps.iter().filter(|step| matches!(step, Step::Advertise(_))).count();
     let mut attempted = Vec::new();
     for step in steps {
         let result = if step == Step::RegisterBluetooth {
             let mut registrations = backend.registrations();
-            match await_advertisements(&mut registrations, Duration::from_secs(2)).await {
-                Ok(()) => {
-                    attempted.push(step);
-                    backend.apply(step).await
+            if registrations.len() != expected_registrations {
+                Err(io::Error::other("missing or extra advertisement registrations"))
+            } else {
+                match await_advertisements(&mut registrations, Duration::from_secs(2)).await {
+                    Ok(()) => {
+                        attempted.push(step);
+                        match backend.apply(step).await {
+                            Ok(()) if registrations.iter().all(|r| r.has_changed().is_ok()
+                                && *r.borrow() == RegistrationStatus::Active) => Ok(()),
+                            Ok(()) => Err(io::Error::other("advertisement readiness lost during Bluetooth registration")),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
             }
         } else {
             attempted.push(step);
@@ -122,12 +132,16 @@ mod tests {
         log: Arc<Mutex<Vec<Event>>>,
         fail: Option<Step>,
         registrations: Vec<watch::Sender<RegistrationStatus>>,
+        lose_readiness_on_register: bool,
     }
 
     impl Backend for Fake {
         async fn apply(&mut self, step: Step) -> io::Result<()> {
             self.log.lock().unwrap().push(Event::Start(step));
             if self.fail == Some(step) { return Err(io::Error::other("injected failure")); }
+            if step == Step::RegisterBluetooth && self.lose_readiness_on_register {
+                self.registrations[0].send_replace(RegistrationStatus::Failed);
+            }
             Ok(())
         }
         fn registrations(&self) -> Vec<watch::Receiver<RegistrationStatus>> {
@@ -155,7 +169,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let a = watch::channel(RegistrationStatus::Active).0;
         let b = watch::channel(RegistrationStatus::Pending).0;
-        let backend = Fake { log: log.clone(), fail: None, registrations: vec![a.clone(),b.clone()] };
+        let backend = Fake { lose_readiness_on_register: false, log: log.clone(), fail: None, registrations: vec![a.clone(),b.clone()] };
         let task = tokio::spawn(transaction(backend,steps.clone()));
         tokio::task::yield_now().await;
         assert_eq!(*log.lock().unwrap(),steps[..4].iter().copied().map(Event::Start).collect::<Vec<_>>());
@@ -170,7 +184,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let a = watch::channel(RegistrationStatus::Pending).0;
         let b = watch::channel(RegistrationStatus::Pending).0;
-        let backend = Fake { log: log.clone(), fail: None, registrations: vec![a.clone(),b.clone()] };
+        let backend = Fake { lose_readiness_on_register: false, log: log.clone(), fail: None, registrations: vec![a.clone(),b.clone()] };
         let task = tokio::spawn(transaction(backend,steps.clone()));
         tokio::task::yield_now().await;
         a.send_replace(RegistrationStatus::Active);
@@ -179,6 +193,25 @@ mod tests {
         b.send_replace(RegistrationStatus::Active);
         assert!(tokio::time::timeout(Duration::from_secs(1),task).await.unwrap().unwrap().is_ok());
         assert_eq!(*log.lock().unwrap(),steps.into_iter().map(Event::Start).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn missing_registration_and_lost_readiness_during_start_are_rejected() {
+        let steps = plan(&[(mac(1),mac(8)),(mac(2),mac(9))]).unwrap();
+        for (count, lose_readiness, attempted_count) in [(1,false,4), (2,true,5)] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let backend = Fake {
+                log: log.clone(),
+                fail: None,
+                registrations: (0..count).map(|_| watch::channel(RegistrationStatus::Active).0).collect(),
+                lose_readiness_on_register: lose_readiness,
+            };
+            assert!(transaction(backend,steps.clone()).await.is_err());
+            let mut expected: Vec<_> = steps[..attempted_count].iter().copied().map(Event::Start).collect();
+            expected.push(Event::RevokeAll);
+            expected.extend(steps[..attempted_count].iter().rev().copied().map(Event::Stop));
+            assert_eq!(*log.lock().unwrap(),expected);
+        }
     }
 
     #[tokio::test]
@@ -194,7 +227,7 @@ mod tests {
         let steps = plan(&[(mac(2),mac(9)), (mac(1),mac(8))]).unwrap();
         for (i, failed) in steps.iter().copied().enumerate() {
             let log = Arc::new(Mutex::new(Vec::new()));
-            let backend = Fake { log: log.clone(), fail: Some(failed), registrations: vec![watch::channel(RegistrationStatus::Active).0, watch::channel(RegistrationStatus::Active).0] };
+            let backend = Fake { lose_readiness_on_register: false, log: log.clone(), fail: Some(failed), registrations: vec![watch::channel(RegistrationStatus::Active).0, watch::channel(RegistrationStatus::Active).0] };
             assert!(transaction(backend, steps.clone()).await.is_err());
             let mut expected: Vec<_> = steps[..=i].iter().copied().map(Event::Start).collect();
             expected.push(Event::RevokeAll);
@@ -202,7 +235,7 @@ mod tests {
             assert_eq!(*log.lock().unwrap(), expected);
         }
         let log = Arc::new(Mutex::new(Vec::new()));
-        assert!(transaction(Fake { log: log.clone(), fail: None, registrations: vec![watch::channel(RegistrationStatus::Active).0, watch::channel(RegistrationStatus::Active).0] }, steps.clone()).await.is_ok());
+        assert!(transaction(Fake { lose_readiness_on_register: false, log: log.clone(), fail: None, registrations: vec![watch::channel(RegistrationStatus::Active).0, watch::channel(RegistrationStatus::Active).0] }, steps.clone()).await.is_ok());
         assert_eq!(*log.lock().unwrap(), steps.into_iter().map(Event::Start).collect::<Vec<_>>());
     }
 }
