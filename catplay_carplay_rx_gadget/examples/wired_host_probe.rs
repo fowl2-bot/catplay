@@ -28,7 +28,7 @@ mod linux {
     use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
     const USAGE: &str = "wired_host_probe --probe UDID SYSNAME BUS DEV AV_IFACE\n\
-wired_host_probe --live UDID SYSNAME BUS DEV AV_IFACE ADVERTISED_IFACE PORT LOOPBACK_MFI_ADDR\n\
+wired_host_probe --live UDID SYSNAME BUS DEV AV_IFACE ADVERTISED_IFACE PORT LOOPBACK_MFI_ADDR [--mux-socket ABSOLUTE_PATH]\n\
 All interface numbers are decimal, taken from USB descriptors. Configuration 6 and an existing pairing are prerequisites.\n\
 --probe is read-only; --live opens one session with an ephemeral AirPlay identity. No driver/config changes or auto-retry.";
 
@@ -41,21 +41,41 @@ All interface numbers are decimal, taken from USB descriptors. Configuration 6 a
         advertised: u8,
         port: u16,
         signer: SocketAddr,
+        mux_socket: PathBuf,
     }
 
     fn parse(args: &[String]) -> Result<Args, Box<dyn Error>> {
         let live = match args.first().map(String::as_str) {
             Some("--probe") if args.len() == 6 => None,
-            Some("--live") if args.len() == 9 => {
+            Some("--live") if matches!(args.len(), 9 | 11) => {
                 let signer: SocketAddr = args[8].parse()?;
                 let port: u16 = args[7].parse()?;
                 if !signer.ip().is_loopback() || signer.port() == 0 || port == 0 {
                     return Err("require nonzero receiver port and numeric loopback MFi endpoint".into());
                 }
+                let mux_socket = if args.len() == 11 {
+                    if args[9] != "--mux-socket" {
+                        return Err(USAGE.into());
+                    }
+                    let path = PathBuf::from(&args[10]);
+                    if !path.is_absolute()
+                        || path.as_os_str().len() > 107
+                        || path.file_name().is_none()
+                        || path
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err("mux socket must be an absolute Unix socket path".into());
+                    }
+                    path
+                } else {
+                    PathBuf::from("/var/run/usbmuxd")
+                };
                 Some(Live {
                     advertised: args[6].parse()?,
                     port,
                     signer,
+                    mux_socket,
                 })
             }
             _ => return Err(USAGE.into()),
@@ -127,7 +147,7 @@ All interface numbers are decimal, taken from USB descriptors. Configuration 6 a
             return Err("MFi certificate unavailable".into());
         }
         eprintln!("MFI_AVAILABLE");
-        let mux = SystemMux::new(PathBuf::from("/var/run/usbmuxd"));
+        let mux = SystemMux::new(live.mux_socket);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -171,6 +191,22 @@ All interface numbers are decimal, taken from USB descriptors. Configuration 6 a
             assert!(parse(&args("--live abc 1-2 1 3 4 1 7000 192.0.2.1:1234")).is_err());
             assert!(parse(&args("--live abc 1-2 1 3 4 1 0 127.0.0.1:1234")).is_err());
             assert!(parse(&args("--probe abc 1-2 1 3 256")).is_err());
+        }
+        #[test]
+        fn isolated_mux_socket_is_explicit_and_local() {
+            let raw = args("--live abc 1-2 1 3 4 1 7000 127.0.0.1:1234");
+            assert_eq!(parse(&raw).unwrap().live.unwrap().mux_socket, PathBuf::from("/var/run/usbmuxd"));
+            let mut custom = raw.clone();
+            custom.extend(args("--mux-socket /tmp/catplay-bench/mux.sock"));
+            assert_eq!(
+                parse(&custom).unwrap().live.unwrap().mux_socket,
+                PathBuf::from("/tmp/catplay-bench/mux.sock")
+            );
+            for invalid in ["relative.sock", "127.0.0.1:27015", "/tmp/../mux.sock", "/"] {
+                custom[10] = invalid.into();
+                assert!(parse(&custom).is_err());
+            }
+            assert!(parse(&args("--probe abc 1-2 1 3 4 --mux-socket /tmp/mux.sock")).is_err());
         }
     }
 }

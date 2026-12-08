@@ -1,0 +1,273 @@
+//! Offline preparation of distinct logical receivers sharing one Bluetooth
+//! registration. No live activation API until authenticated CarPlay admission
+//! can enforce the explicit controller-to-peer binding.
+use std::{collections::{HashMap, HashSet}, io};
+use catplay_carplay::carplay_rx::{
+    AirPlayReceiverProfile, AirPlayReceiverSink,
+    sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared},
+};
+use catplay_hap::HomekitStorageRef;
+use catplay_iap2_bt::{BluetoothManager, BluetoothPeerRoute};
+use catplay_mfi::MfiDeficeRef;
+use catplay_util::AsyncShutdown;
+use macaddr::MacAddr6;
+use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+
+/// Caller supplies an explicitly associated Bluetooth peer and a separately
+/// enrolled HomeKit store. Preparation never creates or copies credentials.
+pub struct SharedWirelessReceiverSpec<T: AirPlayReceiverSink> {
+    pub peer: MacAddr6,
+    pub identity: CarPlaySessionIdentity,
+    pub homekit: HomekitStorageRef,
+    pub mfi: Option<MfiDeficeRef>,
+    pub endpoint: AirPlayEndpoint,
+    pub iface: String,
+    pub network_mac: MacAddr6,
+    pub sink: Box<dyn Fn() -> T + Send + Sync + 'static>,
+}
+
+/// Immutable enrollment snapshot. The shared receiver must not discover a
+/// replacement controller from a mutable pairing store when it starts.
+struct Enrollment {
+    store: HomekitStorageRef,
+    controller: [u8; 16],
+    public_key: [u8; 32],
+}
+
+impl Enrollment {
+    fn current(&self) -> bool {
+        let ids = self.store.paired_ids();
+        let [id] = ids.as_slice() else { return false; };
+        id.as_bytes() == &self.controller
+            && self.store.find_paired_by_id(id) == Some(self.public_key)
+    }
+}
+
+struct PreparedReceiver {
+    enrollment: Enrollment,
+    route: BluetoothPeerRoute,
+    endpoint: AirPlayEndpoint,
+    shared: AirPlayServerShared,
+    server: AirPlayServer,
+}
+
+/// One registration owner and one independent, initially unbound AirPlay
+/// server per explicit peer. The physical adapter address is not synthesized.
+/// This type deliberately has no start/listen/advertise API.
+pub struct PreparedWirelessReceivers {
+    bluetooth: BluetoothManager,
+    receivers: HashMap<MacAddr6, PreparedReceiver>,
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+impl PreparedWirelessReceivers {
+    pub fn prepare<T: AirPlayReceiverSink>(
+        adapter: &str,
+        adapter_mac: MacAddr6,
+        specs: Vec<SharedWirelessReceiverSpec<T>>,
+    ) -> io::Result<Self> {
+        if specs.is_empty() || adapter.trim().is_empty() {
+            return Err(invalid("shared receiver group requires adapter and explicit receivers"));
+        }
+        let mut peers = HashSet::new();
+        let mut ports = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut serials = HashSet::new();
+        let mut accessory_ids = HashSet::new();
+        let mut accessory_keys = HashSet::new();
+        let mut controller_ids = HashSet::new();
+        let mut controller_keys = HashSet::new();
+        let mut enrollments = HashMap::new();
+        for spec in &specs {
+            if spec.identity.bt_mac != Some(adapter_mac) || spec.identity.is_usb_transport
+                || spec.identity.ncm_iface.is_some() || spec.iface.trim().is_empty()
+                || spec.identity.serial_number.trim().is_empty()
+                || spec.identity.serial_number == CarPlaySessionIdentity::default().serial_number {
+                return Err(invalid("explicit wireless identity and physical adapter required"));
+            }
+            if !peers.insert(spec.peer)
+                || !ports.insert(spec.endpoint.port())
+                || !labels.insert(spec.endpoint.instance_name().to_ascii_lowercase())
+                || !serials.insert(spec.identity.serial_number.clone())
+                || !accessory_ids.insert(spec.homekit.device_id())
+                || !accessory_keys.insert(spec.homekit.public_key_as_hex()) {
+                return Err(invalid("duplicate receiver peer, endpoint or accessory identity"));
+            }
+            // A shared physical adapter does not imply a shared controller.
+            // Each supplied store must contain exactly one pre-enrolled peer.
+            let ids = spec.homekit.paired_ids();
+            let [controller] = ids.as_slice() else {
+                return Err(invalid("one pre-enrolled controller required per receiver"));
+            };
+            let Some(key) = spec.homekit.find_paired_by_id(controller) else {
+                return Err(invalid("missing enrolled controller key"));
+            };
+            if controller.is_nil() || !controller_ids.insert(*controller) || !controller_keys.insert(key) {
+                return Err(invalid("nil or reused controller identity"));
+            }
+            enrollments.insert(spec.peer, Enrollment {
+                store: spec.homekit.clone(),
+                controller: *controller.as_bytes(),
+                public_key: key,
+            });
+        }
+
+        let mut receivers = HashMap::new();
+        let mut routes = Vec::new();
+        for spec in specs {
+            let SharedWirelessReceiverSpec { peer, identity, homekit, mfi, endpoint, iface, network_mac, sink } = spec;
+            let session_mfi = mfi.clone();
+            let route = BluetoothPeerRoute::new(peer, move || CarPlayServerSession::new(session_mfi.clone(), identity.clone()).0);
+            let shared = AirPlayServerShared::new();
+            let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
+                homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink);
+            routes.push(route.clone());
+            let enrollment = enrollments.remove(&peer).ok_or_else(|| invalid("missing enrollment snapshot"))?;
+            if !enrollment.current() {
+                return Err(invalid("controller enrollment changed during preparation"));
+            }
+            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, shared, server });
+        }
+        let bluetooth = BluetoothManager::new_routed(false, adapter, routes)
+            .map_err(|_| invalid("invalid strict Bluetooth routes"))?;
+        Ok(Self { bluetooth, receivers })
+    }
+
+    pub fn len(&self) -> usize { self.receivers.len() }
+    pub fn is_empty(&self) -> bool { self.receivers.is_empty() }
+    pub fn endpoint(&self, peer: MacAddr6) -> Option<&AirPlayEndpoint> {
+        self.receivers.get(&peer).map(|r| &r.endpoint)
+    }
+    /// Return the original controller UUID bytes and Ed25519 PUBLIC key only
+    /// while the dedicated store still matches. This is an enrollment check,
+    /// not proof of the identity of any network or Bluetooth connection.
+    /// A future activation path must enforce this exact snapshot in PairVerify.
+    pub fn current_enrollment(&self, peer: MacAddr6) -> Option<([u8; 16], [u8; 32])> {
+        let e = &self.receivers.get(&peer)?.enrollment;
+        e.current().then_some((e.controller, e.public_key))
+    }
+
+    pub fn has_session(&self, peer: MacAddr6) -> bool {
+        self.receivers.get(&peer).is_some_and(|r| r.shared.borrow().is_some())
+    }
+
+    /// Revoke only this route; the shared registration and remaining receivers
+    /// stay owned by the group. Re-enrollment requires a newly prepared group.
+    pub async fn remove(&mut self, peer: MacAddr6) -> bool {
+        let Some(mut receiver) = self.receivers.remove(&peer) else { return false; };
+        receiver.route.deactivate();
+        receiver.server.shutdown().await;
+        true
+    }
+
+    pub async fn shutdown(&mut self) {
+        for (_, mut receiver) in self.receivers.drain() {
+            receiver.route.deactivate();
+            receiver.server.shutdown().await;
+        }
+        self.bluetooth.shutdown().await;
+    }
+}
+
+impl Drop for PreparedWirelessReceivers {
+    fn drop(&mut self) {
+        for receiver in self.receivers.values() {
+            receiver.route.deactivate();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catplay_carplay::rtsp_frame::RtspError;
+    use catplay_hap::HomekitStorageFile;
+    use catplay_util::{EventReconciler, EventSleeper};
+
+    struct NullSink;
+    impl AsyncShutdown for NullSink {}
+    impl EventSleeper for NullSink {}
+    impl EventReconciler for NullSink { type Error = RtspError; }
+    #[async_trait::async_trait]
+    impl AirPlayReceiverSink for NullSink {}
+
+    fn mac(n: u8) -> MacAddr6 { MacAddr6::new(2, 1, 2, 3, 4, n) }
+
+    fn spec(n: u8) -> SharedWirelessReceiverSpec<NullSink> {
+        let homekit = HomekitStorageFile::memory();
+        homekit.add_paired(format!("00000000-0000-0000-0000-{n:012}").parse().unwrap(), [n; 32]).unwrap();
+        SharedWirelessReceiverSpec {
+            peer: mac(n),
+            identity: CarPlaySessionIdentity { bt_mac: Some(mac(0)), serial_number: format!("test-{n}"), ..Default::default() },
+            homekit,
+            mfi: None,
+            endpoint: AirPlayEndpoint::new(5000 + u16::from(n), &format!("receiver-{n}")).unwrap(),
+            iface: "fake-interface".into(),
+            network_mac: mac(0),
+            sink: Box::new(|| NullSink),
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_prepared_receivers_remove_only_selected_route() {
+        let a = spec(1);
+        let b = spec(2);
+        let mut group = PreparedWirelessReceivers::prepare("fake-adapter", mac(0), vec![a,b]).unwrap();
+        let route_a = group.receivers.get(&mac(1)).unwrap().route.clone();
+        let route_b = group.receivers.get(&mac(2)).unwrap().route.clone();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group.endpoint(mac(2)).unwrap().port(), 5002);
+        assert!(!group.has_session(mac(1)));
+        assert!(group.remove(mac(1)).await);
+        assert!(!route_a.is_active());
+        assert!(route_b.is_active());
+        assert!(!group.remove(mac(1)).await);
+        assert_eq!(group.len(), 1);
+        group.shutdown().await;
+        assert!(!route_b.is_active());
+        assert!(group.is_empty());
+    }
+
+    #[test]
+    fn enrollment_snapshot_rejects_replacement_and_extra_controller() {
+        let a = spec(1);
+        let b = spec(2);
+        let a_store = a.homekit.clone();
+        let b_store = b.homekit.clone();
+        let id_a = a_store.paired_ids()[0];
+        let id_b = b_store.paired_ids()[0];
+        let group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        assert_eq!(group.current_enrollment(mac(1)), Some((*id_a.as_bytes(), [1;32])));
+        assert_eq!(group.current_enrollment(mac(2)), Some((*id_b.as_bytes(), [2;32])));
+        assert!(group.current_enrollment(mac(9)).is_none());
+        a_store.add_paired(id_a, [9;32]).unwrap();
+        assert!(group.current_enrollment(mac(1)).is_none());
+        assert!(group.current_enrollment(mac(2)).is_some());
+        b_store.add_paired(id_a, [3;32]).unwrap();
+        assert!(group.current_enrollment(mac(2)).is_none());
+    }
+
+    #[test]
+    fn reject_colliding_or_unenrolled_receiver_specs() {
+        let a = spec(1);
+        let mut b = spec(2);
+        b.endpoint = AirPlayEndpoint::new(5002, "RECEIVER-1").unwrap();
+        assert!(PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).is_err());
+        let a = spec(1);
+        let mut b = spec(2);
+        b.homekit = a.homekit.clone();
+        assert!(PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).is_err());
+        let mut a = spec(1);
+        a.homekit = HomekitStorageFile::memory();
+        assert!(PreparedWirelessReceivers::prepare("fake", mac(0), vec![a]).is_err());
+        let mut a = spec(1);
+        a.identity.bt_mac = Some(mac(9));
+        assert!(PreparedWirelessReceivers::prepare("fake", mac(0), vec![a]).is_err());
+        let a = spec(1);
+        let b = spec(1);
+        assert!(PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).is_err());
+    }
+}

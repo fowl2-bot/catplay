@@ -88,7 +88,7 @@ pub struct BluetoothManager {
     enabled: bool,
     mac_addr: Option<String>,
     adapter: String,
-    csm: CsmSessionCallback,
+    csm: Option<CsmSessionCallback>,
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
     registration_live: tokio::sync::watch::Sender<bool>,
     admission: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -108,6 +108,17 @@ impl BluetoothManager {
         csm: F,
     ) -> Self {
         let csm: CsmSessionCallback = Arc::new(move || Box::new(csm()));
+        Self::with_factory(server, adapter, Some(csm))
+    }
+
+    /// Strict registration has no legacy/default session factory.
+    pub fn new_routed(server: bool, adapter: &str, routes: Vec<BluetoothPeerRoute>) -> BluetoothResult<Self> {
+        let mut manager = Self::with_factory(server, adapter, None);
+        manager.set_peer_routes(routes)?;
+        Ok(manager)
+    }
+
+    fn with_factory(server: bool, adapter: &str, csm: Option<CsmSessionCallback>) -> Self {
         Self {
             server,
             enabled: false,
@@ -274,7 +285,9 @@ impl BluetoothManager {
 
             let registration = registration.clone();
             let admission = admission.clone();
-            let csm = route.as_ref().map_or_else(|| csm.clone(), |r| r.csm.clone());
+            let Some(csm) = route.as_ref().map_or_else(|| csm.clone(), |r| Some(r.csm.clone())) else {
+                return false;
+            };
             let last_connect = route.as_ref().map_or_else(|| last_connect.clone(), |r| r.last_connect.clone());
             let route_live = route.as_ref().map(|r| r.live.subscribe());
             if route_live.is_none() { last_connect.lock().unwrap().replace(peer); }
