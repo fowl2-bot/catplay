@@ -285,6 +285,7 @@ impl HardwareEncoder {
         }
     }
     fn take_output(&mut self)->Result<()> {
+        for _ in 0..4 {
         unsafe {
             let info=self.transform.GetOutputStreamInfo(self.output_id)?;
             let provided=info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 !=0;
@@ -299,7 +300,26 @@ impl HardwareEncoder {
             let result=self.transform.ProcessOutput(0,&mut out,&mut status);
             let sample=ManuallyDrop::take(&mut out[0].pSample);
             drop(ManuallyDrop::take(&mut out[0].pEvents));
-            result?;
+            if let Err(e)=result {
+                if e.code()!=MF_E_TRANSFORM_STREAM_CHANGE {return Err(e.into());}
+                let mut configured=false;
+                for i in 0..32 {
+                    let ty=match self.transform.GetOutputAvailableType(self.output_id,i) {
+                        Ok(ty)=>ty,
+                        Err(e) if e.code()==MF_E_NO_MORE_TYPES=>break,
+                        Err(e)=>return Err(e.into()),
+                    };
+                    if ty.GetGUID(&MF_MT_SUBTYPE)?!=MFVideoFormat_H264 {continue;}
+                    let size=ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                    if size != (u64::from(OW)<<32)|u64::from(OH) {continue;}
+                    self.transform.SetOutputType(self.output_id,&ty,0)?;
+                    configured=true;
+                    eprintln!("hardware encoder: accepted updated H264 output format");
+                    break;
+                }
+                if !configured{return Err("no compatible changed encoder output type".into());}
+                continue;
+            }
             let sample=sample.ok_or("encoder returned no output")?;
             let ts=u64::try_from(sample.GetSampleTime()?)?;
             let size=sample.GetTotalLength()? as usize;
@@ -307,8 +327,10 @@ impl HardwareEncoder {
             let index=self.submitted.iter().position(|(t,_)|*t==ts).ok_or("unexpected encoder timestamp")?;
             let (_,begin)=self.submitted.remove(index);
             self.completed.push((ts,begin.elapsed(),size));
-            Ok(())
+            return Ok(());
         }
+        }
+        Err("too many consecutive encoder output format changes".into())
     }
     fn wait_input(&mut self)->Result<()> {
         let deadline=Instant::now()+std::time::Duration::from_secs(5);
