@@ -6,10 +6,10 @@ use catplay_carplay::carplay_rx::{
     AirPlayReceiverProfile, AirPlayReceiverSink,
     sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared},
 };
-use catplay_hap::HomekitStorageRef;
+use catplay_hap::{HomekitStorageRef, PairingRevocation};
 use catplay_iap2_bt::{BluetoothManager, BluetoothPeerRoute};
 use catplay_mfi::MfiDeficeRef;
-use catplay_util::AsyncShutdown;
+use catplay_util::{AsyncShutdown, EventSleeper, EventToken};
 use macaddr::MacAddr6;
 use crate::{CarPlayServerSession, CarPlaySessionIdentity};
 
@@ -32,10 +32,12 @@ struct Enrollment {
     store: HomekitStorageRef,
     controller: [u8; 16],
     public_key: [u8; 32],
+    revocation: PairingRevocation,
 }
 
 impl Enrollment {
     fn current(&self) -> bool {
+        if self.revocation.revoked() { return false; }
         let ids = self.store.paired_ids();
         let [id] = ids.as_slice() else { return false; };
         id.as_bytes() == &self.controller
@@ -47,6 +49,7 @@ struct PreparedReceiver {
     enrollment: Enrollment,
     route: BluetoothPeerRoute,
     endpoint: AirPlayEndpoint,
+    network_mac: MacAddr6,
     shared: AirPlayServerShared,
     server: AirPlayServer,
 }
@@ -108,10 +111,13 @@ impl PreparedWirelessReceivers {
             if controller.is_nil() || !controller_ids.insert(*controller) || !controller_keys.insert(key) {
                 return Err(invalid("nil or reused controller identity"));
             }
+            let revocation = spec.homekit.subscribe_revocation(controller, &key)
+                .ok_or_else(|| invalid("enrollment does not support revocation"))?;
             enrollments.insert(spec.peer, Enrollment {
                 store: spec.homekit.clone(),
                 controller: *controller.as_bytes(),
                 public_key: key,
+                revocation,
             });
         }
 
@@ -130,7 +136,7 @@ impl PreparedWirelessReceivers {
             let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
                 homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink)
                 .with_pinned_carplay_controller(enrollment.controller, enrollment.public_key)?;
-            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, shared, server });
+            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, network_mac, shared, server });
         }
         let bluetooth = BluetoothManager::new_routed(false, adapter, routes)
             .map_err(|_| invalid("invalid strict Bluetooth routes"))?;
@@ -155,6 +161,34 @@ impl PreparedWirelessReceivers {
         self.receivers.get(&peer).is_some_and(|r| r.shared.borrow().is_some())
     }
 
+    /// Preflight only: refuse ambiguous accessory device IDs, even when
+    /// distinct service labels, UUIDs, and ports have been configured.
+    /// Passing this check does not establish physical iPhone compatibility.
+    pub fn validate_activation(&self) -> io::Result<()> {
+        if self.receivers.values().any(|r| !r.enrollment.current() || !r.route.is_active()) {
+            return Err(invalid("receiver enrollment no longer valid"));
+        }
+        let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
+        super::shared_activation::plan(&ids).map(|_| ())
+    }
+
+    /// Event-driven owner reconciliation. Revoke every affected route
+    /// before awaiting any server shutdown, leaving other peers untouched.
+    pub async fn reconcile_revocations(&mut self) -> usize {
+        let revoked: Vec<_> = self.receivers.iter().filter_map(|(peer, receiver)| {
+            receiver.enrollment.revocation.revoked().then_some(*peer)
+        }).collect();
+        for peer in &revoked {
+            if let Some(receiver) = self.receivers.get(peer) {
+                receiver.route.deactivate();
+            }
+        }
+        for peer in &revoked {
+            self.remove(*peer).await;
+        }
+        revoked.len()
+    }
+
     /// Revoke only this route; the shared registration and remaining receivers
     /// stay owned by the group. Re-enrollment requires a newly prepared group.
     pub async fn remove(&mut self, peer: MacAddr6) -> bool {
@@ -170,6 +204,16 @@ impl PreparedWirelessReceivers {
             receiver.server.shutdown().await;
         }
         self.bluetooth.shutdown().await;
+    }
+}
+
+impl EventSleeper for PreparedWirelessReceivers {
+    async fn sleep(&mut self) -> Option<EventToken> {
+        if self.receivers.is_empty() { return None; }
+        let waits: Vec<_> = self.receivers.values_mut().map(|r|
+            Box::pin(r.enrollment.revocation.sleep())).collect();
+        let (event, _, _) = futures::future::select_all(waits).await;
+        event
     }
 }
 
@@ -249,6 +293,37 @@ mod tests {
         assert!(group.current_enrollment(mac(2)).is_some());
         b_store.add_paired(id_a, [3;32]).unwrap();
         assert!(group.current_enrollment(mac(2)).is_none());
+    }
+
+    #[tokio::test]
+    async fn revocation_wakes_group_and_removes_only_original_route() {
+        use std::time::Duration;
+        let a = spec(1);
+        let mut b = spec(2);
+        b.network_mac = mac(8);
+        let store = a.homekit.clone();
+        let id = store.paired_ids()[0];
+        let mut group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        assert!(group.validate_activation().is_ok());
+        let route_a = group.receivers[&mac(1)].route.clone();
+        let route_b = group.receivers[&mac(2)].route.clone();
+        assert!(tokio::time::timeout(Duration::from_millis(10), group.sleep()).await.is_err());
+        store.add_paired(id,[9;32]).unwrap();
+        store.add_paired(id,[1;32]).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), group.sleep()).await.unwrap().is_some());
+        assert!(group.current_enrollment(mac(1)).is_none());
+        assert_eq!(group.reconcile_revocations().await,1);
+        assert!(!route_a.is_active());
+        assert!(route_b.is_active());
+        assert_eq!(group.len(),1);
+        assert_eq!(group.reconcile_revocations().await,0);
+        group.shutdown().await;
+    }
+
+    #[test]
+    fn shared_network_id_is_not_activation_ready() {
+        let group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![spec(1),spec(2)]).unwrap();
+        assert!(group.validate_activation().is_err());
     }
 
     #[test]
