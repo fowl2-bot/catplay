@@ -5,7 +5,7 @@ use crate::mf_d3d11::Device;
 use openh264::{encoder::{Encoder, FrameType}, formats::{RgbSliceU8, YUVBuffer}};
 use windows::Win32::{
     Foundation::RECT,
-    Graphics::{Direct3D11::*, Dxgi::{DXGI_RATIONAL, Common::*}},
+    Graphics::{Direct3D11::*, Dxgi::Common::*},
 };
 
 const W: usize = 1280;
