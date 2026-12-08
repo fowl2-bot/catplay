@@ -255,6 +255,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 state.as_ref(),
                 &peer_options,
             )?;
+            let expected_peer = match std::env::var(control::EXPECTED_PEER) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return Err("Invalid switch identity pin".into()),
+            };
+            control::validate_expected_peer(expected_peer.as_deref(), resolved.peer_address)?;
             eprintln!("Active phone profile: {}", resolved.profile_name);
             (Some(resolved.clone()), resolved.settings_path, resolved.settings)
         }

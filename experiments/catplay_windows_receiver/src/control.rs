@@ -5,6 +5,18 @@ use std::io::{self, Read};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub const ENABLED: &str = "CATPLAY_GUI_CONTROL_STDIN";
+pub const EXPECTED_PEER: &str = "CATPLAY_GUI_EXPECTED_PEER";
+
+/// Optional switch pin, propagated only in the child environment.
+pub fn validate_expected_peer(expected: Option<&str>, actual: u64) -> Result<(), &'static str> {
+    if let Some(expected)=expected {
+        if expected.parse::<u64>().ok()!=Some(actual) {
+            return Err("Selected phone identity changed before restart");
+        }
+    }
+    Ok(())
+}
+
 
 fn receive(mut input: impl Read, shutdown: &AtomicBool, reconnect: &AtomicBool) {
     let mut buf=[0u8;64];
@@ -97,5 +109,16 @@ mod tests {
         assert_eq!(phase(b"RECEIVER_PHASE=waiting_paired_phone", Phase::Connected), Phase::WaitingPairedPhone);
         assert_eq!(phase(b"prefix RECEIVER_PHASE=receiving",Phase::Error),Phase::Error);
         assert_eq!(phase(b"RECEIVER_PHASE=receiving extra",Phase::Error),Phase::Error);
+    }
+}
+
+#[cfg(test)]
+mod switch_pin_tests {
+    #[test]
+    fn expected_peer_is_optional_but_fails_closed_when_present() {
+        assert!(super::validate_expected_peer(None,42).is_ok());
+        assert!(super::validate_expected_peer(Some("42"),42).is_ok());
+        assert!(super::validate_expected_peer(Some("43"),42).is_err());
+        assert!(super::validate_expected_peer(Some("bad"),42).is_err());
     }
 }

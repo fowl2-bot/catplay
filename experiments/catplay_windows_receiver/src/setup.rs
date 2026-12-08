@@ -241,6 +241,19 @@ impl ChildWatch {
     }
 }
 
+/// A queued switch may restart only after the old child exits successfully.
+/// Cancellation and uncertain or failed shutdown discard the request.
+#[derive(Default)]
+struct PendingSwitch<T>(Option<T>);
+impl<T> PendingSwitch<T> {
+    fn queue(&mut self, target: T) { self.0 = Some(target); }
+    fn cancel(&mut self) { self.0 = None; }
+    fn exited(&mut self, success: bool, closing: bool) -> Option<T> {
+        let target = self.0.take();
+        if success && !closing { target } else { None }
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -299,11 +312,11 @@ mod native {
     const EDIT_CLASS: u16 = 0x81;
     const BUTTON_CLASS: u16 = 0x80;
 
-    struct Launch { args: Vec<String>, password: String, managed_hotspot: bool }
+    struct Launch { args: Vec<String>, password: String, managed_hotspot: bool, expected_peer: Option<u64> }
 
     enum Preflight {
         Check,
-        Start(String),
+        Start(String, Option<u64>),
     }
 
     enum Prepared {
@@ -313,6 +326,7 @@ mod native {
     struct Running {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
+        password: String,
         show_control: Arc<AtomicBool>,
         ring: Arc<Mutex<crate::log_server::Ring>>,
         dirty: Arc<AtomicBool>,
@@ -402,6 +416,10 @@ mod native {
             for (key, value) in super::launch_password_env(launch.managed_hotspot, &launch.password) {
                 cmd.env(key, value);
             }
+            cmd.env_remove(control::EXPECTED_PEER);
+            if let Some(peer)=launch.expected_peer {
+                cmd.env(control::EXPECTED_PEER,peer.to_string());
+            }
             cmd.args(launch.args)
                 .env(control::ENABLED,"1")
                 .env("CATPLAY_LOG_FRAMED","1")
@@ -437,7 +455,7 @@ mod native {
                     drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, show_sink, secrets_sink);
                 }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
             }
-            Ok(Self{child,input,phase,stopping:None,show_control,ring,dirty,watch:super::ChildWatch::default()})
+            Ok(Self{child,input,phase,stopping:None,password:launch.password,show_control,ring,dirty,watch:super::ChildWatch::default()})
         }
         fn stop(&mut self) {
             if self.stopping.is_none() {
@@ -459,6 +477,7 @@ mod native {
         config: Config, path: PathBuf, running: Option<Running>, closing: bool,
         preparing: Option<mpsc::Receiver<Result<Prepared,String>>>,
         cancel_prepare:bool,
+        pending_switch: PendingSwitch<(String, String, u64)>,
         tray_status: Option<&'static str>,
         log_ring: Arc<Mutex<crate::log_server::Ring>>,
         log_dirty: Arc<AtomicBool>,
@@ -532,8 +551,8 @@ mod native {
         item(ALL,BUTTON_CLASS,CHECK,[10,230,345,14],"Show all paired devices (if iPhone is not listed)");
         item(PASSWORD_HELP,STATIC,CHILD,[10,247,345,14],"Leave password blank to use the saved Windows WLAN passphrase.");
         item(STATUS,STATIC,CHILD,[10,265,345,17],"Stopped. Ready to configure.");
-        item(START,BUTTON_CLASS,BUTTON|1,[10,292,85,15],"Save and start");
-        item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,292,65,15],"Stop");
+        item(START,BUTTON_CLASS,BUTTON|1,[10,292,85,15],"Save and connect");
+        item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,292,65,15],"Disconnect");
         item(RECONNECT,BUTTON_CLASS,BUTTON|0x08000000,[170,292,80,15],"Reconnect");
         item(LOGS,BUTTON_CLASS,BUTTON,[254,292,49,15],"Logs");
         item(CANCEL,BUTTON_CLASS,BUTTON,[307,292,48,15],"Quit");
@@ -697,7 +716,7 @@ mod native {
         if signer.read_certificate().map_err(|_| "Cannot read the local MFi certificate. Check the credential files.")?.is_empty() {
             return Err("The local MFi certificate is empty. Select a valid credential directory.".into());
         }
-        let Preflight::Start(manual) = operation else {
+        let Preflight::Start(manual, expected_peer) = operation else {
             let mut report = readiness_report(&c);
             if c.managed_hotspot {
                 report.insert(3, "Phone pairing and AP association require live Start; no radio activation attempted.".into());
@@ -723,14 +742,22 @@ mod native {
             if !manual.is_empty() && (!(8..=63).contains(&manual.len()) || !manual.bytes().all(|b| (32..=126).contains(&b))) {
                 return Err("Hotspot passphrase must contain 8-63 printable ASCII bytes".into());
             }
-            return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true }));
+            return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true, expected_peer: None }));
+        }
+        if let Some(expected)=expected_peer {
+            let name=c.phone_profile.as_deref().ok_or("Switch target missing")?;
+            let paths=catplay_carplay_rx_gadget::WirelessIdentityPaths::new(c.state.as_str());
+            if crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,name)?!=expected {
+                return Err("Switch target identity changed".into());
+            }
+            crate::lan::check_profile_ready(&paths,name)?;
         }
         let listener = crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT);
         if listener.blocks_start() {
             return Err(listener.report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT).into());
         }
         let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
-        Ok(Prepared::Launch(c, Launch { args, password, managed_hotspot: false }))
+        Ok(Prepared::Launch(c, Launch { args, password, managed_hotspot: false, expected_peer }))
     }
     fn detect(h: HWND) -> Result<(),Box<dyn Error>> {
         use windows::Networking::Connectivity::{NetworkInformation,NetworkConnectivityLevel};
@@ -784,6 +811,10 @@ mod native {
         for id in [PHONE_PROFILE,PICK_PROFILE,FORGET_PHONE,PHONE_PREFERENCES,CHOOSE,ALL,DETECT] {
             enable(h,id,!running&&!hotspot);
         }
+        // Saved profiles can be explicitly switched while a LAN receiver
+        // is running, but not during preflight or teardown.
+        enable(h,PICK_PROFILE,!hotspot&&!stopping);
+        set(h,PICK_PROFILE,if running { "Switch..." } else { "Saved..." });
         set(h,MODE_HELP,if hotspot { "Hotspot: use auto or a Wi-Fi Direct virtual adapter; stop Mobile Hotspot first." } else { "Existing LAN: use the same trusted Wi-Fi network." });
         set(h,PASSWORD_HELP,if hotspot { "Blank: reuse or generate a private hotspot passphrase." } else { "Leave password blank to use the saved Windows WLAN passphrase." });
         enable(h,MIC,!running&&cfg!(feature="desktop-mic"));
@@ -800,6 +831,7 @@ mod native {
                     d.cancel_prepare=true;
                     return true;
                 }
+                d.pending_switch.cancel();
                 d.closing|=close;
                 if let Some(r)=d.running.as_mut(){r.stop();return true;}
             }
@@ -815,7 +847,7 @@ mod native {
     }
     fn start(h: HWND) {
         match get(h, PASSWORD) {
-            Ok(password) => begin_preflight(h, Preflight::Start(password)),
+            Ok(password) => begin_preflight(h, Preflight::Start(password,None)),
             Err(e) => alert(h, &e.to_string()),
         }
     }
@@ -823,9 +855,16 @@ mod native {
     fn begin_preflight(h: HWND, operation: Preflight) {
         let available=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d|d.running.is_none()&&d.preparing.is_none()&&!d.closing));
         if !available{return;}
-        let checking = matches!(operation, Preflight::Check);
         match collect(h) {
-            Ok(config)=>{
+            Ok(config)=>begin_preflight_config(h,config,operation),
+            Err(e)=>alert(h,&e.to_string()),
+        }
+    }
+    fn begin_preflight_config(h:HWND, config:Config, operation:Preflight) {
+        let available=CURRENT.with(|cell|cell.borrow().as_ref().is_some_and(|d|d.running.is_none()&&d.preparing.is_none()&&!d.closing));
+        if !available{return;}
+        let checking=matches!(operation,Preflight::Check);
+        {
                 let (tx,rx)=mpsc::sync_channel(1);
                 match std::thread::Builder::new().name("catplay-setup-validation".into()).spawn(move||{
                     let _=tx.send(prepare(config,operation).map_err(|e|e.to_string()));
@@ -839,12 +878,10 @@ mod native {
                     }
                     Err(e)=>alert(h,&format!("Cannot start validation: {e}")),
                 }
-            },
-            Err(e)=>alert(h,&e.to_string()),
         }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Failed,Abandoned(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Switch(String,String,u64),Failed,Abandoned(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
@@ -878,6 +915,7 @@ mod native {
                     })
                 },
                 Err(_)=>{
+                    d.pending_switch.cancel();
                     r.stop();
                     match r.watch.tick(super::ChildPoll::Unavailable,Instant::now()) {
                         super::ChildTick::Unrecoverable=>Outcome::Unrecoverable,
@@ -886,7 +924,12 @@ mod native {
                 },
             };
             match outcome {
-                Outcome::Exited(success)=>{d.running=None;Action::Exited(success,d.closing)},
+                Outcome::Exited(success)=>{
+                    d.running=None;
+                    if let Some((name,password,address))=d.pending_switch.exited(success,d.closing) {
+                        Action::Switch(name,password,address)
+                    } else { Action::Exited(success,d.closing) }
+                },
                 Outcome::Running(msg)=>Action::Status(msg),
                 Outcome::Unconfirmed=>{if d.closing {d.running=None;Action::Abandoned(true)}else{Action::Failed}},
                 Outcome::Unrecoverable=>{d.running=None;Action::Abandoned(d.closing)},
@@ -934,6 +977,26 @@ mod native {
                     Err(e)=>{controls(h,false,false);receiver_status(h,"Setup check failed. Correct the setup and retry.");alert(h,&e.to_string());},
                 }
             }
+            Action::Switch(name,password,address)=>{
+                let config=CURRENT.with(|cell|cell.borrow().as_ref().map(|d|d.config.clone()));
+                let Some(mut config)=config else{return;};
+                let paths=catplay_carplay_rx_gadget::WirelessIdentityPaths::new(config.state.as_str());
+                // The saved name must still denote the same Classic address
+                // after the previous child has fully exited.
+                let valid=crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,&name)
+                    .is_ok_and(|current|current==address);
+                if !valid {
+                    controls(h,false,false);
+                    receiver_status(h,"Switch cancelled: saved phone identity changed.");
+                    return;
+                }
+                config.phone_profile=Some(name.clone());
+                config.choose_phone=false;
+                config.all_paired=false;
+                set(h,PHONE_PROFILE,&name);
+                check(h,CHOOSE,false);check(h,ALL,false);
+                begin_preflight_config(h,config,Preflight::Start(password,Some(address)));
+            },
             Action::Exited(success,close)=>{
                 if close {unsafe{let _=win::EndDialog(h,0);}}
                 else {
@@ -1140,12 +1203,17 @@ mod native {
                     1
                 }
                 PICK_PROFILE => {
-                    let idle = CURRENT.with(|cell| {
-                        cell.borrow().as_ref().is_some_and(|d| {
-                            d.running.is_none() && d.preparing.is_none() && !d.closing
+                    let mode = CURRENT.with(|cell| {
+                        cell.borrow().as_ref().and_then(|d| {
+                            if d.preparing.is_some() || d.closing || d.config.managed_hotspot && d.running.is_some() { return None; }
+                            match d.running.as_ref() {
+                                None => Some(false),
+                                Some(r) if r.stopping.is_none() => Some(true),
+                                _ => None,
+                            }
                         })
                     });
-                    if !idle { return 1; }
+                    let Some(switching)=mode else{return 1;};
                     let result = state_paths_from_field(h).and_then(|paths| {
                         let paired = crate::lan::paired_profile_addresses()?;
                         let entries = crate::phone_profiles::profile_picker_entries(&paths, &paired)?;
@@ -1154,8 +1222,8 @@ mod native {
                         let picked = pick_from_list(
                             h,
                             "CatPlay - Saved phone profiles",
-                            "Select a saved phone profile to launch with its per-phone preferences.",
-                            "Select",
+                            if switching { "Switch to a saved phone? The current connection will disconnect first." } else { "Select a saved phone profile to launch with its per-phone preferences." },
+                            if switching { "Switch" } else { "Select" },
                             "Select a saved phone profile before continuing.",
                             &labels,
                         )?;
@@ -1165,9 +1233,32 @@ mod native {
                         Ok(None) => alert(h, "No saved phone profiles found in this state directory."),
                         Ok(Some(None)) => {}
                         Ok(Some(Some(name))) => {
-                            set(h, PHONE_PROFILE, &name);
-                            check(h, CHOOSE, false);
-                            check(h, ALL, false);
+                            if switching {
+                                let result=(|| -> Result<bool,Box<dyn Error>> {
+                                    let paths=state_paths_from_field(h)?;
+                                    let address=crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,&name)?;
+                                    crate::lan::check_profile_ready(&paths,&name)?;
+                                    Ok(CURRENT.with(|cell|{
+                                        let mut cell=cell.borrow_mut();
+                                        let Some(d)=cell.as_mut() else{return false;};
+                                        if d.closing || d.preparing.is_some() {return false;}
+                                        let Some(r)=d.running.as_mut() else{return false;};
+                                        if r.stopping.is_some() {return false;}
+                                        d.pending_switch.queue((name,r.password.clone(),address));
+                                        r.stop();
+                                        true
+                                    }))
+                                })();
+                                match result {
+                                    Ok(true)=>{controls(h,true,true);receiver_status(h,"Switching phone: disconnecting current receiver...");},
+                                    Ok(false)=>alert(h,"Receiver state changed; choose the phone again."),
+                                    Err(e)=>alert(h,&e.to_string()),
+                                }
+                            } else {
+                                set(h, PHONE_PROFILE, &name);
+                                check(h, CHOOSE, false);
+                                check(h, ALL, false);
+                            }
                         }
                         Err(e) => alert(h, &e.to_string()),
                     }
@@ -1884,7 +1975,7 @@ mod native {
             }
         };
         CURRENT.with(|cell| *cell.borrow_mut()=Some(Dialog{
-            config,path,running:None,closing:false,preparing:None,cancel_prepare:false,tray_status:None,
+            config,path,running:None,closing:false,preparing:None,cancel_prepare:false,pending_switch:PendingSwitch(None),tray_status:None,
             log_ring: Arc::new(Mutex::new(crate::log_server::Ring::new(crate::log_server::DEFAULT_CAPACITY))),
             log_dirty: Arc::new(AtomicBool::new(false)),
         }));
@@ -1908,6 +1999,20 @@ pub fn choose_phone(names:&[String])->Result<Option<usize>,Box<dyn Error>> {nati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_switch_requires_confirmed_successful_exit_and_is_one_shot() {
+        let mut pending=super::PendingSwitch(None);
+        pending.queue("phone B");
+        assert_eq!(pending.exited(true,false),Some("phone B"));
+        assert_eq!(pending.exited(true,false),None);
+        pending.queue("phone C");
+        assert_eq!(pending.exited(false,false),None);
+        pending.queue("phone D");
+        assert_eq!(pending.exited(true,true),None);
+        pending.queue("phone E");
+        pending.cancel();
+        assert_eq!(pending.exited(true,false),None);
+    }
     use super::*;
 
     #[test]
