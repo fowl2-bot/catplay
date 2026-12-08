@@ -18,9 +18,13 @@ QPS = (22, 26, 30)
 
 
 def run(args: list[str], *, capture: bool = False) -> str:
-    result = subprocess.run(args, check=True, text=True,
-                            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(args, check=True, text=True,
+                                stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                                stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise RuntimeError(f"command failed with exit {exc.returncode}: {args!r}\n{detail}") from exc
     return result.stdout if capture else ""
 
 

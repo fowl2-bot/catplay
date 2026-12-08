@@ -15,8 +15,12 @@ W, H, FPS, FRAMES = 320, 240, 30, 90
 def invoke(argv: list[str], *, output: Path | None = None) -> subprocess.CompletedProcess[str]:
     if output is not None and output.exists():
         raise RuntimeError(f"refusing to overwrite {output}")
-    return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+    try:
+        return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise RuntimeError(f"command failed with exit {exc.returncode}: {argv!r}\n{detail}") from exc
 
 
 def probe_packets(ffprobe: str, path: Path) -> list[dict]:
@@ -179,6 +183,8 @@ def main() -> None:
                 raise RuntimeError(f"{stream.name}: expected {expected_codec}, got {actual_codec}")
             packets = probe_packets(ns.ffprobe, stream)
             units = access_units(stream, packets)
+            if len(packets) != FRAMES:
+                raise RuntimeError(f"{name}: expected 90 access units, found {len(packets)}")
             idrs = idr_count(units, mux)
             expected_idrs = {"avc_idr": 3, "avc_intra_refresh": 1,
                              "hevc_cra_reordered": 1, "hevc_cra_low_delay": 1,
@@ -186,8 +192,13 @@ def main() -> None:
             if idrs != expected_idrs:
                 raise RuntimeError(f"{name}: expected {expected_idrs} IDR pictures, found {idrs}")
             rasl_count = sum(hevc_type(nal) in (8, 9) for unit in units for nal in annexb_nalus(unit)) if mux == "hevc" else 0
+            cra_count = sum(hevc_type(nal) == 21 for unit in units for nal in annexb_nalus(unit)) if mux == "hevc" else 0
             if name == "hevc_cra_reordered" and rasl_count == 0:
                 raise RuntimeError("reordered CRA variant contains no RASL pictures; RASL suppression was not exercised")
+            if name.startswith("hevc_cra_") and cra_count == 0:
+                raise RuntimeError(f"{name}: expected at least one CRA picture, found none")
+            if name == "hevc_idr_low_delay" and cra_count != 0:
+                raise RuntimeError(f"{name}: expected no CRA pictures, found {cra_count}")
             if name in ("hevc_cra_low_delay", "hevc_idr_low_delay") and rasl_count != 0:
                 raise RuntimeError(f"{name}: expected no leading RASL pictures, found {rasl_count}")
             ref = hashes(ns.ffmpeg, stream, mux, work, f"{name}-reference")
@@ -230,10 +241,12 @@ def main() -> None:
                                      "note": "whole-stream frame sequence compared; selective mode suppresses RASL after each CRA AU"})
             reports.append({"stream": stream.name, "bytes": stream.stat().st_size,
                             "codec": actual_codec, "idr_pictures": idrs,
-                            "rasl_pictures": rasl_count,
+                            "cra_pictures": cra_count, "rasl_pictures": rasl_count,
                             "access_units": len(packets), "baseline_frames": len(ref),
                             "key_access_units": key_aus, "variants": variants})
-    results = {"method": "90-frame synthetic testsrc2; ffprobe packet positions must cover the complete elementary stream; decoded frame MD5s are matched to an exact contiguous suffix ending at reference display frame 89",
+    version = invoke([ns.ffmpeg, "-version"]).stdout.splitlines()[0]
+    results = {"ffmpeg_version": version,
+               "method": "90-frame synthetic testsrc2; ffprobe packet positions must cover the complete elementary stream; decoded frame MD5s are matched to an exact contiguous suffix ending at reference display frame 89",
                "limitations": ["FFmpeg software decoder behavior only", "synthetic content and deterministic AU drops, not a loss distribution", "host process timings are not measured", "no phone, hardware codec, or Media Foundation validation"],
                "streams": reports}
     path = ns.out / "recovery-results.json"
