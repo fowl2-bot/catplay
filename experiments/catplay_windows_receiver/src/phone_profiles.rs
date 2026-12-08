@@ -500,27 +500,47 @@ pub fn lookup_profile_peer_address_readonly(
     Ok(profile.peer_address)
 }
 
+#[derive(Debug)]
+pub enum PinnedPeerError {
+    /// Local profile authorization was revoked or could not be established.
+    Denied(String),
+    /// Windows could not currently establish pairing status.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for PinnedPeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(message) | Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PinnedPeerError {}
+
 /// Revalidate a previously resolved identity without selecting, saving or
 /// falling back to another profile. Profile IDs and Classic addresses must
 /// both match; a re-created profile with the same name is not authorization.
 pub fn revalidate_pinned_peer(
     state: Option<&WirelessIdentityPaths>,
     profile: &ResolvedProfile,
-    verify: impl FnOnce(u64) -> Result<macaddr::MacAddr6, Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
+    verify: impl FnOnce(u64) -> Result<macaddr::MacAddr6, PinnedPeerError>,
+) -> Result<(), PinnedPeerError> {
+    let deny = |error: Box<dyn Error>| PinnedPeerError::Denied(error.to_string());
     if let Some(state) = state {
-        if !ensure_existing_private_dir_readonly(state)? {
-            return Err("Saved phone state is missing; select the phone again".into());
+        if !ensure_existing_private_dir_readonly(state).map_err(deny)? {
+            return Err(PinnedPeerError::Denied("Saved phone state is missing; select the phone again".into()));
         }
-        let store = load_store(state)?.ok_or("Saved phone store is missing")?;
+        let store = load_store(state).map_err(deny)?.ok_or_else(||
+            PinnedPeerError::Denied("Saved phone store is missing".into()))?;
         if !store.profiles.iter().any(|p|
             p.id == profile.profile_id && p.peer_address == profile.peer_address
         ) {
-            return Err("Saved phone identity changed or was removed; select the phone again".into());
+            return Err(PinnedPeerError::Denied("Saved phone identity changed or was removed; select the phone again".into()));
         }
     }
     if verify(profile.peer_address)? != profile.mac {
-        return Err("Selected phone Classic identity changed".into());
+        return Err(PinnedPeerError::Denied("Selected phone Classic identity changed".into()));
     }
     Ok(())
 }
@@ -981,11 +1001,11 @@ mod tests {
         let choose = PeerOptions { choose: true, ..Default::default() };
         let alpha = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(0)).unwrap();
         let beta = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(1)).unwrap();
-        let verify = |raw| Ok(mac_from_raw(raw)?);
+        let verify = |raw| mac_from_raw(raw).map_err(PinnedPeerError::Denied);
         set_connection_preferences(&env.state, &["Beta".into(), "Alpha".into()], true, true).unwrap();
         revalidate_pinned_peer(Some(&env.state), &alpha, verify).unwrap();
-        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Ok(beta.mac)).is_err());
-        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Err("not paired".into())).is_err());
+        assert!(matches!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Ok(beta.mac)), Err(PinnedPeerError::Denied(_))));
+        assert!(matches!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Err(PinnedPeerError::Unavailable("radio unavailable".into()))), Err(PinnedPeerError::Unavailable(_))));
         forget_profile_by_name(&env.state, "Alpha").unwrap();
         assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| panic!("deleted identity must not be queried")).is_err());
         let replacement = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(0)).unwrap();

@@ -37,6 +37,7 @@ mod launcher;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod listener_readiness;
 mod phone_profiles;
+mod pair_retry;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -324,10 +325,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             } else {
                 lan_snapshot.as_ref().map_or_else(|| iface.clone(), |lan| lan.adapter_id().to_owned())
             };
-            let verify_pinned = || -> Result<(), String> {
+            let verify_pinned = || -> Result<(), phone_profiles::PinnedPeerError> {
                 if let Some(profile) = &pinned_profile {
-                    phone_profiles::revalidate_pinned_peer(state.as_ref(), profile, lan::verify_pinned_address)
-                        .map_err(|e| e.to_string())?;
+                    phone_profiles::revalidate_pinned_peer(state.as_ref(), profile, lan::verify_pinned_address)?;
                 }
                 Ok(())
             };
@@ -353,7 +353,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 gadget
             };
-            let mut receiver = Some(make_receiver());
+            let mut receiver: Option<catplay_util::Reconciler<CarPlayWirelessGadget<catplay_desktop_receiver::Receiver>>> = None;
+            let mut pair_retry = pair_retry::PairRetry::default();
             let mut policy = settings::ReconnectPolicy::default();
             let mut last_blocked = None;
             let mut previous = None;
@@ -379,7 +380,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                manual_pending |= worker_reconnect.swap(false, Ordering::AcqRel);
+                let new_reconnect = worker_reconnect.swap(false, Ordering::AcqRel);
+                manual_pending |= new_reconnect;
                 if waiting_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(120)) {
                     lan_failure = Some("Configured WLAN did not stabilize within two minutes; check Wi-Fi and start again".into());
                     break;
@@ -394,10 +396,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                         match recovery.observe(lan::snapshot(&iface, &ssid).ok(), interrupted) {
                             lan::RecoveryAction::Keep => {}
                             lan::RecoveryAction::Wait => {
-                                if let Some(mut active) = receiver.take() {
+                                if waiting_since.is_none() {
                                     waiting_since = Some(now);
-                                    projection_active = false;
                                     eprintln!("RECEIVER_PHASE=waiting_trusted_lan");
+                                }
+                                if let Some(mut active) = receiver.take() {
+                                    projection_active = false;
                                     active.shutdown().await;
                                     last_iteration = Instant::now();
                                     last_lan_check = last_iteration;
@@ -406,22 +410,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                             lan::RecoveryAction::Resume => {
                                 if worker_shutdown.load(Ordering::Acquire) { break; }
                                 waiting_since = None;
-                                if let Err(e) = verify_pinned() {
-                                    lan_failure = Some(e);
-                                    break;
+                                // The common creation path verifies the pinned phone
+                                // before admitting a replacement transport.
+                                if pair_retry.waiting() {
+                                    eprintln!("RECEIVER_PHASE=waiting_paired_phone");
                                 }
-                                last_pair_check = Instant::now();
-                                was_receiving = false;
-                                // Apply a queued request to the new transport without
-                                // shutting it down again or expiring the invite window
-                                // while the WLAN is unavailable.
-                                if std::mem::take(&mut manual_pending) {
-                                    policy.request(Instant::now());
-                                }
-                                receiver = Some(make_receiver());
-                                previous = None;
-                                last_error = None;
-                                last_blocked = None;
                             }
                             lan::RecoveryAction::AdapterChanged => {
                                 lan_failure = Some("Selected WLAN adapter changed; verify setup and start again".to_owned());
@@ -430,43 +423,70 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                let Some(receiver_active) = receiver.as_mut() else {
+                if waiting_since.is_some() {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
-                };
-                if std::mem::take(&mut manual_pending) {
-                    if let Err(e) = verify_pinned() {
-                        lan_failure = Some(e);
+                }
+                let receiving = receiver.as_ref().is_some_and(|r| phase(r.state()) == "receiving");
+                let needs_restart = receiver.is_none() || manual_pending;
+                let needs_check = needs_restart || (pinned_profile.is_some() && !receiving
+                    && (was_receiving || interrupted || now.saturating_duration_since(last_pair_check) >= Duration::from_secs(5)));
+                if needs_check {
+                    if pair_retry.expired(now) {
+                        lan_failure = Some("Selected phone pairing could not be verified within two minutes; check Bluetooth and start again".into());
                         break;
                     }
-                    last_pair_check = Instant::now();
-                    was_receiving = false;
-                    policy.request(Instant::now());
-                    last_blocked = None;
-                    receiver_active.shutdown().await;
+                    if !pair_retry.due(now) {
+                        if new_reconnect { eprintln!("RECEIVER_PHASE=waiting_paired_phone"); }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    match verify_pinned() {
+                        Ok(()) => {
+                            pair_retry.reset();
+                            last_pair_check = Instant::now();
+                        }
+                        Err(phone_profiles::PinnedPeerError::Denied(error)) => {
+                            lan_failure = Some(error);
+                            break;
+                        }
+                        Err(phone_profiles::PinnedPeerError::Unavailable(error)) => {
+                            // No listener or invitations survive an unverified
+                            // pairing. Retry only the same saved identity.
+                            if !pair_retry.waiting() || new_reconnect {
+                                eprintln!("RECEIVER_PHASE=waiting_paired_phone");
+                            }
+                            eprintln!("RECEIVER_ERROR pairing query: {error}");
+                            if let Some(mut active) = receiver.take() {
+                                active.shutdown().await;
+                            }
+                            projection_active = false;
+                            was_receiving = false;
+                            last_iteration = Instant::now();
+                            pair_retry.failed(last_iteration);
+                            continue;
+                        }
+                    }
+                }
+                if needs_restart {
+                    if let Some(mut active) = receiver.take() {
+                        active.shutdown().await;
+                    }
                     if worker_shutdown.load(Ordering::Acquire) { break; }
-                    *receiver_active = make_receiver();
+                    if std::mem::take(&mut manual_pending) {
+                        policy.request(Instant::now());
+                    }
+                    receiver = Some(make_receiver());
                     previous = None;
                     last_error = None;
+                    last_blocked = None;
                     last_iteration = Instant::now();
+                    was_receiving = false;
+                } else {
+                    was_receiving = receiving;
                 }
-                let receiver = receiver_active;
+                let receiver = receiver.as_mut().expect("verified receiver");
                 let prior_phase = phase(receiver.state());
-                let receiving = prior_phase == "receiving";
-                // Keep an active projection undisturbed. Recheck before the
-                // first idle reconcile following a session, and periodically
-                // while idle. A failed check stops this transport; it cannot
-                // silently substitute a different saved phone.
-                if pinned_profile.is_some() && !receiving
-                    && (was_receiving || interrupted || now.saturating_duration_since(last_pair_check) >= Duration::from_secs(5))
-                {
-                    if let Err(e) = verify_pinned() {
-                        lan_failure = Some(e);
-                        break;
-                    }
-                    last_pair_check = Instant::now();
-                }
-                was_receiving = receiving;
                 let blocked = policy.invites_blocked(
                     worker_automatic.load(Ordering::Acquire),
                     phase(receiver.state()) == "receiving",

@@ -237,6 +237,14 @@ unlisted peer. This policy selects at launch; it does not switch an active
 session or fall back after a transport timeout. To switch today, stop the
 receiver, select the desired profile and start again.
 
+During idle operation, manual reconnect and trusted-LAN recovery, the pinned
+profile is revalidated. A temporary Windows pairing-query failure stops the
+transport and retries the same identity with 1, 2, 4, 8, then 10-second
+backoff, for up to two minutes. A confirmed unpair, changed identity or missing
+profile stops the receiver and requires explicit selection. No other profile
+is automatically substituted, and pairing verification is not a reachability
+probe.
+
 For console setup while the receiver is stopped:
 ```text
 catplay-windows-receiver-cli --set-phone-preferences --state-dir DIR off

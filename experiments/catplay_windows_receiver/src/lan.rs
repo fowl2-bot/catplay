@@ -304,22 +304,28 @@ pub fn pick_paired_profile(
 
 /// Query the pinned Classic identity, not the discovery ordering or name.
 #[cfg(windows)]
-pub fn verify_pinned_address(raw: u64) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+pub fn verify_pinned_address(raw: u64) -> Result<macaddr::MacAddr6, crate::phone_profiles::PinnedPeerError> {
+    use crate::phone_profiles::PinnedPeerError::{Denied, Unavailable};
     use windows::Devices::Bluetooth::BluetoothDevice;
+    let query_error = |e: windows::core::Error| Unavailable(format!("Cannot verify selected Bluetooth pairing: {e}"));
     if !valid_address(raw) {
-        return Err("Invalid pinned Classic address".into());
+        return Err(Denied("Invalid pinned Classic address".into()));
     }
-    let device = await_query(BluetoothDevice::FromBluetoothAddressAsync(raw)?)?;
-    if device.BluetoothAddress()? != raw || !device.DeviceInformation()?.Pairing()?.IsPaired()? {
-        return Err("Selected phone is no longer paired with the same Classic identity".into());
+    let device = await_query(BluetoothDevice::FromBluetoothAddressAsync(raw).map_err(query_error)?)
+        .map_err(query_error)?;
+    let address = device.BluetoothAddress().map_err(query_error)?;
+    let paired = device.DeviceInformation().and_then(|info| info.Pairing())
+        .and_then(|pairing| pairing.IsPaired()).map_err(query_error)?;
+    if address != raw || !paired {
+        return Err(Denied("Selected phone is no longer paired with the same Classic identity".into()));
     }
     let b = raw.to_be_bytes();
     Ok(macaddr::MacAddr6::new(b[2],b[3],b[4],b[5],b[6],b[7]))
 }
 
 #[cfg(not(windows))]
-pub fn verify_pinned_address(_: u64) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
-    Err("Paired-device selection is currently Windows-only".into())
+pub fn verify_pinned_address(_: u64) -> Result<macaddr::MacAddr6, crate::phone_profiles::PinnedPeerError> {
+    Err(crate::phone_profiles::PinnedPeerError::Denied("Paired-device selection is currently Windows-only".into()))
 }
 
 #[cfg(windows)]
