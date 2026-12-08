@@ -174,7 +174,7 @@ mod tests {
         AvccConfigExtended {
             hevc: false,
             avcc: AvccConfig { nal_size_len: 4, sps_pps: vec![0, 0, 0, 1, 0x67] },
-            video_latency: Duration::ZERO, width, height: 480, respect_timestamps: true,
+            video_latency: Duration::ZERO, width, height: 480, respect_timestamps: true, view_rect: None,
         }
     }
 

@@ -151,6 +151,10 @@ impl ScreenFrame {
         let header = &mut frame.header;
         header.opcode = ScreenOpCode::VideoConfig;
         header.params[1] = Value64::from_f32_floor(avcc.width, avcc.height);
+        if let Some(rect) = avcc.view_rect {
+            header.params[3] = Value64::from_f32_floor(rect.origin_x, rect.origin_y);
+            header.params[4] = Value64::from_f32_floor(rect.width, rect.height);
+        }
         header.small_param[1] |= ScreenFlag::Encrypted.bits();
 
         if avcc.respect_timestamps {
@@ -181,10 +185,14 @@ impl ScreenFrame {
         }
 
         let (width, height) = self.header.params[1].as_f32_floor();
-        /*let (view_origin_x, view_origin_y) = self.header.params[3].as_f32();
-        let (view_origin_x, view_origin_y) = (view_origin_x.floor() as u32, view_origin_y.floor() as u32);
-        let (view_width, view_height) = self.header.params[4].as_f32();
-        let (view_width, view_height) = (view_width.floor() as u32, view_height.floor() as u32);*/
+        let (view_origin_x, view_origin_y) = self.header.params[3].as_f32_floor();
+        let (view_width, view_height) = self.header.params[4].as_f32_floor();
+        let view_rect = (view_width > 0 && view_height > 0).then_some(crate::video::VideoViewRect {
+            origin_x: view_origin_x,
+            origin_y: view_origin_y,
+            width: view_width,
+            height: view_height,
+        });
 
         let flags = self.flags();
         let (avcc, hevc) = if flags.contains(ScreenFlag::UseFormatDescription) {
@@ -214,6 +222,7 @@ impl ScreenFrame {
             width,
             height,
             respect_timestamps: flags.contains(ScreenFlag::RespectTimestamps),
+            view_rect,
         })
     }
 

@@ -257,6 +257,8 @@ pub enum ViewAreaValidationError {
     ZeroOrTooSmall { field: &'static str, value: i32 },
     SafeAreaOutOfBounds,
     SafeAreaOddOrNegative { field: &'static str, value: i32 },
+    TargetOutOfRange(u64),
+    TargetSameAsCurrent(u64),
 }
 
 fn validate_even_positive(name: &'static str, value: i32, min: i32) -> Result<(), ViewAreaValidationError> {
@@ -325,6 +327,32 @@ impl ViewAreaDeclaration {
         }
         for area in &self.view_areas {
             area.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Returns true when `index` refers to a declared view area.
+    pub fn contains_index(&self, index: u64) -> bool {
+        index < self.view_areas.len() as u64
+    }
+
+    /// Returns true when `index` is declared as adjacent for runtime switching.
+    pub fn is_declared_adjacent(&self, index: u64) -> bool {
+        self.adjacent_view_areas.iter().any(|&v| v == index)
+    }
+
+    /// Validates a receiver->phone view-area switch target. The target must be a
+    /// declared view-area index and must differ from `current_index`. This is the
+    /// minimal unambiguous guard (C9/C17: indices select pre-declared areas;
+    /// out-of-range is unsafe/undefined). Callers must also enforce negotiated
+    /// feature gating, declaration validity, and session-specific transition policy
+    /// before sending; this does not prove crop/transform confirmation.
+    pub fn validate_switch_target(&self, target_index: u64, current_index: u64) -> Result<(), ViewAreaValidationError> {
+        if !self.contains_index(target_index) {
+            return Err(ViewAreaValidationError::TargetOutOfRange(target_index));
+        }
+        if target_index == current_index {
+            return Err(ViewAreaValidationError::TargetSameAsCurrent(target_index));
         }
         Ok(())
     }
@@ -809,6 +837,26 @@ mod display_tests {
         assert!(display.initial_view_area.is_none());
         assert!(display.adjacent_view_areas.is_none());
         assert!(display.view_area_transition_control.is_none());
+    }
+
+    #[test]
+    fn switch_target_validation_rejects_out_of_range_and_same_index() {
+        let decl = sample_declaration();
+        assert!(decl.contains_index(0));
+        assert!(decl.contains_index(1));
+        assert!(!decl.contains_index(2));
+        assert!(decl.is_declared_adjacent(1));
+        assert!(!decl.is_declared_adjacent(0));
+
+        assert_eq!(decl.validate_switch_target(1, 0), Ok(()));
+        assert_eq!(
+            decl.validate_switch_target(2, 0),
+            Err(ViewAreaValidationError::TargetOutOfRange(2))
+        );
+        assert_eq!(
+            decl.validate_switch_target(0, 0),
+            Err(ViewAreaValidationError::TargetSameAsCurrent(0))
+        );
     }
 }
 

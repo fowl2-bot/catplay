@@ -1203,6 +1203,7 @@ mod tests {
             width: 800,
             height: 480,
             respect_timestamps: false,
+            view_rect: None,
         };
 
         let mut encoded = BytesMut::new();
@@ -1237,5 +1238,71 @@ mod tests {
         assert_eq!(decoded_video.data, annexb);
         assert_eq!(decoded_video.config.as_ref(), Some(&config));
         assert_eq!(decoded_video.is_keyframe, Some(true));
+    }
+
+    #[test]
+    fn video_config_view_rect_roundtrips_when_present() {
+        let mut server = ScreenFrameCodec::unencrypted();
+        let mut client = ScreenFrameCodec::unencrypted();
+
+        let config = AvccConfigExtended {
+            hevc: false,
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E],
+            },
+            video_latency: Duration::from_millis(10),
+            width: 2400,
+            height: 960,
+            respect_timestamps: false,
+            view_rect: Some(crate::video::VideoViewRect {
+                origin_x: 0,
+                origin_y: 120,
+                width: 2400,
+                height: 720,
+            }),
+        };
+
+        let mut encoded = BytesMut::new();
+        server
+            .encode(ScreenFrame::config(&config), &mut encoded)
+            .unwrap();
+        let decoded = client.decode(&mut encoded).unwrap().unwrap();
+        assert_eq!(decoded.header.opcode, ScreenOpCode::VideoConfig);
+        let decoded_config = decoded.config_decode(config.video_latency).unwrap();
+        assert_eq!(decoded_config, config);
+        assert_eq!(decoded_config.width, 2400);
+        assert_eq!(decoded_config.height, 960);
+        assert_eq!(
+            decoded_config.view_rect,
+            Some(crate::video::VideoViewRect {
+                origin_x: 0,
+                origin_y: 120,
+                width: 2400,
+                height: 720,
+            })
+        );
+    }
+
+    #[test]
+    fn video_config_without_view_rect_decodes_as_none() {
+        let config = AvccConfigExtended {
+            hevc: false,
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps: vec![
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0x89, 0x8B,
+                    0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
+                ],
+            },
+            video_latency: Duration::from_millis(1),
+            width: 800,
+            height: 480,
+            respect_timestamps: false,
+            view_rect: None,
+        };
+        let frame = ScreenFrame::config(&config);
+        let decoded = frame.config_decode(config.video_latency).unwrap();
+        assert_eq!(decoded.view_rect, None);
     }
 }

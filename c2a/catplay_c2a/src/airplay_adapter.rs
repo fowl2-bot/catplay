@@ -105,6 +105,7 @@ pub fn prepare_video(incoming: TimedFrame, capabilities: H264Capabilities, video
         width,
         height,
         respect_timestamps: true,
+        view_rect: None,
     };
     let keyframe = incoming.frame.is_keyframe();
     // The Vec is uniquely owned; Bytes -> BytesMut normally transfers the
