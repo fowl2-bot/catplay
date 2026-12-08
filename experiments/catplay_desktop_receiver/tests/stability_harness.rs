@@ -785,3 +785,219 @@ fn audio_and_video_latency_budget_regression_guard() {
         jit_sum.interval_error_max_ms
     );
 }
+
+// Integration boundary: actual independent Desktop receivers, mock local
+// AirPlay handles, genuine H.264 screen traffic and separate HID RTSP queues.
+#[test]
+fn split_binding_real_receivers_protocol_to_hid() {
+    use catplay_desktop::{
+        input::Action,
+        split::{Layout, Pane},
+    };
+    use catplay_desktop_receiver::split_binding::SplitBinding;
+    use catplay_carplay::msg::Command;
+
+    fn hid(h: &mut Harness) -> Vec<Vec<u8>> {
+        while let Ok(Some(_fut)) = h.task_rx.try_next() {}
+        h.rtsp_drain.drain().into_iter().filter_map(|r| {
+            match Command::deserialize(&r.payload).unwrap() {
+                Command::HidSendReport(report) => Some(report.hid_report.as_ref().to_vec()),
+                _ => None,
+            }
+        }).collect()
+    }
+    fn keyframe(encoder: &mut SyntheticEncoder) -> (Vec<u8>, Vec<u8>) {
+        encoder.request_keyframe();
+        let packet = encoder.next_packet(1, 1).unwrap().unwrap();
+        let (cfg, slice, key) = split_annex_b_for_airplay(&packet.annex_b);
+        assert!(key && !cfg.is_empty() && !slice.is_empty());
+        (cfg, slice)
+    }
+    fn feed_at(screen: &mut dyn ScreenReceiverSink, slice: &[u8], now: Instant) {
+        block_on(screen.process_frame(EncodedVideoFrame {
+            pts: Pts(now),
+            width: SYNTH_WIDTH as u32,
+            height: SYNTH_HEIGHT as u32,
+            data: BytesMut::from(slice),
+            config: None, nal_offsets: None, is_keyframe: None,
+            header_buf: BytesMut::new(), chacha_tag_buf: BytesMut::new(),
+        })).unwrap();
+    }
+    fn feed(screen: &mut dyn ScreenReceiverSink, slice: &[u8]) {
+        feed_at(screen, slice, Instant::now());
+    }
+    fn settle(binding: &mut SplitBinding, now: Instant) {
+        let timeout = Instant::now() + Duration::from_secs(10);
+        loop {
+            let [a,b] = binding.poll(now);
+            a.unwrap();
+            b.unwrap();
+            if !binding.decoding(Pane::A) && !binding.decoding(Pane::B) { break; }
+            assert!(Instant::now() < timeout, "decode lane did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn tick(binding: &mut SplitBinding) {
+        settle(binding, Instant::now() + Duration::from_millis(500));
+    }
+    let mut settings_a = DesktopSettings::default();
+    settings_a.display_width = 800;
+    settings_a.display_height = 480;
+    let mut settings_b = settings_a.clone();
+    settings_b.display_width = 960;
+    settings_b.display_height = 576;
+    let mut a = Harness::from_settings(&settings_a);
+    let mut b = Harness::from_settings(&settings_b);
+    a.advertise_info();
+    b.advertise_info();
+    let mut ea = SyntheticEncoder::new().unwrap();
+    let mut eb = SyntheticEncoder::new().unwrap();
+    for _ in 0..6 { eb.next_packet(1,1).unwrap(); }
+    let (ca, fa) = keyframe(&mut ea);
+    let (cb, fb) = keyframe(&mut eb);
+    let mut sa = a.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, ca);
+    let mut sb = b.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cb);
+    let mut binding = SplitBinding::default();
+    binding.bind(Pane::A, a.desktop.clone()).unwrap();
+    assert!(binding.bind(Pane::B, a.desktop.clone()).is_err());
+    binding.bind(Pane::B, b.desktop.clone()).unwrap();
+    assert!(binding.session(Pane::A).is_none());
+    // Future A frame is pending while B can present immediately. Use
+    // explicit timestamps, not sleeps or wall-clock performance assumptions.
+    let now = Instant::now();
+    let future = now + Duration::from_millis(200);
+    feed_at(sa.as_mut(), &fa, future);
+    feed_at(sb.as_mut(), &fb, now);
+    settle(&mut binding, now);
+    assert!(binding.session(Pane::A).is_none());
+    assert!(binding.session(Pane::B).is_some());
+    settle(&mut binding, future);
+    let old_a = binding.session(Pane::A).unwrap();
+    let old_b = binding.session(Pane::B).unwrap();
+    assert_eq!(old_a.generation, old_b.generation);
+    let mut pixels = vec![0; 400*160];
+    assert!(binding.compose(Layout::SideBySide, 400, 160, &mut pixels));
+    assert_ne!(pixels[80*400+100], pixels[80*400+300]);
+    assert_ne!(pixels[80*400+100], 0);
+    assert_ne!(pixels[80*400+300], 0);
+
+    hid(&mut a); hid(&mut b);
+    let rects = Layout::SideBySide.rects(400,160);
+    let ta = binding.begin(1, rects, 100.,80.).unwrap();
+    let tb = binding.begin(2, rects, 300.,80.).unwrap();
+    assert_eq!(ta.session, old_a);
+    assert_eq!(tb.session, old_b);
+    assert_eq!(ta.point, (400,240));
+    assert_eq!(tb.point, (480,288));
+    assert_eq!(hid(&mut a), vec![TouchScreenSingleReport::new(true,400,240).to_bytes().to_vec()]);
+    assert_eq!(hid(&mut b), vec![TouchScreenSingleReport::new(true,480,288).to_bytes().to_vec()]);
+    let drag = binding.update(1, rects, Some((390.,80.)), true).unwrap();
+    assert_eq!(drag.session, old_a);
+    assert_eq!(drag.point.0, 800);
+    assert_eq!(hid(&mut a), vec![TouchScreenSingleReport::new(true,800,240).to_bytes().to_vec()]);
+    assert!(hid(&mut b).is_empty());
+    assert!(!binding.keyboard(old_a, Action::Select));
+    assert!(binding.keyboard(old_b, Action::Select));
+    assert!(hid(&mut a).is_empty());
+    assert_eq!(hid(&mut b).len(), 2); // press + neutral HID pulse
+
+    // A loses ownership while a contact is held. The receiver itself emits
+    // the neutral report; the adapter must not deliver another to B/new A.
+    let mut mode = AirPlayModeState::default();
+    mode.screen = ResourceState::AccessoryHas;
+    block_on(a.receiver.on_modes(&mode));
+    assert!(binding.session(Pane::A).is_none());
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert_eq!(hid(&mut a), vec![TouchScreenSingleReport::new(false,800,240).to_bytes().to_vec()]);
+    assert!(hid(&mut b).is_empty());
+    assert!(binding.update(1, rects, Some((100.,80.)), true).is_none());
+    assert!(binding.compose(Layout::SideBySide,400,160,&mut pixels));
+    assert!(pixels.chunks_exact(400).all(|r| r[..200].iter().all(|p| *p == 0)));
+    assert!(pixels.chunks_exact(400).any(|r| r[200..].iter().any(|p| *p != 0)));
+    // The unaffected peer advances while A is revoked. Compare the rendered
+    // raster, not just presence of a retained frame.
+    let b_before = pixels.clone();
+    for _ in 0..6 { eb.next_packet(1,1).unwrap(); }
+    let (_, fb2) = keyframe(&mut eb);
+    feed(sb.as_mut(), &fb2);
+    tick(&mut binding);
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(binding.compose(Layout::SideBySide,400,160,&mut pixels));
+    assert_ne!(pixels, b_before);
+
+    mode.screen = ResourceState::ControllerHas;
+    block_on(a.receiver.on_modes(&mode));
+    let (_, fa2) = keyframe(&mut ea);
+    feed(sa.as_mut(), &fa2);
+    tick(&mut binding);
+    let reacquired = binding.session(Pane::A).unwrap();
+    assert_ne!(reacquired, old_a);
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(!binding.keyboard(old_a, Action::Select));
+    // Explicit decoder error affects A only, including its retained raster.
+    a.desktop.decoder_failed(reacquired.generation);
+    assert!(binding.session(Pane::A).is_none());
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+
+    // Same logical Desktop, fresh receiver handle and screen session.
+    // Reconnect must allocate another pane incarnation without rebinding.
+    let desktop_a = a.desktop.clone();
+    drop(sa);
+    drop(a);
+    let mut reconnect = Harness::attach(desktop_a);
+    reconnect.advertise_info();
+    let (cfg, frame) = keyframe(&mut ea);
+    let mut reconnect_screen = reconnect.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+    feed(reconnect_screen.as_mut(), &frame);
+    tick(&mut binding);
+    let reconnected = binding.session(Pane::A).unwrap();
+    assert!(reconnected.incarnation > reacquired.incarnation);
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(!binding.keyboard(old_a, Action::Select));
+    assert!(hid(&mut reconnect).is_empty());
+
+    // Replace A with a new actual receiver whose local numeric generation
+    // overlaps the original. Its RTSP queue must never receive old releases.
+    let mut replacement = Harness::from_settings(&settings_a);
+    replacement.advertise_info();
+    let (cfg, frame) = keyframe(&mut ea);
+    let mut replacement_screen = replacement.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+    binding.bind(Pane::A, replacement.desktop.clone()).unwrap();
+    feed(replacement_screen.as_mut(), &frame);
+    tick(&mut binding);
+    let new_a = binding.session(Pane::A).unwrap();
+    assert_eq!(new_a.generation, old_a.generation);
+    assert!(new_a.incarnation > reconnected.incarnation);
+    assert!(!binding.keyboard(old_a, Action::Select));
+    assert!(binding.update(1, rects, None, false).is_none());
+    assert!(hid(&mut replacement).is_empty());
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(binding.compose(Layout::Stacked,400,160,&mut pixels));
+    assert!(pixels[..80*400].iter().any(|p| *p != 0));
+    assert!(pixels[80*400..].iter().any(|p| *p != 0));
+    assert!(binding.update(2, rects, Some((300.,80.)), false).is_some());
+    assert_eq!(hid(&mut b), vec![TouchScreenSingleReport::new(false,480,288).to_bytes().to_vec()]);
+
+    // Even a completion already queued (but not consumed) remains owned by
+    // the old binding. Rebind before polling it; the replacement must start
+    // with its own IDR even when local generation numbers are identical.
+    let (_, late) = keyframe(&mut ea);
+    feed(replacement_screen.as_mut(), &late);
+    let [a_poll,b_poll] = binding.poll(Instant::now());
+    a_poll.unwrap(); b_poll.unwrap();
+    assert!(binding.decoding(Pane::A));
+    let mut final_receiver = Harness::from_settings(&settings_a);
+    final_receiver.advertise_info();
+    let (cfg, fresh) = keyframe(&mut ea);
+    let mut final_screen = final_receiver.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+    binding.bind(Pane::A, final_receiver.desktop.clone()).unwrap();
+    assert!(binding.session(Pane::A).is_none());
+    assert!(binding.decoding(Pane::A)); // no extra lane
+    feed(final_screen.as_mut(), &fresh);
+    tick(&mut binding);
+    let final_session = binding.session(Pane::A).unwrap();
+    assert_eq!(final_session.generation, new_a.generation);
+    assert!(final_session.incarnation > new_a.incarnation);
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(hid(&mut final_receiver).is_empty());
+}
