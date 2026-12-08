@@ -23,6 +23,11 @@ impl<S, L> CarkitStream<S, L> {
             _lockdown: lockdown,
         }
     }
+
+    #[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+    pub(crate) fn into_parts(self) -> (S, L) {
+        (self.service, self._lockdown)
+    }
 }
 
 impl<S: AsyncRead + Unpin, L: Unpin> AsyncRead for CarkitStream<S, L> {

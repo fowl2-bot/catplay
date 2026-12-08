@@ -114,6 +114,17 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
         Some(EventToken(1))
     }
 
+    /// Stop the iAP2 client and reclaim its exclusively owned transport.
+    /// This deliberately discards queued protocol bytes rather than trying
+    /// to flush a stale session. The owner can then close the transport.
+    pub async fn into_shutdown_stream(mut self) -> S
+    where
+        S: Unpin,
+    {
+        self.shutdown().await;
+        self.read_half.unsplit(self.write_half)
+    }
+
     pub fn client_mut(&mut self) -> &mut AsyncClient {
         &mut self.client
     }

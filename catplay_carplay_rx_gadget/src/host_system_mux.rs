@@ -33,7 +33,49 @@ const LOCKDOWN_PORT: u16 = 62078;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Result<T> = io::Result<T>;
-pub type HostCarkitStream = CarkitStream<TlsStream<UnixStream>, TlsStream<UnixStream>>;
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+pub type HostCarkitStream = CarkitStream<TlsStream<UnixStream>, LockdownLease>;
+
+/// Owns the originating authenticated lockdown session and its opaque ID.
+/// Neither is logged or exposed through the public API.
+pub struct LockdownLease {
+    stream: TlsStream<UnixStream>,
+    session_id: String,
+}
+
+impl HostCarkitStream {
+    /// Close the service before requesting StopSession on lockdown.
+    /// The deadline covers the entire exchange; dropping the future
+    /// also drops both owned connections on cancellation.
+    pub async fn close(self) -> Result<()> {
+        let (service, lockdown) = self.into_parts();
+        close_transport(service, lockdown.stream, lockdown.session_id, CLOSE_TIMEOUT).await
+    }
+}
+
+async fn close_transport<S, L>(mut service: S, mut lockdown: L, session_id: String, deadline: Duration) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+    L: AsyncRead + AsyncWrite + Unpin,
+{
+    timeout(deadline, async move {
+        // Drop the carkit connection even when the TLS shutdown fails.
+        // Attempt StopSession only after it has been released.
+        let service_result = service.shutdown().await;
+        drop(service);
+        let mut request = lockdown_request("StopSession");
+        request.insert("SessionID".into(), Value::String(session_id));
+        let reply = lockdown_exchange(&mut lockdown, &request).await?;
+        require_request(&reply, "StopSession")?;
+        // Lockdown may close or disable TLS after the response. The
+        // authenticated StopSession response is the important boundary;
+        // still attempt the TLS close and always drop the socket.
+        lockdown.shutdown().await?;
+        service_result
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "wired transport close timed out"))?
+}
 
 fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -351,9 +393,12 @@ impl BoundHostIap2 {
         Ok(&mut self.pipe)
     }
 
-    pub async fn shutdown(mut self) {
-        use catplay_util::AsyncShutdown;
-        self.pipe.shutdown().await;
+    pub async fn shutdown(self) {
+        let stream = self.pipe.into_shutdown_stream().await;
+        if let Err(err) = stream.close().await {
+            // Report a category, never peer-provided strings/session IDs.
+            log::debug!("Wired control close incomplete: {:?}", err.kind());
+        }
     }
 }
 
@@ -426,7 +471,7 @@ impl SystemMux {
         start.insert("SystemBUID".into(), Value::String(pairing.system_buid));
         let reply = lockdown_exchange(&mut raw, &start).await?;
         require_request(&reply, "StartSession")?;
-        let _session_id = string(&reply, "SessionID")?;
+        let session_id = string(&reply, "SessionID")?;
         if reply.get("EnableSessionSSL").and_then(Value::as_boolean) != Some(true) {
             return Err(denied("lockdown TLS required"));
         }
@@ -443,7 +488,13 @@ impl SystemMux {
         if self.selected_device(udid).await? != device {
             return Err(denied("USB device changed"));
         }
-        Ok(CarkitStream::new(service, lockdown))
+        Ok(CarkitStream::new(
+            service,
+            LockdownLease {
+                stream: lockdown,
+                session_id,
+            },
+        ))
     }
 }
 
@@ -786,9 +837,12 @@ mod tests {
                                     ]),
                                 )
                                 .await;
-                                // Keep the control session open while the service is used.
+                                let stop = read_lock(&mut tls).await;
+                                assert_eq!(string(&stop, "Request").unwrap(), "StopSession");
+                                assert_eq!(string(&stop, "SessionID").unwrap(), "s");
+                                write_lock(&mut tls, &dict([("Request", text("StopSession"))])).await;
                                 let mut b = [0];
-                                let _ = tls.read(&mut b).await;
+                                assert_eq!(tls.read(&mut b).await.unwrap(), 0);
                             } else {
                                 assert_eq!(port, 1234);
                                 let mut tls = accept.accept(s).await.unwrap();
@@ -796,6 +850,7 @@ mod tests {
                                 tls.read_exact(&mut b).await.unwrap();
                                 tls.write_all(&b).await.unwrap();
                                 tls.flush().await.unwrap();
+                                assert_eq!(tls.read(&mut b).await.unwrap(), 0);
                             }
                         }));
                     }
@@ -817,11 +872,59 @@ mod tests {
             let mut buf = [0; 4];
             stream.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"test");
+            stream.close().await.unwrap();
         };
         timeout(Duration::from_secs(10), async {
             tokio::join!(fake, client);
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    async fn graceful_close_releases_service_before_stop_session() {
+        let (service, mut service_peer) = duplex(64);
+        let (lockdown, mut lock_peer) = duplex(512);
+        let peer = async {
+            let request = read_lock(&mut lock_peer).await;
+            assert_eq!(string(&request, "Request").unwrap(), "StopSession");
+            assert_eq!(string(&request, "SessionID").unwrap(), "opaque");
+            // The service must already have closed its write side.
+            let mut b = [0];
+            assert_eq!(service_peer.read(&mut b).await.unwrap(), 0);
+            write_lock(&mut lock_peer, &dict([("Request", text("StopSession"))])).await;
+            assert_eq!(lock_peer.read(&mut b).await.unwrap(), 0);
+        };
+        let (result, _) = tokio::join!(close_transport(service, lockdown, "opaque".into(), Duration::from_secs(2)), peer);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_close_times_out_and_drops_both_transports() {
+        let (service, mut service_peer) = duplex(64);
+        let (lockdown, mut lock_peer) = duplex(512);
+        let peer = async {
+            let _ = read_lock(&mut lock_peer).await;
+            // Never reply. The close future must release the connection.
+            let mut b = [0];
+            assert_eq!(lock_peer.read(&mut b).await.unwrap(), 0);
+            assert_eq!(service_peer.read(&mut b).await.unwrap(), 0);
+        };
+        let (result, _) = tokio::join!(
+            close_transport(service, lockdown, "opaque".into(), Duration::from_millis(100)),
+            peer
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn graceful_close_rejects_wrong_stop_response() {
+        let (service, _service_peer) = duplex(64);
+        let (lockdown, mut peer) = duplex(512);
+        let server = async {
+            let _ = read_lock(&mut peer).await;
+            write_lock(&mut peer, &dict([("Request", text("StartSession"))])).await;
+        };
+        let (result, _) = tokio::join!(close_transport(service, lockdown, "opaque".into(), Duration::from_secs(2)), server);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }
