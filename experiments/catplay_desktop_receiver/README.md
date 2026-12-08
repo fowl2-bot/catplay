@@ -119,3 +119,26 @@ scripts/test-desktop-receiver.sh --test stability_harness split_binding_real_rec
 The test drives genuine encoded frames through two real receiver screen
 sinks, then decodes and composes their independent queues and verifies
 the actual serialized HID commands on separate in-process RTSP drains.
+
+### Actual receiver offline native split preview (#845)
+
+The opt-in `split_binding::run_native` uses the same native window driver as
+the synthetic preview but binds two actual Desktop instances. It returns
+exact displayed session tags and validates them at both UI and HID
+boundaries. Focus/layout/resize cancellation sends neutral reports to the
+old owner before accepting fresh edges. Single-receiver startup is unchanged.
+
+For a local offline example (no devices, radio, speaker or microphone):
+
+```sh
+cargo run --offline --locked --manifest-path experiments/catplay_desktop_receiver/Cargo.toml --example split_receiver_preview -- --headless
+```
+
+Omit `--headless` for the resizable native window (Tab changes layout,
+Escape closes); `--smoke` requires both panes to be submitted in a short native
+window run. The example uses two independent synthetic protocol producers
+and the same local AirPlay sink fixtures as the stability integration test,
+rather than bypassing the actual receiver's queues. On DawnHA, source the
+canonical native host environment before running Cargo. The native path is
+CPU reference rendering; physical multitouch, GPU, sound and real concurrent
+wireless connectivity are still separate.

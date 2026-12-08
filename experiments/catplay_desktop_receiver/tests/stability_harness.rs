@@ -5,154 +5,32 @@
 
 use bytes::BytesMut;
 use catplay_carplay::{
-    audio::{AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingBuffer, RingProducer},
-    carplay_rx::{AirPlayReceiverSink, sink::AirPlayReceiverHandleImpl},
-    clock::{MediaClockProxy, MediaClockSession},
+    carplay_rx::AirPlayReceiverSink,
     modes::{AirPlayModeState, EntityEnum, ResourceState},
-    msg::{AudioFormat, AudioType, InfoMessageResponse, StreamType},
-    rtsp_frame::{RtspDrain, RtspError, RtspQueue},
+    msg::{AudioFormat, AudioType, StreamType},
+    rtsp_frame::RtspError,
     screen::rx::ScreenReceiverSink,
-    video::{AnnexBConverter, AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalType, Pts},
+    video::{EncodedVideoFrame, Pts},
 };
 use catplay_desktop::{
     PresentationSource,
     audio::{AudioConverter, AudioSpec},
     pacing_diagnostics::Pacing,
-    settings::{
-        DesktopSettings, PerformancePreset, VIDEO_QUEUE_BYTES_HIGH, VIDEO_QUEUE_BYTES_STANDARD,
-    },
+    settings::{DesktopSettings, PerformancePreset, VIDEO_QUEUE_BYTES_HIGH, VIDEO_QUEUE_BYTES_STANDARD},
     software::{H264Decoder, HEIGHT as SYNTH_HEIGHT, SyntheticEncoder, WIDTH as SYNTH_WIDTH},
 };
 use catplay_desktop_receiver::Desktop;
 use catplay_hid::{TouchScreenMultiReport, TouchScreenSingleReport};
-use futures::{executor::block_on, future::BoxFuture};
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use futures::executor::block_on;
+use std::time::{Duration, Instant};
 
-struct Harness {
-    desktop: Desktop,
-    receiver: catplay_desktop_receiver::Receiver,
-    rtsp_drain: RtspDrain,
-    task_rx: futures::channel::mpsc::UnboundedReceiver<BoxFuture<'static, ()>>,
-    _close_rx: futures::channel::mpsc::Receiver<RtspError>,
-}
+use catplay_carplay::video::AvccConfigExtended;
 
-impl Harness {
-    fn from_settings(settings: &DesktopSettings) -> Self {
-        Self::attach(Desktop::from_launch_settings(settings, false).unwrap())
-    }
-
-    fn attach(desktop: Desktop) -> Self {
-        let mut receiver = desktop.sink();
-        let (rtsp_queue, rtsp_drain) = RtspQueue::fifo();
-        let (task_tx, task_rx) = futures::channel::mpsc::unbounded();
-        let (close_tx, close_rx) = futures::channel::mpsc::channel(4);
-        let clock = MediaClockProxy::new(Arc::new(Mutex::new(MediaClockSession::new())));
-        let handle = Arc::new(AirPlayReceiverHandleImpl::new(
-            Some(rtsp_queue),
-            clock,
-            task_tx,
-            "lo",
-            true,
-            close_tx,
-        ));
-        receiver.init(handle).unwrap();
-        Self {
-            desktop,
-            receiver,
-            rtsp_drain,
-            task_rx,
-            _close_rx: close_rx,
-        }
-    }
-
-    fn advertise_info(&mut self) -> InfoMessageResponse {
-        let mut info = InfoMessageResponse::default();
-        block_on(self.receiver.on_info(&mut info));
-        info
-    }
-
-    fn open_screen(
-        &mut self,
-        width: u32,
-        height: u32,
-        sps_pps: Vec<u8>,
-    ) -> Box<dyn ScreenReceiverSink> {
-        let mut screen = block_on(self.receiver.open_screen(Duration::ZERO)).unwrap();
-        block_on(screen.init()).unwrap();
-        let cfg = AvccConfigExtended {
-            hevc: false,
-            width,
-            height,
-            video_latency: Duration::ZERO,
-            respect_timestamps: true,
-            avcc: AvccConfig {
-                nal_size_len: 4,
-                sps_pps,
-            },
-        };
-        block_on(screen.set_avcc_config(cfg)).unwrap();
-        screen
-    }
-
-    fn open_started_audio(
-        &mut self,
-        stream: StreamType,
-        audio_type: AudioType,
-        wire_format: AudioFormat,
-        rate: u32,
-        channels: u8,
-        ring_samples: usize,
-    ) -> (AudioPlayerBox<i16>, RingProducer<i16>) {
-        let fmt = AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false);
-        let mut player = block_on(self.receiver.open_audio(
-            Duration::from_millis(20),
-            stream,
-            audio_type,
-            wire_format,
-            fmt,
-            false,
-        ))
-        .unwrap();
-        let (producer, consumer) = RingBuffer::<i16>::spsc(ring_samples);
-        player.init(consumer, fmt).unwrap();
-        player.on_event(AudioPlayerEvent::Start);
-        (player, producer)
-    }
-
-    fn drain_rtsp_count(&mut self) -> usize {
-        while let Ok(Some(_fut)) = self.task_rx.try_next() {}
-        self.rtsp_drain.drain().len()
-    }
-}
+mod support;
+use support::{Harness, split_annex_b_for_airplay};
 
 fn default_sps_pps() -> Vec<u8> {
     vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce]
-}
-
-fn split_annex_b_for_airplay(annex_b: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
-    let chunks = AnnexBConverter::scan_only(annex_b, 4, false).unwrap();
-    let mut sps_pps = Vec::new();
-    let mut slices = Vec::new();
-    let mut is_key = false;
-    for chunk in chunks {
-        let end = chunk.prefix_start + chunk.prefix_len + chunk.data_size;
-        let nal = &annex_b[chunk.prefix_start..end];
-        let nal_type = annex_b
-            .get(chunk.prefix_start + chunk.prefix_len)
-            .map(|b| NalType::from_byte(*b));
-        match nal_type {
-            Some(NalType::Sps | NalType::Pps) => sps_pps.extend_from_slice(nal),
-            Some(NalType::IdrSlice) => {
-                is_key = true;
-                slices.extend_from_slice(nal);
-            }
-            _ => slices.extend_from_slice(nal),
-        }
-    }
-    (sps_pps, slices, is_key)
 }
 
 fn make_encoded_frame(
@@ -793,6 +671,7 @@ fn split_binding_real_receivers_protocol_to_hid() {
     use catplay_desktop::{
         input::Action,
         split::{Layout, Pane},
+        split_window::Backend,
     };
     use catplay_desktop_receiver::split_binding::SplitBinding;
     use catplay_carplay::msg::Command;
@@ -876,14 +755,14 @@ fn split_binding_real_receivers_protocol_to_hid() {
     let old_b = binding.session(Pane::B).unwrap();
     assert_eq!(old_a.generation, old_b.generation);
     let mut pixels = vec![0; 400*160];
-    assert!(binding.compose(Layout::SideBySide, 400, 160, &mut pixels));
+    assert_eq!(Backend::compose(&mut binding, Layout::SideBySide, (400,160), &mut pixels), [Some(old_a),Some(old_b)]);
     assert_ne!(pixels[80*400+100], pixels[80*400+300]);
     assert_ne!(pixels[80*400+100], 0);
     assert_ne!(pixels[80*400+300], 0);
 
     hid(&mut a); hid(&mut b);
     let rects = Layout::SideBySide.rects(400,160);
-    let ta = binding.begin(1, rects, 100.,80.).unwrap();
+    let ta = binding.begin_visible(old_a, 1, rects, 100.,80.).unwrap();
     let tb = binding.begin(2, rects, 300.,80.).unwrap();
     assert_eq!(ta.session, old_a);
     assert_eq!(tb.session, old_b);
@@ -911,7 +790,7 @@ fn split_binding_real_receivers_protocol_to_hid() {
     assert_eq!(hid(&mut a), vec![TouchScreenSingleReport::new(false,800,240).to_bytes().to_vec()]);
     assert!(hid(&mut b).is_empty());
     assert!(binding.update(1, rects, Some((100.,80.)), true).is_none());
-    assert!(binding.compose(Layout::SideBySide,400,160,&mut pixels));
+    assert_eq!(Backend::compose(&mut binding, Layout::SideBySide, (400,160), &mut pixels), [None,Some(old_b)]);
     assert!(pixels.chunks_exact(400).all(|r| r[..200].iter().all(|p| *p == 0)));
     assert!(pixels.chunks_exact(400).any(|r| r[200..].iter().any(|p| *p != 0)));
     // The unaffected peer advances while A is revoked. Compare the rendered
@@ -1000,4 +879,22 @@ fn split_binding_real_receivers_protocol_to_hid() {
     assert!(final_session.incarnation > new_a.incarnation);
     assert_eq!(binding.session(Pane::B), Some(old_b));
     assert!(hid(&mut final_receiver).is_empty());
+
+    // The native backend may receive an input against the previous buffer.
+    // Even when receiver-local generation overlaps, old tags cannot reach
+    // the new receiver. Cancellation releases the exact accepted contact.
+    assert_eq!(Backend::compose(&mut binding,Layout::SideBySide,(400,160),&mut pixels),
+        [Some(final_session),Some(old_b)]);
+    assert!(!Backend::current(&mut binding,new_a));
+    Backend::begin(&mut binding,new_a,rects,100.,80.);
+    assert!(hid(&mut final_receiver).is_empty());
+    Backend::begin(&mut binding,final_session,rects,100.,80.);
+    assert_eq!(hid(&mut final_receiver),vec![TouchScreenSingleReport::new(true,400,240).to_bytes().to_vec()]);
+    assert_eq!(Backend::focus(&mut binding),Some(final_session));
+    Backend::cancel_input(&mut binding);
+    assert_eq!(hid(&mut final_receiver),vec![TouchScreenSingleReport::new(false,400,240).to_bytes().to_vec()]);
+    assert_eq!(Backend::focus(&mut binding),None);
+    Backend::update(&mut binding,rects,Some((100.,80.)),true);
+    assert!(hid(&mut final_receiver).is_empty());
+    assert!(hid(&mut b).is_empty());
 }
