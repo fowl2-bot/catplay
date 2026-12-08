@@ -27,7 +27,7 @@ pub(crate) struct PhoneSession(Arc<PhoneSessionState>);
 #[derive(Default)]
 struct PhoneSessionState {
     retired: AtomicBool,
-    audio: Mutex<Vec<PcmProxyRevocation>>,
+    output: Mutex<Option<Arc<OutputEpoch>>>,
 }
 
 #[derive(Clone)]
@@ -47,8 +47,55 @@ impl PhoneSession {
     pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
     pub(crate) fn retired(&self) -> bool { self.0.retired.load(Ordering::Acquire) }
 
+    /// Create an output epoch only after the manager has drained its previous
+    /// physical output. A still-live claim cannot be replaced implicitly.
+    pub(crate) fn claim_output(&self) -> RtspResult<OutputLease> {
+        let mut output = self.0.output.lock().unwrap();
+        if self.retired() || output.as_ref().is_some_and(|epoch| !epoch.revoked.load(Ordering::Acquire)) {
+            return Err(RtspError::Closed);
+        }
+        let epoch = Arc::new(OutputEpoch::default());
+        *output = Some(epoch.clone());
+        Ok(OutputLease { source: self.clone(), epoch })
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut output = self.0.output.lock().unwrap();
+        self.0.retired.store(true, Ordering::Release);
+        if let Some(epoch) = output.take() { epoch.revoke(); }
+    }
+}
+
+#[derive(Default)]
+struct OutputEpoch {
+    revoked: AtomicBool,
+    audio: Mutex<Vec<PcmProxyRevocation>>,
+}
+
+impl OutputEpoch {
+    fn revoke(&self) {
+        let mut audio = self.audio.lock().unwrap();
+        self.revoked.store(true, Ordering::Release);
+        for route in audio.drain(..) { route.revoke(); }
+    }
+}
+
+/// A selected-output epoch is distinct from the authenticated connection.
+/// Deferred work must retain this exact token, not look up a later epoch.
+#[derive(Clone)]
+pub(crate) struct OutputLease {
+    source: PhoneSession,
+    epoch: Arc<OutputEpoch>,
+}
+
+impl OutputLease {
+    pub(crate) fn same(&self, source: &PhoneSession) -> bool { self.source.same(source) }
+    pub(crate) fn retired(&self) -> bool {
+        self.source.retired() || self.epoch.revoked.load(Ordering::Acquire)
+    }
+
     pub(crate) fn register_audio(&self, route: PcmProxyRevocation) -> RtspResult<()> {
-        let mut audio = self.0.audio.lock().unwrap();
+        let mut audio = self.epoch.audio.lock().unwrap();
         if self.retired() {
             route.revoke();
             return Err(RtspError::Closed);
@@ -58,10 +105,12 @@ impl PhoneSession {
         Ok(())
     }
 
+    pub(crate) fn release(&self) { self.epoch.revoke(); }
+
+    // Legacy path: disconnect ends both connection and selected output.
     pub(crate) fn retire(&self) {
-        let mut audio = self.0.audio.lock().unwrap();
-        self.0.retired.store(true, Ordering::Release);
-        for route in audio.drain(..) { route.revoke(); }
+        self.release();
+        self.source.retire();
     }
 }
 
@@ -253,5 +302,32 @@ impl TxAdapter {
         let os = oneshot::channel();
         self.send(TxAdapterAction::Modes { modes, consumed: os.0 });
         let _ = os.1.await;
+    }
+}
+
+#[cfg(test)]
+mod output_lease_tests {
+    use super::*;
+
+    #[test]
+    fn reselection_never_reactivates_old_epoch() {
+        let a = PhoneSession::default();
+        let b = PhoneSession::default();
+        let a1 = a.claim_output().unwrap();
+        assert!(a.claim_output().is_err());
+        a1.release();
+        assert!(!a.retired());
+        let b1 = b.claim_output().unwrap();
+        assert!(a1.retired());
+        b1.release();
+        let a2 = a.claim_output().unwrap();
+        assert!(a1.retired());
+        assert!(b1.retired());
+        assert!(!a2.retired());
+        a1.release();
+        assert!(!a2.retired());
+        a.retire();
+        assert!(a2.retired());
+        assert!(a.claim_output().is_err());
     }
 }

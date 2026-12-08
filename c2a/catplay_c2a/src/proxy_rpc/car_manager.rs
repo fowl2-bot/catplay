@@ -37,7 +37,7 @@ use crate::{
     airplay_owner_port::{AudioAnchorEvidence, AudioAnchorRequest, MirrorAudioAdmission, MirrorOwnerPort, MirrorOwnerRequest, SetupFence},
     audiov2::AudioProxyUtil,
     proxy_rpc::{
-        AltScreenManager, ModesArbiter, TxAdapterOp, tx_adapter::{PhoneSession, TxAdapterAction}, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
+        AltScreenManager, ModesArbiter, TxAdapterOp, tx_adapter::{PhoneSession, OutputLease, TxAdapterAction}, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
     },
 };
 
@@ -51,7 +51,7 @@ pub struct CarManager {
     car_media_clock: MediaClockBox,
 
     iphone_peer: Option<IphonePeer>,
-    phone_source: Option<PhoneSession>,
+    phone_source: Option<OutputLease>,
     pending_phone_drain: Option<oneshot::Receiver<()>>,
     pending_phone_admission: Option<(PhoneSession, AirPlayReceiverHandleRef, oneshot::Sender<RtspResult<()>>)>,
     /// Controller features enabled for the current iPhone session.
@@ -1037,7 +1037,10 @@ impl CarManager {
                 return;
             }
             _ if !owns_output || source.retired() => return,
-            action => self.dispatch_owned_tx_action(source, action),
+            action => {
+                let lease = self.phone_source.as_ref().unwrap().clone();
+                if !lease.retired() { self.dispatch_owned_tx_action(lease, action); }
+            }
         }
     }
 
@@ -1047,15 +1050,23 @@ impl CarManager {
         handle: AirPlayReceiverHandleRef,
         admitted: oneshot::Sender<RtspResult<()>>,
     ) {
-        if source.retired() || admitted.send(Ok(())).is_err() || source.retired() {
-            source.retire();
+        let lease = match source.claim_output() {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = admitted.send(Err(error));
+                source.retire();
+                return;
+            }
+        };
+        if admitted.send(Ok(())).is_err() || lease.retired() {
+            lease.retire();
             return;
         }
-        self.phone_source = Some(source);
+        self.phone_source = Some(lease);
         self.on_peer_connected(handle);
     }
 
-    fn dispatch_owned_tx_action(&mut self, source: PhoneSession, action: TxAdapterAction) {
+    fn dispatch_owned_tx_action(&mut self, source: OutputLease, action: TxAdapterAction) {
         match action {
             TxAdapterAction::IphoneConnected { .. } | TxAdapterAction::IphoneDisconnected | TxAdapterAction::PatchInfo { .. } => {}
             TxAdapterAction::ScreenChannel { channel } => {
@@ -1235,7 +1246,7 @@ impl CarManager {
         info!("CarPlay info returned to iPhone (merged): {info:?}");
     }
 
-    fn on_iphone_command_owned(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>, source: PhoneSession) {
+    fn on_iphone_command_owned(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>, source: OutputLease) {
         // Received over Wi-Fi; blocks RX RTSP thread
 
         const TIMEOUT: Duration = Duration::from_secs(10);

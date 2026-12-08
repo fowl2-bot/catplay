@@ -8,7 +8,7 @@ use catplay_carplay::{
 };
 use log::{debug, error};
 
-use crate::{proxy::pcm_proxy::PcmProxyPlayer, proxy_rpc::PhoneSession};
+use crate::{proxy::pcm_proxy::PcmProxyPlayer, proxy_rpc::OutputLease};
 
 pub struct AudioProxyUtil;
 
@@ -22,7 +22,7 @@ impl AudioProxyUtil {
         pcm_format: AudioStreamBasicDescription,
         duplex: bool,
         audio_observer: Option<crate::status::AudioStatusHandle>,
-        source: &PhoneSession,
+        source: &OutputLease,
     ) -> RtspResult<(AudioPlayerBox<i16>, Option<AudioRecorderBox<i16>>)> {
         debug!(
             "Starting stream {stream_type:?} with {audio_format:?}; mapped pcm is {:?}",
