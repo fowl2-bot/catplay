@@ -8,7 +8,7 @@ use std::{
 
 use catplay_carplay::carplay_rx::{
     AirPlayReceiverHandleRef, AirPlayReceiverProfile, AirPlayReceiverSink,
-    sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared},
+    sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared, PhoneAdvertisement},
 };
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_bt::{BluetoothError, BluetoothManager};
@@ -386,6 +386,12 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         self.last_bt_peer = None;
     }
 
+    /// Current unauthenticated advertisement evidence for a caller-supplied
+    /// peer. This does not select or grant admission to that peer.
+    pub fn phone_advertisement(&self, peer: MacAddr6) -> PhoneAdvertisement {
+        self.server.as_ref().map_or(PhoneAdvertisement::ObserverUnavailable, |server| server.phone_advertisement(peer))
+    }
+
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
         self.admission = Arc::new(admission);
     }
@@ -744,6 +750,12 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 server
                     .start_advertise()
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
+                // In pinned mode, observe even while proactive invitations
+                // are disabled. The inviter shares this watcher.
+                #[cfg(windows)]
+                if self.allowed_peer.is_some() {
+                    server.start_phone_observation();
+                }
                 // Track the exact adapter identity and scoped bound set the
                 // listener was started with, so a later same-MAC renumbering is
                 // detected against a fresh probe instead of passing unnoticed.

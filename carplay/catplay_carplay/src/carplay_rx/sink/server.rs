@@ -8,6 +8,8 @@ use catplay_util::AsyncShutdown;
 use log::debug;
 use macaddr::MacAddr6;
 
+use super::cp_inviter::{PhoneAdvertisement, PhoneDiscovery};
+
 use crate::{
     carplay_rx::{
         AirPlayReceiverProfile, AirPlayReceiverSink, AirPlayReceiverSinkCallback,
@@ -60,6 +62,7 @@ pub struct AirPlayServer {
     bonjour_entry: Option<BonjourEntryHandle>,
     bonjour: Option<Bonjour>,
     inviter: Option<CarPlayInviter>,
+    phone_discovery: Option<PhoneDiscovery>,
 
     listener_handle: Option<TcpServer<RtspReceiver<AirPlayReceiver>>>,
     // The exact scoped address set the active listener is bound to. Empty when
@@ -92,6 +95,7 @@ impl AirPlayServer {
             bonjour_entry: None,
             bonjour: None,
             inviter: None,
+            phone_discovery: None,
             listener_handle: None,
             bound_addresses: Vec::new(),
             shared,
@@ -238,6 +242,8 @@ impl AirPlayServer {
         let entry = AirPlayReceiver::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
         let handle = bonjour.register::<AirPlayBonjourEntry>(entry, "carplay.local.", &self.instance_name, self.port, &[])?;
 
+        self.stop_inviting();
+        self.phone_discovery.take();
         self.bonjour_entry.replace(handle);
         self.bonjour.replace(bonjour);
 
@@ -262,6 +268,21 @@ impl AirPlayServer {
         self.bonjour_entry.as_ref().map(|h| h.reannounce())
     }
 
+    /// Start observation without sending invitations or selecting a phone.
+    /// Reuse this watch when the invitation loop runs on the same interface.
+    pub fn start_phone_observation(&mut self) -> bool {
+        if self.phone_discovery.is_none() {
+            let Some(bonjour) = self.bonjour.as_ref() else { return false; };
+            self.phone_discovery = Some(PhoneDiscovery::new(bonjour));
+        }
+        true
+    }
+
+    /// DNS-SD hint only, never pairing or session admission evidence.
+    pub fn phone_advertisement(&self, peer: MacAddr6) -> PhoneAdvertisement {
+        self.phone_discovery.as_ref().map_or(PhoneAdvertisement::ObserverUnavailable, |watch| watch.status(peer))
+    }
+
     pub fn start_inviting(&mut self) -> bool {
         self.start_inviting_to(None)
     }
@@ -281,7 +302,10 @@ impl AirPlayServer {
         }
 
         self.inviter.take();
-        self.inviter = Some(CarPlayInviter::with_target(bonjour, self.mac_addr, bonjour_entry.clone(), target_peer));
+        self.inviter = Some(match &self.phone_discovery {
+            Some(discovery) => CarPlayInviter::with_discovery(bonjour, self.mac_addr, bonjour_entry.clone(), target_peer, discovery.clone()),
+            None => CarPlayInviter::with_target(bonjour, self.mac_addr, bonjour_entry.clone(), target_peer),
+        });
         true
     }
 
@@ -294,6 +318,7 @@ impl AsyncShutdown for AirPlayServer {
     async fn shutdown(&mut self) {
         self.stop_inviting();
         self.bound_addresses.clear();
+        self.phone_discovery.take();
         self.bonjour_entry.take();
         self.bonjour.take();
         if let Some(mut listener) = self.listener_handle.take() {

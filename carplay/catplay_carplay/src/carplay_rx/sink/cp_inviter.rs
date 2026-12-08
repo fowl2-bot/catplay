@@ -1,12 +1,47 @@
 use std::{io, time::Duration};
 
-use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
+use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourLiveCache, BonjourType};
 use catplay_util::{AbortOnDropHandle, sleep, spawn};
 use log::debug;
 use macaddr::MacAddr6;
 use tokio::select;
 
 use crate::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlClient};
+
+/// Unauthenticated DNS-SD evidence on the scoped receiver interface.
+/// Absence is not proof that a phone is offline, and a matching ID is not
+/// proof of pairing, authenticated identity or projection readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhoneAdvertisement {
+    ObserverUnavailable,
+    NotObserved,
+    Advertised,
+    Ambiguous,
+}
+
+#[derive(Clone)]
+pub(super) struct PhoneDiscovery(BonjourLiveCache<CarPlayCtrlBonjourEntry>);
+
+impl PhoneDiscovery {
+    pub(super) fn new(bonjour: &Bonjour) -> Self {
+        Self(bonjour.watch::<CarPlayCtrlBonjourEntry>())
+    }
+
+    pub(super) fn status(&self, peer: MacAddr6) -> PhoneAdvertisement {
+        if self.0.has_changed().is_err() {
+            return PhoneAdvertisement::ObserverUnavailable;
+        }
+        advertisement_status(self.0.borrow().values().map(|phone| phone.entry.data.id.as_str()), peer)
+    }
+}
+
+fn advertisement_status<'a>(ids: impl Iterator<Item = &'a str>, peer: MacAddr6) -> PhoneAdvertisement {
+    match ids.filter(|id| id.parse::<MacAddr6>().ok() == Some(peer)).take(2).count() {
+        0 => PhoneAdvertisement::NotObserved,
+        1 => PhoneAdvertisement::Advertised,
+        _ => PhoneAdvertisement::Ambiguous,
+    }
+}
 
 /// Keeps sending CarPlay invites to iPhones, until the struct is dropped.
 pub struct CarPlayInviter {
@@ -28,7 +63,14 @@ impl CarPlayInviter {
     }
 
     pub(super) fn with_target(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, target_peer: Option<MacAddr6>) -> Self {
-        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone(), target_peer));
+        Self::with_discovery(bonjour, mac_addr, entry, target_peer, PhoneDiscovery::new(bonjour))
+    }
+
+    pub(super) fn with_discovery(
+        bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle,
+        target_peer: Option<MacAddr6>, discovery: PhoneDiscovery,
+    ) -> Self {
+        let task = spawn(Self::work(discovery, mac_addr, entry.clone(), target_peer));
 
         Self {
             _bonjour: bonjour.clone(),
@@ -41,7 +83,7 @@ impl CarPlayInviter {
 
     pub(super) fn target_peer(&self) -> Option<MacAddr6> { self.target_peer }
 
-    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, target_peer: Option<MacAddr6>) {
+    async fn work(discovery: PhoneDiscovery, mac_addr: MacAddr6, entry: BonjourEntryHandle, target_peer: Option<MacAddr6>) {
         const TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_ATTEMPTS: usize = 5;
         const RETRY_DELAY: Duration = Duration::from_millis(1000);
@@ -49,7 +91,7 @@ impl CarPlayInviter {
         // Note that some OEMs in Wi-Fi mode perform their own "stack ranking" if there are multiple phones in the network before inviting ?
 
         debug!("Watching for clients");
-        let mut recv = bonjour.watch::<CarPlayCtrlBonjourEntry>();
+        let mut recv = discovery.0;
 
         // Possibly sleep here after watch is started to differentiate between 1 vs >1 phones on first iteration?
 
@@ -132,6 +174,16 @@ fn select_peer<'a, T: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn advertisement_is_evidence_only_and_detects_duplicate_claims() {
+        let peer: MacAddr6 = "02:11:22:33:44:55".parse().unwrap();
+        let status = |ids: &[&str]| advertisement_status(ids.iter().copied(), peer);
+        assert_eq!(status(&[]), PhoneAdvertisement::NotObserved);
+        assert_eq!(status(&["invalid", "02:11:22:33:44:66"]), PhoneAdvertisement::NotObserved);
+        assert_eq!(status(&["02:11:22:33:44:66", "02:11:22:33:44:55"]), PhoneAdvertisement::Advertised);
+        assert_eq!(status(&["02:11:22:33:44:55", "02:11:22:33:44:55"]), PhoneAdvertisement::Ambiguous);
+    }
+
     #[test]
     fn selected_peer_never_falls_back_or_accepts_ambiguous_id() {
         let target: MacAddr6 = "02:11:22:33:44:55".parse().unwrap();
