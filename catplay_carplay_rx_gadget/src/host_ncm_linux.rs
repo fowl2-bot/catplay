@@ -121,7 +121,7 @@ fn resolve_host_ncm_at(root: &Path, selected: &HostUsbAttachment) -> io::Result<
 /// Correlate the daemon's selected UDID with the physical Apple USB attachment.
 /// USB descriptors may omit the dash after the first eight hexadecimal digits
 /// of modern 24-digit UDIDs. Do not perform arbitrary punctuation stripping.
-fn canonical_udid(s: &str) -> Option<String> {
+pub(crate) fn canonical_udid(s: &str) -> Option<String> {
     let mut s = s.to_owned();
     if s.len() == 25 && s.as_bytes()[8] == b'-' {
         s.remove(8);
@@ -182,8 +182,8 @@ fn ready_link_local(proc: &str, ncm: &HostNcmInterface, port: u16) -> io::Result
             .map_err(|_| invalid("invalid IPv6 address"))?;
         let scope = u32::from_str_radix(fields[3], 16).map_err(|_| invalid("invalid IPv6 scope"))?;
         let flags = u32::from_str_radix(fields[4], 16).map_err(|_| invalid("invalid IPv6 flags"))?;
-        // DADFAILED, DEPRECATED, TENTATIVE.
-        if addr.is_unicast_link_local() && scope == 0x20 && flags & (0x08 | 0x20 | 0x40) == 0 {
+        // OPTIMISTIC, DADFAILED, DEPRECATED, TENTATIVE.
+        if addr.is_unicast_link_local() && scope == 0x20 && flags & (0x04 | 0x08 | 0x20 | 0x40) == 0 {
             result.insert(SocketAddrV6::new(addr, port, 0, idx));
         }
     }
@@ -337,5 +337,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+    #[test]
+    fn optimistic_addresses_are_not_ready() {
+        let ncm = HostNcmInterface {
+            name: "enxav".into(),
+            ifindex: 20,
+        };
+        let line = "fe800000000000000000000000000001 14 40 20 84 enxav";
+        assert!(ready_link_local(line, &ncm, 7000).unwrap().is_empty());
     }
 }

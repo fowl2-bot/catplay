@@ -162,11 +162,18 @@ impl AirPlayServer {
     #[cfg(target_os = "linux")]
     pub fn bind_wired_ipv6(&mut self, addresses: &[std::net::SocketAddrV6], ifindex: u32) -> io::Result<()> {
         use std::collections::BTreeSet;
-        if self.listener_handle.is_some() || addresses.is_empty() || ifindex == 0
+        if self.listener_handle.is_some() || self.port == 0 || addresses.is_empty() || ifindex == 0
             || addresses.iter().any(|a| !a.ip().is_unicast_link_local() || a.scope_id() != ifindex || a.port() != self.port)
             || addresses.iter().collect::<BTreeSet<_>>().len() != addresses.len()
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid wired listener address set"));
+        }
+        if self.iface.is_empty() || self.iface.contains('/') || self.iface == "." || self.iface == ".." {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid wired interface name"));
+        }
+        let index = std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(&self.iface).join("ifindex"))?;
+        if index.trim().parse::<u32>().ok() != Some(ifindex) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "wired interface index mismatch"));
         }
         let mut listeners = Vec::new();
         for address in addresses {
