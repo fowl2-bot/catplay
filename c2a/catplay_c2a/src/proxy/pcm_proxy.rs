@@ -357,7 +357,7 @@ mod tests {
         })).unwrap();
 
         let (mut input, source) = RingBuffer::spsc(64);
-        let (destination, output) = RingBuffer::spsc(64);
+        let (destination, mut output) = RingBuffer::spsc(64);
         let control = AudioRecorderControl::default();
         player.init(source, format()).unwrap();
         recorder.init(destination, format(), control.clone()).unwrap();
