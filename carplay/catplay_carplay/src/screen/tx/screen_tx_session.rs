@@ -178,7 +178,9 @@ impl TcpSession for ScreenTransmitSession {
                 ScreenTransmitOp::Configure(config) => {
                     debug!("Writing AVCC config now");
                     self.nal_size_len = config.avcc.nal_size_len;
-                    sink.write(ScreenFrame::config(&config))?;
+                    let frame =
+                        ScreenFrame::config(&config).ok_or_else(|| RtspError::UnexpectedState("invalid video configuration".into()))?;
+                    sink.write(frame)?;
                 }
                 ScreenTransmitOp::Frame(frame) => {
                     debug!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());

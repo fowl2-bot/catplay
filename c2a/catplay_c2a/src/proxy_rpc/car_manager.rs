@@ -58,6 +58,7 @@ pub struct CarManager {
     tx_closed: Option<AirPlayTransmitterSessionError>,
 
     overlay: OverlayManager,
+    video_profile: crate::headunit_video_profile::ResolvedHeadUnitVideoProfile,
     bluetooth_adapter: String,
     alt_screen: AltScreenManager,
 
@@ -203,7 +204,15 @@ impl CarManager {
         persist_dir: Option<PathBuf>,
         bluetooth_adapter: String,
     ) -> RtspResult<Self> {
-        Self::new_with_status(car, proxy_rx, persist_dir, bluetooth_adapter, None).await
+        Self::new_with_status(
+            car,
+            proxy_rx,
+            persist_dir,
+            bluetooth_adapter,
+            None,
+            crate::headunit_video_profile::HeadUnitVideoProfiles::default(),
+        )
+        .await
     }
 
     pub(crate) async fn new_with_status(
@@ -212,8 +221,10 @@ impl CarManager {
         persist_dir: Option<PathBuf>,
         bluetooth_adapter: String,
         status: Option<crate::status::StatusPublisher>,
+        video_profiles: crate::headunit_video_profile::HeadUnitVideoProfiles,
     ) -> RtspResult<Self> {
         let info = car.info_cached();
+        let video_profile = video_profiles.resolve(info);
         let car_media_clock = car.media_clock();
         let screen = info.displays.first().ok_or(RtspError::Unknown)?;
 
@@ -250,6 +261,7 @@ impl CarManager {
             iphone_features: Default::default(),
             cmd_next: None,
             overlay,
+            video_profile,
             bluetooth_adapter,
             alt_screen: Default::default(),
             tx_closed: None,
@@ -1059,6 +1071,7 @@ impl CarManager {
     pub fn on_negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         let car_features = self.car_state.enabled_features();
         let mut enabled = negotiate_proxied_features(offered, car_features);
+        self.video_profile.restrict_features(&mut enabled);
         // Phase 1 (#629): do not echo the viewAreas feature bit unless the dual gate is enabled.
         // Default off: nothing is advertised unless explicitly opted in.
         if !catplay_carplay::msg::view_area_declaration_enabled(false) {

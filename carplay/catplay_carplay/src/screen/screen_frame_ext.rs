@@ -8,9 +8,9 @@ use crate::{
     clock::{MediaClock, NtpU64},
     screen::{ScreenFlag, ScreenFrame, ScreenOpCode, Value64},
     video::{
-        AnnexBConverter, AvccConfig, AvccConfigExtended, EncodedVideoFrame, HevcNalType, NalChunk, NalError, NalType,
-        avcc_config_deserialize, avcc_config_serialize, hvcc_config_deserialize, hvcc_config_serialize,
-        hvcc_sample_entry_extract_codec_config, hvcc_write_stsd_atom_from_old_format_with_tags,
+        AnnexBConverter, AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, NalError, NalType, avcc_config_deserialize,
+        avcc_config_serialize, hvcc_config_deserialize, hvcc_config_serialize, hvcc_sample_entry_extract_codec_config,
+        hvcc_write_stsd_atom_from_old_format_with_tags, topology::hevc_closed_idr_access_unit,
     },
 };
 
@@ -101,28 +101,20 @@ impl ScreenFrame {
             pts_decoded.replace(now);
         }
 
-        let nal_byte = self.data.get(nal_size_len).copied().unwrap_or(0);
-        let is_keyframe = match config.hevc {
-            true => {
-                let is_keyframe = HevcNalType::from_byte(nal_byte).is_irap();
-                let nal_type = NalType::from_byte(nal_byte);
-                debug!("nal_type: {nal_type:?} is_keyframe={is_keyframe}");
-                is_keyframe
-            }
-            false => {
-                let nal_byte = self
-                    .data
-                    .get(config.avcc.nal_size_len)
-                    .copied()
-                    .unwrap_or(0);
-                let nal_type = NalType::from_byte(nal_byte);
-                let is_keyframe = nal_type.is_keyframe();
-                debug!("nal_type: {nal_type:?} is_keyframe={is_keyframe}");
-                is_keyframe
-            }
-        };
-
         self.scan(nal_size_len, true)?;
+        let is_keyframe = if config.hevc {
+            hevc_closed_idr_access_unit(self.nal_offset_cache.iter().filter_map(|chunk| {
+                let start = chunk.prefix_start.checked_add(chunk.prefix_len)?;
+                let end = start.checked_add(chunk.data_size)?;
+                self.data.get(start..end)
+            }))
+        } else {
+            let nal_byte = self.data.get(nal_size_len).copied().unwrap_or(0);
+            let nal_type = NalType::from_byte(nal_byte);
+            let keyframe = nal_type.is_keyframe();
+            debug!("nal_type: {nal_type:?} is_keyframe={keyframe}");
+            keyframe
+        };
         self.convert_startcodes(nal_size_len, true)?;
 
         debug!(
@@ -146,7 +138,7 @@ impl ScreenFrame {
         }))
     }
 
-    pub fn config(avcc: &AvccConfigExtended) -> Self {
+    pub fn config(avcc: &AvccConfigExtended) -> Option<Self> {
         let mut frame = ScreenFrame::default();
         let header = &mut frame.header;
         header.opcode = ScreenOpCode::VideoConfig;
@@ -162,13 +154,17 @@ impl ScreenFrame {
                 header.small_param[1] |= ScreenFlag::UseFormatDescription.bits();
                 let stsd = hvcc_write_stsd_atom_from_old_format_with_tags(avcc.width, avcc.height, &hvcc, *b"hvc1", *b"hvcC");
                 frame.data.extend_from_slice(&stsd);
+            } else {
+                return None;
             }
         } else if let Some(data) = avcc_config_serialize(&avcc.avcc) {
             // From AnnexB
             frame.data.extend_from_slice(&data);
+        } else {
+            return None;
         }
 
-        frame
+        (!frame.data.is_empty()).then_some(frame)
     }
 
     pub fn flags(&self) -> ScreenFlag {

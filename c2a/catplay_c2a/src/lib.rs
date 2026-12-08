@@ -28,6 +28,7 @@ pub use prod_gadget::*;
 
 pub mod event_history;
 pub mod headunit_diagnostics;
+pub mod headunit_video_profile;
 pub mod proxy_rpc;
 pub mod status;
 pub mod status_export;

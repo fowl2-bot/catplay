@@ -176,12 +176,24 @@ fn hevc_kind(nal: &[u8]) -> Option<u8> {
     if first&0x81 != 0 || second&0xf8 != 0 || second&7 == 0 { return None; }
     Some((first>>1)&63)
 }
+pub(crate) fn hevc_closed_idr_access_unit<'a>(nals: impl IntoIterator<Item=&'a [u8]>) -> bool {
+    let (mut saw_vcl, mut idr_only)=(false,true);
+    for nal in nals {
+        let Some(kind)=hevc_kind(nal) else { return false; };
+        if kind<=31 { saw_vcl=true; idr_only &= matches!(kind,19|20); }
+    }
+    saw_vcl && idr_only
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HevcSps {
+    pub vps: u32,
     pub profile_space: u32,
     pub profile: u32,
+    pub compatibility: u32,
+    pub constraints: u64,
     pub tier: bool,
     pub level: u32,
+    pub temporal_id_nested: bool,
     pub sps: u32,
     pub chroma: u32,
     pub separate_colour_plane: bool,
@@ -198,14 +210,15 @@ pub(crate) struct HevcSps {
 pub(crate) fn hevc_sps(nal: &[u8]) -> Option<HevcSps> {
     if hevc_kind(nal)? != 33 { return None; }
     let mut b = Bits::from_ebsp(&nal[2..])?;
-    b.skip(4)?; // sps_video_parameter_set_id
+    let vps = b.read(4)?;
     let layers_minus_one = b.read(3)?;
     if layers_minus_one > 6 { return None; }
-    b.bit()?; // temporal_id_nesting_flag
+    let temporal_id_nested = b.bit()?;
     let profile_space = b.read(2)?;
     let tier = b.bit()?;
     let profile = b.read(5)?;
-    b.skip(32+48)?; // compatibility and constraint flags
+    let compatibility = b.read(32)?;
+    let constraints = (u64::from(b.read(32)?) << 16) | u64::from(b.read(16)?);
     let level = b.read(8)?;
     let mut flags = [(false,false);7];
     for item in flags.iter_mut().take(layers_minus_one as usize) {
@@ -242,8 +255,12 @@ pub(crate) fn hevc_sps(nal: &[u8]) -> Option<HevcSps> {
     let ctb_log2 = min_cb_log2.checked_add(b.ue()?)?;
     if min_cb_log2>6 || !(4..=6).contains(&ctb_log2) { return None; }
     let ctb_size=1u32<<ctb_log2;
-    Some(HevcSps {profile_space,profile,tier,level,sps,chroma,separate_colour_plane,luma_bits,chroma_bits,
+    Some(HevcSps {vps,profile_space,profile,compatibility,constraints,tier,level,temporal_id_nested,sps,chroma,separate_colour_plane,luma_bits,chroma_bits,
         coded_width,coded_height,poc_lsb_bits,temporal_layers:layers_minus_one+1,max_dpb_pictures,max_reorder_pictures,ctb_size})
+}
+pub(crate) fn hevc_vps_id(nal: &[u8]) -> Option<u32> {
+    if hevc_kind(nal)? != 32 { return None; }
+    Some(Bits::from_ebsp(&nal[2..])?.read(4)?)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HevcSlice { pub first: bool, pub pps: u32 }
@@ -353,6 +370,15 @@ mod tests {
         assert!(hevc_slice(&[2,0,0xff]).is_none());
         assert!(hevc_slice(&[2,9,0xff]).is_none());
         assert_eq!(hevc_pps(&[0x44,1,0xc0,0x71,0x81,0x12]),Some(HevcPps{pps:0,sps:0,dependent_segments:false,wavefront:false,tiles:None}));
+    }
+    #[test]
+    fn hevc_random_access_requires_all_vcl_to_be_closed_idr() {
+        let idr=[40u8,1,0]; let sei=[78u8,1,0]; let cra=[42u8,1,0]; let trail=[2u8,1,0];
+        assert!(hevc_closed_idr_access_unit([idr.as_slice(),sei.as_slice(),idr.as_slice()]));
+        assert!(hevc_closed_idr_access_unit([idr.as_slice(),[0x26,1,0].as_slice()]));
+        assert!(!hevc_closed_idr_access_unit([cra.as_slice()]));
+        assert!(!hevc_closed_idr_access_unit([idr.as_slice(),trail.as_slice()]));
+        assert!(!hevc_closed_idr_access_unit([sei.as_slice()]));
     }
     #[test]
     fn hevc_sps_from_native_decode_fixture() {
