@@ -86,7 +86,6 @@ case "$mode" in
     # provision/repair the SDK; hold a separate exclusive Xwin lock for the whole
     # invocation. This is independent from the MSVC/Wine lock.
     lock_xwin
-    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     exec cargo xwin "$@" --target x86_64-pc-windows-msvc;;
   msvc)
     lock_msvc
@@ -117,7 +116,6 @@ set(CMAKE_MT "$MSVC_ROOT/bin/x64/mt")
 EOF
     export CMAKE_GENERATOR_x86_64_pc_windows_msvc=Ninja
     export CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc="$toolchain"
-    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     exec cargo "$@" --target x86_64-pc-windows-msvc;;
   init-msvc)
     lock_msvc
@@ -134,7 +132,6 @@ EOF
     # Shell can mutate both caches. Fixed lock ordering: MSVC/Wine, then Xwin.
     lock_msvc
     lock_xwin
-    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     if [[ $# -eq 0 ]]; then exec bash; else exec "$@"; fi;;
   *) echo 'usage: catplay-build {linux|xwin|msvc|init-msvc|shell} [arguments]' >&2; exit 2;;
 esac
