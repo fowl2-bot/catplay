@@ -69,6 +69,15 @@ impl PairingHelperRx {
         let key = homekit
             .find_paired_by_id(&expected)
             .ok_or(HttpStatus::Forbidden)?;
+        Self::new_verify_only_pinned(homekit, expected, key)
+    }
+
+    /// Use the original enrollment snapshot, not a replacement key read
+    /// when accepting a new control connection.
+    pub fn new_verify_only_pinned(homekit: HomekitStorageRef, expected: Uuid, key: [u8; 32]) -> RtspResult<Self> {
+        if homekit.find_paired_by_id(&expected) != Some(key) {
+            return Err(HttpStatus::Forbidden.into());
+        }
         let policy = VerifyOnlyPeer::new(*expected.as_bytes()).ok_or(RtspError::ProtocolViolation("nil controller id"))?;
         let mut helper = Self::new(homekit, None);
         helper.verify_only = Some(policy);
@@ -418,6 +427,22 @@ mod verified_mirror_tests {
         server.add_paired(id, public_key(&*client)).unwrap();
         assert!(!helper.allow_unpaired(&req));
         assert!(helper.shared_secret().is_none());
+    }
+
+    #[tokio::test]
+    async fn pinned_key_rejects_replacement_before_encryption() {
+        let server = HomekitStorageFile::memory();
+        let client = HomekitStorageFile::memory();
+        enroll(&*server, &*client);
+        let id = client.device_id();
+        let key = public_key(&*client);
+        let mut helper = PairingHelperRx::new_verify_only_pinned(server.clone(), id, key).unwrap();
+        let m3 = start_verify(&mut helper, &*client).await;
+        finish_verify(&mut helper, &m3).await.unwrap();
+        server.add_paired(id, [0x91; 32]).unwrap();
+        assert!(PairingHelperRx::new_verify_only_pinned(server.clone(), id, key).is_err());
+        assert!(helper.transition_pending_to_encrypted().is_none());
+        assert!(helper.verified_controller().is_none());
     }
 
     #[tokio::test]

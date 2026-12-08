@@ -68,6 +68,7 @@ pub struct AirPlayServer {
     shared: AirPlayServerShared,
     sink: AirPlayReceiverSinkCallback,
     profile: AirPlayReceiverProfile,
+    pinned_controller: Option<(uuid::Uuid, [u8; 32])>,
 }
 
 impl AirPlayServer {
@@ -95,6 +96,7 @@ impl AirPlayServer {
             bound_addresses: Vec::new(),
             shared,
             profile,
+            pinned_controller: None,
             sink: Arc::new(move || Box::new((sink)())),
         }
     }
@@ -112,6 +114,20 @@ impl AirPlayServer {
         let mut server = Self::new(endpoint.port(), mac_addr, iface, homekit, mfi, shared, profile, sink);
         server.instance_name = endpoint.instance_name().into();
         server
+    }
+
+    /// Configure an experimental pre-enrolled CarPlay endpoint before binding.
+    /// Retain the caller's original public identity across accepted sockets.
+    /// This method does not start discovery or a listener.
+    pub fn with_pinned_carplay_controller(mut self, controller: [u8; 16], key: [u8; 32]) -> io::Result<Self> {
+        let controller = uuid::Uuid::from_bytes(controller);
+        if self.profile != AirPlayReceiverProfile::CarPlay || controller.is_nil()
+            || self.listener_handle.is_some() || self.bonjour.is_some()
+            || self.homekit.find_paired_by_id(&controller) != Some(key) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pinned CarPlay enrollment"));
+        }
+        self.pinned_controller = Some((controller, key));
+        Ok(self)
     }
 
     pub async fn bind(&mut self) -> io::Result<()> {
@@ -137,6 +153,11 @@ impl AirPlayServer {
     }
 
     fn listener_factory(&self) -> impl Fn(SocketAddr) -> RtspReceiver<AirPlayReceiver> + Send + Sync + 'static + use<> {
+        let factory = self.session_factory();
+        move |peer| RtspReceiver::new(factory(peer))
+    }
+
+    fn session_factory(&self) -> impl Fn(SocketAddr) -> AirPlayReceiver + Send + Sync + 'static + use<> {
         let homekit = self.homekit.clone();
         let mfi = self.mfi.clone();
         let shared = self.shared.clone();
@@ -145,14 +166,21 @@ impl AirPlayServer {
         let iface = self.iface.clone();
         let profile = self.profile;
         let mac_addr = self.mac_addr;
+        let pinned_controller = self.pinned_controller;
 
         move |peer| {
             debug!("Accepted connection from peer {peer:?}");
             let sink = (callback)();
 
-            let session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
-
-            RtspReceiver::new(session)
+            let mut session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
+            if let Some((controller, key)) = pinned_controller {
+                // Failure is intentionally represented by a closed strict
+                // receiver, so revoked keys can never fall back to legacy.
+                if session.pin_carplay_controller(controller, key).is_err() {
+                    debug!("Pinned CarPlay enrollment no longer valid");
+                }
+            }
+            session
         }
     }
 
@@ -277,6 +305,39 @@ impl Drop for AirPlayServer {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    struct NullSink;
+    impl catplay_util::AsyncShutdown for NullSink {}
+    impl catplay_util::EventSleeper for NullSink {}
+    impl catplay_util::EventReconciler for NullSink {
+        type Error = crate::rtsp_frame::RtspError;
+    }
+    #[async_trait::async_trait]
+    impl AirPlayReceiverSink for NullSink {}
+
+    #[tokio::test]
+    async fn pinned_factory_rejects_replaced_key_instead_of_falling_back() {
+        use crate::rtsp_frame::{HttpStatus, RtspError, RtspMethod, RtspRequest, RtspResponse};
+        use crate::rtsp_session::RtspReceiverCallback;
+        use catplay_hap::HomekitStorage;
+        let store = catplay_hap::HomekitStorageFile::memory();
+        let id = uuid::Uuid::from_bytes([1;16]);
+        store.add_paired(id, [2;32]).unwrap();
+        let server = AirPlayServer::new(5000, MacAddr6::default(), "fake", store.clone(),
+            None, AirPlayServerShared::new(), AirPlayReceiverProfile::CarPlay, || NullSink)
+            .with_pinned_carplay_controller(*id.as_bytes(), [2;32]).unwrap();
+        let factory = server.session_factory();
+        let peer = "127.0.0.1:12345".parse().unwrap();
+        let mut good = factory(peer);
+        assert!(good.strict_control());
+        let req = RtspRequest::new(RtspMethod::Get, "/info");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        assert!(good.process_request(&req, &mut resp).await.is_ok());
+        store.add_paired(id, [3;32]).unwrap();
+        let mut rejected = factory(peer);
+        assert!(rejected.strict_control());
+        assert_eq!(rejected.process_request(&req, &mut resp).await, Err(RtspError::Closed));
+    }
 
     #[test]
     fn endpoint_defaults_and_validation() {
