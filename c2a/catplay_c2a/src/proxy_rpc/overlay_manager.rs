@@ -50,6 +50,7 @@ pub struct OverlayManager {
 
     iphone_screen_rx: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>,
     iphone_screen_active: bool,
+    iphone_chain_discontinuous: bool,
 
     renderer: Option<Arc<Mutex<UiRenderer>>>,
 
@@ -80,6 +81,7 @@ impl OverlayManager {
 
             iphone_screen_rx: None,
             iphone_screen_active: false,
+            iphone_chain_discontinuous: true,
 
             renderer: None,
 
@@ -210,6 +212,7 @@ impl OverlayManager {
             self.revoke_mirror();
         }
         self.invalidate_overlay();
+        self.iphone_chain_discontinuous = true;
         self.iphone_peer = iphone;
         if let Some(peer) = self.iphone_peer.as_mut() {
             peer.request_keyframe();
@@ -217,6 +220,7 @@ impl OverlayManager {
     }
 
     pub fn set_iphone_peer_screen(&mut self, screen: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>) {
+        self.iphone_chain_discontinuous = true;
         self.iphone_screen_rx = screen;
         self.iphone_screen_active = false;
         if let Some(peer) = self.iphone_peer.as_mut() {
@@ -286,6 +290,7 @@ impl OverlayManager {
     }
 
     fn invalidate_overlay(&mut self) {
+        self.iphone_chain_discontinuous = true;
         self.render_epoch = self
             .render_epoch
             .checked_add(1)
@@ -316,17 +321,22 @@ impl OverlayManager {
         match op {
             ScreenProxyOp::IphoneFrame { frame, handle, consumed } => {
                 if !self.normal_screen_allowed() || self.overlay_current.is_some() {
+                    self.iphone_chain_discontinuous = true;
                     debug!("Dropping iPhone frame because another source owns the screen");
                     let _ = consumed.send(());
                     return;
                 }
 
                 let Some(lazy_screen) = self.lazy_screen.as_mut() else {
+                    self.iphone_chain_discontinuous = true;
                     warn!("Dropping frame, no screen");
                     let _ = consumed.send(());
                     return;
                 };
 
+                if std::mem::take(&mut self.iphone_chain_discontinuous) {
+                    lazy_screen.reset_reference_chain();
+                }
                 let pts = frame.pts;
                 match lazy_screen.push_frame(frame).await {
                     Err((ScreenTransmitError::NeedsKeyframe, _frame)) => {
@@ -342,8 +352,14 @@ impl OverlayManager {
                 }
                 let _ = consumed.send(());
             }
-            ScreenProxyOp::IphoneStreamStart { .. } => self.iphone_screen_active = true,
-            ScreenProxyOp::IphoneStreamFinish => self.iphone_screen_active = false,
+            ScreenProxyOp::IphoneStreamStart { .. } => {
+                self.iphone_chain_discontinuous = true;
+                self.iphone_screen_active = true;
+            }
+            ScreenProxyOp::IphoneStreamFinish => {
+                self.iphone_chain_discontinuous = true;
+                self.iphone_screen_active = false;
+            }
             _ => {}
         }
     }
@@ -503,6 +519,7 @@ impl OverlayManager {
             }
         }
         if self.overlay_current != next {
+            self.iphone_chain_discontinuous = true;
             self.overlay_last_keyframe = None;
             self.retry_after = Instant::now();
             match next.as_ref() {

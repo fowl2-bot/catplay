@@ -38,7 +38,8 @@ pub trait ScreenTransmitSink: Send + 'static {
     /// Checks if the stream requires a keyframe (usually true only before first frame is pushed).
     fn needs_keyframe(&self) -> bool;
 
-    /// Set first or updated AVCC stream config.
+    /// Stage first or updated AVCC stream config. The proxy commits a changed
+    /// configuration with the next independently decodable frame, not alone.
     ///
     /// This will always need to happen before first frame.
     fn push_avcc_config(&mut self, _config: AvccConfigExtended) -> Result<(), ScreenTransmitError>;
