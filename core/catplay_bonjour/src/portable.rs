@@ -590,7 +590,7 @@ mod imp {
             self.ensure_enabled()?;
             let service = self.service_info(meta)?;
             let daemon = self.daemon()?;
-            let token = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8));
+            let token = crate::backend::registration_token(RegistrationStatus::Pending);
             let registration = TrackedRegistration::new(meta.clone(), token.clone());
 
             let old = self
@@ -1061,7 +1061,7 @@ mod imp {
             let daemon_handle = daemon.clone();
             let (event_tx, mut event_rx) = broadcast::channel(8);
             let registration_meta = lifecycle_meta("Mine._carplay-716._tcp.local.", "_carplay-716._tcp.local.");
-            let token = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Active as u8));
+            let token = crate::backend::registration_token(RegistrationStatus::Active);
             let mut registrations = HashMap::new();
             registrations.insert(
                 registration_meta.fullname.clone(),
@@ -1093,7 +1093,7 @@ mod imp {
             assert!(inner.registrations.lock().unwrap().is_empty());
             assert!(inner.browsers.lock().unwrap().is_empty(), "disable must stop/clear browse state");
             assert!(inner.observed.lock().unwrap().is_empty());
-            assert_eq!(token.load(Ordering::Acquire), RegistrationStatus::Closed as u8);
+            assert_eq!(crate::backend::status_of(&token), RegistrationStatus::Closed);
             let mut removed = Vec::new();
             while let Ok(BackendEvent::Removed { fullname, .. }) = event_rx.try_recv() {
                 removed.push(fullname);

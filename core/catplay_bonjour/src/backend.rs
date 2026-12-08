@@ -1,10 +1,10 @@
 use std::{
     io,
     str::FromStr,
-    sync::{Arc, atomic::{AtomicU8, Ordering}},
+    sync::Arc,
 };
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::BonjourMeta;
 
@@ -42,18 +42,38 @@ pub enum ReannounceOutcome {
     NotActive,
 }
 
-pub(crate) type RegistrationToken = Arc<AtomicU8>;
+pub(crate) type RegistrationToken = Arc<watch::Sender<RegistrationStatus>>;
 
-pub(crate) fn status_of(token: &AtomicU8) -> RegistrationStatus {
-    RegistrationStatus::from_u8(token.load(Ordering::Acquire))
+pub(crate) fn registration_token(status: RegistrationStatus) -> RegistrationToken {
+    Arc::new(watch::channel(status).0)
 }
 
-pub(crate) fn is_terminal(token: &AtomicU8) -> bool {
+pub(crate) fn status_of(token: &RegistrationToken) -> RegistrationStatus {
+    *token.borrow()
+}
+
+pub(crate) fn is_terminal(token: &RegistrationToken) -> bool {
     matches!(status_of(token), RegistrationStatus::Failed | RegistrationStatus::Closed)
 }
 
-pub(crate) fn mark_status(token: &AtomicU8, status: RegistrationStatus) {
-    token.store(status as u8, Ordering::Release);
+pub(crate) fn mark_status(token: &RegistrationToken, status: RegistrationStatus) {
+    token.send_if_modified(|current| {
+        if *current == status || matches!(*current, RegistrationStatus::Closed)
+            || (*current == RegistrationStatus::Failed && status != RegistrationStatus::Closed) {
+            return false;
+        }
+        *current = status;
+        true
+    });
+}
+
+/// A delayed success callback cannot revive a failed or closed registration.
+pub(crate) fn mark_active(token: &RegistrationToken) {
+    token.send_if_modified(|current| {
+        if *current != RegistrationStatus::Pending { return false; }
+        *current = RegistrationStatus::Active;
+        true
+    });
 }
 
 pub(crate) trait MdnsBackend: Send + Sync {
@@ -142,6 +162,29 @@ impl TrackedRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registration_notifies_without_polling_and_stays_terminal() {
+        let token = registration_token(RegistrationStatus::Pending);
+        let mut observer = token.subscribe();
+        assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Pending);
+        assert!(!observer.has_changed().unwrap());
+        mark_active(&token);
+        observer.changed().await.unwrap();
+        assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Active);
+        mark_status(&token, RegistrationStatus::Pending);
+        observer.changed().await.unwrap();
+        assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Pending);
+        mark_status(&token, RegistrationStatus::Failed);
+        mark_active(&token);
+        observer.changed().await.unwrap();
+        assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Failed);
+        mark_status(&token, RegistrationStatus::Closed);
+        observer.changed().await.unwrap();
+        mark_status(&token, RegistrationStatus::Pending);
+        assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Closed);
+        assert!(!observer.has_changed().unwrap());
+    }
 
     #[test]
     fn iface_selection_preserves_legacy_defaults_and_accepts_explicit_override() {

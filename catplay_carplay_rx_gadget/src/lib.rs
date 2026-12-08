@@ -14,6 +14,8 @@ pub use server::*;
 pub use server_wireless::*;
 pub use wireless_identity::*;
 
+#[cfg(any(windows, test))]
+mod shared_activation;
 #[cfg(windows)]
 mod shared_wireless;
 #[cfg(windows)]
