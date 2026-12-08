@@ -424,8 +424,8 @@ impl State {
     fn telemetry_snapshot(&self) -> DesktopTelemetry {
         let mut t = self.telemetry;
         t.queue = self.queue.stats();
-        t.invalid_timestamps = t
-            .invalid_timestamps
+        let push_invalid_timestamps = t.invalid_timestamps;
+        t.invalid_timestamps = push_invalid_timestamps
             .saturating_add(t.queue.invalid_timestamps);
         t
     }
@@ -3241,8 +3241,18 @@ mod tests {
         let (_, frame) = d.pop_video().unwrap();
         assert!(frame.keyframe);
         assert!(d.pop_video().is_none());
-        let t = d.telemetry();
-        assert!(t.invalid_timestamps >= 1);
+        let first = d.telemetry();
+        assert_eq!(first.invalid_timestamps, 1);
+        assert_eq!(first.queue.invalid_timestamps, 1);
+        assert_eq!(d.telemetry(), first, "telemetry snapshots must not accumulate queue counts");
+        {
+            let mut s = d.0.lock().unwrap();
+            s.telemetry.invalid_timestamps = 2;
+        }
+        let with_push_invalid = d.telemetry();
+        assert_eq!(with_push_invalid.invalid_timestamps, 3);
+        assert_eq!(with_push_invalid.queue.invalid_timestamps, 1);
+        assert_eq!(d.telemetry(), with_push_invalid, "push-side counts must remain separate from snapshot aggregation");
     }
 
     #[test]
