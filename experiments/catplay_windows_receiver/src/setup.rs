@@ -114,6 +114,26 @@ impl Config {
     }
 }
 
+/// Child-process password environment for one network mode. The caller
+/// removes both variables from the child environment first, then applies
+/// exactly this plan, so the two modes' credentials can never cross: a
+/// managed hotspot passphrase is only ever passed as
+/// `CATPLAY_LAB_WIFI_PASSWORD` (and only when the operator typed one;
+/// blank means the child generates/reuses the private-state passphrase),
+/// while an existing-LAN passphrase is only ever passed as
+/// `CATPLAY_LAN_WIFI_PASSWORD`. Passwords are never placed in argv.
+fn launch_password_env(managed_hotspot: bool, password: &str) -> Vec<(&'static str, String)> {
+    if managed_hotspot {
+        if password.is_empty() {
+            Vec::new()
+        } else {
+            vec![("CATPLAY_LAB_WIFI_PASSWORD", password.to_owned())]
+        }
+    } else {
+        vec![("CATPLAY_LAN_WIFI_PASSWORD", password.to_owned())]
+    }
+}
+
 /// Persisted display filters for the log-viewer window.
 ///
 /// This is deliberately separate from the receiver's producer logging preset
@@ -378,10 +398,8 @@ mod native {
             let mut cmd=Command::new(std::env::current_exe()?);
             cmd.env_remove("CATPLAY_LAN_WIFI_PASSWORD")
                 .env_remove("CATPLAY_LAB_WIFI_PASSWORD");
-            if launch.managed_hotspot {
-                if !launch.password.is_empty() { cmd.env("CATPLAY_LAB_WIFI_PASSWORD", &launch.password); }
-            } else {
-                cmd.env("CATPLAY_LAN_WIFI_PASSWORD", &launch.password);
+            for (key, value) in super::launch_password_env(launch.managed_hotspot, &launch.password) {
+                cmd.env(key, value);
             }
             cmd.args(launch.args)
                 .env(control::ENABLED,"1")
@@ -599,7 +617,7 @@ mod native {
 
         // WLAN/signer/phone are validated by prepare() before this report is built.
         lines.push(if c.managed_hotspot {
-            "Hotspot: no active recognized Wi-Fi Direct AP; driver and interface readiness require Start.".into()
+            "Hotspot: no active Wi-Fi Direct GO; interface selector validated read-only against enumerated virtual adapters; AP/driver start requires Start.".into()
         } else {
             "WLAN: OK (selected interface/SSID snapshot read).".into()
         });
@@ -2038,6 +2056,53 @@ mod tests {
         c.choose_phone=false; c.all_paired=false;
         assert_eq!(Config::load(&path).unwrap(),c);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn launch_password_env_keeps_mode_credentials_separate() {
+        // Managed hotspot: a typed passphrase goes only to the lab variable.
+        assert_eq!(launch_password_env(true, "hotspot-secret"),
+            vec![("CATPLAY_LAB_WIFI_PASSWORD", "hotspot-secret".to_string())]);
+        // Blank managed passphrase sets nothing: the child generates or
+        // reuses the passphrase in private receiver state.
+        assert!(launch_password_env(true, "").is_empty());
+        // Existing LAN: the passphrase goes only to the LAN variable, even
+        // though prepare() guarantees a validated non-empty value by spawn.
+        assert_eq!(launch_password_env(false, "lan-secret"),
+            vec![("CATPLAY_LAN_WIFI_PASSWORD", "lan-secret".to_string())]);
+        assert_eq!(launch_password_env(false, ""),
+            vec![("CATPLAY_LAN_WIFI_PASSWORD", String::new())]);
+        // Neither mode ever carries the other mode's variable or value.
+        for (managed, password) in [(true, "hotspot-secret"), (false, "lan-secret")] {
+            for (key, value) in launch_password_env(managed, password) {
+                assert_eq!(key == "CATPLAY_LAB_WIFI_PASSWORD", managed);
+                assert!(!value.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn fresh_and_legacy_setup_default_to_existing_lan() {
+        // No saved mode means the current LAN default is retained.
+        assert!(!Config::default().managed_hotspot);
+        let dir=std::env::temp_dir().join(format!("catplay-setup-lan-default-{}",std::process::id()));
+        let mut expected=Config::default();
+        expected.ssid="Home WLAN".into(); expected.microphone=false; expected.multitouch=false;
+        let legacy=serde_json::to_vec_pretty(&serde_json::json!({
+            "version":1,"adapter":expected.adapter,"iface":expected.iface,"ssid":expected.ssid,
+            "mfi":expected.mfi,"state":expected.state,"microphone":false,"multitouch":false
+        })).unwrap();
+        let legacy_path=dir.join("legacy.json");
+        catplay_desktop::settings::atomic_save(&legacy_path,&legacy).unwrap();
+        assert_eq!(Config::load(&legacy_path).unwrap(),expected);
+        // A non-boolean mode is corrupt setup, not a silent default.
+        let corrupt=serde_json::to_vec_pretty(&serde_json::json!({
+            "version":1,"managed_hotspot":"yes","adapter":expected.adapter,"iface":expected.iface,
+            "ssid":expected.ssid,"mfi":expected.mfi,"state":expected.state,
+            "microphone":false,"multitouch":false
+        })).unwrap();
+        let corrupt_path=dir.join("corrupt.json");
+        catplay_desktop::settings::atomic_save(&corrupt_path,&corrupt).unwrap();
+        assert!(Config::load(&corrupt_path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn config_loads_legacy_setup_without_phone_profile_and_roundtrips_profile() {

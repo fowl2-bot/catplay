@@ -307,9 +307,13 @@ groups first. Leave the password blank to generate/reuse the private
 receiver-state WPA passphrase, or provide an 8–63 printable ASCII
 passphrase. The existing-LAN password and phone-picker options are not
 used in hotspot mode. Switching modes resets the interface/SSID inputs;
-use Detect Wi-Fi on returning to existing LAN. Check readiness only
-inspects local prerequisites, never starts the AP; actual adapter,
-channel, legacy iPhone association and reconnect remain hardware gates.
+use Detect Wi-Fi on returning to existing LAN. An explicit adapter
+selector (GUID or exact virtual-adapter name) is validated read-only
+against the enumerated Wi-Fi Direct virtual adapters during readiness
+and the Start preflight, so a typo fails before anything starts; `auto`
+needs no pre-enumerated adapter. Check readiness only inspects local
+prerequisites, never starts the AP; actual adapter, channel, legacy
+iPhone association and reconnect remain hardware gates.
 
 CLI equivalent: `--live default auto CatPlay --local-mfi-dir DIR --state-dir DIR --wifi-direct`.
 The AP is owned by the receiver worker, retained during transport

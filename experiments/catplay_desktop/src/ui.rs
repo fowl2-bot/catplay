@@ -10,7 +10,7 @@ use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, PerformancePre
 /// Platform-independent settings input; the native window maps its keys here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiKey {
-    F1, Escape, Up, Down, Left, Right, Enter, Space, Other,
+    F1, Escape, Tab, BackTab, Up, Down, Left, Right, Enter, Space, Other,
 }
 
 #[cfg(feature = "desktop")]
@@ -19,6 +19,7 @@ impl From<minifb::Key> for UiKey {
         match key {
             minifb::Key::F1 => Self::F1,
             minifb::Key::Escape => Self::Escape,
+            minifb::Key::Tab => Self::Tab,
             minifb::Key::Up => Self::Up,
             minifb::Key::Down => Self::Down,
             minifb::Key::Left => Self::Left,
@@ -59,6 +60,7 @@ enum Field {
     MicrophoneDevice,
     Microphone,
     Trace,
+    AllowHevc,
     AutoReconnect,
     Save,
     Reconnect,
@@ -67,7 +69,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 21] = [
+    const ALL: [Field; 22] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
@@ -84,6 +86,7 @@ impl Field {
         Field::MicrophoneDevice,
         Field::Microphone,
         Field::Trace,
+        Field::AllowHevc,
         Field::AutoReconnect,
         Field::Save,
         Field::Reconnect,
@@ -109,6 +112,7 @@ impl Field {
             Field::MicrophoneDevice => "Input device",
             Field::Microphone => "Microphone (Enter)",
             Field::Trace => "Logging",
+            Field::AllowHevc => "HEVC (advanced)",
             Field::AutoReconnect => "Auto reconnect",
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
@@ -283,7 +287,7 @@ impl SettingsPanel {
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible && self.status.is_empty() {
-            self.status = format!("F1 toggle | Up/Down select | Left/Right change | Enter activate | settings persisted to {SETTINGS_FILE_NAME}");
+            self.status = format!("F1 toggle | Tab/Up/Down select | Left/Right change | Enter activate | settings persisted to {SETTINGS_FILE_NAME}");
         }
     }
 
@@ -292,6 +296,7 @@ impl SettingsPanel {
     pub fn handle_key_repeat(&mut self, key: UiKey) -> UiAction {
         if !self.visible { return UiAction::None; }
         match key {
+            UiKey::Tab | UiKey::BackTab => self.handle_key(key),
             UiKey::Up | UiKey::Down => self.handle_key(key),
             UiKey::Left | UiKey::Right if matches!(Field::ALL[self.selected],
                 Field::Resolution | Field::Fps | Field::Aspect | Field::Volume) => self.handle_key(key),
@@ -310,6 +315,8 @@ impl SettingsPanel {
         }
         match key {
             Escape => { self.visible = false; UiAction::None }
+            Tab => { self.selected = (self.selected + 1) % Field::ALL.len(); UiAction::None }
+            BackTab => { self.selected = (self.selected + Field::ALL.len() - 1) % Field::ALL.len(); UiAction::None }
             Up => { self.selected = self.selected.saturating_sub(1); UiAction::None }
             Down => { if self.selected + 1 < Field::ALL.len() { self.selected += 1; } UiAction::None }
             Left => self.adjust(-1),
@@ -451,12 +458,15 @@ impl SettingsPanel {
                 }
                 self.settings.log_level = self.settings.log_level.step(dir);
             }
+            Field::AllowHevc => { self.settings.allow_hevc = !self.settings.allow_hevc; }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
             Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
-            if self.settings.reconnect_required_for(&prev) {
+            if self.settings.allow_hevc != prev.allow_hevc {
+                self.status = "Save settings and restart receiver to apply HEVC preference".into();
+            } else if self.settings.reconnect_required_for(&prev) {
                 self.reconnect_required = true;
                 self.status = "Receiver configuration changed: explicit reconnect required".into();
             } else {
@@ -646,6 +656,7 @@ impl SettingsPanel {
                 Some(level) => format!("{} (env override)", level.label()),
                 None => self.settings.log_level.label().into(),
             },
+            Field::AllowHevc => if self.settings.allow_hevc { "Automatic (restart)".into() } else { "H264 only (restart)".into() },
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
@@ -912,6 +923,23 @@ mod tests {
             assert_eq!(p.settings, before);
             assert!(p.visible());
         }
+    }
+
+    #[test]
+    fn tab_navigation_wraps_and_repeat_is_local() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert_eq!(p.handle_key(Key::Tab), UiAction::None);
+        assert_eq!(p.selected, 0, "hidden panel ignores navigation");
+        p.toggle();
+        assert_eq!(p.handle_key(Key::Tab), UiAction::None);
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.handle_key_repeat(Key::BackTab), UiAction::None);
+        assert_eq!(p.selected, 0);
+        assert_eq!(p.handle_key(Key::BackTab), UiAction::None);
+        assert_eq!(p.selected, Field::ALL.len() - 1);
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert_eq!(p.handle_key_repeat(Key::Tab), UiAction::None);
+        assert_eq!(p.selected, Field::ALL.len() - 1, "closed panel ignores navigation");
     }
 
     #[test]

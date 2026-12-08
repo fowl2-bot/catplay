@@ -116,23 +116,7 @@ impl AirPlayServer {
 
     pub async fn bind(&mut self) -> io::Result<()> {
         debug!("Bind called with addr {}:{}", self.iface, self.port);
-        let homekit = self.homekit.clone();
-        let mfi = self.mfi.clone();
-        let shared = self.shared.clone();
-
-        let callback = self.sink.clone();
-        let iface = self.iface.clone();
-        let profile = self.profile;
-        let mac_addr = self.mac_addr;
-
-        let factory = move |peer| {
-            debug!("Accepted connection from peer {peer:?}");
-            let sink = (callback)();
-
-            let session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
-
-            RtspReceiver::new(session)
-        };
+        let factory = self.listener_factory();
         #[cfg(not(windows))]
         let listener = TcpServer::bind_iface(&self.iface, self.port, factory)?;
         #[cfg(windows)]
@@ -150,6 +134,62 @@ impl AirPlayServer {
         self.listener_handle.replace(listener);
 
         Ok(())
+    }
+
+    fn listener_factory(&self) -> impl Fn(SocketAddr) -> RtspReceiver<AirPlayReceiver> + Send + Sync + 'static + use<> {
+        let homekit = self.homekit.clone();
+        let mfi = self.mfi.clone();
+        let shared = self.shared.clone();
+
+        let callback = self.sink.clone();
+        let iface = self.iface.clone();
+        let profile = self.profile;
+        let mac_addr = self.mac_addr;
+
+        move |peer| {
+            debug!("Accepted connection from peer {peer:?}");
+            let sink = (callback)();
+
+            let session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
+
+            RtspReceiver::new(session)
+        }
+    }
+
+    /// Explicit wired host-mode listener. Do not fall back to IPv4, bind a
+    /// wildcard address, or enable SO_REUSEPORT. Linux scopes link-local
+    /// binds to their interface index. Keep the ordinary receiver unchanged.
+    #[cfg(target_os = "linux")]
+    pub fn bind_wired_ipv6(&mut self, addresses: &[std::net::SocketAddrV6], ifindex: u32) -> io::Result<()> {
+        use std::collections::BTreeSet;
+        if self.listener_handle.is_some() || addresses.is_empty() || ifindex == 0
+            || addresses.iter().any(|a| !a.ip().is_unicast_link_local() || a.scope_id() != ifindex || a.port() != self.port)
+            || addresses.iter().collect::<BTreeSet<_>>().len() != addresses.len()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid wired listener address set"));
+        }
+        let mut listeners = Vec::new();
+        for address in addresses {
+            let listener = std::net::TcpListener::bind(address)?;
+            listener.set_nonblocking(true)?;
+            listeners.push(listener);
+        }
+        let listener = TcpServer::new_with_listeners(listeners, self.listener_factory())?;
+        self.bound_addresses = addresses.iter().copied().map(SocketAddr::V6).collect();
+        self.listener_handle = Some(listener);
+        Ok(())
+    }
+
+    /// Identity of the actual receiver, shared with Bonjour and RTSP.
+    pub fn endpoint_identity(&self) -> AirPlayBonjourEntry {
+        AirPlayReceiver::bonjour(self.profile, self.homekit.clone(), self.mac_addr)
+    }
+
+    pub async fn check_listener(&mut self) -> io::Result<()> {
+        use catplay_util::EventReconciler;
+        let listener = self.listener_handle.as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "AirPlay listener is not bound"))?;
+        listener.reconcile().await.map_err(|err| io::Error::new(err.kind(), err.to_string()))
     }
 
     /// The exact scoped address set the active listener is bound to. Empty when
@@ -212,6 +252,7 @@ impl AirPlayServer {
 impl AsyncShutdown for AirPlayServer {
     async fn shutdown(&mut self) {
         self.stop_inviting();
+        self.bound_addresses.clear();
         self.bonjour_entry.take();
         self.bonjour.take();
         if let Some(mut listener) = self.listener_handle.take() {

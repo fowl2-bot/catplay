@@ -1,3 +1,7 @@
+#[cfg(feature = "usb-host")]
+mod carkit_stream;
+#[cfg(feature = "usb-host")]
+pub use carkit_stream::CarkitStream;
 mod iap2_session;
 #[cfg(feature = "usb")]
 mod server;
@@ -14,3 +18,15 @@ pub use wireless_identity::*;
 mod shared_wireless;
 #[cfg(windows)]
 pub use shared_wireless::*;
+#[cfg(all(feature = "usb-host", target_os = "linux"))]
+mod host_ncm_linux;
+#[cfg(all(feature = "usb-host", target_os = "linux"))]
+pub use host_ncm_linux::{HostNcmInterface, HostUsbAttachment, resolve_host_ncm, resolve_paired_host_ncm};
+
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+mod host_system_mux;
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+pub use host_system_mux::{BoundHostCarkit, BoundHostIap2, SystemMux, HostCarkitStream};
+
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+mod host_projection;

@@ -44,6 +44,11 @@ impl ToolWindow {
     fn edges(&self) -> Vec<Key> {
         if self.focused() { self.window.get_keys_pressed(KeyRepeat::No) } else { Vec::new() }
     }
+    fn key_with_modifiers(&self, key: Key) -> crate::ui::UiKey {
+        if key == Key::Tab && self.focused()
+            && (self.window.is_key_down(Key::LeftShift) || self.window.is_key_down(Key::RightShift))
+        { crate::ui::UiKey::BackTab } else { key.into() }
+    }
     fn repeats(&self, edges: &[Key]) -> Vec<Key> {
         if !self.focused() { return Vec::new(); }
         self.window.get_keys_pressed(KeyRepeat::Yes).into_iter()
@@ -89,6 +94,7 @@ impl PresentationSource for VolumeSource {
     fn lab_touch(&self,generation:u64,point:(u16,u16),down:bool)->bool{self.inner.lab_touch(generation,point,down)}
     fn lab_input(&self,generation:u64,action:crate::lab::InputAction)->bool{self.inner.lab_input(generation,action)}
     fn lab_request_keyframe(&self) -> bool { self.inner.lab_request_keyframe() }
+    fn hevc_decoder_ready(&self, ready: bool) { self.inner.hevc_decoder_ready(ready); }
     fn native_touch_capture_ready(&self, ready: bool) { self.inner.native_touch_capture_ready(ready); }
     fn multitouch_active(&self, generation: u64) -> bool { self.inner.multitouch_active(generation) }
     fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool { self.inner.send_multitouch(generation, report) }
@@ -929,7 +935,16 @@ fn run_source_combined(
         #[cfg(not(target_os = "linux"))]
         inhibitor.set_window_hint(title, None);
     }
-    let mut decoder = LiveDecoder::new((dw, dh))?;
+    let allow_hevc = ui.as_deref().is_none_or(|p| p.settings().allow_hevc)
+        && std::env::var_os("CATPLAY_HEVC").is_none_or(|v| v != "0");
+    let mut decoder = LiveDecoder::new((dw, dh), allow_hevc)?;
+    // Revocation also runs on early error returns, not just normal exit.
+    struct HevcReadyGuard<'a>(&'a dyn PresentationSource);
+    impl Drop for HevcReadyGuard<'_> {
+        fn drop(&mut self) { self.0.hevc_decoder_ready(false); }
+    }
+    let _hevc_ready_guard = HevcReadyGuard(source.as_ref());
+    source.hevc_decoder_ready(decoder.enable_hevc_if_available(allow_hevc));
     eprintln!("video_backend: {}", decoder.backend());
     #[cfg(windows)]
     let mut gpu_presenter = decoder.presenter(windows::Win32::Foundation::HWND(window.get_window_handle()), window.get_size())?;
@@ -1085,12 +1100,12 @@ fn run_source_combined(
                     }
                     action
                 } else { crate::ui::UiAction::None };
-                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((k, false))))
-                    .chain(setting_repeats.iter().map(|k| Some((k, true)))) {
+                for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((settings_window.as_ref().map_or_else(|| crate::ui::UiKey::from(*k), |tool| tool.key_with_modifiers(*k)), false))))
+                    .chain(setting_repeats.iter().map(|k| Some((crate::ui::UiKey::from(*k), true)))) {
                     let action=match input {
                         None => mouse_action,
-                        Some((key,true)) => panel.handle_key_repeat((*key).into()),
-                        Some((key,false)) => panel.handle_key((*key).into()),
+                        Some((key,true)) => panel.handle_key_repeat(key),
+                        Some((key,false)) => panel.handle_key(key),
                     };
                     if action == crate::ui::UiAction::SettingsChanged { crate::diagnostics::set_level(panel.settings().log_level); }
                     match action {

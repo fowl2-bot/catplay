@@ -104,3 +104,10 @@ impl Device {
         }
     }
 }
+
+#[cfg(test)]
+impl Device {
+    pub(crate) fn clone_for_benchmark(&self) -> Self {
+        Self {manager:self.manager.clone(),device:self.device.clone(),context:self.context.clone(),staging:None}
+    }
+}
