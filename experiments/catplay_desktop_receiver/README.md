@@ -86,3 +86,32 @@ Actual Windows receiver link depends on follow-up portability beyond the
 approved initial patch. Real wireless interoperability remains separately
 gated. No claim of production-grade rendering, audio device validation or real
 CarPlay pairing. No live audio/radio/device changes performed.
+
+### Offline multi-receiver presentation (#839)
+
+`split_binding::SplitBinding` is an offline CPU reference adapter for two
+independent, existing `Desktop` receiver objects. Each slot owns its
+H.264 decoder, one due raster and at most one pending decoded raster.
+Binding rejects aliases of the same receiver; the caller owns transport
+lifecycle and exclusive consumption of each receiver's video queue.
+A new receiver or generation receives a new pane incarnation even when
+receiver-local numeric IDs overlap. HID uses the actual receiver's
+generation-fenced input methods; revocation removes the old raster,
+focus and contact without routing a release to a new receiver.
+
+The adapter is single-presentation-thread and polls at most one access
+unit per source per tick. Deadlines are source-local, so a future frame
+does not prevent servicing the other slot. This is not yet a production
+native compositor: independent asynchronous decoder workers, native
+multi-pointer capture, final-submit revalidation, HEVC/GPU rendering and
+audio/mic arbitration are separate integration work. No radio or devices
+are opened by the adapter or its integration test. Existing single-phone
+startup is untouched.
+
+```sh
+scripts/test-desktop-receiver.sh --test stability_harness split_binding_real_receivers_protocol_to_hid -- --nocapture
+```
+
+The test drives genuine encoded frames through two real receiver screen
+sinks, then decodes and composes their independent queues and verifies
+the actual serialized HID commands on separate in-process RTSP drains.
