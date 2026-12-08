@@ -396,6 +396,7 @@ async fn tick(m: &mut CarManager) {
     let _ = m.pending_screen_setup.sleep().now_or_never();
     let _ = m.pending_mirror_drain.sleep().now_or_never();
     let _ = m.pending_phone_drain.sleep().now_or_never();
+    let _ = m.alt_screen.sleep().now_or_never();
     let _ = m.pending_mirror_setup.sleep().now_or_never();
     let _ = m.pending_audio_anchors.sleep().now_or_never();
     let _ = m.pending_mirror_cleanup.sleep().now_or_never();
@@ -1012,4 +1013,76 @@ async fn relay_dropped_drain_is_not_admission_acknowledgement() {
     drop(f.manager);
     assert!(source.retired());
     assert!(result.await.is_err());
+}
+
+#[tokio::test]
+async fn relay_replacement_waits_for_actual_alt_screen_teardown_ack() {
+    let mut f = fixture().await;
+    let _normal = normal_screen(&mut f).await;
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, tasks_rx) = mpsc::unbounded();
+        let (close, close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+                None, clock, tasks, "lo", false, close,
+            ),
+        );
+        (handle, tasks_rx, close_rx)
+    };
+    let a = PhoneSession::default();
+    let b = PhoneSession::default();
+    let (ha, _ta, _ca) = make_handle();
+    let (hb, _tb, _cb) = make_handle();
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: ha, admitted },
+    });
+    assert!(result.await.unwrap().is_ok());
+    let (_alt_tx, channel) = mpsc::unbounded();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::AltScreenChannel { channel, uuid: Some("fixture".into()) },
+    });
+    let request = car_request(&mut f, RtspMethod::Setup).await;
+    let setup = request.setup.unwrap();
+    let [StreamDescription::Screen(screen)] = setup.streams.as_slice() else {
+        panic!("expected alternate screen setup");
+    };
+    assert_eq!(screen.stream_type, StreamType::AltScreen);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    request.reply.send(Some(SetupResponse {
+        streams: vec![StreamDescriptionResponse::new_screen(
+            StreamType::AltScreen, listener.local_addr().unwrap().port(),
+        )],
+    })).unwrap();
+    let (mut old_screen, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    drive(&mut f.manager, |m| m.alt_screen.status_state() == crate::status::DisplayState::Active).await;
+
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(), action: TxAdapterAction::IphoneDisconnected,
+    });
+    let (admitted, mut result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: b.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: hb, admitted },
+    });
+    let teardown = car_request(&mut f, RtspMethod::Teardown).await;
+    assert_eq!(teardown.teardown.as_ref().unwrap().streams[0].stream_type, StreamType::AltScreen);
+    expect_screen_eof(&mut old_screen).await;
+    for _ in 0..4 {
+        tick(&mut f.manager).await;
+        assert!(f.manager.phone_source.is_none());
+        assert!(f.manager.pending_phone_drain.is_some());
+        assert!(f.manager.pending_phone_admission.is_some());
+        assert!((&mut result).now_or_never().is_none());
+    }
+    assert!(f.requests.try_recv().is_err());
+    teardown.reply.send(None).unwrap();
+    drive(&mut f.manager, |m| m.pending_phone_drain.is_none()).await;
+    assert!(result.await.unwrap().is_ok());
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&b));
+    assert!(a.retired());
+    assert!(!b.retired());
 }
