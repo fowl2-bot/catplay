@@ -155,10 +155,16 @@ def main() -> None:
                             raise RuntimeError(f"{name}: expected {wanted_codec} stream, got {actual_codec}")
                         if idrs != wanted_idrs:
                             raise RuntimeError(f"{name}: expected {wanted_idrs} IDR pictures, got {idrs}")
-                        result = subprocess.run([ns.ffmpeg, "-v", "info", "-i", str(output), "-f", "rawvideo",
-                                                 "-pixel_format", "yuv420p", "-video_size", f"{W}x{H}", "-framerate", str(FPS),
-                                                 "-i", str(source_yuv), "-lavfi", "[0:v][1:v]ssim", "-frames:v", str(FRAMES),
-                                                 "-f", "null", "-"], check=True, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        ssim_args = [ns.ffmpeg, "-v", "info", "-i", str(output), "-f", "rawvideo",
+                                     "-pixel_format", "yuv420p", "-video_size", f"{W}x{H}", "-framerate", str(FPS),
+                                     "-i", str(source_yuv), "-lavfi", "[0:v][1:v]ssim", "-frames:v", str(FRAMES),
+                                     "-f", "null", "-"]
+                        try:
+                            result = subprocess.run(ssim_args, check=True, text=True,
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        except subprocess.CalledProcessError as exc:
+                            detail = (exc.stderr or "").strip()
+                            raise RuntimeError(f"command failed with exit {exc.returncode}: {ssim_args!r}\n{detail}") from exc
                         ssim_line = next((line.strip() for line in result.stderr.splitlines() if "SSIM Y:" in line), None)
                         if ssim_line is None or "All:nan" in ssim_line:
                             raise RuntimeError(f"{name}: SSIM filter did not produce a finite summary")
