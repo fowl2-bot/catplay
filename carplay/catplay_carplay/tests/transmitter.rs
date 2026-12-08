@@ -183,6 +183,7 @@ async fn setups_video_audio_streams() {
         width: 1920,
         height: 1080,
         respect_timestamps: true,
+        view_rect: None,
     };
 
     let mut _transmitter = AirPlayTransmitterImpl::connect(bootstrap).await.unwrap();
