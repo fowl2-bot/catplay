@@ -353,7 +353,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 gadget
             };
-            let mut receiver = None;
+            let mut receiver: Option<catplay_util::Reconciler<CarPlayWirelessGadget<catplay_desktop_receiver::Receiver>>> = None;
             let mut pair_retry = pair_retry::PairRetry::default();
             let mut policy = settings::ReconnectPolicy::default();
             let mut last_blocked = None;
