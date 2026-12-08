@@ -116,6 +116,31 @@ class BuildContainerTests(unittest.TestCase):
         self.assertTrue(copied)
         self.assertTrue(copied <= included)
 
+    def test_sccache_defaults_are_used_for_all_build_modes(self):
+        self.fake_cargo(textwrap.dedent(r"""
+            [[ "$RUSTC_WRAPPER" == sccache ]]
+            [[ "$SCCACHE_DIR" == "$CACHE_ROOT/sccache" ]]
+            [[ "$SCCACHE_CACHE_SIZE" == 10G ]]
+            [[ -d "$SCCACHE_DIR" ]]
+            printf '%s %s\n' "$1" "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER:-}"
+        """))
+        for mode in ("linux", "xwin", "msvc"):
+            with self.subTest(mode=mode):
+                result = self.run_backend(mode, "build")
+                self.assertIn("build", result.stdout)
+
+    def test_sccache_settings_can_be_overridden(self):
+        self.fake_cargo(textwrap.dedent(r"""
+            [[ "$RUSTC_WRAPPER" == custom-wrapper ]]
+            [[ "$SCCACHE_DIR" == "$CACHE_ROOT/custom-cache" ]]
+            [[ "$SCCACHE_CACHE_SIZE" == 2G ]]
+        """))
+        self.run_backend("linux", "build", env={
+            "RUSTC_WRAPPER": "custom-wrapper",
+            "SCCACHE_DIR": str(self.cache / "custom-cache"),
+            "SCCACHE_CACHE_SIZE": "2G",
+        })
+
     def run_backend(self, *args, env=None, check=True, timeout=30):
         e = self.env.copy()
         if env:

@@ -6,6 +6,7 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 CACHE_ROOT=${CACHE_ROOT:-/cache}
 MSVC_ROOT=${MSVC_ROOT:-/msvc}
 export CARGO_HOME="$CACHE_ROOT/cargo" XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE_ROOT/xwin}" WINEPREFIX="${WINEPREFIX:-$CACHE_ROOT/wine}" WINEDEBUG="${WINEDEBUG:--all}"
+export SCCACHE_DIR="${SCCACHE_DIR:-$CACHE_ROOT/sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
 export PATH=/opt/cargo/bin:$PATH
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_ROOT/xwin-cache}"
 export XWIN_ARCH=${XWIN_ARCH:-x86_64}
@@ -78,13 +79,14 @@ repair_wine_temp() {
 }
 
 case "$mode" in
-  linux) exec cargo "$@";;
+  linux) export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"; exec cargo "$@";;
   xwin)
     [[ -f "$CACHE_ROOT/license-accepted" ]] || { echo 'Run catplay-build init-msvc --accept-license after reviewing Microsoft terms.' >&2; exit 2; }
     # cargo-xwin writes shared xwin/cmake toolchain files on every build and may
     # provision/repair the SDK; hold a separate exclusive Xwin lock for the whole
     # invocation. This is independent from the MSVC/Wine lock.
     lock_xwin
+    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     exec cargo xwin "$@" --target x86_64-pc-windows-msvc;;
   msvc)
     lock_msvc
@@ -115,6 +117,7 @@ set(CMAKE_MT "$MSVC_ROOT/bin/x64/mt")
 EOF
     export CMAKE_GENERATOR_x86_64_pc_windows_msvc=Ninja
     export CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc="$toolchain"
+    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     exec cargo "$@" --target x86_64-pc-windows-msvc;;
   init-msvc)
     lock_msvc
@@ -131,6 +134,7 @@ EOF
     # Shell can mutate both caches. Fixed lock ordering: MSVC/Wine, then Xwin.
     lock_msvc
     lock_xwin
+    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
     if [[ $# -eq 0 ]]; then exec bash; else exec "$@"; fi;;
   *) echo 'usage: catplay-build {linux|xwin|msvc|init-msvc|shell} [arguments]' >&2; exit 2;;
 esac
