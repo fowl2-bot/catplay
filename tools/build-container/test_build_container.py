@@ -117,12 +117,13 @@ class BuildContainerTests(unittest.TestCase):
         self.assertTrue(copied <= included)
 
     def test_sccache_defaults_are_used_for_all_build_modes(self):
+        write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         self.fake_cargo(textwrap.dedent(r"""
             [[ "$RUSTC_WRAPPER" == sccache ]]
             [[ "$SCCACHE_DIR" == "$CACHE_ROOT/sccache" ]]
             [[ "$SCCACHE_CACHE_SIZE" == 10G ]]
             [[ -d "$SCCACHE_DIR" ]]
-            printf '%s %s\n' "$1" "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER:-}"
+            printf '%s\n' "$*"
         """))
         for mode in ("linux", "xwin", "msvc"):
             with self.subTest(mode=mode):
