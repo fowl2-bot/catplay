@@ -222,6 +222,7 @@ struct HardwareEncoder {
     submitted:Vec<(u64,Instant)>,
     completed:Vec<(u64,std::time::Duration,usize)>,
     format_changes:u32,
+    encoded_samples:Vec<IMFSample>,
 }
 impl HardwareEncoder {
     fn new(gpu:&Device)->Result<Self>{
@@ -269,7 +270,7 @@ impl HardwareEncoder {
             let events=transform.cast::<IMFMediaEventGenerator>()?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
-            Ok(Self{transform,events,input_id:ins[0],output_id:outs[0],submitted:Vec::new(),completed:Vec::new(),format_changes:0})
+            Ok(Self{transform,events,input_id:ins[0],output_id:outs[0],submitted:Vec::new(),completed:Vec::new(),format_changes:0,encoded_samples:Vec::new()})
         }
     }
     fn event(&self,deadline:Instant)->Result<u32>{
@@ -331,8 +332,45 @@ impl HardwareEncoder {
             let index=self.submitted.iter().position(|(t,_)|*t==ts).ok_or("unexpected encoder timestamp")?;
             let (_,begin)=self.submitted.remove(index);
             self.completed.push((ts,begin.elapsed(),size));
+            self.encoded_samples.push(sample);
             Ok(())
         }
+    }
+    // Re-decode the compressed output after timing; no GPU pixel readback
+    // or software decoding contributes to the measured pipeline.
+    fn verify_encoded(&self)->Result<()> {
+        use openh264::formats::YUVSource;
+        let mut decoder=openh264::decoder::Decoder::new()?;
+        let mut count=0;
+        for sample in &self.encoded_samples {
+            let bytes=unsafe {
+                let buffer=sample.ConvertToContiguousBuffer()?;
+                let mut data=std::ptr::null_mut();
+                let mut len=0;
+                buffer.Lock(&mut data,None,Some(&mut len))?;
+                let bytes=if data.is_null() || len==0 || len as usize>MAX_BUFFER {
+                    None
+                }else{Some(std::slice::from_raw_parts(data,len as usize).to_vec())};
+                buffer.Unlock()?;
+                bytes.ok_or("invalid compressed output buffer")?
+            };
+            if let Some(frame)=decoder.decode(&bytes)? {
+                if frame.dimensions()!=(OW as usize,OH as usize) {
+                    return Err("unexpected encoded output dimensions".into());
+                }
+                let (stride,_,_)=frame.strides();
+                let row=stride*(OH as usize/2);
+                let left=frame.y()[row+OW as usize/4];
+                let right=frame.y()[row+3*OW as usize/4];
+                if u16::from(right)<=u16::from(left)+60 {
+                    return Err("encoded output missing distinct input halves".into());
+                }
+                count+=1;
+            }
+        }
+        println!("encoded visual verification: {count}/{} decoded frames",self.encoded_samples.len());
+        if count!=self.encoded_samples.len() {return Err("encoded output did not decode every frame".into());}
+        Ok(())
     }
     fn wait_input(&mut self)->Result<()> {
         let deadline=Instant::now()+std::time::Duration::from_secs(5);
@@ -408,4 +446,5 @@ fn shared_device_decode_compose_encode() {
     println!("decode_compose_encode pairs={paired} encoded={} bytes={bytes} fps={:.1} mean_ms={:.3} p95_ms={:.3} max_ms={:.3}",
         encoder.completed.len(),paired as f64/elapsed.as_secs_f64(),latencies.iter().sum::<f64>()/paired as f64,latencies[(paired as usize*95).div_ceil(100)-1],latencies[paired as usize-1]);
     mixer.verify(&gpu).unwrap();
+    encoder.verify_encoded().unwrap();
 }
