@@ -10,6 +10,7 @@ mod surface;
 mod yuv_shadow_buffer;
 
 pub mod libyuv;
+pub mod nv12_composition;
 
 pub use asset_cache::*;
 pub use canvas::*;
