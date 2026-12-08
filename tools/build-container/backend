@@ -6,12 +6,13 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 CACHE_ROOT=${CACHE_ROOT:-/cache}
 MSVC_ROOT=${MSVC_ROOT:-/msvc}
 export CARGO_HOME="$CACHE_ROOT/cargo" XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE_ROOT/xwin}" WINEPREFIX="${WINEPREFIX:-$CACHE_ROOT/wine}" WINEDEBUG="${WINEDEBUG:--all}"
+export SCCACHE_DIR="${SCCACHE_DIR:-$CACHE_ROOT/sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
 export PATH=/opt/cargo/bin:$PATH
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_ROOT/xwin-cache}"
 export XWIN_ARCH=${XWIN_ARCH:-x86_64}
 export XDG_RUNTIME_DIR=/tmp/catplay-runtime-$(id -u)
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-mkdir -p "$CARGO_HOME" "$XWIN_CACHE_DIR" "$HOME"
+mkdir -p "$CARGO_HOME" "$XWIN_CACHE_DIR" "$SCCACHE_DIR" "$HOME"
 
 msvc_lock="$CACHE_ROOT/msvc.lock"
 xwin_lock="$CACHE_ROOT/xwin.lock"
@@ -76,6 +77,11 @@ repair_wine_temp() {
     fi
   done
 }
+
+# Shared sccache default for every mode that runs Cargo. An explicit
+# RUSTC_WRAPPER from the caller is kept. The interactive shell is excluded so
+# its commands run without the wrapper unless the caller sets one.
+case "$mode" in linux|xwin|msvc) export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}";; esac
 
 case "$mode" in
   linux) exec cargo "$@";;

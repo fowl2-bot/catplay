@@ -38,6 +38,10 @@ Xwin retrieves its own SDK layout; deduplication has not been validated.
 
 Builds default to two jobs. Override with CARGO_BUILD_JOBS. Private caches
 and outputs live under ${XDG_DATA_HOME:-$HOME/.local/share}/catplay-build.
+The linux, xwin and msvc modes use sccache as RUSTC_WRAPPER with its cache in
+the private cache directory (SCCACHE_DIR, default /cache/sccache, size limit
+SCCACHE_CACHE_SIZE, default 10G). An explicit RUSTC_WRAPPER overrides the
+default. The interactive shell does not set a wrapper.
 Targets are separated by absolute project path and backend. Only the selected
 checkout and private build caches are mounted; no host-wide home mount or
 hardware devices. Run only trusted source code because it can modify its
