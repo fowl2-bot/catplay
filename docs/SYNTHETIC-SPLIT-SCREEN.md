@@ -90,3 +90,41 @@ longer current. These are reference UI-thread checks, not an atomic
 presentation fence against an asynchronous device; the real receiver adapter
 must also validate identity at its HID and frame boundaries. No device or
 radio access is added.
+
+### Optional purpose-aware playback policy (#837)
+
+`split_audio` computes a bounded, deterministic two-source stereo PCM
+mix plan. The inputs are receiver-local mixed PCM (already converted to
+the same sample rate) and observed effective activity, not stream
+negotiation alone. Exclusive selection is the default. No valid selection
+means silence. Opt-in purpose-aware playback uses:
+
+- One active known source: unity gain.
+- Two media sources or two prompts: half gain each.
+- Prompt and media: 3/4 prompt, 1/4 media.
+- One active call/speech interaction: foreground exclusively.
+- Two active calls/speech interactions: explicit selected source only.
+- Unknown active purpose: exclusive selection, with no automatic fallback.
+
+The sum of nonnegative Q15 gains never exceeds unity, including full-scale
+PCM. Invalid buffer geometry yields silence; mixing is allocation-free.
+The adapter must independently fence source/session/grant identity before
+reading and before submitting the combined buffer. This policy is not a
+grant, does not open a device, and does not change microphone ownership.
+
+Map negotiated Media, Telephony, SpeechRecognition, Alert, Default and
+Compatibility audio types plus main/alt resource ownership, phone-call,
+speech and turn-by-turn mode evidence into effective activity only when
+PCM/activity evidence supports it. Negotiated but idle media must not
+duck another source. Unknown or conflicting signals are conservative;
+there is no assumption that all alt audio is navigation. Receiver-local
+main/alt mixing stays intact: a prompt may attenuate the peer's whole
+receiver mix, not an individual stream inside it.
+
+Integration follows the exclusive speaker/microphone baseline (#836,
+#875). Keep per-source converters and queues bounded, add activity
+hysteresis and gain ramping at the callback adapter, and validate
+revocation before output. Microphone fan-out is deliberately excluded:
+separate explicit per-destination capture consent/grants, echo reference
+and mix-minus isolation must precede any shared capture experiment.
+No playback signal should be injected into phone capture by default.
