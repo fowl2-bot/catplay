@@ -14,11 +14,11 @@ pub use server::*;
 pub use server_wireless::*;
 pub use wireless_identity::*;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod shared_activation;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod shared_wireless;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use shared_wireless::*;
 #[cfg(all(feature = "usb-host", target_os = "linux"))]
 mod host_ncm_linux;

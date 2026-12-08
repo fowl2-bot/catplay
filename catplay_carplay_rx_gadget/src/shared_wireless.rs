@@ -221,6 +221,7 @@ impl PreparedWirelessReceivers {
     // A subsequent physical-validation entry point must own this group and
     // drive readiness, listener health, enrollment and teardown events.
     #[allow(dead_code)]
+    #[cfg(windows)]
     async fn activate_candidate(self) -> io::Result<Self> {
         self.validate_activation()?;
         let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
