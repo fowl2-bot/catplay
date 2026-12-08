@@ -283,6 +283,21 @@ impl AirPlayReceiver {
         Ok(self)
     }
 
+    /// Offline construction hook for an explicitly enrolled CarPlay peer.
+    /// This does not enable any listener or shared wireless activation.
+    pub fn with_pinned_carplay_controller(mut self, controller: uuid::Uuid, key: [u8; 32]) -> RtspResult<Self> {
+        if self.profile != AirPlayReceiverProfile::CarPlay || self.sink_had_init {
+            return Err(RtspError::ProtocolViolation("pinned CarPlay requires a fresh CarPlay receiver"));
+        }
+        self.pairing = PairingHelperRx::new_verify_only_pinned(self.homekit.clone(), controller, key)?;
+        self.state = AirPlayReceiverState::Pairing;
+        Ok(self)
+    }
+
+    fn pinned_carplay(&self) -> bool {
+        self.profile == AirPlayReceiverProfile::CarPlay && self.pairing.is_verify_only()
+    }
+
     /// Opt-in, single-use receiver handoff for a trusted local owner.
     /// The legacy constructor remains unable to negotiate mirror media.
     pub fn with_verified_mirror_offer(
@@ -461,7 +476,34 @@ impl AirPlayReceiver {
     pub async fn process_request(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
         let (method, url) = (req.method, req.url.clone());
 
-        if self.pairing.is_verify_only() {
+        if self.pinned_carplay() {
+            if matches!(self.state, AirPlayReceiverState::Closed(_)) {
+                return Err(RtspError::Closed);
+            }
+            // Discovery remains available before pairing. Neither discovery
+            // nor MFi accessory authentication establishes controller identity.
+            if matches!(method, Get | Post) && url == "/info" {
+                return self.respond_info(req, resp).await;
+            }
+            if method == Options {
+                self.respond_options(req, resp);
+                return Ok(());
+            }
+            if !self.pairing.allow_unpaired(req) {
+                return Err(RtspError::NotEncrypted);
+            }
+            if method == Post && url == "/pair-verify" {
+                return self.pairing.respond_pair_verify(req, resp).await;
+            }
+            if self.pairing.verified_controller().is_none() {
+                return Err(RtspError::NotEncrypted);
+            }
+            if method == Post && matches!(url.as_str(), "/pair-setup" | "/auth-setup" | "/fp-setup") {
+                return Err(HttpStatus::Forbidden.into());
+            }
+        }
+
+        if self.pairing.is_verify_only() && !self.pinned_carplay() {
             if matches!(self.state, AirPlayReceiverState::Closed(_)) {
                 return Err(RtspError::Closed);
             }
@@ -796,7 +838,7 @@ impl AirPlayReceiver {
     }
 
     async fn respond_info(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
-        let restricted = self.pairing.is_verify_only();
+        let restricted = self.pairing.is_verify_only() && !self.pinned_carplay();
         let bon = if restricted {
             Self::restricted_bonjour(
                 self.homekit.clone(),
@@ -1379,6 +1421,32 @@ mod tests {
         let mut resp = RtspResponse::new(None, HttpStatus::Ok);
         let result = receiver.process_request(&req, &mut resp).await;
         (result, resp.status)
+    }
+
+    #[tokio::test]
+    async fn pinned_carplay_preserves_discovery_but_denies_unverified_setup() {
+        let receiver = carplay_receiver();
+        let id = uuid::Uuid::from_bytes([1; 16]);
+        let key = [2; 32];
+        receiver.homekit.add_paired(id, key).unwrap();
+        let mut receiver = receiver.with_pinned_carplay_controller(id, key).unwrap();
+        assert!(receiver.strict_control());
+        assert!(receiver.features.contains(AirPlayFeature::CAR));
+        assert_eq!(send(&mut receiver, RtspRequest::new(Get, "/info")).await.0, Ok(()));
+        for (method, url) in [(Setup, "rtsp://fixture"), (Record, "rtsp://fixture"),
+            (Post, "/command"), (Post, "/pair-setup"), (Post, "/auth-setup"), (Post, "/fp-setup")] {
+            assert_eq!(send(&mut receiver, RtspRequest::new(method, url)).await.0, Err(RtspError::NotEncrypted));
+        }
+        assert!(!receiver.sink_had_init);
+        assert!(receiver.lock.is_none());
+    }
+
+    #[test]
+    fn pinned_carplay_rejects_stale_snapshot() {
+        let receiver = carplay_receiver();
+        let id = uuid::Uuid::from_bytes([1; 16]);
+        receiver.homekit.add_paired(id, [3; 32]).unwrap();
+        assert!(receiver.with_pinned_carplay_controller(id, [2; 32]).is_err());
     }
 
     #[tokio::test]
