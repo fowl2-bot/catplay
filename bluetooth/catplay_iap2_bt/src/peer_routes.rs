@@ -3,6 +3,44 @@ use std::collections::HashMap;
 use std::io;
 use macaddr::MacAddr6;
 
+#[cfg(any(windows, target_os = "linux"))]
+use catplay_iap2_client::{CsmSession, CsmSessionCallback};
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::{Arc, Mutex};
+
+#[cfg(any(windows, target_os = "linux"))]
+/// Explicit, revocable Bluetooth peer route. A Bluetooth address selects
+/// a session factory; it does not authenticate the AirPlay controller.
+#[derive(Clone)]
+pub struct BluetoothPeerRoute {
+    peer: MacAddr6,
+    pub(crate) csm: CsmSessionCallback,
+    pub(crate) live: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) permit: Arc<tokio::sync::Semaphore>,
+    pub(crate) last_connect: Arc<Mutex<Option<MacAddr6>>>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl BluetoothPeerRoute {
+    pub fn new<T: CsmSession, F: Fn() -> T + Send + Sync + 'static>(peer: MacAddr6, csm: F) -> Self {
+        Self {
+            peer,
+            csm: Arc::new(move || Box::new(csm())),
+            live: tokio::sync::watch::channel(true).0,
+            #[cfg(target_os = "linux")]
+            permit: Arc::new(tokio::sync::Semaphore::new(1)),
+            last_connect: Default::default(),
+        }
+    }
+
+    pub fn peer(&self) -> MacAddr6 { self.peer }
+    /// One-way revocation; does not stop other peer routes.
+    pub fn deactivate(&self) { self.live.send_replace(false); }
+    pub fn is_active(&self) -> bool { *self.live.borrow() }
+    pub fn last_connected(&self) -> Option<MacAddr6> { *self.last_connect.lock().unwrap() }
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerRoutes<T>(HashMap<MacAddr6, T>);
 

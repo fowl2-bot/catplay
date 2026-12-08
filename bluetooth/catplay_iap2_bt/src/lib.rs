@@ -1,5 +1,7 @@
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod peer_routes;
+#[cfg(any(windows, target_os = "linux"))]
+pub use peer_routes::BluetoothPeerRoute;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

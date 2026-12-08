@@ -1,4 +1,4 @@
-use super::{registration_admitted, while_registration_live};
+use super::{BluetoothPeerRoute, registration_admitted, while_registration_live, peer_routes::PeerRoutes};
 use std::{io, str::FromStr};
 use std::{net::TcpStream, os::fd::OwnedFd, sync::Mutex};
 use std::{sync::Arc, time::Duration};
@@ -53,6 +53,13 @@ fn prepare_rfcomm_socket(fd: OwnedFd) -> io::Result<tokio::net::TcpStream> {
     tokio::net::TcpStream::from_std(socket)
 }
 
+// Conservative initial embedded limit; not a measured hardware capacity.
+const MAX_ROUTED_PEERS: usize = 2;
+
+fn peer_admitted(routes: Option<&PeerRoutes<BluetoothPeerRoute>>, peer: MacAddr6) -> bool {
+    routes.is_none_or(|routes| routes.get(peer).is_some_and(BluetoothPeerRoute::is_active))
+}
+
 pub struct BluetoothManager {
     hcihacks: bool,
     carplay: bool,
@@ -63,7 +70,8 @@ pub struct BluetoothManager {
     adapter: String,
     bluez: Option<BluezManager>,
     kernel: Option<KernelController>,
-    csm: CsmSessionCallback,
+    csm: Option<CsmSessionCallback>,
+    routes: Option<PeerRoutes<BluetoothPeerRoute>>,
 
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
     registration_live: tokio::sync::watch::Sender<bool>,
@@ -79,7 +87,25 @@ impl BluetoothManager {
         csm: F,
     ) -> Self {
         let csm: CsmSessionCallback = Arc::new(move || Box::new(csm()));
+        Self::with_factory(server, hcihacks, carplay, adapter, Some(csm), None)
+    }
 
+    /// Experimental kernel-only registration. No default factory or radio operations.
+    pub fn new_routed(server: bool, adapter: &str, routes: Vec<BluetoothPeerRoute>) -> BluetoothResult<Self> {
+        if server {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "routed kernel Bluetooth supports accessory mode only").into());
+        }
+        if routes.len() > MAX_ROUTED_PEERS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many embedded Bluetooth peer routes").into());
+        }
+        let routes = PeerRoutes::new(routes.into_iter().map(|route| (route.peer(), route)))?;
+        Ok(Self::with_factory(false, true, true, adapter, None, Some(routes)))
+    }
+
+    fn with_factory(
+        server: bool, hcihacks: bool, carplay: bool, adapter: &str,
+        csm: Option<CsmSessionCallback>, routes: Option<PeerRoutes<BluetoothPeerRoute>>,
+    ) -> Self {
         Self {
             server,
             hcihacks,
@@ -91,6 +117,7 @@ impl BluetoothManager {
             bluez: None,
             kernel: None,
             csm,
+            routes,
             last_connect: Default::default(),
             registration_live: tokio::sync::watch::channel(false).0,
             admission: Arc::new(|| true),
@@ -149,7 +176,11 @@ impl BluetoothManager {
     }
 
     pub async fn start_with_alias(&mut self, alias: &str) -> BluetoothResult<()> {
-        if configured_backend()? == BluetoothBackend::Kernel {
+        let backend = configured_backend()?;
+        if self.routes.is_some() && backend != BluetoothBackend::Kernel {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "routed Bluetooth requires kernel backend").into());
+        }
+        if backend == BluetoothBackend::Kernel {
             if self.server || !self.carplay || !self.hcihacks {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "kernel Bluetooth supports CarPlay accessory mode only").into());
             }
@@ -275,6 +306,10 @@ impl BluetoothManager {
                 adapter: self.adapter.clone(),
                 registration: self.registration_live.subscribe(),
                 admission: self.admission.clone(),
+                peer_admission: {
+                    let routes = self.routes.clone();
+                    Arc::new(move |peer| peer_admitted(routes.as_ref(), peer))
+                },
             });
         }
         self.bluez.as_ref()?.iap2_pager().map(BluetoothPager::Bluez)
@@ -333,14 +368,25 @@ impl BluetoothManager {
         let registration = self.registration_live.subscribe();
         let admission = self.admission.clone();
         let csm = self.csm.clone();
+        let routes = self.routes.clone();
         let server = self.server;
         let handle = tokio::runtime::Handle::current();
         let last_connect = self.last_connect.clone();
         // Owner destruction (including radio failure) closes this channel.
         let lifetime = kernel.then(|| tokio::sync::watch::channel(()).0);
-        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let permits = Arc::new(tokio::sync::Semaphore::new(if routes.is_some() { MAX_ROUTED_PEERS } else { 8 }));
         move |conn| {
             if !registration_admitted(&registration, admission.as_ref()) { return false; }
+            // Acquire the per-peer permit before scheduling any work.
+            let (csm, route, route_permit, last_connect) = if let Some(routes) = &routes {
+                let Some(route) = routes.get(conn.peer) else { return false; };
+                if !route.is_active() { return false; }
+                let Ok(permit) = route.permit.clone().try_acquire_owned() else { return false; };
+                (route.csm.clone(), Some(route.live.subscribe()), Some(permit), route.last_connect.clone())
+            } else {
+                let Some(csm) = &csm else { return false; };
+                (csm.clone(), None, None, last_connect.clone())
+            };
             let permit = if kernel {
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     warn!("Kernel Bluetooth session limit reached");
@@ -355,7 +401,7 @@ impl BluetoothManager {
                     return false;
                 }
             };
-            if !registration_admitted(&registration, admission.as_ref()) { return false; }
+            if !registration_admitted(&registration, admission.as_ref()) || route.as_ref().is_some_and(|live| !*live.borrow()) { return false; }
             let previous = last_connect.lock().unwrap().replace(conn.peer);
             if previous == Some(conn.peer) {
                 info!("Bluetooth iAP2 reconnect from peer: {}", conn.peer);
@@ -364,17 +410,23 @@ impl BluetoothManager {
             }
             let registration = registration.clone();
             let admission = admission.clone();
-            let csm = csm.clone();
             let mut stopped = lifetime.as_ref().map(|owner| owner.subscribe());
             handle.spawn(async move {
                 let _permit = permit;
-                if !registration_admitted(&registration, admission.as_ref()) { return; }
+                let _route_permit = route_permit;
+                if !registration_admitted(&registration, admission.as_ref()) || route.as_ref().is_some_and(|live| !*live.borrow()) { return; }
                 let session = (csm)();
                 let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
                 let mut t = AsyncClientStream::new(task.0, task.1, socket);
                 while_registration_live(registration, async {
                     tokio::select! {
                         biased;
+                        _ = async {
+                            match route {
+                                Some(mut receiver) => { let _ = receiver.wait_for(|live| !*live).await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
                         _ = async {
                             match stopped.as_mut() {
                                 Some(receiver) => { let _ = receiver.changed().await; }
@@ -409,6 +461,7 @@ pub enum BluetoothPager {
         adapter: String,
         registration: tokio::sync::watch::Receiver<bool>,
         admission: Arc<dyn Fn() -> bool + Send + Sync>,
+        peer_admission: Arc<dyn Fn(MacAddr6) -> bool + Send + Sync>,
     },
 }
 
@@ -416,14 +469,15 @@ impl BluetoothPager {
     pub async fn connect(&self, adapter: &str, addr: &str, admit: impl Fn() -> bool + Send + Sync + 'static) -> BluetoothResult<()> {
         match self {
             Self::Bluez(pager) => Ok(pager.connect(adapter, addr, admit).await?),
-            Self::Kernel { owner, adapter: expected, registration, admission } => {
+            Self::Kernel { owner, adapter: expected, registration, admission, peer_admission } => {
                 if expected != adapter {
                     return Err(BluetoothError::InvalidAdapter(adapter.to_owned()));
                 }
                 let peer = MacAddr6::from_str(addr).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid Bluetooth peer address"))?;
                 let registration = registration.clone();
                 let admission = admission.clone();
-                let gate = Arc::new(move || registration_admitted(&registration, admission.as_ref()) && admit());
+                let peer_admission = peer_admission.clone();
+                let gate = Arc::new(move || registration_admitted(&registration, admission.as_ref()) && peer_admission(peer) && admit());
                 Ok(owner.invite_admitted(peer, gate).await?)
             }
         }
@@ -483,6 +537,73 @@ mod runtime_rfcomm_socket_tests {
         ] {
             assert!(!transient_hci_error(&err), "non-transient HCI failure retried: {err}");
         }
+    }
+
+    #[test]
+    fn routed_configuration_rejects_empty_duplicate_and_excess_peers() {
+        use catplay_iap2_client::CsmSessionCallbacks;
+        let route = |n| BluetoothPeerRoute::new(MacAddr6::new(2, 0, 0, 0, 0, n), CsmSessionCallbacks::noop);
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![]).is_err());
+        assert!(BluetoothManager::new_routed(true, "hci0", vec![route(1)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(1)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(2), route(3)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(2)]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn kernel_callback_routes_two_peers_and_revokes_independently() {
+        use catplay_iap2_client::CsmSessionCallbacks;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let peer = |n| MacAddr6::new(2, 0, 0, 0, 0, n);
+        let count_a = Arc::new(AtomicUsize::new(0));
+        let count_b = Arc::new(AtomicUsize::new(0));
+        let make_route = |n, count: Arc<AtomicUsize>| BluetoothPeerRoute::new(peer(n), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            CsmSessionCallbacks::noop()
+        });
+        let a = make_route(1, count_a.clone());
+        let b = make_route(2, count_b.clone());
+        let manager = BluetoothManager::new_routed(false, "hci0", vec![a.clone(), b.clone()]).unwrap();
+        manager.registration_live.send_replace(true);
+        let callback = manager.iap_callback(true);
+        // Real callback path, but local Unix socket pairs instead of Bluetooth.
+        let connect = |n| {
+            let (socket, remote) = UnixStream::pair().unwrap();
+            (callback(IapConnection::new(false, socket.into(), peer(n), peer(99))), remote)
+        };
+        let (accepted_a, _remote_a) = connect(1);
+        let (accepted_b, _remote_b) = connect(2);
+        assert!(accepted_a && accepted_b);
+        assert!(!connect(3).0);
+        assert!(!connect(1).0);
+        assert!(!connect(2).0);
+        assert_eq!(a.last_connected(), Some(peer(1)));
+        assert_eq!(b.last_connected(), Some(peer(2)));
+        assert!(manager.last_connect.lock().unwrap().is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count_a.load(Ordering::SeqCst) == 0 || count_b.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(count_a.load(Ordering::SeqCst), 1);
+        assert_eq!(count_b.load(Ordering::SeqCst), 1);
+
+        a.deactivate();
+        assert!(!peer_admitted(manager.routes.as_ref(), peer(1)));
+        assert!(peer_admitted(manager.routes.as_ref(), peer(2)));
+        assert!(!connect(1).0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while a.permit.available_permits() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(b.permit.available_permits(), 0);
+        assert!(!connect(3).0);
+        manager.registration_live.send_replace(false);
+        assert!(!connect(2).0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while b.permit.available_permits() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
     }
 
     use std::os::fd::{AsRawFd, OwnedFd};
