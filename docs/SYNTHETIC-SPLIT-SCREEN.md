@@ -78,3 +78,15 @@ This is a CPU reference path, not a change to the existing single-phone
 presentation. Native simultaneous physical touch, actual receiver sink
 binding, audio/mic capture gating and physical dual-phone acceptance
 are still separate work.
+
+The native preview now uses the shared `catplay_desktop::split_window::run`
+driver (#846), which accepts a backend implementing the existing router and
+frame-session contracts. Pointer starts use the last successfully submitted
+session, rather than whichever receiver happens to be active at input time.
+Focus loss, size/layout changes and local replacement commands cancel captured
+input; a held button/key cannot become a fresh action on a new pane. Before
+each native submit the driver erases rasters whose tagged sessions are no
+longer current. These are reference UI-thread checks, not an atomic
+presentation fence against an asynchronous device; the real receiver adapter
+must also validate identity at its HID and frame boundaries. No device or
+radio access is added.
