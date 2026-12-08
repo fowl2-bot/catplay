@@ -132,6 +132,25 @@ impl Mixer {
             Ok(())
         }
     }
+    // Each input is backed by a different texture, retained for the entire
+    // bounded run. Never overwrite an encoder-owned surface.
+    fn select_target(&mut self,gpu:&Device)->Result<()> {
+        unsafe {
+            let mut desc=D3D11_TEXTURE2D_DESC::default();
+            self.target.GetDesc(&mut desc);
+            let mut target=None;
+            gpu.device.CreateTexture2D(&desc,None,Some(&mut target))?;
+            let target=target.ok_or("encoder target")?;
+            let mut view=None;
+            self.vd.CreateVideoProcessorOutputView(&target,&self.en,&D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC{
+                ViewDimension:D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous:D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0{Texture2D:D3D11_TEX2D_VPOV{MipSlice:0}}
+            },Some(&mut view))?;
+            self.target=target;
+            self.output=view.ok_or("encoder target view")?;
+            Ok(())
+        }
+    }
     fn verify(&self,gpu:&Device)->Result<()> {
         unsafe {
             let mut desc=D3D11_TEXTURE2D_DESC::default();
@@ -191,4 +210,178 @@ fn shared_device_dual_decode_compose() {
     assert_eq!(completed,pairs);
     assert_eq!(da.take_stats().buffered,0);
     assert_eq!(db.take_stats().buffered,0);
+}
+
+// Hardware MFTs are asynchronous. Poll with bounded waits; never confuse
+// NeedInput with output availability, nor treat a successful submit as encode.
+struct HardwareEncoder {
+    transform:IMFTransform,
+    events:IMFMediaEventGenerator,
+    input_id:u32,
+    output_id:u32,
+    submitted:Vec<(u64,Instant)>,
+    completed:Vec<(u64,std::time::Duration,usize)>,
+}
+impl HardwareEncoder {
+    fn new(gpu:&Device)->Result<Self>{
+        unsafe {
+            let input=MFT_REGISTER_TYPE_INFO{guidMajorType:MFMediaType_Video,guidSubtype:MFVideoFormat_NV12};
+            let output=MFT_REGISTER_TYPE_INFO{guidMajorType:MFMediaType_Video,guidSubtype:MFVideoFormat_H264};
+            let mut raw=std::ptr::null_mut();let mut count=0;
+            MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,Some(&input),Some(&output),&mut raw,&mut count)?;
+            let mut selected=None;
+            if !raw.is_null() {
+                for i in 0..count as usize {
+                    if let Some(a)=raw.add(i).read() {
+                        if selected.is_none() { selected=a.ActivateObject::<IMFTransform>().ok(); }
+                    }
+                }
+                CoTaskMemFree(Some(raw.cast()));
+            }
+            let transform=selected.ok_or("no hardware H264 encoder MFT")?;
+            let attrs=transform.GetAttributes()?;
+            attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK,1)?;
+            if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0)==0 {
+                return Err("hardware encoder is not D3D11-aware".into());
+            }
+            let _=attrs.SetUINT32(&MF_LOW_LATENCY,1);
+            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,gpu.manager.as_raw() as usize)?;
+            let mut ins=[0];let mut outs=[0];
+            if let Err(e)=transform.GetStreamIDs(&mut ins,&mut outs) {
+                if e.code()!=windows::Win32::Foundation::E_NOTIMPL{return Err(e.into());}
+            }
+            let make_type=|subtype:&windows::core::GUID|->Result<IMFMediaType>{
+                let ty=MFCreateMediaType()?;
+                ty.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video)?;
+                ty.SetGUID(&MF_MT_SUBTYPE,subtype)?;
+                ty.SetUINT64(&MF_MT_FRAME_SIZE,(u64::from(OW)<<32)|u64::from(OH))?;
+                ty.SetUINT64(&MF_MT_FRAME_RATE,(60u64<<32)|1)?;
+                ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO,(1u64<<32)|1)?;
+                ty.SetUINT32(&MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive.0 as u32)?;
+                Ok(ty)
+            };
+            let out=make_type(&MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE,8_000_000)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_Main.0 as u32)?;
+            transform.SetOutputType(outs[0],&out,0)?;
+            transform.SetInputType(ins[0],&make_type(&MFVideoFormat_NV12)?,0)?;
+            let events=transform.cast::<IMFMediaEventGenerator>()?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
+            Ok(Self{transform,events,input_id:ins[0],output_id:outs[0],submitted:Vec::new(),completed:Vec::new()})
+        }
+    }
+    fn event(&self,deadline:Instant)->Result<u32>{
+        loop {
+            unsafe {
+                match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event)=>{event.GetStatus()?.ok()?;return Ok(event.GetType()?);}
+                    Err(e) if e.code()==MF_E_NO_EVENTS_AVAILABLE=>{}
+                    Err(e)=>return Err(e.into()),
+                }
+            }
+            if Instant::now()>=deadline{return Err("hardware encoder event timeout".into());}
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+    fn take_output(&mut self)->Result<()> {
+        unsafe {
+            let info=self.transform.GetOutputStreamInfo(self.output_id)?;
+            let provided=info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 !=0;
+            let sample=if provided{None}else{
+                if info.cbSize==0 || info.cbSize as usize>MAX_BUFFER{return Err("invalid encoder output allocation".into());}
+                let s=MFCreateSample()?;
+                s.AddBuffer(&MFCreateAlignedMemoryBuffer(info.cbSize,info.cbAlignment.saturating_sub(1))?)?;
+                Some(s)
+            };
+            let mut out=[MFT_OUTPUT_DATA_BUFFER{dwStreamID:self.output_id,pSample:ManuallyDrop::new(sample),dwStatus:0,pEvents:ManuallyDrop::new(None)}];
+            let mut status=0;
+            let result=self.transform.ProcessOutput(0,&mut out,&mut status);
+            let sample=ManuallyDrop::take(&mut out[0].pSample);
+            drop(ManuallyDrop::take(&mut out[0].pEvents));
+            result?;
+            let sample=sample.ok_or("encoder returned no output")?;
+            let ts=u64::try_from(sample.GetSampleTime()?)?;
+            let size=sample.GetTotalLength()? as usize;
+            if size==0{return Err("empty encoder output".into());}
+            let index=self.submitted.iter().position(|(t,_)|*t==ts).ok_or("unexpected encoder timestamp")?;
+            let (_,begin)=self.submitted.remove(index);
+            self.completed.push((ts,begin.elapsed(),size));
+            Ok(())
+        }
+    }
+    fn wait_input(&mut self)->Result<()> {
+        let deadline=Instant::now()+std::time::Duration::from_secs(5);
+        loop {
+            let event=self.event(deadline)?;
+            if event==METransformNeedInput.0 as u32{return Ok(());}
+            if event==METransformHaveOutput.0 as u32{self.take_output()?;}
+        }
+    }
+    fn submit(&mut self,texture:&ID3D11Texture2D,index:u64,begin:Instant)->Result<()>{
+        unsafe {
+            let sample=MFCreateSample()?;
+            let buffer=MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID,texture,0,false)?;
+            buffer.SetCurrentLength(OW*OH*3/2)?;
+            sample.AddBuffer(&buffer)?;
+            let ts=index*166667;
+            sample.SetSampleTime(ts as i64)?;
+            sample.SetSampleDuration(166667)?;
+            self.transform.ProcessInput(self.input_id,&sample,0)?;
+            self.submitted.push((ts,begin));
+            Ok(())
+        }
+    }
+    fn drain(&mut self)->Result<()>{
+        unsafe{
+            self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0)?;
+            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)?;
+        }
+        let deadline=Instant::now()+std::time::Duration::from_secs(5);
+        loop {
+            let event=self.event(deadline)?;
+            if event==METransformHaveOutput.0 as u32{self.take_output()?;}
+            if event==METransformDrainComplete.0 as u32{break;}
+        }
+        unsafe{self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0)?;}
+        if !self.submitted.is_empty(){return Err("encoder dropped inputs".into());}
+        Ok(())
+    }
+}
+#[test]
+#[ignore = "requires native Intel hardware H264 encoder and D3D11"]
+fn shared_device_decode_compose_encode() {
+    let a=packets(1);let b=packets(2);
+    let _runtime=Runtime::new().unwrap();
+    let gpu=Device::new().unwrap();
+    let mut da=shared_decoder(&gpu).unwrap();
+    let mut db=shared_decoder(&gpu).unwrap();
+    let mut mixer=Mixer::new(&gpu).unwrap();
+    let mut encoder=HardwareEncoder::new(&gpu).unwrap();
+    let mut retained=Vec::new();
+    let mut paired=0u64;
+    // 60 distinct GPU textures (approximately 187 MB) bound the test and
+    // avoid any assumption about when the encoder releases its input sample.
+    let start=Instant::now();
+    for (pa,pb) in a.iter().zip(&b).take(60) {
+        encoder.wait_input().unwrap();
+        let begin=Instant::now();
+        let fa=output(&mut da,pa).unwrap().unwrap();
+        let fb=output(&mut db,pb).unwrap().unwrap();
+        mixer.select_target(&gpu).unwrap();
+        mixer.blit(&gpu,[fa.gpu.as_ref().unwrap(),fb.gpu.as_ref().unwrap()]).unwrap();
+        retained.push(mixer.target.clone());
+        encoder.submit(&mixer.target,paired,begin).unwrap();
+        paired+=1;
+    }
+    encoder.drain().unwrap();
+    let elapsed=start.elapsed();
+    assert_eq!(paired,60);
+    assert_eq!(encoder.completed.len(),paired as usize);
+    let mut latencies:Vec<_>=encoder.completed.iter().map(|(_,d,_)|d.as_secs_f64()*1000.).collect();
+    latencies.sort_by(f64::total_cmp);
+    let bytes:usize=encoder.completed.iter().map(|(_,_,n)|*n).sum();
+    println!("decode_compose_encode pairs={paired} encoded={} bytes={bytes} fps={:.1} mean_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        encoder.completed.len(),paired as f64/elapsed.as_secs_f64(),latencies.iter().sum::<f64>()/paired as f64,latencies[(paired as usize*95).div_ceil(100)-1],latencies[paired as usize-1]);
+    mixer.verify(&gpu).unwrap();
 }
