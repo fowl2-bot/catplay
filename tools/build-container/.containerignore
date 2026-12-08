@@ -1,3 +1,4 @@
 *
 !Containerfile
 !backend
+!msvc-link

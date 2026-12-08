@@ -12,6 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
+CONTAINERFILE = ROOT / "Containerfile"
+CONTAINERIGNORE = ROOT / ".containerignore"
 
 
 def write_exe(path: Path, content: str) -> None:
@@ -99,6 +101,20 @@ class BuildContainerTests(unittest.TestCase):
 
     def fake_cargo(self, body: str) -> None:
         write_exe(self.bin / "cargo", "#!/bin/bash\nset -euo pipefail\n" + body)
+
+    def test_container_build_context_includes_all_copied_files(self):
+        included = {
+            line[1:]
+            for line in CONTAINERIGNORE.read_text().splitlines()
+            if line.startswith("!")
+        }
+        copied = {
+            line.split()[1]
+            for line in CONTAINERFILE.read_text().splitlines()
+            if line.startswith("COPY ")
+        }
+        self.assertTrue(copied)
+        self.assertTrue(copied <= included)
 
     def run_backend(self, *args, env=None, check=True, timeout=30):
         e = self.env.copy()
@@ -272,6 +288,7 @@ class BuildContainerTests(unittest.TestCase):
         write_exe(self.bin / "wineboot", "#!/bin/bash\nexit 0\n")
         self.fake_cargo(textwrap.dedent(r"""
             [[ "${CMAKE_GENERATOR_x86_64_pc_windows_msvc:-}" == Ninja ]]
+            [[ "${CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc:-}" == "$CACHE_ROOT/msvc-wine-toolchain.cmake" ]]
             [[ -z "${CMAKE_GENERATOR:-}" ]]
             cat "$CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc"
         """))
