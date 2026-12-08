@@ -196,12 +196,22 @@ mod tests {
 
         at_limit.sum += 1;
         assert!(PipelineProfileV1::new("x".into(), Some(at_limit), None, None).is_none());
+    }
 
-        let mut near_u64_max = CounterHistogram::default();
-        near_u64_max.count = PipelineProfileV1::MAX_COUNT;
-        near_u64_max.sum = u64::MAX;
-        near_u64_max.max = PipelineProfileV1::MAX_DURATION_NS;
-        near_u64_max.histogram[15] = PipelineProfileV1::MAX_COUNT as u32;
-        assert!(PipelineProfileV1::new("x".into(), Some(near_u64_max), None, None).is_none());
+    #[test]
+    fn stage_sum_at_saturated_u64_max_bound_is_accepted() {
+        // A large count makes count * MAX_DURATION_NS saturate to u64::MAX, so a
+        // u64::MAX sum is exactly at the saturated bound and must be accepted.
+        // Keep the histogram total equal to count so this reaches the bound check.
+        let mut saturated_bound = CounterHistogram::default();
+        saturated_bound.count = 1_000_000_000;
+        saturated_bound.sum = u64::MAX;
+        saturated_bound.max = PipelineProfileV1::MAX_DURATION_NS;
+        saturated_bound.histogram[15] = 1_000_000_000;
+        assert_eq!(
+            saturated_bound.count.saturating_mul(PipelineProfileV1::MAX_DURATION_NS),
+            u64::MAX
+        );
+        assert!(PipelineProfileV1::new("x".into(), Some(saturated_bound), None, None).is_some());
     }
 }
