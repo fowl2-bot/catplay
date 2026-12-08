@@ -6,6 +6,7 @@
 #[cfg(feature = "wifi-direct")]
 pub mod wifi_direct;
 pub mod split_binding;
+mod split_decode;
 use async_trait::async_trait;
 use catplay_carplay::{
     audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},

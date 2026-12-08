@@ -99,12 +99,16 @@ receiver-local numeric IDs overlap. HID uses the actual receiver's
 generation-fenced input methods; revocation removes the old raster,
 focus and contact without routing a release to a new receiver.
 
-The adapter is single-presentation-thread and polls at most one access
-unit per source per tick. Deadlines are source-local, so a future frame
-does not prevent servicing the other slot. This is not yet a production
-native compositor: independent asynchronous decoder workers, native
-multi-pointer capture, final-submit revalidation, HEVC/GPU rendering and
-audio/mic arbitration are separate integration work. No radio or devices
+The adapter has one presentation owner and one bounded software decode
+worker per pane. At most one encoded access unit is outstanding per lane;
+a stalled decoder or future presentation deadline cannot block the peer.
+Rebinding does not spawn another lane while the old one is still live.
+Late results carry their original incarnation and are discarded, and workers
+never own a receiver or an input handle. Dropping a lane disconnects its
+channels; a stuck codec thread cannot be forcibly terminated by Rust.
+This is not yet a production native compositor: native multi-pointer
+capture, final-submit revalidation, HEVC/GPU rendering and audio/mic
+arbitration are separate integration work. No radio or devices
 are opened by the adapter or its integration test. Existing single-phone
 startup is untouched.
 

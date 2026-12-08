@@ -826,10 +826,19 @@ fn split_binding_real_receivers_protocol_to_hid() {
     fn feed(screen: &mut dyn ScreenReceiverSink, slice: &[u8]) {
         feed_at(screen, slice, Instant::now());
     }
+    fn settle(binding: &mut SplitBinding, now: Instant) {
+        let timeout = Instant::now() + Duration::from_secs(10);
+        loop {
+            let [a,b] = binding.poll(now);
+            a.unwrap();
+            b.unwrap();
+            if !binding.decoding(Pane::A) && !binding.decoding(Pane::B) { break; }
+            assert!(Instant::now() < timeout, "decode lane did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn tick(binding: &mut SplitBinding) {
-        let [a,b] = binding.poll(Instant::now() + Duration::from_millis(500));
-        a.unwrap();
-        b.unwrap();
+        settle(binding, Instant::now() + Duration::from_millis(500));
     }
     let mut settings_a = DesktopSettings::default();
     settings_a.display_width = 800;
@@ -859,12 +868,10 @@ fn split_binding_real_receivers_protocol_to_hid() {
     let future = now + Duration::from_millis(200);
     feed_at(sa.as_mut(), &fa, future);
     feed_at(sb.as_mut(), &fb, now);
-    let [a_poll,b_poll] = binding.poll(now);
-    a_poll.unwrap(); b_poll.unwrap();
+    settle(&mut binding, now);
     assert!(binding.session(Pane::A).is_none());
     assert!(binding.session(Pane::B).is_some());
-    let [a_poll,b_poll] = binding.poll(future);
-    a_poll.unwrap(); b_poll.unwrap();
+    settle(&mut binding, future);
     let old_a = binding.session(Pane::A).unwrap();
     let old_b = binding.session(Pane::B).unwrap();
     assert_eq!(old_a.generation, old_b.generation);
@@ -970,4 +977,27 @@ fn split_binding_real_receivers_protocol_to_hid() {
     assert!(pixels[80*400..].iter().any(|p| *p != 0));
     assert!(binding.update(2, rects, Some((300.,80.)), false).is_some());
     assert_eq!(hid(&mut b), vec![TouchScreenSingleReport::new(false,480,288).to_bytes().to_vec()]);
+
+    // Even a completion already queued (but not consumed) remains owned by
+    // the old binding. Rebind before polling it; the replacement must start
+    // with its own IDR even when local generation numbers are identical.
+    let (_, late) = keyframe(&mut ea);
+    feed(replacement_screen.as_mut(), &late);
+    let [a_poll,b_poll] = binding.poll(Instant::now());
+    a_poll.unwrap(); b_poll.unwrap();
+    assert!(binding.decoding(Pane::A));
+    let mut final_receiver = Harness::from_settings(&settings_a);
+    final_receiver.advertise_info();
+    let (cfg, fresh) = keyframe(&mut ea);
+    let mut final_screen = final_receiver.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+    binding.bind(Pane::A, final_receiver.desktop.clone()).unwrap();
+    assert!(binding.session(Pane::A).is_none());
+    assert!(binding.decoding(Pane::A)); // no extra lane
+    feed(final_screen.as_mut(), &fresh);
+    tick(&mut binding);
+    let final_session = binding.session(Pane::A).unwrap();
+    assert_eq!(final_session.generation, new_a.generation);
+    assert!(final_session.incarnation > new_a.incarnation);
+    assert_eq!(binding.session(Pane::B), Some(old_b));
+    assert!(hid(&mut final_receiver).is_empty());
 }

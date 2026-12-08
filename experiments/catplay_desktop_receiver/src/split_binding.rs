@@ -2,21 +2,22 @@
 //! split presentation policy. No transport, device or native window creation.
 //! All adapter operations belong to one presentation thread. Each receiver
 //! retains its own bounded protocol queue and codec state.
-use crate::Desktop;
+use crate::{
+    Desktop,
+    split_decode::{CpuRaster, Job, Lane},
+};
 use catplay_desktop::{
-    VideoCodec,
     input::Action,
-    software::{DecodedFrame, H264Decoder},
     split::{Contact, Layout, Pane, Raster, Rect, Router, Session, Surface},
 };
 use catplay_hid::TouchScreenSingleReport;
 use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Active {
-    generation: u64,
-    epoch: u64,
-    display: (u16, u16),
+pub(super) struct Active {
+    pub generation: u64,
+    pub epoch: u64,
+    pub display: (u16, u16),
 }
 fn active(source: &Desktop) -> Option<Active> {
     // One ownership snapshot, not independent check-then-read calls.
@@ -40,11 +41,10 @@ fn index(pane: Pane) -> usize {
 struct BoundFrame {
     session: Session,
     active: Active,
-    decoded: DecodedFrame,
+    decoded: CpuRaster,
 }
 struct Slot {
     source: Desktop,
-    decoder: H264Decoder,
     active: Option<Active>,
     frame: Option<BoundFrame>,
     pending: Option<(Instant, BoundFrame)>,
@@ -53,6 +53,7 @@ struct Slot {
 #[derive(Default)]
 pub struct SplitBinding {
     slots: [Option<Slot>; 2],
+    lanes: [Option<Lane>; 2],
     incarnation: [u64; 2],
     router: Router,
 }
@@ -69,11 +70,12 @@ impl SplitBinding {
         {
             return Err("same receiver cannot occupy both panes".into());
         }
-        let decoder = H264Decoder::new().map_err(|e| e.to_string())?;
+        if self.lanes[i].as_ref().is_none_or(Lane::finished) {
+            self.lanes[i] = Some(Lane::new()?);
+        }
         self.unbind(pane);
         self.slots[i] = Some(Slot {
             source,
-            decoder,
             active: None,
             frame: None,
             pending: None,
@@ -108,25 +110,77 @@ impl SplitBinding {
         self.refresh(Pane::A);
         self.refresh(Pane::B);
     }
-    /// Consume at most one encoded access unit per pane per tick. A future
-    /// deadline holds only that pane's single pending decoded frame; the peer
-    /// is still serviced. This reference CPU decoder is synchronous, not the
-    /// eventual production per-source worker scheduler.
+    /// True while an encoded access unit is outstanding in this pane's lane.
+    /// A retired or replaced receiver cannot spawn a second worker to escape
+    /// a stalled codec; the old result must drain first.
+    pub fn decoding(&self, pane: Pane) -> bool {
+        self.lanes[index(pane)].as_ref().is_some_and(Lane::busy)
+    }
+    /// Nonblocking with respect to decode work: one outstanding job per pane,
+    /// no shared codec, and one pending future raster per pane. Receiver state
+    /// snapshots and queue pops still use the existing short receiver lock.
     pub fn poll(&mut self, now: Instant) -> [Result<(), String>; 2] {
         [self.poll_pane(Pane::A, now), self.poll_pane(Pane::B, now)]
     }
     fn poll_pane(&mut self, pane: Pane, now: Instant) -> Result<(), String> {
         self.refresh(pane);
         let i = index(pane);
+        let Some(lane) = &mut self.lanes[i] else {
+            return Ok(());
+        };
+        match lane.take() {
+            Ok(Some(done)) => {
+                let current = self.slots[i].as_ref().is_some_and(|slot| {
+                    slot.active == Some(done.active)
+                        && active(&slot.source) == Some(done.active)
+                        && done.session.incarnation == self.incarnation[i]
+                });
+                if current {
+                    let slot = self.slots[i].as_mut().unwrap();
+                    match done.result {
+                        Ok(Some(decoded)) => {
+                            let frame = BoundFrame {
+                                session: done.session,
+                                active: done.active,
+                                decoded,
+                            };
+                            if done.deadline > now {
+                                slot.pending = Some((done.deadline, frame));
+                            } else {
+                                slot.frame = Some(frame);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            slot.source.decoder_failed(done.session.generation);
+                            self.retire(pane);
+                            return Err(error);
+                        }
+                    }
+                    return Ok(());
+                }
+                // Stale completion: never notify or invalidate replacement.
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if self.slots[i].is_none() {
+                    return Ok(());
+                }
+                self.retire(pane);
+                return Err(error);
+            }
+        }
+        if self.lanes[i].as_ref().unwrap().busy() {
+            return Ok(());
+        }
         let Some(slot) = &mut self.slots[i] else {
             return Ok(());
         };
         if let Some((deadline, _)) = &slot.pending {
-            if *deadline > now {
-                return Ok(());
+            if *deadline <= now {
+                let (_, frame) = slot.pending.take().unwrap();
+                slot.frame = Some(frame);
             }
-            let (_, frame) = slot.pending.take().unwrap();
-            slot.frame = Some(frame);
             return Ok(());
         }
         let Some((deadline, packet)) = slot.source.pop_video() else {
@@ -140,51 +194,29 @@ impl SplitBinding {
         }
         if slot.active != Some(current) {
             self.retire(pane);
-            let slot = self.slots[i].as_mut().unwrap();
-            if let Err(error) = slot.decoder.reset() {
-                slot.source.decoder_failed(packet.generation);
-                return Err(error.to_string());
-            }
-            let incarnation = self.incarnation[i]
+            self.incarnation[i] = self.incarnation[i]
                 .checked_add(1)
                 .ok_or("pane incarnation exhausted")?;
-            self.incarnation[i] = incarnation;
-            slot.active = Some(current);
-            // Surface is installed only once an actual decoded frame is due.
-        }
-        let slot = self.slots[i].as_mut().unwrap();
-        let decoded = if packet.codec == VideoCodec::H264 {
-            slot.decoder.decode(&packet).map_err(|e| e.to_string())
-        } else {
-            Err("offline split reference supports H.264 only".into())
-        };
-        let decoded = match decoded {
-            Ok(Some(decoded)) => decoded,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                slot.source.decoder_failed(packet.generation);
-                self.retire(pane);
-                return Err(error);
-            }
-        };
-        if active(&slot.source) != Some(current) || decoded.generation != current.generation || decoded.ownership_epoch != current.epoch {
-            self.retire(pane);
-            return Ok(());
+            self.slots[i].as_mut().unwrap().active = Some(current);
         }
         let session = Session {
             pane,
             incarnation: self.incarnation[i],
             generation: current.generation,
         };
-        let frame = BoundFrame {
+        if let Err(error) = self.lanes[i].as_mut().unwrap().submit(Job {
             session,
             active: current,
-            decoded,
-        };
-        if deadline > now {
-            slot.pending = Some((deadline, frame));
-        } else {
-            slot.frame = Some(frame);
+            deadline,
+            packet,
+        }) {
+            self.slots[i]
+                .as_ref()
+                .unwrap()
+                .source
+                .decoder_failed(current.generation);
+            self.retire(pane);
+            return Err(error);
         }
         Ok(())
     }
