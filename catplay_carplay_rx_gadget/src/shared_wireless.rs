@@ -26,7 +26,25 @@ pub struct SharedWirelessReceiverSpec<T: AirPlayReceiverSink> {
     pub sink: Box<dyn Fn() -> T + Send + Sync + 'static>,
 }
 
+/// Immutable enrollment snapshot. The shared receiver must not discover a
+/// replacement controller from a mutable pairing store when it starts.
+struct Enrollment {
+    store: HomekitStorageRef,
+    controller: [u8; 16],
+    public_key: [u8; 32],
+}
+
+impl Enrollment {
+    fn current(&self) -> bool {
+        let ids = self.store.paired_ids();
+        let [id] = ids.as_slice() else { return false; };
+        id.as_bytes() == &self.controller
+            && self.store.find_paired_by_id(id) == Some(self.public_key)
+    }
+}
+
 struct PreparedReceiver {
+    enrollment: Enrollment,
     route: BluetoothPeerRoute,
     endpoint: AirPlayEndpoint,
     shared: AirPlayServerShared,
@@ -62,6 +80,7 @@ impl PreparedWirelessReceivers {
         let mut accessory_keys = HashSet::new();
         let mut controller_ids = HashSet::new();
         let mut controller_keys = HashSet::new();
+        let mut enrollments = HashMap::new();
         for spec in &specs {
             if spec.identity.bt_mac != Some(adapter_mac) || spec.identity.is_usb_transport
                 || spec.identity.ncm_iface.is_some() || spec.iface.trim().is_empty()
@@ -86,9 +105,14 @@ impl PreparedWirelessReceivers {
             let Some(key) = spec.homekit.find_paired_by_id(controller) else {
                 return Err(invalid("missing enrolled controller key"));
             };
-            if !controller_ids.insert(*controller) || !controller_keys.insert(key) {
-                return Err(invalid("controller identity reused across receivers"));
+            if controller.is_nil() || !controller_ids.insert(*controller) || !controller_keys.insert(key) {
+                return Err(invalid("nil or reused controller identity"));
             }
+            enrollments.insert(spec.peer, Enrollment {
+                store: spec.homekit.clone(),
+                controller: *controller.as_bytes(),
+                public_key: key,
+            });
         }
 
         let mut receivers = HashMap::new();
@@ -101,7 +125,11 @@ impl PreparedWirelessReceivers {
             let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
                 homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink);
             routes.push(route.clone());
-            receivers.insert(peer, PreparedReceiver { route, endpoint, shared, server });
+            let enrollment = enrollments.remove(&peer).ok_or_else(|| invalid("missing enrollment snapshot"))?;
+            if !enrollment.current() {
+                return Err(invalid("controller enrollment changed during preparation"));
+            }
+            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, shared, server });
         }
         let bluetooth = BluetoothManager::new_routed(false, adapter, routes)
             .map_err(|_| invalid("invalid strict Bluetooth routes"))?;
@@ -113,6 +141,15 @@ impl PreparedWirelessReceivers {
     pub fn endpoint(&self, peer: MacAddr6) -> Option<&AirPlayEndpoint> {
         self.receivers.get(&peer).map(|r| &r.endpoint)
     }
+    /// Return the original controller UUID bytes and Ed25519 PUBLIC key only
+    /// while the dedicated store still matches. This is an enrollment check,
+    /// not proof of the identity of any network or Bluetooth connection.
+    /// A future activation path must enforce this exact snapshot in PairVerify.
+    pub fn current_enrollment(&self, peer: MacAddr6) -> Option<([u8; 16], [u8; 32])> {
+        let e = &self.receivers.get(&peer)?.enrollment;
+        e.current().then_some((e.controller, e.public_key))
+    }
+
     pub fn has_session(&self, peer: MacAddr6) -> bool {
         self.receivers.get(&peer).is_some_and(|r| r.shared.borrow().is_some())
     }
@@ -192,6 +229,25 @@ mod tests {
         group.shutdown().await;
         assert!(!route_b.is_active());
         assert!(group.is_empty());
+    }
+
+    #[test]
+    fn enrollment_snapshot_rejects_replacement_and_extra_controller() {
+        let a = spec(1);
+        let b = spec(2);
+        let a_store = a.homekit.clone();
+        let b_store = b.homekit.clone();
+        let id_a = a_store.paired_ids()[0];
+        let id_b = b_store.paired_ids()[0];
+        let group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        assert_eq!(group.current_enrollment(mac(1)), Some((*id_a.as_bytes(), [1;32])));
+        assert_eq!(group.current_enrollment(mac(2)), Some((*id_b.as_bytes(), [2;32])));
+        assert!(group.current_enrollment(mac(9)).is_none());
+        a_store.add_paired(id_a, [9;32]).unwrap();
+        assert!(group.current_enrollment(mac(1)).is_none());
+        assert!(group.current_enrollment(mac(2)).is_some());
+        b_store.add_paired(id_a, [3;32]).unwrap();
+        assert!(group.current_enrollment(mac(2)).is_none());
     }
 
     #[test]
