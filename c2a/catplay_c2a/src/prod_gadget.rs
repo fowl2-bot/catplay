@@ -23,7 +23,7 @@ use catplay_util::{
 use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
+use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp, WeakPhoneSession};
 
 pub struct ProdGadgetConfig {
     pub homekit_rx: HomekitStorageRef,
@@ -201,6 +201,7 @@ impl AsyncShutdown for ProdGadget {
 pub struct ProdGadgetSession {
     pub proxy_tx: mpsc::UnboundedSender<TxAdapterOp>,
     ready: Arc<AtomicBool>,
+    sources: Arc<Mutex<Vec<WeakPhoneSession>>>,
 }
 
 impl ProdGadgetSession {
@@ -208,6 +209,7 @@ impl ProdGadgetSession {
         Self {
             proxy_tx,
             ready: Arc::new(AtomicBool::new(true)),
+            sources: Default::default(),
         }
     }
 
@@ -216,7 +218,11 @@ impl ProdGadgetSession {
     }
 
     fn revoke(&self) {
+        let mut sources = self.sources.lock().unwrap();
         self.ready.store(false, Ordering::Release);
+        for source in sources.drain(..).filter_map(|s| s.upgrade()) {
+            source.retire();
+        }
     }
 
     /// Each invocation gets a fresh phone incarnation on this exact car
@@ -224,12 +230,17 @@ impl ProdGadgetSession {
     fn receiver_factory(&self) -> impl Fn() -> CarPlayRxSession + Send + Sync + 'static + use<> {
         let car = self.clone();
         move || {
+            // Serialize registration with car revocation; a sink that has
+            // already queued work must lose its phone token too.
+            let mut sources = car.sources.lock().unwrap();
             if !car.is_live() {
                 return CarPlayRxSession::reject();
             }
+            sources.retain(|s| s.upgrade().is_some());
+            let tx = TxAdapter::new(car.proxy_tx.clone());
+            sources.push(tx.source().downgrade());
             let epoch = car.clone();
-            CarPlayRxSession::new(TxAdapter::new(car.proxy_tx.clone()))
-                .with_admission(move || epoch.is_live())
+            CarPlayRxSession::new(tx).with_admission(move || epoch.is_live())
         }
     }
 }
@@ -479,7 +490,12 @@ mod reconnect_gating_tests {
         let mut b = factory();
         assert!(a.on_record().await.is_ok());
         assert!(b.on_record().await.is_ok());
+        let sources: Vec<_> = old_car.sources.lock().unwrap().iter().filter_map(|s| s.upgrade()).collect();
+        assert_eq!(sources.len(), 2);
+        assert!(!sources[0].same(&sources[1]));
         old_car.revoke();
+        assert!(sources.iter().all(|s| s.retired()));
+        assert!(old_car.sources.lock().unwrap().is_empty());
         let (new_car, _new_rx) = make_session();
         assert!(new_car.is_live());
         assert!(!old_car.proxy_tx.is_closed());
