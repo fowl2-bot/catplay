@@ -8,8 +8,17 @@ pub mod diagnostics;
 pub mod input;
 pub mod lab;
 
+/// Explicit access-unit codec; never infer the codec from payload bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    HevcMain,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    pub codec: VideoCodec,
     pub ownership_epoch: u64,
     pub generation: u64,
     pub pts_us: u64,
@@ -111,6 +120,8 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn supports_controls(&self) -> bool { false }
     fn send_control(&self, _generation: u64, _action: input::Action) -> bool { false }
     /// Native capture must be installed before a receiver can advertise multitouch.
+    /// Receiver-instance decoder capability, set only after a successful probe.
+    fn hevc_decoder_ready(&self, _ready: bool) {}
     fn native_touch_capture_ready(&self, _ready: bool) {}
     /// True only for a current generation using the advertised two-slot descriptor.
     fn multitouch_active(&self, _generation: u64) -> bool { false }
@@ -489,6 +500,7 @@ mod tests {
     use super::*;
     fn f(g: u64, pts: u64, key: bool) -> Frame {
         Frame {
+            codec: VideoCodec::H264,
             ownership_epoch: 1,
             generation: g,
             pts_us: pts,

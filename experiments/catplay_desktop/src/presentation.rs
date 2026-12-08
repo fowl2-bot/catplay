@@ -94,6 +94,7 @@ impl PresentationSource for VolumeSource {
     fn lab_touch(&self,generation:u64,point:(u16,u16),down:bool)->bool{self.inner.lab_touch(generation,point,down)}
     fn lab_input(&self,generation:u64,action:crate::lab::InputAction)->bool{self.inner.lab_input(generation,action)}
     fn lab_request_keyframe(&self) -> bool { self.inner.lab_request_keyframe() }
+    fn hevc_decoder_ready(&self, ready: bool) { self.inner.hevc_decoder_ready(ready); }
     fn native_touch_capture_ready(&self, ready: bool) { self.inner.native_touch_capture_ready(ready); }
     fn multitouch_active(&self, generation: u64) -> bool { self.inner.multitouch_active(generation) }
     fn send_multitouch(&self, generation: u64, report: [u8; 12]) -> bool { self.inner.send_multitouch(generation, report) }
@@ -934,7 +935,16 @@ fn run_source_combined(
         #[cfg(not(target_os = "linux"))]
         inhibitor.set_window_hint(title, None);
     }
-    let mut decoder = LiveDecoder::new((dw, dh))?;
+    let allow_hevc = ui.as_deref().is_none_or(|p| p.settings().allow_hevc)
+        && std::env::var_os("CATPLAY_HEVC").is_none_or(|v| v != "0");
+    let mut decoder = LiveDecoder::new((dw, dh), allow_hevc)?;
+    // Revocation also runs on early error returns, not just normal exit.
+    struct HevcReadyGuard<'a>(&'a dyn PresentationSource);
+    impl Drop for HevcReadyGuard<'_> {
+        fn drop(&mut self) { self.0.hevc_decoder_ready(false); }
+    }
+    let _hevc_ready_guard = HevcReadyGuard(source.as_ref());
+    source.hevc_decoder_ready(decoder.enable_hevc_if_available(allow_hevc));
     eprintln!("video_backend: {}", decoder.backend());
     #[cfg(windows)]
     let mut gpu_presenter = decoder.presenter(windows::Win32::Foundation::HWND(window.get_window_handle()), window.get_size())?;

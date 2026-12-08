@@ -60,6 +60,7 @@ enum Field {
     MicrophoneDevice,
     Microphone,
     Trace,
+    AllowHevc,
     AutoReconnect,
     Save,
     Reconnect,
@@ -68,7 +69,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 21] = [
+    const ALL: [Field; 22] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
@@ -85,6 +86,7 @@ impl Field {
         Field::MicrophoneDevice,
         Field::Microphone,
         Field::Trace,
+        Field::AllowHevc,
         Field::AutoReconnect,
         Field::Save,
         Field::Reconnect,
@@ -110,6 +112,7 @@ impl Field {
             Field::MicrophoneDevice => "Input device",
             Field::Microphone => "Microphone (Enter)",
             Field::Trace => "Logging",
+            Field::AllowHevc => "HEVC (advanced)",
             Field::AutoReconnect => "Auto reconnect",
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
@@ -455,12 +458,15 @@ impl SettingsPanel {
                 }
                 self.settings.log_level = self.settings.log_level.step(dir);
             }
+            Field::AllowHevc => { self.settings.allow_hevc = !self.settings.allow_hevc; }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
             Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
-            if self.settings.reconnect_required_for(&prev) {
+            if self.settings.allow_hevc != prev.allow_hevc {
+                self.status = "Save settings and restart receiver to apply HEVC preference".into();
+            } else if self.settings.reconnect_required_for(&prev) {
                 self.reconnect_required = true;
                 self.status = "Receiver configuration changed: explicit reconnect required".into();
             } else {
@@ -650,6 +656,7 @@ impl SettingsPanel {
                 Some(level) => format!("{} (env override)", level.label()),
                 None => self.settings.log_level.label().into(),
             },
+            Field::AllowHevc => if self.settings.allow_hevc { "Automatic (restart)".into() } else { "H264 only (restart)".into() },
             Field::AutoReconnect => if self.settings.auto_reconnect { "on".into() } else { "off".into() },
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
