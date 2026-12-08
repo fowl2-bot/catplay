@@ -1,0 +1,59 @@
+# Embedded NV12 composition (#873)
+
+The dependency-free `catplay_fb::nv12_composition` primitive copies one or two
+chroma-aligned regions from linear NV12 sources into a caller-owned linear NV12
+destination. It is an offline building block, not a wired-up receiver or proof
+of hardware interoperability. The encoder integration remains #811; device
+qualification remains firmware #852. The allocation estimator is firmware #856.
+
+## Geometry and ownership
+
+Use the negotiated linear format, mapped extent, actual Y and UV strides,
+visible crop and UV offset. The latter may reflect a padded coded height, and
+must not be inferred from the visible height. Tiled NV12, separate mappings,
+NV21, scaling and conversion are out of scope. The sources and destination must
+agree on color matrix, range, transfer and chroma interpretation. No write
+occurs until the layout, extent, rectangles and non-overlap of both destination
+regions have been validated. The caller must initialize uncovered pixels and
+any coded padding that the encoder consumes. The copy leaves them untouched.
+
+Hold decoder CAPTURE surfaces until their DPB references and every consumer
+have released them. Never write into a decoder reference surface. Acquire an
+encoder OUTPUT slot that is no longer in use by the device; retain all mappings
+for the copy and submit only after successful composition. When accessing a
+DMA-BUF from the CPU, surround source reads and destination writes with the
+appropriate DMA_BUF_IOCTL_SYNC START/END operations and separately establish
+device completion/ownership. Distinct slice mappings must not alias the same
+underlying allocation. The safe Rust function does not acquire fences, map
+buffers, manage DMA ownership or negotiate video formats.
+
+## Expected traffic
+
+For two negotiated 400x480 linear NV12 sources placed side by side in an
+800x480 destination, all visible pixels are copied once, with no third frame
+allocated by the primitive:
+
+- 576,000 bytes read and 576,000 bytes written per composed frame.
+- 34.56 MB/s (32.96 MiB/s) of logical copy traffic at 30 fps.
+- 69.12 MB/s at 60 fps.
+
+These are arithmetic payload counts, not DDR bandwidth or measured runtime.
+Cache write allocation, device DMA, synchronization, padding initialization,
+memory contention and scaling may increase actual cost. The source dimensions
+must be negotiated with the phones; 400x480 acceptance is not established.
+The two-codec contexts plus encoder still share one hardware scheduler.
+
+## Qualification
+
+```sh
+rustc --edition 2024 --test c2a/catplay_fb/src/nv12_composition.rs -o /tmp/nv12-compose-tests
+/tmp/nv12-compose-tests
+```
+
+Start with independently decoded colored fixtures and two mapped encoder
+buffers. Compare the copied luma/chroma and final decoded H264 output against
+the expected per-source markers. Measure copy-only time, DMA synchronization,
+queue/dequeue latency, CPU, CMA and end-to-end cadence separately. Only use an
+approved device lease and independently correct decoder and encoder paths.
+If the phone stream geometry differs, qualify cropping/scaling separately;
+do not silently reinterpret or convert the negotiated format.
