@@ -286,6 +286,7 @@ mod native {
     const HOTSPOT: i32 = 130;
     const MODE_HELP: i32 = 131;
     const PASSWORD_HELP: i32 = 132;
+    const PHONE_PREFERENCES: i32 = 133;
     static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     const START: i32 = 1;
     const CANCEL: i32 = 2;
@@ -540,6 +541,7 @@ mod native {
         item(LOGIN,BUTTON_CLASS,CHECK,[110,313,245,15],"Open CatPlay at Windows login");
         item(READINESS,BUTTON_CLASS,BUTTON,[10,333,105,15],"Check readiness");
         item(FORGET_PHONE,BUTTON_CLASS,BUTTON,[121,333,95,15],"Forget phone");
+        item(PHONE_PREFERENCES,BUTTON_CLASS,BUTTON,[222,333,133,15],"Phone preferences...");
         drop(item);
         v[4] = count;
         if v.len()%2!=0 {v.push(0);}
@@ -779,7 +781,7 @@ mod native {
         for id in [ADAPTER,IFACE,SSID,MFI,STATE,PASSWORD,HOTSPOT,MULTI,BROWSE_MFI,BROWSE_STATE,START,READINESS] {
             enable(h,id,!running);
         }
-        for id in [PHONE_PROFILE,PICK_PROFILE,FORGET_PHONE,CHOOSE,ALL,DETECT] {
+        for id in [PHONE_PROFILE,PICK_PROFILE,FORGET_PHONE,PHONE_PREFERENCES,CHOOSE,ALL,DETECT] {
             enable(h,id,!running&&!hotspot);
         }
         set(h,MODE_HELP,if hotspot { "Hotspot: use auto or a Wi-Fi Direct virtual adapter; stop Mobile Hotspot first." } else { "Existing LAN: use the same trusted Wi-Fi network." });
@@ -1099,6 +1101,44 @@ mod native {
                     if let Err(e)=browse(h,field){alert(h,&e.to_string());}
                     1
                 }
+                PHONE_PREFERENCES => {
+                    let idle = CURRENT.with(|cell| cell.borrow().as_ref().is_some_and(|d|
+                        d.running.is_none() && d.preparing.is_none() && !d.closing));
+                    if !idle { return 1; }
+                    let result = (|| -> Result<(), Box<dyn Error>> {
+                        let paths = state_paths_from_field(h)?;
+                        let modes = vec!["Off (manual / remembered phone)".into(),
+                            "Automatic (first preference only)".into(),
+                            "Automatic with ordered fallback".into()];
+                        let Some(mode) = pick_from_list(h, "Phone preferences", "Select startup connection policy.",
+                            "Next", "Select a policy.", &modes)? else { return Ok(()); };
+                        let mut order = Vec::new();
+                        if mode != 0 {
+                            let paired = crate::lan::paired_profile_addresses()?;
+                            let mut remaining = crate::phone_profiles::profile_picker_entries(&paths, &paired)?;
+                            if remaining.is_empty() { return Err("Save a phone profile first".into()); }
+                            while !remaining.is_empty() {
+                                let mut labels: Vec<String> = remaining.iter().map(|(_, label)| label.clone()).collect();
+                                if !order.is_empty() { labels.push("Finish priority list".into()); }
+                                let prompt = format!("Select preference {} (highest first).", order.len() + 1);
+                                let Some(idx) = pick_from_list(h, "Ordered phone preferences", &prompt,
+                                    "Next", "Select a phone or finish.", &labels)? else { return Ok(()); };
+                                if idx == remaining.len() { break; }
+                                order.push(remaining.remove(idx).0);
+                            }
+                        }
+                        crate::phone_profiles::set_connection_preferences(&paths, &order, mode != 0, mode == 2)?;
+                        if mode != 0 {
+                            set(h, PHONE_PROFILE, "");
+                            check(h, CHOOSE, false);
+                            check(h, ALL, false);
+                        }
+                        alert(h, "Phone preferences saved. Apply at the next start; the current session is unchanged.");
+                        Ok(())
+                    })();
+                    if let Err(e) = result { alert(h, &e.to_string()); }
+                    1
+                }
                 PICK_PROFILE => {
                     let idle = CURRENT.with(|cell| {
                         cell.borrow().as_ref().is_some_and(|d| {
@@ -1107,20 +1147,10 @@ mod native {
                     });
                     if !idle { return 1; }
                     let result = state_paths_from_field(h).and_then(|paths| {
-                        let entries = crate::phone_profiles::list_profiles_readonly(&paths)?;
-                        if entries.is_empty() {
-                            return Ok(None);
-                        }
-                        let labels: Vec<String> = entries
-                            .iter()
-                            .map(|(name, active)| {
-                                if *active {
-                                    format!("{name} (active)")
-                                } else {
-                                    name.clone()
-                                }
-                            })
-                            .collect();
+                        let paired = crate::lan::paired_profile_addresses()?;
+                        let entries = crate::phone_profiles::profile_picker_entries(&paths, &paired)?;
+                        if entries.is_empty() { return Ok(None); }
+                        let labels: Vec<String> = entries.iter().map(|(_, label)| label.clone()).collect();
                         let picked = pick_from_list(
                             h,
                             "CatPlay - Saved phone profiles",

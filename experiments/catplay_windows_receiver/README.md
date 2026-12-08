@@ -219,6 +219,38 @@ intact. Native setup also exposes **Phone profile**, **Saved...**, and
 a state directory no phone profile is persisted.
 
 
+#### Ordered startup preferences
+
+In the stopped Windows control window, **Phone preferences...** configures
+automatic startup selection: off (the existing remembered/manual selection),
+first preferred profile only, or ordered fallback. Choose profiles in priority
+order and finish the list. Cancelling does not save anything. **Saved...** shows
+the Windows pairing snapshot, remembered selection and configured priority;
+"paired" does not imply the phone is nearby or connected.
+
+A typed or explicitly selected **Phone profile**, `--phone NAME`, or
+`--choose-phone` overrides automatic selection. Clear the explicit profile
+field to use ordered startup preferences. Fallback considers only saved
+profiles in the configured list whose exact Classic identities can be freshly
+verified. An absent or unverified preferred phone never authorizes an
+unlisted peer. This policy selects at launch; it does not switch an active
+session or fall back after a transport timeout. To switch today, stop the
+receiver, select the desired profile and start again.
+
+For console setup while the receiver is stopped:
+```text
+catplay-windows-receiver-cli --set-phone-preferences --state-dir DIR off
+catplay-windows-receiver-cli --set-phone-preferences --state-dir DIR auto "Personal iPhone"
+catplay-windows-receiver-cli --set-phone-preferences --state-dir DIR fallback "Personal iPhone" "Work iPhone"
+```
+
+The profile store migrates version 1 to version 2 on the next write, with
+automatic policy initially disabled. Older receivers cannot read a v2 store;
+retain the original state backup if rollback to an older binary is required.
+The ordered list stores stable profile IDs, not names or discovery order.
+
+
+
 ### Native persistent diagnostics
 
 Live invocations automatically supervise the receiver in the same executable,
