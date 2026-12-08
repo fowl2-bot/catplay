@@ -57,3 +57,17 @@ queue/dequeue latency, CPU, CMA and end-to-end cadence separately. Only use an
 approved device lease and independently correct decoder and encoder paths.
 If the phone stream geometry differs, qualify cropping/scaling separately;
 do not silently reinterpret or convert the negotiated format.
+
+### Host benchmark (#877)
+
+Build the standalone benchmark with `rustc --edition 2024 -C opt-level=3 c2a/catplay_fb/benchmarks/nv12_compose.rs -o /tmp/nv12-compose-bench`, then run `/tmp/nv12-compose-bench 300`.
+Two precomputed colored fixture pairs alternate after 32 warmup iterations. Independent pixel-coordinate references verify both phases before timing and the final phase afterwards, including padding and plane gaps. Timing uses nearest-rank percentiles in nanoseconds and emits JSON lines. Inputs, output, reference frames and timing vector are allocated before timing.
+
+DawnHA native host, 300 iterations (Orch op-6892-yfdrct):
+
+| Case | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|
+| Packed | 30.522 us | 32.816 us | 35.327 us | 52.435 us |
+| Padded | 31.480 us | 32.211 us | 34.120 us | 34.759 us |
+
+These warm-cache heap-backed timings do not measure dongle performance, DMA synchronization, cold-cache behavior, CPU occupancy under codec load, or actual DRAM bandwidth. Qualify on a leased target separately. Benchmark fixture allocations are test-only.
