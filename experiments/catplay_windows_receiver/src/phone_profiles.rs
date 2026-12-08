@@ -500,6 +500,31 @@ pub fn lookup_profile_peer_address_readonly(
     Ok(profile.peer_address)
 }
 
+/// Revalidate a previously resolved identity without selecting, saving or
+/// falling back to another profile. Profile IDs and Classic addresses must
+/// both match; a re-created profile with the same name is not authorization.
+pub fn revalidate_pinned_peer(
+    state: Option<&WirelessIdentityPaths>,
+    profile: &ResolvedProfile,
+    verify: impl FnOnce(u64) -> Result<macaddr::MacAddr6, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(state) = state {
+        if !ensure_existing_private_dir_readonly(state)? {
+            return Err("Saved phone state is missing; select the phone again".into());
+        }
+        let store = load_store(state)?.ok_or("Saved phone store is missing")?;
+        if !store.profiles.iter().any(|p|
+            p.id == profile.profile_id && p.peer_address == profile.peer_address
+        ) {
+            return Err("Saved phone identity changed or was removed; select the phone again".into());
+        }
+    }
+    if verify(profile.peer_address)? != profile.mac {
+        return Err("Selected phone Classic identity changed".into());
+    }
+    Ok(())
+}
+
 pub fn forget_active_profile(
     state: &WirelessIdentityPaths,
 ) -> Result<Option<String>, Box<dyn Error>> {
@@ -944,6 +969,30 @@ mod tests {
         forget_profile_by_name(&env.state, "Beta").unwrap();
         let store = load_store(&env.state).unwrap().unwrap();
         assert!(!store.auto_connect && !store.auto_fallback && store.preference_order.is_empty());
+    }
+
+    #[test]
+    fn reconnect_revalidates_exact_profile_without_fallback() {
+        let env = TempState::new();
+        let peers = [
+            PairedPeer { name: "Alpha".into(), address: 0x021122334455, phone_class: true },
+            PairedPeer { name: "Beta".into(), address: 0x02aabbccddee, phone_class: true },
+        ];
+        let choose = PeerOptions { choose: true, ..Default::default() };
+        let alpha = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(0)).unwrap();
+        let beta = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(1)).unwrap();
+        let verify = |raw| Ok(mac_from_raw(raw)?);
+        set_connection_preferences(&env.state, &["Beta".into(), "Alpha".into()], true, true).unwrap();
+        revalidate_pinned_peer(Some(&env.state), &alpha, verify).unwrap();
+        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Ok(beta.mac)).is_err());
+        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| Err("not paired".into())).is_err());
+        forget_profile_by_name(&env.state, "Alpha").unwrap();
+        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, |_| panic!("deleted identity must not be queried")).is_err());
+        let replacement = resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(0)).unwrap();
+        assert_ne!(alpha.profile_id, replacement.profile_id);
+        assert!(revalidate_pinned_peer(Some(&env.state), &alpha, verify).is_err());
+        revalidate_pinned_peer(Some(&env.state), &replacement, verify).unwrap();
+        revalidate_pinned_peer(None, &alpha, verify).unwrap();
     }
 
     #[test]

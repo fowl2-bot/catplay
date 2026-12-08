@@ -302,6 +302,26 @@ pub fn pick_paired_profile(
     )
 }
 
+/// Query the pinned Classic identity, not the discovery ordering or name.
+#[cfg(windows)]
+pub fn verify_pinned_address(raw: u64) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    use windows::Devices::Bluetooth::BluetoothDevice;
+    if !valid_address(raw) {
+        return Err("Invalid pinned Classic address".into());
+    }
+    let device = await_query(BluetoothDevice::FromBluetoothAddressAsync(raw)?)?;
+    if device.BluetoothAddress()? != raw || !device.DeviceInformation()?.Pairing()?.IsPaired()? {
+        return Err("Selected phone is no longer paired with the same Classic identity".into());
+    }
+    let b = raw.to_be_bytes();
+    Ok(macaddr::MacAddr6::new(b[2],b[3],b[4],b[5],b[6],b[7]))
+}
+
+#[cfg(not(windows))]
+pub fn verify_pinned_address(_: u64) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
+    Err("Paired-device selection is currently Windows-only".into())
+}
+
 #[cfg(windows)]
 pub fn paired_profile_addresses() -> Result<Vec<u64>, Box<dyn Error>> {
     Ok(paired_peers()?.into_iter().map(|peer| peer.address).collect())

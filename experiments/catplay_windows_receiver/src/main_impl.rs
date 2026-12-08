@@ -248,14 +248,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
     let default_config_path = settings::default_settings_path();
     let state = state_dir.as_ref().map(WirelessIdentityPaths::new);
-    let (allowed_peer, config_path, initial) = match network_mode {
+    let (pinned_profile, config_path, initial) = match network_mode {
         NetworkMode::ExistingLan => {
             let resolved = lan::pick_paired_profile(
                 state.as_ref(),
                 &peer_options,
             )?;
             eprintln!("Active phone profile: {}", resolved.profile_name);
-            (Some(resolved.mac), resolved.settings_path, resolved.settings)
+            (Some(resolved.clone()), resolved.settings_path, resolved.settings)
         }
         NetworkMode::Hotspot | NetworkMode::WifiDirect => {
             let initial = match &default_config_path {
@@ -324,6 +324,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             } else {
                 lan_snapshot.as_ref().map_or_else(|| iface.clone(), |lan| lan.adapter_id().to_owned())
             };
+            let verify_pinned = || -> Result<(), String> {
+                if let Some(profile) = &pinned_profile {
+                    phone_profiles::revalidate_pinned_peer(state.as_ref(), profile, lan::verify_pinned_address)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
             let make_receiver = || {
                 let sink_desktop = sink_desktop.clone();
                 let mut gadget = CarPlayWirelessGadget::new(
@@ -341,8 +348,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 move || sink_desktop.sink(),
                 );
                 #[cfg(windows)]
-                if let Some(peer) = allowed_peer {
-                    gadget.child_mut().set_allowed_peer(peer);
+                if let Some(profile) = &pinned_profile {
+                    gadget.child_mut().set_allowed_peer(profile.mac);
                 }
                 gadget
             };
@@ -354,6 +361,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut last_error: Option<(String, Instant)> = None;
             let mut last_lan_check = Instant::now();
             let mut last_iteration = last_lan_check;
+            let mut last_pair_check = last_lan_check;
+            let mut was_receiving = false;
             let mut recovery = lan_snapshot.map(lan::Recovery::new);
             let mut lan_failure = None;
             let mut last_ap_check = Instant::now();
@@ -397,6 +406,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                             lan::RecoveryAction::Resume => {
                                 if worker_shutdown.load(Ordering::Acquire) { break; }
                                 waiting_since = None;
+                                if let Err(e) = verify_pinned() {
+                                    lan_failure = Some(e);
+                                    break;
+                                }
+                                last_pair_check = Instant::now();
+                                was_receiving = false;
                                 // Apply a queued request to the new transport without
                                 // shutting it down again or expiring the invite window
                                 // while the WLAN is unavailable.
@@ -420,6 +435,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                     continue;
                 };
                 if std::mem::take(&mut manual_pending) {
+                    if let Err(e) = verify_pinned() {
+                        lan_failure = Some(e);
+                        break;
+                    }
+                    last_pair_check = Instant::now();
+                    was_receiving = false;
                     policy.request(Instant::now());
                     last_blocked = None;
                     receiver_active.shutdown().await;
@@ -431,6 +452,21 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 let receiver = receiver_active;
                 let prior_phase = phase(receiver.state());
+                let receiving = prior_phase == "receiving";
+                // Keep an active projection undisturbed. Recheck before the
+                // first idle reconcile following a session, and periodically
+                // while idle. A failed check stops this transport; it cannot
+                // silently substitute a different saved phone.
+                if pinned_profile.is_some() && !receiving
+                    && (was_receiving || interrupted || now.saturating_duration_since(last_pair_check) >= Duration::from_secs(5))
+                {
+                    if let Err(e) = verify_pinned() {
+                        lan_failure = Some(e);
+                        break;
+                    }
+                    last_pair_check = Instant::now();
+                }
+                was_receiving = receiving;
                 let blocked = policy.invites_blocked(
                     worker_automatic.load(Ordering::Acquire),
                     phase(receiver.state()) == "receiving",
