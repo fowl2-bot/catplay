@@ -395,6 +395,7 @@ async fn tick(m: &mut CarManager) {
     let _ = m.tx_current.sleep().now_or_never();
     let _ = m.pending_screen_setup.sleep().now_or_never();
     let _ = m.pending_mirror_drain.sleep().now_or_never();
+    let _ = m.pending_phone_drain.sleep().now_or_never();
     let _ = m.pending_mirror_setup.sleep().now_or_never();
     let _ = m.pending_audio_anchors.sleep().now_or_never();
     let _ = m.pending_mirror_cleanup.sleep().now_or_never();
@@ -933,4 +934,82 @@ async fn relay_abandoned_admission_does_not_claim_output() {
     assert!(source.retired());
     assert!(f.manager.phone_source.is_none());
     assert!(f.manager.iphone_peer.is_none());
+}
+
+#[tokio::test]
+async fn relay_pending_claim_waits_for_drain_and_can_be_abandoned() {
+    let mut f = fixture().await;
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, _tasks_rx) = mpsc::unbounded();
+        let (close, _close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+                None, clock, tasks, "lo", false, close,
+            ),
+        );
+        handle
+    };
+    let (done, drain) = oneshot::channel();
+    f.manager.pending_phone_drain = Some(drain);
+    let a = PhoneSession::default();
+    let b = PhoneSession::default();
+    let c = PhoneSession::default();
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: make_handle(), admitted },
+    });
+    let (admitted, rejected) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: b.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: make_handle(), admitted },
+    });
+    assert!(rejected.await.unwrap().is_err());
+    assert!(b.retired());
+    assert!(f.manager.phone_source.is_none());
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(), action: TxAdapterAction::IphoneDisconnected,
+    });
+    assert!(result.await.is_err());
+    assert!(a.retired());
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: c.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: make_handle(), admitted },
+    });
+    assert!(f.manager.phone_source.is_none());
+    drop(result);
+    done.send(()).unwrap();
+    f.manager.pending_phone_drain.sleep().await;
+    f.manager.reconcile().await.unwrap();
+    assert!(c.retired());
+    assert!(f.manager.phone_source.is_none());
+    assert!(f.manager.pending_phone_admission.is_none());
+}
+
+#[tokio::test]
+async fn relay_dropped_drain_is_not_admission_acknowledgement() {
+    let mut f = fixture().await;
+    let (done, drain) = oneshot::channel();
+    f.manager.pending_phone_drain = Some(drain);
+    let (_, clock) = TimingServer::new();
+    let (tasks, _tasks_rx) = mpsc::unbounded();
+    let (close, _close_rx) = mpsc::channel(1);
+    let handle = std::sync::Arc::new(catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+        None, clock, tasks, "lo", false, close,
+    ));
+    let source = PhoneSession::default();
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: source.clone(),
+        action: TxAdapterAction::IphoneConnected { handle, admitted },
+    });
+    drop(done);
+    f.manager.pending_phone_drain.sleep().await;
+    assert!(f.manager.reconcile().await.is_err());
+    assert!(f.manager.phone_source.is_none());
+    drop(f.manager);
+    assert!(source.retired());
+    assert!(result.await.is_err());
 }
