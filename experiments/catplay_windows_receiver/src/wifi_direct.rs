@@ -19,13 +19,54 @@ fn no_active_go(candidates: &[Candidate]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_auto_selector(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("auto")
+}
+
+/// An explicit selector matches by adapter GUID (case-insensitive, braces
+/// optional) or by exact virtual-adapter name. This is the same rule the
+/// runtime selection uses after the publisher starts, so preflight
+/// validation cannot accept a selector the runtime would reject.
+fn selector_matches(selector: &str, candidate: &Candidate) -> bool {
+    selector.trim_matches(['{', '}']).eq_ignore_ascii_case(candidate.id.trim_matches(['{', '}']))
+        || selector == candidate.name
+}
+
+/// Non-invasive preflight decision over an already-enumerated adapter
+/// inventory. Never creates or starts a publisher and never activates a
+/// radio; callers only read the inventory. `auto` always passes the
+/// selector check (a driver may only enumerate its virtual adapter once
+/// the publisher starts, and runtime selection then fails closed), while
+/// an explicit selector must match exactly one enumerated virtual adapter
+/// before Start so a typo fails in readiness instead of after a 20s
+/// publisher-start timeout.
+fn validate_preflight_selector(selector: &str, candidates: &[Candidate]) -> Result<(), String> {
+    if selector.trim().is_empty() {
+        return Err("Select auto or an explicit Wi-Fi Direct adapter".into());
+    }
+    no_active_go(candidates)?;
+    if is_auto_selector(selector) {
+        return Ok(());
+    }
+    let mut matches = candidates.iter().filter(|c| selector_matches(selector, c));
+    match (matches.next(), matches.next()) {
+        (Some(_), None) => Ok(()),
+        (Some(_), Some(_)) => Err(format!(
+            "Wi-Fi Direct adapter selector '{selector}' matches multiple enumerated virtual adapters; use auto or a specific adapter GUID"
+        )),
+        (None, _) => Err(format!(
+            "Wi-Fi Direct adapter selector '{selector}' does not match any enumerated Wi-Fi Direct virtual adapter; use auto or the exact virtual adapter name/GUID"
+        )),
+    }
+}
+
 fn select_ready(candidates: &[Candidate], selector: &str) -> Result<Option<Candidate>, String> {
     let mut active = candidates.iter().filter(|c| c.up);
     let Some(c) = active.next() else { return Ok(None); };
     if active.next().is_some() {
         return Err("Multiple active Wi-Fi Direct virtual interfaces; refusing ambiguous AP binding".into());
     }
-    if selector != "auto" && !selector.trim_matches(['{', '}']).eq_ignore_ascii_case(c.id.trim_matches(['{', '}'])) && selector != c.name {
+    if !is_auto_selector(selector) && !selector_matches(selector, c) {
         return Err("The active Wi-Fi Direct virtual interface does not match IFACE".into());
     }
     if c.addresses.as_ref().is_none_or(|a| a.is_empty()) { return Ok(None); }
@@ -524,17 +565,51 @@ mod tests {
         assert!(select_ready(&[candidate("a", true, true), candidate("b", true, false)], "a").is_err());
         assert_eq!(select_ready(&[candidate("a", false, true)], "auto").unwrap(), None);
     }
+    #[test]
+    fn preflight_selector_validation_is_inventory_only_and_fail_closed() {
+        let down = [candidate("a-guid", false, false), candidate("b-guid", false, false)];
+        // Blank selector and an already-active GO fail before any matching.
+        assert!(validate_preflight_selector(" ", &down).is_err());
+        assert!(validate_preflight_selector("auto", &[candidate("a", true, true)]).is_err());
+        assert!(validate_preflight_selector("a", &[candidate("a", true, true)]).is_err());
+        // Auto passes with no pre-enumerated adapter (runtime selection
+        // fails closed if none appears) and is case-insensitive, matching
+        // select_ready.
+        assert!(validate_preflight_selector("auto", &[]).is_ok());
+        assert!(validate_preflight_selector("AUTO", &down).is_ok());
+        assert_eq!(select_ready(&[candidate("a", true, true)], "AUTO").unwrap(),
+            select_ready(&[candidate("a", true, true)], "auto").unwrap());
+        // Explicit selectors must match exactly one enumerated adapter by
+        // GUID (any case, braces optional) or exact name.
+        for selector in ["a-guid", "A-GUID", "{A-GUID}", "alias-a-guid"] {
+            assert!(validate_preflight_selector(selector, &down).is_ok(), "{selector}");
+        }
+        // Unknown explicit selectors fail in preflight, including when the
+        // inventory is empty, instead of passing readiness and timing out
+        // at Start.
+        assert!(validate_preflight_selector("Wi-Fi", &down).is_err());
+        assert!(validate_preflight_selector("a-guid", &[]).is_err());
+        // Two adapters sharing a name make an explicit name selector
+        // ambiguous; GUID selection stays usable.
+        let dup = [candidate("g1", false, false), candidate("g2", false, false)];
+        let mut dup = dup;
+        dup[1].name = dup[0].name.clone();
+        assert!(validate_preflight_selector(&dup[0].name.clone(), &dup).is_err());
+        assert!(validate_preflight_selector("g2", &dup).is_ok());
+    }
 }
 
 
 
-/// Read-only setup check: never create or start a publisher here.
+/// Read-only setup check: enumerate adapters and validate the selector
+/// against that inventory. Never create or start a publisher here, so
+/// readiness and the Start preflight cannot activate a radio.
 #[cfg(windows)]
 pub fn preflight(selector: &str) -> Result<(), String> {
     if selector.trim().is_empty() { return Err("Select auto or an explicit Wi-Fi Direct adapter".into()); }
     let adapters = catplay_netif::wifi_direct_adapters().map_err(|e| format!("Wi-Fi Direct adapter inventory: {e}"))?;
-    if adapters.iter().any(|a| a.up) {
-        return Err("A Wi-Fi Direct virtual interface is already up; stop existing GO/hotspot first".into());
-    }
-    Ok(())
+    let candidates: Vec<Candidate> = adapters.into_iter().map(|a| Candidate {
+        id: a.id, name: a.name, up: a.up, addresses: a.addresses,
+    }).collect();
+    validate_preflight_selector(selector, &candidates)
 }
