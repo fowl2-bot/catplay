@@ -11,10 +11,14 @@ pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 192;
 
 pub fn pattern(t: usize) -> Vec<u8> {
-    let mut rgb = vec![0; WIDTH * HEIGHT * 3];
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let i = (y * WIDTH + x) * 3;
+    pattern_sized(t, WIDTH, HEIGHT)
+}
+
+fn pattern_sized(t: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = vec![0; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 3;
             rgb[i] = ((x + t) % 256) as u8;
             rgb[i + 1] = ((y + t) % 256) as u8;
             rgb[i + 2] = ((x / 40 + y / 24) % 2 * 180) as u8;
@@ -106,21 +110,33 @@ impl H264Decoder {
 pub struct SyntheticEncoder {
     encoder: Encoder,
     frame: usize,
+    width: usize,
+    height: usize,
+    phase: usize,
+    period_us: u64,
 }
 impl SyntheticEncoder {
     pub fn new() -> Result<Self, openh264::Error> {
+        Self::with_preview_pattern(false)
+    }
+    /// Portrait variant for the second offline synthetic source.
+    pub fn with_preview_pattern(portrait: bool) -> Result<Self, openh264::Error> {
         Ok(Self {
             encoder: Encoder::new()?,
             frame: 0,
+            width: if portrait { HEIGHT } else { WIDTH },
+            height: if portrait { WIDTH } else { HEIGHT },
+            phase: if portrait { 109 } else { 0 },
+            period_us: if portrait { 50_000 } else { 33_333 },
         })
     }
     pub fn request_keyframe(&mut self) {
         self.encoder.force_intra_frame();
     }
     pub fn next_packet(&mut self, ownership_epoch: u64, generation: u64) -> Result<Option<Frame>, openh264::Error> {
-        let rgb = pattern(self.frame);
+        let rgb = pattern_sized(self.frame.wrapping_add(self.phase), self.width, self.height);
         self.frame = self.frame.wrapping_add(3);
-        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (WIDTH, HEIGHT)));
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (self.width, self.height)));
         let encoded = self.encoder.encode(&yuv)?;
         if encoded.frame_type() == FrameType::Skip {
             return Ok(None);
@@ -129,7 +145,7 @@ impl SyntheticEncoder {
             codec: crate::VideoCodec::H264,
             ownership_epoch,
             generation,
-            pts_us: (self.frame as u64).saturating_mul(33333) / 3,
+            pts_us: (self.frame as u64).saturating_mul(self.period_us) / 3,
             keyframe: encoded.frame_type() == FrameType::IDR,
             annex_b: encoded.to_vec(),
         }))

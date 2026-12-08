@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 software-video = ["dep:openh264"]
+split-preview = ["software-video", "dep:minifb"]
 desktop = ["software-video", "dep:minifb", "dep:cpal", "native-window", "dep:windows"]
 native-window = ["dep:x11-dl"]
 
@@ -37,3 +38,8 @@ zbus = { version = "5.9.1", default-features = false, features = ["blocking-api"
 
 async-io = "2.6.0"
 futures-lite = "2.6.1"
+
+[[bin]]
+name = "catplay-split-preview"
+path = "src/split_preview_main.rs"
+required-features = ["split-preview"]
