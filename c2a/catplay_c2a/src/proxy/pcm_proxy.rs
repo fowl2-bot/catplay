@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -38,6 +38,7 @@ struct ProxyShared {
 impl ProxyShared {
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
+        if state.stopped { return; }
         state.stopped = true;
         if let Some(control) = state.control.as_ref() {
             control.pause();
@@ -134,10 +135,47 @@ pub struct PcmProxyPlayer {
     shared: Arc<ProxyShared>,
     audio_observer: Option<crate::status::AudioStatusHandle>,
     task: JoinHandle<()>,
-    pub guard: Arc<Mutex<Option<TeardownGuard<StreamType>>>>,
+    guard: Arc<Mutex<Option<TeardownGuard<StreamType>>>>,
+}
+
+/// Non-owning control of an existing PCM pair. Revocation stops the bridge
+/// synchronously and releases its exact downstream guard, even if endpoints
+/// are still retained by the old receiver. It never grants a new stream.
+#[derive(Clone)]
+pub(crate) struct PcmProxyRevocation {
+    shared: Weak<ProxyShared>,
+    guard: Weak<Mutex<Option<TeardownGuard<StreamType>>>>,
+}
+
+impl PcmProxyRevocation {
+    pub(crate) fn alive(&self) -> bool { self.guard.strong_count() != 0 }
+
+    pub(crate) fn revoke(&self) {
+        if let Some(shared) = self.shared.upgrade() { shared.stop(); }
+        if let Some(guard) = self.guard.upgrade() {
+            let old = guard.lock().unwrap().take();
+            drop(old);
+        }
+    }
+
+    /// Serialize guard publication with stop. A late successful car SETUP
+    /// must schedule its own teardown, not resurrect a retired audio pair.
+    pub(crate) fn install_guard(&self, new_guard: TeardownGuard<StreamType>) -> RtspResult<()> {
+        let shared = self.shared.upgrade().ok_or(RtspError::Closed)?;
+        let guard = self.guard.upgrade().ok_or(RtspError::Closed)?;
+        let state = shared.state.lock().unwrap();
+        let mut slot = guard.lock().unwrap();
+        if state.stopped || slot.is_some() { return Err(RtspError::Closed); }
+        *slot = Some(new_guard);
+        Ok(())
+    }
 }
 
 impl PcmProxyPlayer {
+    pub(crate) fn revocation(&self) -> PcmProxyRevocation {
+        PcmProxyRevocation { shared: Arc::downgrade(&self.shared), guard: Arc::downgrade(&self.guard) }
+    }
+
     pub fn pair() -> (PcmProxyPlayer, PcmProxyRecorder) {
         Self::pair_with_audio(None)
     }
@@ -224,7 +262,7 @@ impl AudioPlayer for PcmProxyPlayer {
 
 impl Drop for PcmProxyPlayer {
     fn drop(&mut self) {
-        self.shared.stop();
+        self.revocation().revoke();
         self.task.abort();
     }
 }
@@ -298,6 +336,69 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_revocation_stops_live_pcm_and_releases_guard_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::proxy_rpc::PhoneSession;
+        let a = PhoneSession::default();
+        let b = PhoneSession::default();
+        let (mut player, mut recorder) = PcmProxyPlayer::pair();
+        let (other_player, _other_recorder) = PcmProxyPlayer::pair();
+        let route = player.revocation();
+        let other = other_player.revocation();
+        a.register_audio(route.clone()).unwrap();
+        b.register_audio(other.clone()).unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        route.install_guard(TeardownGuard::new(StreamType::MainAudio, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })).unwrap();
+
+        let (mut input, source) = RingBuffer::spsc(64);
+        let (destination, output) = RingBuffer::spsc(64);
+        let control = AudioRecorderControl::default();
+        player.init(source, format()).unwrap();
+        recorder.init(destination, format(), control.clone()).unwrap();
+        recorder.on_event(AudioRecorderEvent::Start);
+        player.on_event(AudioPlayerEvent::Start);
+        input.write(&[1, 2, 3, 4]);
+        player.on_event(AudioPlayerEvent::AddedDataToRing);
+        wait_for(|| output.stat().written == 4).await;
+        a.retire();
+        assert!(!control.is_running());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(!other.shared.upgrade().unwrap().state.lock().unwrap().stopped);
+        input.write(&[5, 6, 7, 8]);
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+        tokio::task::yield_now().await;
+        assert_eq!(output.stat().written, 4);
+        assert!(!control.is_running());
+        a.retire();
+        drop(player);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retired_pcm_rejects_late_setup_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::proxy_rpc::PhoneSession;
+        let phone = PhoneSession::default();
+        let (player, _recorder) = PcmProxyPlayer::pair();
+        let route = player.revocation();
+        phone.register_audio(route.clone()).unwrap();
+        phone.retire();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let count = drops.clone();
+        assert!(route.install_guard(TeardownGuard::new(StreamType::MainAudio, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })).is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let (late_player, _late_recorder) = PcmProxyPlayer::pair();
+        assert!(phone.register_audio(late_player.revocation()).is_err());
+        assert!(late_player.shared.state.lock().unwrap().stopped);
     }
 
     #[tokio::test]

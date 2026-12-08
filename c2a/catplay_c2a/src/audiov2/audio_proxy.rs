@@ -8,12 +8,12 @@ use catplay_carplay::{
 };
 use log::{debug, error};
 
-use crate::proxy::pcm_proxy::PcmProxyPlayer;
+use crate::{proxy::pcm_proxy::PcmProxyPlayer, proxy_rpc::PhoneSession};
 
 pub struct AudioProxyUtil;
 
 impl AudioProxyUtil {
-    pub async fn open_audio(
+    pub(crate) async fn open_audio(
         car: AirPlayTransmitterProxyRef,
         _latency: Duration,
         mut stream_type: StreamType,
@@ -22,6 +22,7 @@ impl AudioProxyUtil {
         pcm_format: AudioStreamBasicDescription,
         duplex: bool,
         audio_observer: Option<crate::status::AudioStatusHandle>,
+        source: &PhoneSession,
     ) -> RtspResult<(AudioPlayerBox<i16>, Option<AudioRecorderBox<i16>>)> {
         debug!(
             "Starting stream {stream_type:?} with {audio_format:?}; mapped pcm is {:?}",
@@ -31,7 +32,13 @@ impl AudioProxyUtil {
 
         // Open a proxy audio stream towards the car
 
+        // The serialized car task must finish any released previous stream
+        // before reusing its downstream stream type.
+        car.drain_teardown_queue().await?;
+        if source.retired() { return Err(RtspError::Closed); }
         let audio_pair = PcmProxyPlayer::pair_with_audio(audio_observer.clone());
+        let player_guard = audio_pair.0.revocation();
+        source.register_audio(player_guard.clone())?;
         let mut mic_player = None;
         let mut pending_mic = None;
 
@@ -40,11 +47,11 @@ impl AudioProxyUtil {
             // in such case, `open_microphone` will follow `open_audio` (that order is a small implementation detail)
             // and we will have an instance of AudioRecorder to return as a microphone proxy
             let p = PcmProxyPlayer::pair();
+            source.register_audio(p.0.revocation())?;
             pending_mic.replace(Box::new(p.1) as _);
             mic_player.replace(Box::new(p.0) as _);
         }
 
-        let player_guard = audio_pair.0.guard.clone();
 
         if stream_type == StreamType::MainHighAudio {
             stream_type = StreamType::MainAudio;
@@ -67,7 +74,8 @@ impl AudioProxyUtil {
         let guard = guard_fut
             .await // blocks RTSP thread with a 2s timeout
             .inspect_err(|err| error!("Failed to setup audio transmitter? {err}"))?;
-        player_guard.lock().unwrap().replace(guard);
+        player_guard.install_guard(guard)?;
+        if source.retired() { return Err(RtspError::Closed); }
 
         // Car SETUP succeeded; this is now a real negotiated output route,
         // but playback remains "starting" until AudioPlayerEvent::Start.
