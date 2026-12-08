@@ -36,7 +36,7 @@ pub fn start(shutdown: Arc<AtomicBool>, reconnect: Arc<AtomicBool>) -> io::Resul
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Phase { Starting, Waiting, WaitingTrustedLan, Inviting, Ready, Connected, Error }
+pub enum Phase { Starting, Waiting, WaitingTrustedLan, WaitingPairedPhone, Inviting, Ready, Connected, Error }
 
 /// Strict, bounded interpretation of the existing receiver status stream.
 /// Never present arbitrary log content or infer connectivity from a PID.
@@ -48,6 +48,7 @@ pub fn phase(line:&[u8],previous:Phase)->Phase {
         b"RECEIVER_PHASE=receiving" if previous==Phase::Connected=>Phase::Connected,
         b"RECEIVER_PHASE=receiving"=>Phase::Ready,
         b"RECEIVER_PHASE=waiting_trusted_lan"=>Phase::WaitingTrustedLan,
+        b"RECEIVER_PHASE=waiting_paired_phone"=>Phase::WaitingPairedPhone,
         b"RECEIVER_PHASE=inviting"=>Phase::Inviting,
         b"RECEIVER_PHASE=initial"|b"RECEIVER_PHASE=starting_bluetooth"|b"RECEIVER_PHASE=powering_bluetooth"|b"RECEIVER_PHASE=starting_server"|b"RECEIVER_PHASE=starting_last_connect"=>Phase::Starting,
         b"RECEIVER_PHASE=waiting_bluetooth"|b"RECEIVER_PHASE=waiting_interface"|b"RECEIVER_PHASE=waiting_interface_running"|b"RECEIVER_PHASE=waiting_multicast"|b"RECEIVER_PHASE=passive"=>Phase::Waiting,
@@ -62,6 +63,7 @@ impl Phase {
             Self::Starting=>"Starting receiver...",
             Self::Waiting=>"Waiting for Bluetooth / Wi-Fi / phone...",
             Self::WaitingTrustedLan=>"Waiting up to two minutes for the configured Wi-Fi network...",
+            Self::WaitingPairedPhone=>"Waiting up to two minutes to verify selected phone pairing...",
             Self::Inviting=>"Connecting to paired iPhone...",
             Self::Ready=>"Receiver ready; waiting for projection...",
             Self::Connected=>"CarPlay projection active",
@@ -92,6 +94,7 @@ mod tests {
         assert_eq!(phase(b"RECEIVER_PHASE=error",Phase::Ready),Phase::Error);
         assert_eq!(phase(b"RECEIVER_PHASE=waiting_trusted_lan", Phase::Connected), Phase::WaitingTrustedLan);
         assert_eq!(phase(b"RECEIVER_PHASE=waiting_trusted_lan extra", Phase::Ready), Phase::Ready);
+        assert_eq!(phase(b"RECEIVER_PHASE=waiting_paired_phone", Phase::Connected), Phase::WaitingPairedPhone);
         assert_eq!(phase(b"prefix RECEIVER_PHASE=receiving",Phase::Error),Phase::Error);
         assert_eq!(phase(b"RECEIVER_PHASE=receiving extra",Phase::Error),Phase::Error);
     }
