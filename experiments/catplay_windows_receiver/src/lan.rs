@@ -303,6 +303,11 @@ pub fn pick_paired_profile(
 }
 
 #[cfg(windows)]
+pub fn paired_profile_addresses() -> Result<Vec<u64>, Box<dyn Error>> {
+    Ok(paired_peers()?.into_iter().map(|peer| peer.address).collect())
+}
+
+#[cfg(windows)]
 pub fn check_profile_ready(
     state: &catplay_carplay_rx_gadget::WirelessIdentityPaths,
     profile_name: &str,

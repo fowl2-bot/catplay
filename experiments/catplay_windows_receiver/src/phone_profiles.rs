@@ -16,7 +16,7 @@ use std::{
 use catplay_carplay_rx_gadget::WirelessIdentityPaths;
 use catplay_desktop::settings::{self, DesktopSettings};
 
-pub const STORE_VERSION: u64 = 1;
+pub const STORE_VERSION: u64 = 2;
 pub const STORE_FILE_NAME: &str = "phone-profiles.json";
 pub const MAX_PROFILE_NAME_LEN: usize = 64;
 pub const MAX_PROFILES: usize = 64;
@@ -34,6 +34,10 @@ pub struct PhoneProfileStore {
     next_id: u64,
     active_profile_id: Option<String>,
     profiles: Vec<PhoneProfile>,
+    // Stable profile IDs, not mutable display names or discovery order.
+    preference_order: Vec<String>,
+    auto_connect: bool,
+    auto_fallback: bool,
 }
 
 impl PhoneProfileStore {
@@ -43,6 +47,9 @@ impl PhoneProfileStore {
             next_id: 1,
             active_profile_id: None,
             profiles: Vec::new(),
+            preference_order: Vec::new(),
+            auto_connect: false,
+            auto_fallback: false,
         }
     }
 }
@@ -193,7 +200,7 @@ fn parse_store(bytes: &[u8]) -> Result<PhoneProfileStore, String> {
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "version" | "next_id" | "active_profile_id" | "profiles"
+            "version" | "next_id" | "active_profile_id" | "profiles" | "preference_order" | "auto_connect" | "auto_fallback"
         ) {
             return Err(format!("unsupported key in phone profiles store: {key}"));
         }
@@ -202,7 +209,7 @@ fn parse_store(bytes: &[u8]) -> Result<PhoneProfileStore, String> {
         .get("version")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "missing phone profiles store version".to_owned())?;
-    if version != STORE_VERSION {
+    if version != 1 && version != STORE_VERSION {
         return Err(format!("unsupported phone profiles store version: {version}"));
     }
     let next_id = obj
@@ -278,11 +285,39 @@ fn parse_store(bytes: &[u8]) -> Result<PhoneProfileStore, String> {
             return Err("active_profile_id does not match any saved profile".into());
         }
     }
+    let (preference_order, auto_connect, auto_fallback) = if version == 1 {
+        // Old profiles retain remembered manual startup; new automation is off.
+        if ["preference_order", "auto_connect", "auto_fallback"].iter().any(|k| obj.contains_key(*k)) {
+            return Err("version 1 must not contain connection preferences".into());
+        }
+        (Vec::new(), false, false)
+    } else {
+        let order = obj.get("preference_order").and_then(|v| v.as_array())
+            .ok_or("invalid preference_order")?;
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for value in order {
+            let id = value.as_str().ok_or("invalid preferred profile ID")?;
+            if !seen_ids.contains(id) || !seen.insert(id) {
+                return Err("unknown or duplicate preferred profile ID".into());
+            }
+            ids.push(id.to_owned());
+        }
+        let auto = obj.get("auto_connect").and_then(|v| v.as_bool()).ok_or("invalid auto_connect")?;
+        let fallback = obj.get("auto_fallback").and_then(|v| v.as_bool()).ok_or("invalid auto_fallback")?;
+        if (auto && ids.is_empty()) || (fallback && !auto) {
+            return Err("inconsistent automatic connection preferences".into());
+        }
+        (ids, auto, fallback)
+    };
     Ok(PhoneProfileStore {
-        version,
+        version: STORE_VERSION,
         next_id,
         active_profile_id,
         profiles,
+        preference_order,
+        auto_connect,
+        auto_fallback,
     })
 }
 
@@ -303,6 +338,9 @@ fn store_to_bytes(store: &PhoneProfileStore) -> Result<Vec<u8>, Box<dyn Error>> 
         "next_id": store.next_id,
         "active_profile_id": store.active_profile_id,
         "profiles": entries,
+        "preference_order": store.preference_order,
+        "auto_connect": store.auto_connect,
+        "auto_fallback": store.auto_fallback,
     }))?;
     bytes.push(b'\n');
     Ok(bytes)
@@ -407,6 +445,22 @@ fn ensure_existing_private_dir_readonly(state: &WirelessIdentityPaths) -> Result
     }
 }
 
+#[cfg(windows)]
+pub fn profile_picker_entries(
+    state: &WirelessIdentityPaths,
+    paired_addresses: &[u64],
+) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    if !ensure_existing_private_dir_readonly(state)? { return Ok(Vec::new()); }
+    let Some(store) = load_store(state)? else { return Ok(Vec::new()); };
+    Ok(store.profiles.iter().map(|profile| {
+        let pairing = if paired_addresses.contains(&profile.peer_address) { "paired" } else { "not paired" };
+        let remembered = if store.active_profile_id.as_deref() == Some(profile.id.as_str()) { ", remembered" } else { "" };
+        let priority = store.preference_order.iter().position(|id| id == &profile.id)
+            .map(|n| format!(", priority {}", n + 1)).unwrap_or_default();
+        (profile.name.clone(), format!("{} ({pairing}{remembered}{priority})", profile.name))
+    }).collect())
+}
+
 pub fn list_profiles_readonly(
     state: &WirelessIdentityPaths,
 ) -> Result<Vec<(String, bool)>, Box<dyn Error>> {
@@ -461,6 +515,14 @@ pub fn forget_active_profile(
         return Ok(None);
     };
     let removed = store.profiles.remove(idx);
+    if store.preference_order.first() == Some(&removed.id) && !store.auto_fallback {
+        store.auto_connect = false;
+    }
+    store.preference_order.retain(|id| id != &removed.id);
+    if store.preference_order.is_empty() {
+        store.auto_connect = false;
+        store.auto_fallback = false;
+    }
     remove_private_file(&profile_settings_path(state, &removed.id))?;
     save_store(state, &store)?;
     Ok(Some(removed.name))
@@ -481,12 +543,61 @@ pub fn forget_profile_by_name(
         .position(|p| same_profile_name(&p.name, &wanted))
         .ok_or_else(|| format!("Saved phone profile '{wanted}' not found"))?;
     let removed = store.profiles.remove(idx);
+    if store.preference_order.first() == Some(&removed.id) && !store.auto_fallback {
+        store.auto_connect = false;
+    }
+    store.preference_order.retain(|id| id != &removed.id);
+    if store.preference_order.is_empty() {
+        store.auto_connect = false;
+        store.auto_fallback = false;
+    }
     if store.active_profile_id.as_deref() == Some(removed.id.as_str()) {
         store.active_profile_id = None;
     }
     remove_private_file(&profile_settings_path(state, &removed.id))?;
     save_store(state, &store)?;
     Ok(removed.name)
+}
+
+/// Configure startup preferences by existing profile names. Persist IDs so a
+/// rename cannot change identity. Empty order is valid only with automation off.
+pub fn set_connection_preferences(
+    state: &WirelessIdentityPaths,
+    names: &[String],
+    auto_connect: bool,
+    auto_fallback: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut store = load_store(state)?.unwrap_or_else(PhoneProfileStore::empty);
+    if auto_connect && names.is_empty() {
+        return Err("Automatic connection requires at least one preferred profile".into());
+    }
+    if auto_fallback && !auto_connect {
+        return Err("Automatic fallback requires automatic connection".into());
+    }
+    let mut order = Vec::new();
+    for name in names {
+        let name = validate_profile_name(name)?;
+        let profile = store.profiles.iter().find(|p| same_profile_name(&p.name, &name))
+            .ok_or_else(|| format!("Unknown phone profile '{name}'"))?;
+        if order.contains(&profile.id) {
+            return Err(format!("Duplicate preferred profile '{name}'").into());
+        }
+        order.push(profile.id.clone());
+    }
+    store.preference_order = order;
+    store.auto_connect = auto_connect;
+    store.auto_fallback = auto_fallback;
+    save_store(state, &store)
+}
+
+/// Ordered startup candidates only. Pairing must be freshly verified separately.
+/// Fallback never broadens the set beyond explicitly configured saved profiles.
+fn preferred_profiles(store: &PhoneProfileStore) -> impl Iterator<Item = &PhoneProfile> {
+    let count = if !store.auto_connect { 0 } else if store.auto_fallback {
+        store.preference_order.len()
+    } else { 1 };
+    store.preference_order.iter().take(count)
+        .filter_map(|id| store.profiles.iter().find(|p| &p.id == id))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -533,10 +644,10 @@ where
             format!("Saved phone profile '{profile_name}' could not be verified as paired").into()
         })?;
         let profile_id = store.profiles[idx].id.clone();
-        store.active_profile_id = Some(profile_id.clone());
-        save_store(state, &store)?;
         let settings_path = profile_settings_path(state, &profile_id);
         let settings = load_profile_settings(&settings_path)?;
+        store.active_profile_id = Some(profile_id.clone());
+        save_store(state, &store)?;
         println!("Using phone profile: {profile_name}");
         return Ok(ResolvedProfile {
             profile_id,
@@ -553,6 +664,26 @@ where
     if !options.choose && !options.forget {
         if let Some(state) = state {
             if let Some(store) = load_store(state)? {
+                if store.auto_connect {
+                    // Do not fall through to the remembered peer or discovery
+                    // picker when automatic policy cannot select a verified peer.
+                    // The operator can explicitly choose or pass --phone.
+                    for profile in preferred_profiles(&store) {
+                        let Some(peer) = paired_devices.iter().find(|p| p.address == profile.peer_address) else { continue };
+                        let Ok(mac) = verify_fn(peer) else { continue };
+                        let settings_path = profile_settings_path(state, &profile.id);
+                        let settings = load_profile_settings(&settings_path)?;
+                        return Ok(ResolvedProfile {
+                            profile_id: profile.id.clone(),
+                            profile_name: profile.name.clone(),
+                            peer_address: profile.peer_address,
+                            mac,
+                            settings_path: Some(settings_path),
+                            settings,
+                        });
+                    }
+                    return Err("No verified preferred phone; choose a phone explicitly".into());
+                }
                 if let Some(active_id) = store.active_profile_id.clone() {
                     if let Some(idx) = store.profiles.iter().position(|p| p.id == active_id) {
                         let peer_addr = store.profiles[idx].peer_address;
@@ -769,6 +900,61 @@ mod tests {
 
     fn verify_any(peer: &PairedPeer) -> Result<macaddr::MacAddr6, Box<dyn Error>> {
         Ok(mac_from_raw(peer.address)?)
+    }
+
+    #[test]
+    fn ordered_startup_selection_is_opt_in_and_manual_wins() {
+        let env = TempState::new();
+        let peers = [
+            PairedPeer { name: "Alpha".into(), address: 0x021122334455, phone_class: true },
+            PairedPeer { name: "Beta".into(), address: 0x02aabbccddee, phone_class: true },
+            PairedPeer { name: "Other".into(), address: 0x020000000003, phone_class: true },
+        ];
+        let choose = PeerOptions { choose: true, ..Default::default() };
+        for index in [0, 1] {
+            resolve_phone_profile(Some(&env.state), &choose, &peers, verify_any, |_| Ok(index)).unwrap();
+        }
+        let normal = PeerOptions::default();
+        let select = |options: &PeerOptions, available: &[PairedPeer]| {
+            resolve_phone_profile(Some(&env.state), options, available, verify_any,
+                |_| panic!("automatic policy must not invoke the picker"))
+        };
+        assert_eq!(select(&normal, &peers).unwrap().profile_name, "Beta");
+        let names = ["Alpha".to_owned(), "Beta".to_owned()];
+        set_connection_preferences(&env.state, &names, true, false).unwrap();
+        assert_eq!(select(&normal, &peers).unwrap().profile_name, "Alpha");
+        assert!(select(&normal, &peers[1..]).is_err());
+        let manual = PeerOptions { select_profile: Some("Beta".into()), ..Default::default() };
+        assert_eq!(select(&manual, &peers).unwrap().profile_name, "Beta");
+        assert_eq!(select(&normal, &peers).unwrap().profile_name, "Alpha");
+        set_connection_preferences(&env.state, &names, true, true).unwrap();
+        assert_eq!(select(&normal, &peers[1..]).unwrap().profile_name, "Beta");
+        assert!(select(&normal, &peers[2..]).is_err());
+        let result = resolve_phone_profile(Some(&env.state), &normal, &peers,
+            |peer| if peer.name == "Alpha" { Err("pairing changed".into()) } else { verify_any(peer) },
+            |_| panic!("must not invite unknown peer")).unwrap();
+        assert_eq!(result.profile_name, "Beta");
+        assert!(set_connection_preferences(&env.state, &["Alpha".into(), "alpha".into()], true, true).is_err());
+        assert!(set_connection_preferences(&env.state, &["Other".into()], true, false).is_err());
+        assert!(set_connection_preferences(&env.state, &[], true, false).is_err());
+        assert!(set_connection_preferences(&env.state, &names, false, true).is_err());
+        assert_eq!(select(&normal, &peers).unwrap().profile_name, "Alpha");
+        forget_profile_by_name(&env.state, "Alpha").unwrap();
+        assert_eq!(select(&normal, &peers).unwrap().profile_name, "Beta");
+        forget_profile_by_name(&env.state, "Beta").unwrap();
+        let store = load_store(&env.state).unwrap().unwrap();
+        assert!(!store.auto_connect && !store.auto_fallback && store.preference_order.is_empty());
+    }
+
+    #[test]
+    fn legacy_store_migrates_without_enabling_automation() {
+        let raw = br#"{"version":1,"next_id":2,"active_profile_id":"p1","profiles":[{"id":"p1","name":"Phone","peer_address":2263487317077}]}"#;
+        let store = parse_store(raw).unwrap();
+        assert_eq!(store.version, STORE_VERSION);
+        assert_eq!(store.active_profile_id.as_deref(), Some("p1"));
+        assert!(!store.auto_connect && !store.auto_fallback);
+        assert!(store.preference_order.is_empty());
+        assert_eq!(parse_store(&store_to_bytes(&store).unwrap()).unwrap(), store);
     }
 
     #[test]

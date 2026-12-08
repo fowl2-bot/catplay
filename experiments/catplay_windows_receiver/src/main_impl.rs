@@ -635,6 +635,22 @@ fn main() {
             println!("Forgot phone profile '{removed}'; pairing identity unchanged");
             Ok(())
         })()
+    } else if args.first().map(String::as_str) == Some("--set-phone-preferences") {
+        (|| -> Result<(), Box<dyn Error>> {
+            if args.len() < 4 || args[1] != "--state-dir" || args[2].is_empty() || args[2].starts_with("--") {
+                return Err("usage: --set-phone-preferences --state-dir DIR off|auto|fallback [PROFILE ...]".into());
+            }
+            let (auto, fallback) = match args[3].as_str() {
+                "off" => (false, false),
+                "auto" => (true, false),
+                "fallback" => (true, true),
+                _ => return Err("Expected off, auto, or fallback".into()),
+            };
+            let paths = WirelessIdentityPaths::new(PathBuf::from(&args[2]));
+            phone_profiles::set_connection_preferences(&paths, &args[4..], auto, fallback)?;
+            println!("Saved ordered phone connection preferences");
+            Ok(())
+        })()
     } else if args.first().map(String::as_str) == Some("--list-phone-profiles") {
         (|| -> Result<(), Box<dyn Error>> {
             if args.len() != 3 || args[1] != "--state-dir" || args[2].is_empty() || args[2].starts_with("--") {
