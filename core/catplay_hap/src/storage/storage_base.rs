@@ -46,10 +46,37 @@ impl From<std::io::Error> for HomekitStorageError {
     }
 }
 
+/// Sticky, per-enrollment revocation signal. A removed or replaced key
+/// remains revoked for existing subscribers even if subsequently restored.
+#[cfg(feature = "std")]
+pub struct PairingRevocation(pub(super) tokio::sync::watch::Receiver<bool>);
+
+#[cfg(feature = "std")]
+impl PairingRevocation {
+    pub fn revoked(&self) -> bool {
+        *self.0.borrow() || self.0.has_changed().is_err()
+    }
+}
+
+#[cfg(feature = "std")]
+impl catplay_util::EventSleeper for PairingRevocation {
+    async fn sleep(&mut self) -> Option<catplay_util::EventToken> {
+        if !self.revoked() {
+            let _ = self.0.changed().await;
+        }
+        Some(catplay_util::EventToken(1))
+    }
+}
+
 /// A persistent HomeKit storage, storing paired device keypairs.
 pub trait HomekitStorage: Sync + Send + HomekitIdentity {
     /// Find previously paired device (it's pubkey) by uuid
     fn find_paired_by_id(&self, id: &Uuid) -> Option<[u8; 32]>;
+
+    /// Atomically subscribe to revocation of this exact enrolled key.
+    /// Unsupported stores must return None; strict sessions fail closed.
+    #[cfg(feature = "std")]
+    fn subscribe_revocation(&self, _id: &Uuid, _key: &[u8;32]) -> Option<PairingRevocation> { None }
 
     /// Unpairs a device: returns true if was paired, or false if not
     fn unpair(&self, id: &Uuid) -> Result<bool, HomekitStorageError>;

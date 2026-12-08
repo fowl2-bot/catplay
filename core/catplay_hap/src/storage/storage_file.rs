@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use crate::{HomekitIdentity, HomekitStorageError, HomekitStorageRef};
 
-use super::HomekitStorage;
+use super::{HomekitStorage, PairingRevocation};
+use tokio::sync::watch;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct HomekitStorageFile {
@@ -27,6 +28,9 @@ pub struct HomekitStorageFile {
 
     device_id: Uuid,
     paired: Arc<Mutex<HashMap<Uuid, [u8; 32]>>>,
+    // Runtime only: sender lifetime is one enrollment, not one UUID.
+    #[serde(skip)]
+    revocations: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 
     #[serde(skip)]
     file_path: Option<String>,
@@ -49,9 +53,21 @@ impl HomekitStorage for HomekitStorageFile {
         paired.get(id).cloned()
     }
 
+    fn subscribe_revocation(&self, id: &Uuid, key: &[u8;32]) -> Option<PairingRevocation> {
+        let paired = self.paired.lock().unwrap();
+        if paired.get(id) != Some(key) { return None; }
+        let mut revocations = self.revocations.lock().unwrap();
+        Some(PairingRevocation(revocations.entry(*id).or_insert_with(|| watch::channel(false).0).subscribe()))
+    }
+
     fn unpair(&self, id: &Uuid) -> Result<bool, HomekitStorageError> {
-        let mut paired = self.paired.lock().unwrap();
-        let ret = paired.remove(id).is_some();
+        let ret = {
+            let mut paired = self.paired.lock().unwrap();
+            let removed = paired.remove(id).is_some();
+            if removed { self.revoke(id); }
+            removed
+        };
+        // Release the pairing map before serializing it, also on file stores.
         self.flush()?;
         Ok(ret)
     }
@@ -59,7 +75,9 @@ impl HomekitStorage for HomekitStorageFile {
     fn add_paired(&self, id: Uuid, key: [u8; 32]) -> Result<(), HomekitStorageError> {
         {
             let mut paired = self.paired.lock().unwrap();
-            paired.insert(id, key);
+            if paired.insert(id, key).is_some_and(|old| old != key) {
+                self.revoke(&id);
+            }
         }
 
         self.flush()
@@ -97,6 +115,13 @@ fn random_identity() -> (Uuid, Vec<u8>) {
 }
 
 impl HomekitStorageFile {
+    // Call with paired held, in the same lock order as subscription.
+    fn revoke(&self, id: &Uuid) {
+        if let Some(sender) = self.revocations.lock().unwrap().remove(id) {
+            sender.send_replace(true);
+        }
+    }
+
     pub fn memory() -> HomekitStorageRef {
         Self::random_identity(None)
     }
@@ -110,6 +135,7 @@ impl HomekitStorageFile {
             keypair: Some(Arc::new(keypair)),
             device_id,
             paired: Arc::new(Mutex::new(HashMap::new())),
+            revocations: Default::default(),
             file_path: file_path.map(|s| s.into()),
         };
 
@@ -160,6 +186,45 @@ mod tests {
     use uuid::Uuid;
 
     use crate::HomekitStorageFile;
+
+    #[test]
+    fn revocation_is_sticky_and_scoped_to_key() {
+        let store = HomekitStorageFile::memory();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        store.add_paired(a, [1;32]).unwrap();
+        store.add_paired(b, [2;32]).unwrap();
+        let one = store.subscribe_revocation(&a, &[1;32]).unwrap();
+        let two = store.subscribe_revocation(&a, &[1;32]).unwrap();
+        let other = store.subscribe_revocation(&b, &[2;32]).unwrap();
+        store.add_paired(a, [1;32]).unwrap();
+        assert!(!one.revoked());
+        store.add_paired(a, [3;32]).unwrap();
+        store.add_paired(a, [1;32]).unwrap();
+        assert!(one.revoked() && two.revoked());
+        assert!(!other.revoked());
+        assert!(store.subscribe_revocation(&a, &[3;32]).is_none());
+        let fresh = store.subscribe_revocation(&a, &[1;32]).unwrap();
+        assert!(!fresh.revoked());
+        store.unpair(&a).unwrap();
+        assert!(fresh.revoked());
+        assert!(!other.revoked());
+    }
+
+    #[test]
+    fn file_unpair_notifies_and_persists() {
+        let path = std::env::temp_dir().join(format!("catplay-hap-{}.bin", Uuid::new_v4()));
+        let path_str = path.to_str().unwrap();
+        let store = HomekitStorageFile::file_try(path_str).unwrap();
+        let peer = Uuid::new_v4();
+        store.add_paired(peer, [1;32]).unwrap();
+        let watch = store.subscribe_revocation(&peer, &[1;32]).unwrap();
+        assert!(store.unpair(&peer).unwrap());
+        assert!(watch.revoked());
+        let reopened = HomekitStorageFile::file_try(path_str).unwrap();
+        assert!(reopened.find_paired_by_id(&peer).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_serialize() {

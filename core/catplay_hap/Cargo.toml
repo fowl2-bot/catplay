@@ -8,6 +8,7 @@ catplay_mfi = { path = "../catplay_mfi" }
 catplay_tracing = { path = "../catplay_tracing" }
 catplay_tracing_macro = { path = "../catplay_tracing_macro", default-features = false }
 catplay_util = { path = "../catplay_util", optional = true }
+tokio = { version = "1.48.0", features = ["sync"], optional = true }
 
 # Db serializer
 serde = { version = "1.0", default-features = false, features = [
@@ -53,6 +54,7 @@ std = [
     "catplay_tracing/std",
     "catplay_tracing_macro/std",
     "dep:catplay_util",
+    "dep:tokio",
 ]
 # If OpenSSL then OpenSSL for PairSetup, else Ring
 openssl = ["dep:openssl", "std"]
