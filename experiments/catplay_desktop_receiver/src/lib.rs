@@ -247,6 +247,16 @@ enum LastTouch {
     Multi([u8; 12]),
 }
 
+/// Split focus is additional to explicit capture consent. An unmanaged
+/// receiver retains the historical single-source behavior.
+#[derive(Default)]
+enum SplitMicFocus {
+    #[default]
+    Unmanaged,
+    Detached,
+    Bound(Option<catplay_desktop::split::Grant>),
+}
+
 struct State {
     sequence: u64,
     ownership_epoch: u64,
@@ -291,6 +301,7 @@ struct State {
     output_audio_id: u64,
     telemetry: DesktopTelemetry,
     microphone_factory: Option<MicrophoneFactory>,
+    split_mic_focus: SplitMicFocus,
     microphone_device: Option<String>,
     microphone_reconnect_required: bool,
     microphone: Weak<MicrophoneLease>,
@@ -336,6 +347,7 @@ impl State {
         }
     }
     fn bump_epoch(&mut self) {
+        self.revoke_split_mic_focus();
         self.ownership_epoch = self
             .ownership_epoch
             .checked_add(1)
@@ -346,12 +358,33 @@ impl State {
         self.telemetry.ownership_revocations += 1;
     }
     fn reset_video(&mut self) {
+        self.revoke_split_mic_focus();
         self.release_touch();
         let generation = self.next();
         self.video_generation = Some(generation);
         self.queue.start(generation);
         self.telemetry.generation_changes += 1;
     }
+    fn revoke_split_mic_focus(&mut self) {
+        if let SplitMicFocus::Bound(grant) = &mut self.split_mic_focus {
+            *grant = None;
+            self.revoke_microphone();
+        }
+    }
+
+    fn microphone_focus_allows_capture(&self) -> bool {
+        match &self.split_mic_focus {
+            SplitMicFocus::Unmanaged => true,
+            SplitMicFocus::Detached => false,
+            SplitMicFocus::Bound(grant) => grant.is_some_and(|g| {
+                g.channel == catplay_desktop::split::Channel::Mic
+                    && self.visible && self.configured && self.screen.is_some()
+                    && self.session.is_some()
+                    && self.video_generation == Some(g.session.generation)
+            }),
+        }
+    }
+
     fn revoke_microphone(&mut self) {
         if let Some(lease) = self.microphone.upgrade() {
             lease.revoke();
@@ -491,6 +524,7 @@ impl Desktop {
             output_audio_id: 1,
             telemetry: DesktopTelemetry::default(),
             microphone_factory: None,
+            split_mic_focus: SplitMicFocus::default(),
             microphone_device: None,
             microphone_reconnect_required: false,
             microphone: Weak::new(),
@@ -532,6 +566,7 @@ impl Desktop {
     pub fn set_microphone_enabled(&self, enabled: bool) -> Result<(), &'static str> {
         let mut s = self.0.lock().unwrap();
         if !enabled {
+            s.revoke_split_mic_focus();
             s.revoke_microphone();
             s.microphone_factory = None;
             eprintln!("MIC_PERMISSION enabled=false");
@@ -562,6 +597,7 @@ impl Desktop {
         if s.microphone_device.as_deref() == device {
             return false;
         }
+        s.revoke_split_mic_focus();
         s.revoke_microphone();
         s.microphone_device = device.map(str::to_owned);
         if s.session.is_some() && s.microphone_factory.is_some() {
@@ -1597,7 +1633,8 @@ impl AirPlayReceiverSink for Receiver {
                     s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream)));
                 return Err(RtspError::NotSupported);
             }
-            if s.microphone_reconnect_required {
+            if s.microphone_reconnect_required || !s.microphone_focus_allows_capture() {
+                eprintln!("MIC_REJECT reason=reconnect_or_split_focus");
                 return Err(RtspError::NotSupported);
             }
             let factory = s.microphone_factory.clone().ok_or_else(|| {
@@ -2976,7 +3013,7 @@ mod tests {
         let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
         block_on(screen.init()).unwrap();
         let cfg = AvccConfigExtended {
-            hevc: false, width: 800, height: 480, video_latency: Duration::ZERO, respect_timestamps: true,
+            hevc: false, width: 800, height: 480, video_latency: Duration::ZERO, respect_timestamps: true, view_rect: None,
             avcc: AvccConfig { nal_size_len: 4, sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce] },
         };
         block_on(screen.set_avcc_config(cfg.clone())).unwrap();
@@ -3053,6 +3090,7 @@ mod tests {
             height: 480,
             video_latency: Duration::ZERO,
             respect_timestamps: true,
+            view_rect: None,
             avcc: AvccConfig {
                 nal_size_len: 4,
                 sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
@@ -3084,7 +3122,7 @@ mod tests {
         let mut screen = block_on(r.open_screen(Duration::ZERO)).unwrap();
         let sets = "0000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c0718112";
         let bytes: Vec<u8> = (0..sets.len()).step_by(2).map(|i|u8::from_str_radix(&sets[i..i+2],16).unwrap()).collect();
-        let config = AvccConfigExtended { hevc:true,width:64,height:64, video_latency:Duration::ZERO, respect_timestamps:true,
+        let config = AvccConfigExtended { hevc:true,width:64,height:64, video_latency:Duration::ZERO, respect_timestamps:true, view_rect: None,
             avcc:AvccConfig {nal_size_len:4,sps_pps:bytes} };
         assert!(hevc_main::parameter_sets(&config));
         assert!(block_on(screen.set_avcc_config(config.clone())).is_err());
@@ -3235,24 +3273,35 @@ mod tests {
         use futures::executor::block_on;
         let d = Desktop::new();
         let (_r, mut screen) = open_configured_screen(&d);
-        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
-        // Far-future PTS should not block presentation recovery.
-        block_on(screen.process_frame(make_encoded_frame(0x41, 10_000_000))).unwrap();
+        let now = Instant::now();
+        let mut key = make_encoded_frame(0x65, 0);
+        key.pts.0 = now;
+        block_on(screen.process_frame(key)).unwrap();
+        // Increasing but implausibly distant PTS passes queue admission
+        // and is rejected by the presentation deadline check.
+        let mut future = make_encoded_frame(0x41, 0);
+        future.pts.0 = now + Duration::from_secs(60);
+        block_on(screen.process_frame(future)).unwrap();
         let (_, frame) = d.pop_video().unwrap();
         assert!(frame.keyframe);
         assert!(d.pop_video().is_none());
         let first = d.telemetry();
         assert_eq!(first.invalid_timestamps, 1);
-        assert_eq!(first.queue.invalid_timestamps, 1);
+        assert_eq!(first.queue.invalid_timestamps, 0);
         assert_eq!(d.telemetry(), first, "telemetry snapshots must not accumulate queue counts");
-        {
-            let mut s = d.0.lock().unwrap();
-            s.telemetry.invalid_timestamps = 2;
-        }
-        let with_push_invalid = d.telemetry();
-        assert_eq!(with_push_invalid.invalid_timestamps, 3);
-        assert_eq!(with_push_invalid.queue.invalid_timestamps, 1);
-        assert_eq!(d.telemetry(), with_push_invalid, "push-side counts must remain separate from snapshot aggregation");
+
+        // A backward PTS exercises the distinct queue-admission counter.
+        let mut regressing = make_encoded_frame(0x41, 0);
+        regressing.pts.0 = now;
+        block_on(screen.process_frame(regressing)).unwrap();
+        let combined = d.telemetry();
+        assert_eq!(combined.invalid_timestamps, 2);
+        assert_eq!(combined.queue.invalid_timestamps, 1);
+        assert_eq!(d.telemetry(), combined, "queue counts must not be double counted");
+        let mut recovery = make_encoded_frame(0x65, 0);
+        recovery.pts.0 = Instant::now();
+        block_on(screen.process_frame(recovery)).unwrap();
+        assert!(d.pop_video().unwrap().1.keyframe);
     }
 
     #[test]

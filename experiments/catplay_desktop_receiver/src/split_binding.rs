@@ -8,11 +8,21 @@ use crate::{
 };
 use catplay_desktop::{
     input::Action,
-    split::{Contact, Layout, Pane, Raster, Rect, Router, Session, Surface},
+    split::{Channel, Contact, Grant, Layout, Pane, Raster, Rect, Router, Session, Surface},
     split_window::{self, Backend},
 };
 use catplay_hid::TouchScreenSingleReport;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+// Session tags may outlive a presenter, so never restart incarnation IDs
+// at one when a receiver is moved to another binding.
+static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Active {
@@ -72,8 +82,30 @@ impl SplitBinding {
         {
             return Err("same receiver cannot occupy both panes".into());
         }
+        let same = self.slots[i]
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.source.0, &source.0));
+        if same {
+            // Rebinding the same live source is idempotent. Restart a dead
+            // decode lane in place without relinquishing its receiver claim.
+            if self.lanes[i].as_ref().is_none_or(Lane::finished) {
+                self.lanes[i] = Some(Lane::new()?);
+                self.retire(pane);
+            }
+            return Ok(());
+        }
         if self.lanes[i].as_ref().is_none_or(Lane::finished) {
             self.lanes[i] = Some(Lane::new()?);
+        }
+        {
+            // Claim under the same receiver lock used by recorder setup.
+            // Reject another binding without touching its lease or our old slot.
+            let mut state = source.0.lock().unwrap();
+            if matches!(state.split_mic_focus, crate::SplitMicFocus::Bound(_)) {
+                return Err("receiver already claimed by a split binding".into());
+            }
+            state.revoke_microphone();
+            state.split_mic_focus = crate::SplitMicFocus::Bound(None);
         }
         self.unbind(pane);
         self.reported_errors[i] = None;
@@ -87,7 +119,10 @@ impl SplitBinding {
     }
     pub fn unbind(&mut self, pane: Pane) {
         self.retire(pane);
-        self.slots[index(pane)] = None;
+        if let Some(slot) = self.slots[index(pane)].take() {
+            // Do not re-enable unmanaged capture after releasing the claim.
+            slot.source.0.lock().unwrap().split_mic_focus = crate::SplitMicFocus::Detached;
+        }
     }
     fn retire(&mut self, pane: Pane) {
         // Release against the old bound receiver, never the new source.
@@ -95,6 +130,7 @@ impl SplitBinding {
             self.dispatch(release);
         }
         if let Some(slot) = &mut self.slots[index(pane)] {
+            slot.source.0.lock().unwrap().revoke_split_mic_focus();
             slot.frame = None;
             slot.pending = None;
             slot.active = None;
@@ -197,9 +233,9 @@ impl SplitBinding {
         }
         if slot.active != Some(current) {
             self.retire(pane);
-            self.incarnation[i] = self.incarnation[i]
-                .checked_add(1)
-                .ok_or("pane incarnation exhausted")?;
+            self.incarnation[i] = NEXT_INCARNATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| "pane incarnation exhausted")?;
             self.slots[i].as_mut().unwrap().active = Some(current);
         }
         let session = Session {
@@ -248,6 +284,66 @@ impl SplitBinding {
         self.prepare();
         self.router.surface(pane).map(|s| s.session)
     }
+    /// Explicitly switch capture focus. Revocation of every old lease is
+    /// synchronous and precedes any new authorization. Neither touch nor
+    /// keyboard input can grant microphone access. The phone must open a
+    /// fresh recorder under its existing duplex negotiation.
+    pub fn grant_microphone(&mut self, target: Option<Session>) -> Result<Option<Grant>, &'static str> {
+        self.prepare();
+        if target.is_some_and(|s| !self.router.current(s)) {
+            return Err("stale microphone focus target");
+        }
+        for slot in self.slots.iter().flatten() {
+            slot.source.0.lock().unwrap().revoke_split_mic_focus();
+        }
+        let grant = self.router.grant(Channel::Mic, target)?;
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        let accepted = self.slots[index(grant.session.pane)]
+            .as_ref()
+            .is_some_and(|slot| {
+                let Some(frame) = slot.frame.as_ref().filter(|f| f.session == grant.session) else {
+                    return false;
+                };
+                let mut s = slot.source.0.lock().unwrap();
+                if !matches!(s.split_mic_focus, crate::SplitMicFocus::Bound(_))
+                    || s.microphone_factory.is_none()
+                    || s.microphone_reconnect_required
+                    || !s.visible
+                    || !s.configured
+                    || s.screen.is_none()
+                    || s.session.is_none()
+                    || s.video_generation != Some(frame.active.generation)
+                    || s.ownership_epoch != frame.active.epoch
+                {
+                    return false;
+                }
+                s.split_mic_focus = crate::SplitMicFocus::Bound(Some(grant));
+                true
+            });
+        if !accepted {
+            let _ = self.router.grant(Channel::Mic, None);
+            return Err("microphone focus target unavailable or not consented");
+        }
+        Ok(Some(grant))
+    }
+
+    pub fn microphone_grant_valid(&mut self, grant: Grant) -> bool {
+        self.prepare();
+        grant.channel == Channel::Mic
+            && self.router.valid(grant)
+            && self.slots[index(grant.session.pane)]
+                .as_ref()
+                .is_some_and(|slot| {
+                    let s = slot.source.0.lock().unwrap();
+                    matches!(&s.split_mic_focus,crate::SplitMicFocus::Bound(Some(current)) if *current == grant)
+                        && s.microphone_focus_allows_capture()
+                        && s.microphone_factory.is_some()
+                        && !s.microphone_reconnect_required
+                })
+    }
+
     /// Compose bounded CPU raster; revalidate after composition and erase a
     /// pane if receiver ownership changed while sampling. Return the exact
     /// session tags associated with this buffer, never a later observation.
