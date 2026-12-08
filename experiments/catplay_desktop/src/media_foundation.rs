@@ -618,6 +618,52 @@ mod tests {
         probe_hevc(true).unwrap();
     }
 
+    /// Native offline qualification only: explicitly bypass the production
+    /// queue to submit decode-ordered access units with presentation PTS.
+    #[test]
+    #[ignore = "requires installed HEVC Media Foundation decoder and D3D11 device"]
+    fn native_hevc_open_gop_d3d11_qualification() {
+        use crate::hevc_qualification::{classify, fixture, Decision, Join, Picture};
+        use std::{collections::BTreeSet, time::Duration};
+        let units = fixture();
+        for start in [0,7] {
+            let mut decoder = Decoder::new_codec(Codec::HevcMain,(64,64),true,true).unwrap();
+            let origin = Instant::now();
+            let mut expected = BTreeSet::new();
+            let mut actual = Vec::new();
+            let mut gate = Join::default();
+            let mut record = |(deadline, frame): Output| {
+                assert_eq!((frame.width,frame.height),(64,64));
+                assert!(frame.gpu.is_some() && frame.pixels.is_empty());
+                assert_eq!((frame.ownership_epoch,frame.generation),(1,1));
+                assert_eq!(deadline,origin+Duration::from_micros(frame.pts_us));
+                actual.push(frame.pts_us);
+            };
+            for unit in &units[start..] {
+                let picture = classify(&unit.bytes).unwrap();
+                if gate.observe(1,1,picture)==Decision::SuppressRasl { continue; }
+                let packet = Frame {codec:Codec::HevcMain,ownership_epoch:1,generation:1,pts_us:unit.pts,
+                    keyframe:matches!(picture,Picture::Idr|Picture::Cra),annex_b:unit.bytes.clone()};
+                expected.insert(unit.pts);
+                if let Some(output)=decoder.decode(origin+Duration::from_micros(unit.pts),&packet).unwrap() {record(output);}
+                while let Some(output)=decoder.pop_ready() {record(output);}
+            }
+            // Delayed B-frame outputs must be drained; no relaxed matching.
+            unsafe {
+                decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0).unwrap();
+                decoder.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0).unwrap();
+            }
+            decoder.drain_output().unwrap();
+            while let Some(output)=decoder.pop_ready() {record(output);}
+            assert_eq!(actual.len(),expected.len());
+            assert_eq!(actual.iter().copied().collect::<BTreeSet<_>>(),expected);
+            assert!(actual.windows(2).all(|w| w[0]<w[1]),"native output is not presentation ordered");
+            let stats=decoder.take_stats();
+            assert_eq!(stats.buffered,0);
+            assert_eq!(stats.gpu_surfaces,actual.len() as u64);
+        }
+    }
+
     #[test]
     fn nv12_stride_and_truncation() {
         let layout = Layout {width:2,height:2,stride:4,aperture:None};
