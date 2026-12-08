@@ -72,8 +72,7 @@ pub(super) async fn await_advertisements(
 /// The backend must also invalidate all routes when startup fails. Consuming
 /// the backend makes cancellation drop the entire candidate, rather than
 /// leaving a partially started group available for retry.
-#[cfg(test)]
-async fn transaction<B: Backend>(mut backend: B, steps: Vec<Step>) -> io::Result<B> {
+pub(super) async fn transaction<B: Backend>(mut backend: B, steps: Vec<Step>) -> io::Result<B> {
     let expected_registrations = steps.iter().filter(|step| matches!(step, Step::Advertise(_))).count();
     let mut attempted = Vec::new();
     for step in steps {
@@ -110,8 +109,7 @@ async fn transaction<B: Backend>(mut backend: B, steps: Vec<Step>) -> io::Result
     Ok(backend)
 }
 
-#[cfg(test)]
-trait Backend {
+pub(super) trait Backend {
     async fn apply(&mut self, step: Step) -> io::Result<()>;
     fn registrations(&self) -> Vec<watch::Receiver<RegistrationStatus>>;
     fn invalidate_routes(&mut self);

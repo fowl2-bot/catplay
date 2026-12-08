@@ -72,6 +72,7 @@ pub struct AirPlayServer {
     sink: AirPlayReceiverSinkCallback,
     profile: AirPlayReceiverProfile,
     pinned_controller: Option<(uuid::Uuid, [u8; 32])>,
+    pinned_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl AirPlayServer {
@@ -101,6 +102,7 @@ impl AirPlayServer {
             shared,
             profile,
             pinned_controller: None,
+            pinned_admission: None,
             sink: Arc::new(move || Box::new((sink)())),
         }
     }
@@ -131,6 +133,16 @@ impl AirPlayServer {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pinned CarPlay enrollment"));
         }
         self.pinned_controller = Some((controller, key));
+        Ok(self)
+    }
+
+    /// A candidate strict listener may be bound before its group commits.
+    /// Reject sockets accepted before admission opens; do not defer them.
+    pub fn with_pinned_admission(mut self, admission: impl Fn() -> bool + Send + Sync + 'static) -> io::Result<Self> {
+        if self.pinned_controller.is_none() || self.listener_handle.is_some() || self.bonjour.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "admission gate requires an unbound pinned listener"));
+        }
+        self.pinned_admission = Some(Arc::new(admission));
         Ok(self)
     }
 
@@ -171,6 +183,7 @@ impl AirPlayServer {
         let profile = self.profile;
         let mac_addr = self.mac_addr;
         let pinned_controller = self.pinned_controller;
+        let pinned_admission = self.pinned_admission.clone();
 
         move |peer| {
             debug!("Accepted connection from peer {peer:?}");
@@ -180,7 +193,9 @@ impl AirPlayServer {
             if let Some((controller, key)) = pinned_controller {
                 // Failure is intentionally represented by a closed strict
                 // receiver, so revoked keys can never fall back to legacy.
-                if session.pin_carplay_controller(controller, key).is_err() {
+                if pinned_admission.as_ref().is_some_and(|admit| !admit()) {
+                    session.reject_pinned_carplay();
+                } else if session.pin_carplay_controller(controller, key).is_err() {
                     debug!("Pinned CarPlay enrollment no longer valid");
                 }
             }
@@ -309,6 +324,14 @@ impl AirPlayServer {
         true
     }
 
+    /// Undo advertisement without releasing the bound listener.
+    pub fn stop_advertising(&mut self) {
+        self.stop_inviting();
+        self.phone_discovery.take();
+        self.bonjour_entry.take();
+        self.bonjour.take();
+    }
+
     pub fn stop_inviting(&mut self) {
         self.inviter = None;
     }
@@ -345,6 +368,33 @@ mod endpoint_tests {
     }
     #[async_trait::async_trait]
     impl AirPlayReceiverSink for NullSink {}
+
+    #[tokio::test]
+    async fn candidate_admission_never_reopens_early_socket() {
+        use crate::rtsp_frame::{HttpStatus, RtspError, RtspMethod, RtspRequest, RtspResponse};
+        use crate::rtsp_session::RtspReceiverCallback;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = catplay_hap::HomekitStorageFile::memory();
+        let id = uuid::Uuid::from_bytes([1;16]);
+        store.add_paired(id, [2;32]).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let admit = gate.clone();
+        let server = AirPlayServer::new(5000, MacAddr6::default(), "fake", store,
+            None, AirPlayServerShared::new(), AirPlayReceiverProfile::CarPlay, || NullSink)
+            .with_pinned_carplay_controller(*id.as_bytes(), [2;32]).unwrap()
+            .with_pinned_admission(move || admit.load(Ordering::Acquire)).unwrap();
+        let factory = server.session_factory();
+        let peer = "127.0.0.1:12345".parse().unwrap();
+        let mut early = factory(peer);
+        assert!(early.strict_control());
+        gate.store(true, Ordering::Release);
+        let req = RtspRequest::new(RtspMethod::Get, "/info");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        assert_eq!(early.process_request(&req, &mut resp).await, Err(RtspError::Closed));
+        assert!(factory(peer).process_request(&req, &mut resp).await.is_ok());
+        gate.store(false, Ordering::Release);
+        assert_eq!(factory(peer).process_request(&req, &mut resp).await, Err(RtspError::Closed));
+    }
 
     #[tokio::test]
     async fn pinned_factory_rejects_replaced_key_instead_of_falling_back() {

@@ -1,7 +1,8 @@
 //! Offline preparation of distinct logical receivers sharing one Bluetooth
 //! registration. No live activation API until authenticated CarPlay admission
 //! can enforce the explicit controller-to-peer binding.
-use std::{collections::{HashMap, HashSet}, io};
+use std::{collections::{HashMap, HashSet}, io, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use super::shared_activation::{self, Backend, Step};
 use catplay_carplay::carplay_rx::{
     AirPlayReceiverProfile, AirPlayReceiverSink,
     sink::{AirPlayEndpoint, AirPlayServer, AirPlayServerShared},
@@ -60,6 +61,7 @@ struct PreparedReceiver {
 pub struct PreparedWirelessReceivers {
     bluetooth: BluetoothManager,
     receivers: HashMap<MacAddr6, PreparedReceiver>,
+    admission: Arc<AtomicBool>,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -121,6 +123,7 @@ impl PreparedWirelessReceivers {
             });
         }
 
+        let admission = Arc::new(AtomicBool::new(false));
         let mut receivers = HashMap::new();
         let mut routes = Vec::new();
         for spec in specs {
@@ -133,14 +136,24 @@ impl PreparedWirelessReceivers {
             if !enrollment.current() {
                 return Err(invalid("controller enrollment changed during preparation"));
             }
+            let gate = admission.clone();
+            let route_gate = route.clone();
+            let controller = homekit.paired_ids().into_iter().find(|id| id.as_bytes() == &enrollment.controller)
+                .ok_or_else(|| invalid("controller enrollment changed during preparation"))?;
+            let enrolled = homekit.subscribe_revocation(&controller, &enrollment.public_key)
+                .ok_or_else(|| invalid("controller enrollment changed during preparation"))?;
             let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
                 homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink)
-                .with_pinned_carplay_controller(enrollment.controller, enrollment.public_key)?;
+                .with_pinned_carplay_controller(enrollment.controller, enrollment.public_key)?
+                .with_pinned_admission(move || gate.load(Ordering::Acquire)
+                    && route_gate.is_active() && !enrolled.revoked())?;
             receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, network_mac, shared, server });
         }
-        let bluetooth = BluetoothManager::new_routed(false, adapter, routes)
+        let mut bluetooth = BluetoothManager::new_routed(false, adapter, routes)
             .map_err(|_| invalid("invalid strict Bluetooth routes"))?;
-        Ok(Self { bluetooth, receivers })
+        let gate = admission.clone();
+        bluetooth.set_connection_admission(move || gate.load(Ordering::Acquire));
+        Ok(Self { bluetooth, receivers, admission })
     }
 
     pub fn len(&self) -> usize { self.receivers.len() }
@@ -172,6 +185,23 @@ impl PreparedWirelessReceivers {
         super::shared_activation::plan(&ids).map(|_| ())
     }
 
+    // Real candidate adapter is intentionally not exposed or invoked yet.
+    // A subsequent physical-validation entry point must own this group and
+    // drive readiness, listener health, enrollment and teardown events.
+    #[allow(dead_code)]
+    async fn activate_candidate(self) -> io::Result<Self> {
+        self.validate_activation()?;
+        let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
+        let steps = shared_activation::plan(&ids)?;
+        let mut group = shared_activation::transaction(self, steps).await?;
+        if group.validate_activation().is_err() || !group.bluetooth.is_iap2_registered() {
+            group.shutdown().await;
+            return Err(invalid("candidate lost admission prerequisites"));
+        }
+        group.admission.store(true, Ordering::Release);
+        Ok(group)
+    }
+
     /// Event-driven owner reconciliation. Revoke every affected route
     /// before awaiting any server shutdown, leaving other peers untouched.
     pub async fn reconcile_revocations(&mut self) -> usize {
@@ -199,11 +229,11 @@ impl PreparedWirelessReceivers {
     }
 
     pub async fn shutdown(&mut self) {
+        self.invalidate_routes();
+        self.bluetooth.shutdown().await;
         for (_, mut receiver) in self.receivers.drain() {
-            receiver.route.deactivate();
             receiver.server.shutdown().await;
         }
-        self.bluetooth.shutdown().await;
     }
 }
 
@@ -217,11 +247,43 @@ impl EventSleeper for PreparedWirelessReceivers {
     }
 }
 
-impl Drop for PreparedWirelessReceivers {
-    fn drop(&mut self) {
+impl Backend for PreparedWirelessReceivers {
+    async fn apply(&mut self, step: Step) -> io::Result<()> {
+        self.validate_activation()?;
+        match step {
+            Step::Bind(peer) => self.receivers.get_mut(&peer).ok_or_else(|| invalid("unknown receiver"))?.server.bind().await,
+            Step::Advertise(peer) => self.receivers.get_mut(&peer).ok_or_else(|| invalid("unknown receiver"))?.server.start_advertise(),
+            Step::RegisterBluetooth => self.bluetooth.start().await.map_err(|e| io::Error::other(e.to_string())),
+        }
+    }
+
+    fn registrations(&self) -> Vec<tokio::sync::watch::Receiver<catplay_bonjour::RegistrationStatus>> {
+        self.receivers.values().filter_map(|r| r.server.subscribe_advertisement()).collect()
+    }
+
+    fn invalidate_routes(&mut self) {
+        self.admission.store(false, Ordering::Release);
         for receiver in self.receivers.values() {
             receiver.route.deactivate();
         }
+    }
+
+    async fn undo(&mut self, step: Step) {
+        match step {
+            Step::RegisterBluetooth => self.bluetooth.shutdown().await,
+            Step::Advertise(peer) => {
+                if let Some(receiver) = self.receivers.get_mut(&peer) { receiver.server.stop_advertising(); }
+            }
+            Step::Bind(peer) => {
+                if let Some(receiver) = self.receivers.get_mut(&peer) { receiver.server.shutdown().await; }
+            }
+        }
+    }
+}
+
+impl Drop for PreparedWirelessReceivers {
+    fn drop(&mut self) {
+        self.invalidate_routes();
     }
 }
 

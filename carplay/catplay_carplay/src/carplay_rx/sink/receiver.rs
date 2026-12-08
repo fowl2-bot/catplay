@@ -329,6 +329,14 @@ impl AirPlayReceiver {
         Ok(())
     }
 
+    // The factory uses this for a candidate listener that is not yet
+    // committed. Never re-open the same socket after activation.
+    pub(super) fn reject_pinned_carplay(&mut self) {
+        self.pinned_carplay = true;
+        self.state = AirPlayReceiverState::Closed(RtspError::NotEncrypted);
+        self.enrollment_check = None;
+    }
+
     fn pinned_carplay(&self) -> bool {
         self.pinned_carplay
     }
