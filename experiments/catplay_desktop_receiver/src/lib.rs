@@ -253,7 +253,8 @@ enum LastTouch {
 enum SplitMicFocus {
     #[default]
     Unmanaged,
-    Managed(Option<catplay_desktop::split::Grant>),
+    Detached,
+    Bound(Option<catplay_desktop::split::Grant>),
 }
 
 struct State {
@@ -365,7 +366,7 @@ impl State {
         self.telemetry.generation_changes += 1;
     }
     fn revoke_split_mic_focus(&mut self) {
-        if let SplitMicFocus::Managed(grant) = &mut self.split_mic_focus {
+        if let SplitMicFocus::Bound(grant) = &mut self.split_mic_focus {
             *grant = None;
             self.revoke_microphone();
         }
@@ -374,7 +375,8 @@ impl State {
     fn microphone_focus_allows_capture(&self) -> bool {
         match &self.split_mic_focus {
             SplitMicFocus::Unmanaged => true,
-            SplitMicFocus::Managed(grant) => grant.is_some_and(|g| {
+            SplitMicFocus::Detached => false,
+            SplitMicFocus::Bound(grant) => grant.is_some_and(|g| {
                 g.channel == catplay_desktop::split::Channel::Mic
                     && self.visible && self.configured && self.screen.is_some()
                     && self.session.is_some()

@@ -145,7 +145,10 @@ wireless connectivity are still separate.
 
 ### Exclusive split microphone focus (#875)
 
-Binding a Desktop opts it into managed capture focus with no grant. Existing
+Binding a Desktop claims it exclusively for that split presenter and opts it
+into managed capture focus with no grant. A same-pane repeat bind is
+idempotent, and a second presenter cannot steal the claim. Session
+incarnations are process-unique across presenter instances. Existing
 explicit microphone consent and capability advertisement are retained, but
 recorder creation requires an explicit `SplitBinding::grant_microphone` for
 the current displayed session. A grant authorizes a fresh recorder, not
