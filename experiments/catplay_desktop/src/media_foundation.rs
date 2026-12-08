@@ -664,6 +664,57 @@ mod tests {
         }
     }
 
+    /// D3D11 decode with staging readback verifies actual content, not
+    /// only the metadata assigned by the native decoder adapter.
+    #[test]
+    #[ignore = "requires installed HEVC Media Foundation decoder and D3D11 device"]
+    fn native_hevc_numbered_open_gop_content() {
+        use crate::hevc_qualification::{classify, numbered_fixture, picture_number,
+            expected_picture_number, Decision, Join, Picture};
+        use std::{collections::BTreeSet, time::Duration};
+        let units=numbered_fixture();
+        for start in [0,7] {
+            let mut decoder=Decoder::new_codec(Codec::HevcMain,(64,64),true,false).unwrap();
+            let origin=Instant::now();
+            let mut gate=Join::default();
+            let mut expected=BTreeSet::new();
+            let mut actual=Vec::new();
+            let mut record=|(deadline,frame):Output| {
+                assert_eq!((frame.width,frame.height),(64,64));
+                assert!(frame.gpu.is_none());
+                assert_eq!((frame.ownership_epoch,frame.generation),(1,1));
+                assert_eq!(deadline,origin+Duration::from_micros(frame.pts_us));
+                let number=picture_number(&frame.pixels).expect("valid picture marker");
+                assert_eq!(Some(number),expected_picture_number(frame.pts_us),"decoded content/PTS mismatch");
+                actual.push(number);
+            };
+            for unit in &units[start..] {
+                let picture=classify(&unit.bytes).unwrap();
+                match gate.observe(1,1,picture) {
+                    Decision::SuppressRasl => continue,
+                    Decision::Decode => (),
+                    other => panic!("unexpected qualification decision: {other:?}"),
+                }
+                let packet=Frame {codec:Codec::HevcMain,ownership_epoch:1,generation:1,pts_us:unit.pts,
+                    keyframe:matches!(picture,Picture::Idr|Picture::Cra),annex_b:unit.bytes.clone()};
+                expected.insert(expected_picture_number(unit.pts).unwrap());
+                if let Some(output)=decoder.decode(origin+Duration::from_micros(unit.pts),&packet).unwrap() {record(output);}
+                while let Some(output)=decoder.pop_ready() {record(output);}
+            }
+            unsafe {
+                decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0).unwrap();
+                decoder.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0).unwrap();
+            }
+            decoder.drain_output().unwrap();
+            while let Some(output)=decoder.pop_ready() {record(output);}
+            assert_eq!(actual,expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(actual,((if start==0 {0}else{8})..25).collect::<Vec<_>>());
+            let stats=decoder.take_stats();
+            assert_eq!(stats.buffered,0);
+            assert_eq!(stats.gpu_surfaces,actual.len() as u64);
+        }
+    }
+
     #[test]
     fn nv12_stride_and_truncation() {
         let layout = Layout {width:2,height:2,stride:4,aperture:None};
