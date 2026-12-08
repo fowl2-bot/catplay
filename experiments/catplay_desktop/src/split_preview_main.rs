@@ -2,10 +2,11 @@
 //! physical audio/mic access. Each source has a dedicated bounded worker.
 use catplay_desktop::{
     input::Action,
-    split::{Contact, Layout, Pane, Router, Session},
+    split::{Contact, Layout, Pane, Rect, Router, Session},
     split_preview::{PreviewFrame, Producer, surface, touch_report},
+    split_window::{self, Backend},
 };
-use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use minifb::Key;
 use std::{
     error::Error,
     sync::{
@@ -149,28 +150,84 @@ impl Preview {
             }
         }
     }
-    fn compose(&self, layout: Layout, w: u32, h: u32, out: &mut [u32]) -> bool {
+    fn compose_sessions(&self, layout: Layout, size: (u32, u32), out: &mut [u32]) -> [Option<Session>; 2] {
         let frames = self.slots.each_ref().map(Slot::snapshot);
-        assert!(
-            self.router
-                .compose(layout, w, h, frames.each_ref().map(|f| f.as_ref().map(|f| f.raster())), out)
-        );
-        frames
+        assert!(self.router.compose(
+            layout,
+            size.0,
+            size.1,
+            frames.each_ref().map(|f| f.as_ref().map(|f| f.raster())),
+            out
+        ));
+        frames.each_ref().map(|f| {
+            f.as_ref()
+                .map(|f| f.session)
+                .filter(|s| self.router.current(*s))
+        })
+    }
+    fn compose_headless(&self, layout: Layout, w: u32, h: u32, out: &mut [u32]) -> bool {
+        self.compose_sessions(layout, (w, h), out)
             .iter()
-            .all(|f| f.as_ref().is_some_and(|f| self.router.current(f.session)))
+            .all(Option::is_some)
     }
 }
-fn action(key: Key) -> Option<Action> {
-    Some(match key {
-        Key::Left => Action::Move(-127, 0),
-        Key::Right => Action::Move(127, 0),
-        Key::Up => Action::Move(0, -127),
-        Key::Down => Action::Move(0, 127),
-        Key::Enter => Action::Select,
-        Key::Home => Action::Home,
-        Key::Backspace => Action::Back,
-        _ => return None,
-    })
+impl Backend for Preview {
+    fn poll(&mut self) {
+        self.retire_failed();
+    }
+    fn compose(&mut self, layout: Layout, size: (u32, u32), out: &mut [u32]) -> [Option<Session>; 2] {
+        self.compose_sessions(layout, size, out)
+    }
+    fn current(&mut self, session: Session) -> bool {
+        self.retire_failed();
+        self.router.current(session)
+    }
+    fn focus(&mut self) -> Option<Session> {
+        self.router.keyboard()
+    }
+    fn begin(&mut self, expected: Session, rects: [Rect; 2], x: f64, y: f64) {
+        if !self.router.current(expected) {
+            return;
+        }
+        if let Some(contact) = self.router.begin(1, rects, x, y) {
+            debug_assert_eq!(expected, contact.session);
+            self.send_touch(contact);
+        }
+    }
+    fn update(&mut self, rects: [Rect; 2], pos: Option<(f64, f64)>, down: bool) {
+        if let Some(contact) = self.router.update(1, rects, pos, down) {
+            self.send_touch(contact);
+        }
+    }
+    fn cancel_input(&mut self) {
+        self.update(Layout::SideBySide.rects(0, 0), None, false);
+        self.router.focus_keyboard(None);
+    }
+    fn keyboard(&mut self, expected: Session, action: Action) {
+        if self.router.keyboard() == Some(expected) {
+            for slot in &self.slots {
+                slot.send_key(expected, action);
+            }
+        }
+    }
+    fn local_key(&mut self, key: Key) -> Result<bool, Box<dyn Error>> {
+        match key {
+            Key::Key1 => self.slots[0].toggle_pause(),
+            Key::Key2 => self.slots[1].toggle_pause(),
+            Key::F4 => self.slots[0].inject_failure.store(true, Ordering::Release),
+            Key::F5 => self.slots[1].inject_failure.store(true, Ordering::Release),
+            Key::F2 => {
+                self.replace(0)?;
+                return Ok(true);
+            }
+            Key::F3 => {
+                self.replace(1)?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
 }
 fn wait_for(mut ready: impl FnMut() -> bool) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -191,7 +248,7 @@ fn headless() -> Result<(), Box<dyn Error>> {
             .all(|s| s.snapshot().is_some_and(|f| f.pts_us >= 66_666))
     })?;
     let mut out = vec![0; 320 * 200];
-    assert!(preview.compose(Layout::SideBySide, 320, 200, &mut out));
+    assert!(preview.compose_headless(Layout::SideBySide, 320, 200, &mut out));
     assert!(
         out.chunks_exact(320)
             .any(|r| r[..160].iter().any(|p| *p != 0))
@@ -234,7 +291,7 @@ fn headless() -> Result<(), Box<dyn Error>> {
             .snapshot()
             .is_some_and(|f| f.pts_us > b_pts)
     })?;
-    assert!(!preview.compose(Layout::SideBySide, 320, 200, &mut out));
+    assert!(!preview.compose_headless(Layout::SideBySide, 320, 200, &mut out));
     assert!(
         out.chunks_exact(320)
             .all(|r| r[..160].iter().all(|p| *p == 0))
@@ -250,137 +307,16 @@ fn headless() -> Result<(), Box<dyn Error>> {
     assert!(preview.router.current(new_a.session));
     assert!(!preview.router.current(a.session));
     assert!(preview.router.current(b.session));
-    assert!(preview.compose(Layout::Stacked, 320, 200, &mut out));
+    assert!(preview.compose_headless(Layout::Stacked, 320, 200, &mut out));
     println!("stall, isolated failure, replacement and stacked composition passed; no window/audio/radio");
     Ok(())
 }
 fn native(smoke: bool) -> Result<(), Box<dyn Error>> {
-    let mut preview = Preview::new()?;
-    let mut window = Window::new(
+    split_window::run(
+        &mut Preview::new()?,
         "CatPlay synthetic split | Tab layout | 1/2 stall | F2/F3 replace | F4/F5 fail | Esc",
-        960,
-        540,
-        WindowOptions {
-            resize: true,
-            scale_mode: ScaleMode::Stretch,
-            ..Default::default()
-        },
-    )?;
-    window.set_target_fps(60);
-    let start = Instant::now();
-    let mut layout = Layout::SideBySide;
-    let mut out = Vec::new();
-    let mut held = true; // require a fresh down, including initial window activation
-    let mut was_active = false;
-    let mut prior_keys = Vec::new();
-    let mut presented_both = false;
-    while window.is_open() && (!smoke || start.elapsed() < Duration::from_secs(3)) {
-        preview.retire_failed();
-        let (w, h) = window.get_size();
-        let valid = w > 0 && h > 0 && w <= 4096 && h <= 4096;
-        let active = window.is_active() && valid;
-        let down = window.get_mouse_down(MouseButton::Left);
-        let pos = window
-            .get_unscaled_mouse_pos(MouseMode::Pass)
-            .map(|(x, y)| (f64::from(x), f64::from(y)));
-        let keys = window.get_keys();
-        let pressed: Vec<_> = keys
-            .iter()
-            .copied()
-            .filter(|k| !prior_keys.contains(k))
-            .collect();
-        prior_keys = keys;
-        let rects = layout.rects(w as u32, h as u32);
-        let previous_focus = preview.router.keyboard();
-        let mut local_change = false;
-        if !active || !was_active {
-            if let Some(release) = preview.router.update(1, rects, None, false) {
-                preview.send_touch(release);
-            }
-            preview.router.focus_keyboard(None);
-            held = down; // a still-held button must not migrate after reactivation
-        } else {
-            if pressed.contains(&Key::Escape) {
-                break;
-            }
-            if pressed.contains(&Key::Tab) {
-                if let Some(release) = preview.router.update(1, rects, None, false) {
-                    preview.send_touch(release);
-                }
-                layout = if layout == Layout::SideBySide {
-                    Layout::Stacked
-                } else {
-                    Layout::SideBySide
-                };
-                local_change = true;
-            }
-            if pressed.contains(&Key::Key1) {
-                preview.slots[0].toggle_pause();
-            }
-            if pressed.contains(&Key::Key2) {
-                preview.slots[1].toggle_pause();
-            }
-            if pressed.contains(&Key::F4) {
-                preview.slots[0]
-                    .inject_failure
-                    .store(true, Ordering::Release);
-            }
-            if pressed.contains(&Key::F5) {
-                preview.slots[1]
-                    .inject_failure
-                    .store(true, Ordering::Release);
-            }
-            if pressed.contains(&Key::F2) {
-                preview.replace(0)?;
-                local_change = true;
-            }
-            if pressed.contains(&Key::F3) {
-                preview.replace(1)?;
-                local_change = true;
-            }
-            if !local_change {
-                let contact = if down && !held {
-                    pos.and_then(|(x, y)| preview.router.begin(1, rects, x, y))
-                } else {
-                    preview.router.update(1, rects, pos, down)
-                };
-                if let Some(contact) = contact {
-                    preview.send_touch(contact);
-                }
-                // Only fresh pulses, never a key held across a focus transition.
-                if let Some(session) = preview
-                    .router
-                    .keyboard()
-                    .filter(|s| Some(*s) == previous_focus)
-                {
-                    for key in pressed {
-                        if let Some(action) = action(key) {
-                            for slot in &preview.slots {
-                                slot.send_key(session, action);
-                            }
-                        }
-                    }
-                }
-            }
-            held = down;
-        }
-        was_active = active;
-        if valid {
-            out.resize(w * h, 0);
-            let both = preview.compose(layout, w as u32, h as u32, &mut out);
-            window.update_with_buffer(&out, w, h)?;
-            presented_both |= both;
-        } else {
-            window.update();
-        }
-    }
-    if let Some(release) = preview.router.update(1, layout.rects(0, 0), None, false) {
-        preview.send_touch(release);
-    }
-    if smoke && !presented_both {
-        return Err("native smoke did not present both sources".into());
-    }
-    Ok(())
+        smoke,
+    )
 }
 fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
