@@ -38,6 +38,8 @@ mod launcher;
 mod listener_readiness;
 mod phone_profiles;
 mod pair_retry;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fallback;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
