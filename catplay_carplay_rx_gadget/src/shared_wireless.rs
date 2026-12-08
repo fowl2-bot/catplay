@@ -122,13 +122,14 @@ impl PreparedWirelessReceivers {
             let session_mfi = mfi.clone();
             let route = BluetoothPeerRoute::new(peer, move || CarPlayServerSession::new(session_mfi.clone(), identity.clone()).0);
             let shared = AirPlayServerShared::new();
-            let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
-                homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink);
             routes.push(route.clone());
             let enrollment = enrollments.remove(&peer).ok_or_else(|| invalid("missing enrollment snapshot"))?;
             if !enrollment.current() {
                 return Err(invalid("controller enrollment changed during preparation"));
             }
+            let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
+                homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink)
+                .with_pinned_carplay_controller(enrollment.controller, enrollment.public_key)?;
             receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, shared, server });
         }
         let bluetooth = BluetoothManager::new_routed(false, adapter, routes)
@@ -144,7 +145,7 @@ impl PreparedWirelessReceivers {
     /// Return the original controller UUID bytes and Ed25519 PUBLIC key only
     /// while the dedicated store still matches. This is an enrollment check,
     /// not proof of the identity of any network or Bluetooth connection.
-    /// A future activation path must enforce this exact snapshot in PairVerify.
+    /// The prepared server uses this exact snapshot for PairVerify.
     pub fn current_enrollment(&self, peer: MacAddr6) -> Option<([u8; 16], [u8; 32])> {
         let e = &self.receivers.get(&peer)?.enrollment;
         e.current().then_some((e.controller, e.public_key))
