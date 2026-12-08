@@ -306,6 +306,39 @@ impl Drop for AirPlayServer {
 mod endpoint_tests {
     use super::*;
 
+    struct NullSink;
+    impl catplay_util::AsyncShutdown for NullSink {}
+    impl catplay_util::EventSleeper for NullSink {}
+    impl catplay_util::EventReconciler for NullSink {
+        type Error = crate::rtsp_frame::RtspError;
+    }
+    #[async_trait::async_trait]
+    impl AirPlayReceiverSink for NullSink {}
+
+    #[tokio::test]
+    async fn pinned_factory_rejects_replaced_key_instead_of_falling_back() {
+        use crate::rtsp_frame::{HttpStatus, RtspError, RtspMethod, RtspRequest, RtspResponse};
+        use crate::rtsp_session::RtspReceiverCallback;
+        use catplay_hap::HomekitStorage;
+        let store = catplay_hap::HomekitStorageFile::memory();
+        let id = uuid::Uuid::from_bytes([1;16]);
+        store.add_paired(id, [2;32]).unwrap();
+        let server = AirPlayServer::new(5000, MacAddr6::default(), "fake", store.clone(),
+            None, AirPlayServerShared::new(), AirPlayReceiverProfile::CarPlay, || NullSink)
+            .with_pinned_carplay_controller(*id.as_bytes(), [2;32]).unwrap();
+        let factory = server.session_factory();
+        let peer = "127.0.0.1:12345".parse().unwrap();
+        let mut good = factory(peer);
+        assert!(good.strict_control());
+        let req = RtspRequest::new(RtspMethod::Get, "/info");
+        let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+        assert!(good.process_request(&req, &mut resp).await.is_ok());
+        store.add_paired(id, [3;32]).unwrap();
+        let mut rejected = factory(peer);
+        assert!(rejected.strict_control());
+        assert_eq!(rejected.process_request(&req, &mut resp).await, Err(RtspError::Closed));
+    }
+
     #[test]
     fn endpoint_defaults_and_validation() {
         let default = AirPlayEndpoint::default();

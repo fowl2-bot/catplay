@@ -38,7 +38,7 @@ use crate::{
         InfoMessageTxtAirPlayResponse, InitialSetup, InitialSetupResponse, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
         StreamDescriptionResponse, StreamDescriptionScreen, StreamFeedback, StreamType, TeardownPayload,
     },
-    pairing::PairingHelperRx,
+    pairing::{PairingHelperRx, PairingStateRx},
     rtp::RtpReceiver,
     rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspMethod, RtspMethod::*, RtspQueue, RtspRequest, RtspResponse, RtspResult},
     rtsp_session::{RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
@@ -186,12 +186,16 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiv
                     };
                 }
 
+                let pending_encryption = self.pinned_carplay() && matches!(self.pairing.state, PairingStateRx::PendingEncrypt { .. });
                 return if let Some(key) = self.pairing.transition_pending_to_encrypted() {
                     self.state.change(AirPlayReceiverState::InitialSetup);
                     if self.pinned_carplay() {
                         self.enrollment_check = catplay_util::deadline_after(Duration::from_millis(250));
                     }
                     RtspReceiverEventResult::encrypt_ready(key)
+                } else if pending_encryption || self.check_pinned_enrollment().is_err() {
+                    self.state = AirPlayReceiverState::Closed(RtspError::NotEncrypted);
+                    RtspReceiverEventResult::disconnect(Err(RtspError::NotEncrypted))
                 } else {
                     RtspReceiverEventResult::ready()
                 };
@@ -998,7 +1002,9 @@ impl AirPlayReceiver {
 
         let mut streams_resp = SetupResponse::default();
         for stream in data.streams {
+            self.check_pinned_enrollment()?;
             let sdr = self.setup_stream(stream).await?;
+            self.check_pinned_enrollment()?;
             streams_resp.streams.push(sdr);
         }
 
@@ -1226,8 +1232,15 @@ impl AirPlayReceiver {
         self.stream_encryption = AirPlayStreamEncryption::Unconfigured;
 
         let data: InitialSetup = req.get_plist()?;
-        debug!("Initial Setup: {data:?}");
+        if !self.pinned_carplay() {
+            debug!("Initial Setup: {data:?}");
+        }
 
+        let pinned = self.pinned_carplay();
+        let shared_secret = self.pairing.shared_secret();
+        if pinned && shared_secret.is_none() {
+            return Err(RtspError::NotEncrypted);
+        }
         if let Some(et) = data.et {
             // Fun fact about mirroring: iOS enforces FairPlay, but if you add HomeKit pairing to the mix...
             // ...they suddenly cancel out after initial /fp-setup handshake and /pair-verify
@@ -1235,7 +1248,7 @@ impl AirPlayReceiver {
             // So you can skip FairPlay key descrambler, but then Apple will add 5s connection penalty before even attempting to connect...
             // which likely is fixable by some better Bonjour meta
 
-            if self.pairing.shared_secret().is_some() {
+            if shared_secret.is_some() {
                 return Err(RtspError::ProtocolViolation(
                     "after /pair-verify streams are always encrypted using ChaCha shared secret",
                 ));
@@ -1286,12 +1299,13 @@ impl AirPlayReceiver {
         }
 
         if matches!(self.stream_encryption, AirPlayStreamEncryption::Unconfigured)
-            && let Some(shared_secret) = self.pairing.shared_secret()
+            && let Some(shared_secret) = shared_secret
         {
             self.stream_encryption = AirPlayStreamEncryption::ChaCha { shared_secret };
             info!("Using HomeKit ChaCha for media streams encryption");
         }
 
+        self.check_pinned_enrollment()?;
         let mut bind_ip = self.bind_ip;
         bind_ip.set_port(0);
 
@@ -1305,6 +1319,7 @@ impl AirPlayReceiver {
         if self.features.contains(AirPlayFeature::CAR) {
             events.replace(self.do_setup_events().await?);
         }
+        self.check_pinned_enrollment()?;
 
         let handle = Arc::new(AirPlayReceiverHandleImpl::new(
             self.streams.event_rtsp.clone(),
@@ -1327,15 +1342,18 @@ impl AirPlayReceiver {
         self.lock.replace(lock.unwrap());
 
         self.sink.on_initial_setup().await?;
+        self.check_pinned_enrollment()?;
 
         if self.features.contains(AirPlayFeature::CAR) && self.wireless {
             self.init_iap2(handle.clone()).await;
         }
+        self.check_pinned_enrollment()?;
 
         let (keep_alive_socket, keep_alive_bind) = UdpHelper::bind(bind_ip, KeepAliveServer::new())?;
 
         // Never enable a feature that the device did not offer
         let mut enabled_features = self.sink.negotiate_features(&data.features).await;
+        self.check_pinned_enrollment()?;
         enabled_features.retain(|feature| data.features.contains(feature));
         // Phase 1 (#629): default-off dual gate for viewAreas feature echo.
         if !crate::msg::view_area_declaration_enabled(false) {
@@ -1367,6 +1385,9 @@ impl AirPlayReceiver {
 
     async fn do_setup_events(&mut self) -> RtspResult<u16> {
         let secret = self.pairing.shared_secret();
+        if self.pinned_carplay() && secret.is_none() {
+            return Err(RtspError::NotEncrypted);
+        }
 
         let mut bind_ip = self.bind_ip;
         bind_ip.set_port(0);
@@ -1448,7 +1469,7 @@ impl AirPlayReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{carplay_rx::AirPlayReceiverSink, pairing::PairingStateRx};
+    use crate::carplay_rx::AirPlayReceiverSink;
     use async_trait::async_trait;
     use bytes::BytesMut;
     use catplay_hap::HomekitStorageFile;
