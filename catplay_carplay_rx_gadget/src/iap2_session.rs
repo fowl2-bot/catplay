@@ -538,3 +538,180 @@ mod tests {
         }
     }
 }
+
+// Host-mode carkit uses the existing MFi and identification responder,
+// but explicitly tracks the three independent prerequisites for a wired start.
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+mod host_wired {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct HostWiredStatus {
+        pub identified: bool,
+        pub authenticated: bool,
+        pub available: bool,
+    }
+
+    impl HostWiredStatus {
+        pub fn ready(self) -> bool {
+            self.identified && self.authenticated && self.available
+        }
+
+        fn observe(&mut self, packet: &CsmPacketBox) {
+            if packet.cast::<AuthenticationFailed>().is_some() || packet.cast::<IdentificationRejected>().is_some() {
+                *self = Self::default();
+            } else if packet.cast::<AuthenticationSucceeded>().is_some() {
+                self.authenticated = true;
+            } else if packet.cast::<IdentificationAccepted>().is_some() {
+                self.identified = true;
+            } else if let Some(avail) = packet.cast::<CarPlayAvailability>() {
+                self.available = avail.wired_attributes.as_ref().is_some_and(|w| w.available);
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct HostWiredHandshake(Arc<Mutex<HostWiredStatus>>);
+    impl HostWiredHandshake {
+        pub(crate) fn status(&self) -> HostWiredStatus {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    pub(crate) struct HostWiredSession {
+        inner: CarPlayServerSession,
+        handshake: HostWiredHandshake,
+    }
+
+    fn host_identification(identity: &CarPlaySessionIdentity) -> IdentificationInformation {
+        let mut id = CarPlayServerSession::id(identity);
+        let mut tx = IdentificationInformation::unpack_ids(&id.messages_sent_by_accessory);
+        if !tx.contains(&CarPlayStartSession::PACKET_ID) {
+            tx.push(CarPlayStartSession::PACKET_ID);
+        }
+        id.messages_sent_by_accessory = IdentificationInformation::pack_ids(&tx);
+        let mut rx = IdentificationInformation::unpack_ids(&id.messages_received_from_device);
+        if !rx.contains(&CarPlayAvailability::PACKET_ID) {
+            rx.push(CarPlayAvailability::PACKET_ID);
+        }
+        id.messages_received_from_device = IdentificationInformation::pack_ids(&rx);
+        id
+    }
+
+    impl HostWiredSession {
+        pub(crate) fn new(mfi: MfiDeficeRef, mut identity: CarPlaySessionIdentity, advertised_interface: u8) -> (Self, HostWiredHandshake) {
+            identity.is_usb_transport = true;
+            identity.ncm_iface = Some(advertised_interface);
+            identity.bt_mac = None;
+            identity.wifi_ssid = None;
+            identity.wifi_passphrase = None;
+            let (mut inner, _, _) = CarPlayServerSession::new(Some(mfi), identity);
+            inner.id = host_identification(&inner.identity);
+            let handshake = HostWiredHandshake::default();
+            (
+                Self {
+                    inner,
+                    handshake: handshake.clone(),
+                },
+                handshake,
+            )
+        }
+    }
+
+    impl Drop for HostWiredSession {
+        fn drop(&mut self) {
+            *self.handshake.0.lock().unwrap() = HostWiredStatus::default();
+        }
+    }
+
+    #[async_trait]
+    impl CsmSession for HostWiredSession {
+        async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+            // Host-mode reports require identification promptly after link
+            // negotiation; the existing responder also handles a later request.
+            self.inner.start(handle.clone()).await?;
+            handle.send(&self.inner.id)
+        }
+
+        async fn respond(&mut self, packet: CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+            let mut next = self.handshake.status();
+            next.observe(&packet);
+            let result = self.inner.respond(packet, handle).await;
+            let mut state = self.handshake.0.lock().unwrap();
+            if result.is_ok() {
+                *state = next;
+            } else {
+                *state = HostWiredStatus::default();
+            }
+            result
+        }
+
+        async fn on_file_event(&mut self, id: u8, event: CsmFileTransferEvent, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+            self.inner.on_file_event(id, event, handle).await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn readiness_requires_all_three_and_revokes_on_unavailability() {
+            let mut state = HostWiredStatus::default();
+            let available = CarPlayAvailability {
+                wired_attributes: Some(CarPlayAvailabilityWiredAttributes {
+                    available: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            state.observe(&available.into());
+            assert!(!state.ready());
+            state.observe(&IdentificationAccepted::default().into());
+            assert!(!state.ready());
+            state.observe(&AuthenticationSucceeded::default().into());
+            assert!(state.ready());
+            state.observe(&CarPlayAvailability::default().into());
+            assert!(!state.ready());
+            state.observe(
+                &CarPlayAvailability {
+                    wired_attributes: Some(CarPlayAvailabilityWiredAttributes {
+                        available: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            assert!(state.ready());
+            state.observe(&AuthenticationFailed::default().into());
+            assert_eq!(state, HostWiredStatus::default());
+        }
+
+        #[test]
+        fn host_declares_start_availability_and_explicit_interface_only() {
+            let identity = CarPlaySessionIdentity {
+                is_usb_transport: true,
+                ncm_iface: Some(7),
+                ..Default::default()
+            };
+            let ordinary = CarPlayServerSession::id(&identity);
+            let id = host_identification(&identity);
+            assert!(!IdentificationInformation::unpack_ids(&ordinary.messages_sent_by_accessory).contains(&CarPlayStartSession::PACKET_ID));
+            assert!(IdentificationInformation::unpack_ids(&id.messages_sent_by_accessory).contains(&CarPlayStartSession::PACKET_ID));
+            assert!(IdentificationInformation::unpack_ids(&id.messages_received_from_device).contains(&CarPlayAvailability::PACKET_ID));
+            assert_eq!(
+                id.usb_host_transport_component
+                    .unwrap()
+                    .usb_host_transport_car_play_interface_number,
+                Some(7)
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+pub use host_wired::HostWiredStatus;
+#[cfg(all(feature = "usb-host-system-mux", target_os = "linux"))]
+pub(crate) use host_wired::{HostWiredHandshake, HostWiredSession};

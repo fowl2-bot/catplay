@@ -14,7 +14,7 @@ use crate::{
     clock::MediaClockBox,
     rtsp_frame::{RtspError, RtspResult},
     screen::{ScreenFlag, ScreenFrameCodec, ScreenFrameCodecFlags, ScreenOpCode, rx::screen_rx_sink::ScreenReceiverSinkBox},
-    video::AvccConfigExtended,
+    video::{AvccConfigExtended, bitstream_stats::BitstreamStats},
 };
 
 pub struct ScreenReceiverSession {
@@ -26,6 +26,8 @@ pub struct ScreenReceiverSession {
     sink: ScreenReceiverSinkBox,
     video_latency: Duration,
     config: Option<AvccConfigExtended>,
+    bitstream_trace: bool,
+    bitstream: Option<BitstreamStats>,
     prev_frame: Option<Instant>,
     start: Instant,
     negative_ahead_frames: u32,
@@ -46,6 +48,8 @@ impl ScreenReceiverSession {
             stream_connection_id,
             peer_binding: None,
             config: None,
+            bitstream_trace: std::env::var_os("CATPLAY_BITSTREAM_TRACE").is_some_and(|v| v == "1"),
+            bitstream: None,
             video_latency,
             sink,
             clock,
@@ -154,6 +158,23 @@ impl TcpSession for ScreenReceiverSession {
                     warn!("Received keyframe");
                 }
 
+                if let Some(stats) = self.bitstream.as_mut() {
+                    if let Some(chunks) = frame.nal_offsets.as_ref() {
+                        for c in chunks {
+                            if let Some(nal) = c.prefix_start.checked_add(c.prefix_len)
+                                .and_then(|start| start.checked_add(c.data_size).and_then(|end| frame.data.get(start..end))) {
+                                stats.observe_nal(nal);
+                            }
+                        }
+                        stats.observe(chunks.iter().filter_map(|c| {
+                            let start = c.prefix_start.checked_add(c.prefix_len)?;
+                            let end = start.checked_add(c.data_size)?;
+                            let nal = frame.data.get(start..end)?;
+                            Some((*nal.first()?, nal.get(1).copied()))
+                        }), frame.data.len(), frame.pts.0);
+                        stats.log_if_due(now);
+                    }
+                }
                 self.prev_frame.replace(now);
                 self.sink.process_frame(frame).await?;
             }
@@ -170,6 +191,21 @@ impl TcpSession for ScreenReceiverSession {
 
                 debug!("Received VideoConfig: {config:?}");
 
+                if self.bitstream_trace && self.config.as_ref() != Some(&config) {
+                    eprintln!("video_wire_config: codec={} width={} height={} parameter_set_bytes={} nal_length_size={}",
+                        if config.hevc {"hevc"} else {"h264"}, config.width, config.height,
+                        config.avcc.sps_pps.len(), config.avcc.nal_size_len);
+                    // Limit config inspection independently of the video parser.
+                    // No payloads or per-slice logs, and no extra work when disabled.
+                    for chunk in crate::video::AnnexBIter::annexb(&config.avcc.sps_pps).take(64) {
+                        let Ok(c) = chunk else { break; };
+                        if let Some(nal) = c.prefix_start.checked_add(c.prefix_len)
+                            .and_then(|start| start.checked_add(c.data_size).and_then(|end| config.avcc.sps_pps.get(start..end))) {
+                            crate::video::topology::log_parameter_set(config.hevc, nal);
+                        }
+                    }
+                    self.bitstream = Some(BitstreamStats::new(config.hevc));
+                }
                 self.sink.set_avcc_config(config.clone()).await?;
                 self.config.replace(config);
             }

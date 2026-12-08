@@ -34,8 +34,18 @@ pub(crate) enum LiveDecoder {
 }
 
 impl LiveDecoder {
-    pub(crate) fn new(_dimensions: (u16, u16)) -> Result<Self> {
+    pub(crate) fn new(_dimensions: (u16, u16), allow_hevc: bool) -> Result<Self> {
         let requested = std::env::var("CATPLAY_VIDEO_DECODER").unwrap_or_else(|_| "auto".into());
+        // Automatic mode may use DXGI when it can actually decode HEVC.
+        // Preserve the previous H264 MF / OpenH264 fallback on any failure.
+        #[cfg(windows)]
+        if requested == "auto" && allow_hevc {
+            match crate::media_foundation::Decoder::new(_dimensions, true, false)
+                .and_then(|mut decoder| { decoder.enable_hevc()?; Ok(decoder) }) {
+                Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
+                Err(error) => eprintln!("video_backend: automatic HEVC unavailable: {error}; retaining H264 fallback"),
+            }
+        }
         match requested.as_str() {
             "openh264" => Ok(Self::Software(H264Decoder::new()?)),
             "auto" | "media-foundation" | "media-foundation-d3d11" | "media-foundation-d3d11-present" => {
@@ -54,6 +64,22 @@ impl LiveDecoder {
             }
             _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation, media-foundation-d3d11, media-foundation-d3d11-present or openh264".into()),
         }
+    }
+
+    /// No capability is published until the selected DXGI decoder path has
+    /// decoded the probe. Explicit backend selection still takes precedence.
+    pub(crate) fn enable_hevc_if_available(&mut self, allowed: bool) -> bool {
+        if !allowed { return false; }
+        #[cfg(windows)]
+        if let Self::MediaFoundation(decoder) = self {
+            if decoder.hevc_enabled() { return true; }
+            return match decoder.enable_hevc() {
+                Ok(()) => true,
+                Err(error) => { eprintln!("video_backend: HEVC disabled: {error}"); false }
+            };
+        }
+        eprintln!("video_backend: HEVC disabled: selected decoder does not support HEVC");
+        false
     }
 
     pub(crate) fn backend(&self) -> &'static str {
@@ -94,7 +120,10 @@ impl LiveDecoder {
 
     pub(crate) fn decode(&mut self, deadline: Instant, packet: &Frame) -> Result<Option<Output>> {
         match self {
-            Self::Software(d) => Ok(d.decode(packet)?.map(|frame| (deadline, frame))),
+            Self::Software(d) => {
+                if packet.codec != crate::VideoCodec::H264 { return Err("OpenH264 cannot decode HEVC".into()); }
+                Ok(d.decode(packet)?.map(|frame| (deadline, frame)))
+            },
             #[cfg(windows)]
             Self::MediaFoundation(d) => d.decode(deadline, packet),
         }

@@ -6,12 +6,39 @@ use windows::{
     core::Interface,
     Win32::{
         Media::MediaFoundation::*,
-        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoTaskMemFree},
     },
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Output = (Instant, DecodedFrame);
+
+use crate::VideoCodec as Codec;
+
+/// Enumerate synchronous HEVC transforms from the installed Windows codec
+/// stack. Release each activation object and the COM-owned pointer array.
+fn activate_hevc() -> Result<IMFTransform> {
+    unsafe {
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+        let mut raw = std::ptr::null_mut();
+        let mut count = 0;
+        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input), None, &mut raw, &mut count)?;
+        let mut selected = None;
+        if !raw.is_null() {
+            for i in 0..count as usize {
+                if let Some(activate) = raw.add(i).read() {
+                    if selected.is_none() {
+                        selected = activate.ActivateObject::<IMFTransform>().ok();
+                    }
+                }
+            }
+            CoTaskMemFree(Some(raw.cast()));
+        }
+        selected.ok_or_else(|| "no synchronous HEVC Media Foundation decoder; install HEVC Video Extensions".into())
+    }
+}
+
 const MAX_PENDING: usize = 64;
 const MAX_READY: usize = 8;
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
@@ -60,6 +87,8 @@ struct Layout {
 
 pub(crate) struct Decoder {
     transform: IMFTransform,
+    codec: Codec,
+    allow_hevc: bool,
     layout: Layout,
     pending: VecDeque<Meta>,
     ready: VecDeque<Output>,
@@ -71,9 +100,12 @@ pub(crate) struct Decoder {
     _runtime: Runtime,
 }
 
-fn make_transform(dimensions: (u16, u16), gpu: Option<&crate::mf_d3d11::Device>) -> Result<(IMFTransform, Layout)> {
+fn make_transform(codec: Codec, dimensions: (u16, u16), gpu: Option<&crate::mf_d3d11::Device>) -> Result<(IMFTransform, Layout)> {
     unsafe {
-        let transform: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+        let transform: IMFTransform = match codec {
+            Codec::H264 => CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?,
+            Codec::HevcMain => activate_hevc()?,
+        };
         // The decoder may infer dimensions from the first in-band SPS.
         if let Ok(attributes) = transform.GetAttributes() {
             if let Err(e) = attributes.SetUINT32(&MF_LOW_LATENCY, 1) {
@@ -83,7 +115,10 @@ fn make_transform(dimensions: (u16, u16), gpu: Option<&crate::mf_d3d11::Device>)
         if let Some(gpu) = gpu { gpu.attach(&transform)?; }
         let input = MFCreateMediaType()?;
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        input.SetGUID(&MF_MT_SUBTYPE, match codec {
+            Codec::H264 => &MFVideoFormat_H264,
+            Codec::HevcMain => &MFVideoFormat_HEVC,
+        })?;
         input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
         input.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(dimensions.0)<<32)|u64::from(dimensions.1))?;
         input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64<<32)|1)?;
@@ -235,19 +270,76 @@ fn sample_from_packet(packet: &Frame) -> Result<IMFSample> {
     }
 }
 
+/// Exercise the actual native codec and DXGI output path before advertisement.
+/// Original synthetic 64x64 Main-profile red frames; generated with:
+/// ffmpeg -f lavfi -i color=c=red:s=64x64:r=30 -frames:v 12 -pix_fmt yuv420p
+/// -c:v libx265 -preset ultrafast -tune zerolatency
+/// -x265-params pools=none:frame-threads=1:aud=1:repeat-headers=1:info=0:keyint=60:bframes=0 -f hevc
+fn probe_hevc(direct_present: bool) -> Result<()> {
+    let units = [
+            "000000014601100000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea020810596e92930bc05a020000003002000000303c1000000014401c07181120000012801ade0c7a7ff86abffbae29775b23ef2fe",
+            "000000014601300000010201d00978817c8fcc40",
+            "000000014601300000010201d011fe205d8fcc40",
+            "000000014601300000010201d019fe205d8fcc40",
+            "000000014601300000010201d021fe205f8fcc40",
+            "000000014601300000010201d029fe205d8fcc40",
+            "000000014601300000010201d031fe205f8fcc40",
+            "000000014601300000010201d039fe205d8fcc40",
+            "000000014601300000010201d041fe205d8fcc40",
+            "000000014601300000010201d049fe205f8fcc40",
+            "000000014601300000010201d051fe205d8fcc40",
+            "000000014601300000010201d059fe205f8fcc40",
+        ];
+
+    let mut decoder = Decoder::new_codec(Codec::HevcMain, (64,64), true, direct_present)?;
+    let mut count = 0;
+    for (i, hex) in units.iter().enumerate() {
+        let annex_b = (0..hex.len()).step_by(2).map(|j|u8::from_str_radix(&hex[j..j+2],16).expect("constant HEVC fixture")).collect();
+        let packet = Frame {codec: Codec::HevcMain, ownership_epoch:1, generation:1, pts_us:i as u64*33333, keyframe:i==0, annex_b};
+        let out = decoder.decode(Instant::now(), &packet)?;
+        for (_, frame) in out.into_iter().chain(std::iter::from_fn(||decoder.pop_ready())) {
+            if (frame.width,frame.height) != (64,64) || (direct_present && (frame.gpu.is_none() || !frame.pixels.is_empty()))
+                || (!direct_present && frame.pixels.len() != 64*64) {
+                return Err("HEVC probe returned an incompatible output".into());
+            }
+            count += 1;
+        }
+    }
+    let stats = decoder.take_stats();
+    if count != units.len() || stats.gpu_surfaces != count as u64 || stats.buffered != 0 {
+        return Err("HEVC probe did not deliver all GPU-backed frames".into());
+    }
+    eprintln!("native HEVC Main: inputs={} outputs={} GPU surfaces={} pending={}",units.len(),count,stats.gpu_surfaces,stats.buffered);
+    Ok(())
+}
+
 impl Decoder {
     pub(crate) fn new(dimensions: (u16, u16), d3d11: bool, direct_present: bool) -> Result<Self> {
+        Self::new_codec(Codec::H264, dimensions, d3d11, direct_present)
+    }
+
+    pub(crate) fn new_codec(codec: Codec, dimensions: (u16, u16), d3d11: bool, direct_present: bool) -> Result<Self> {
+        if codec == Codec::HevcMain && !d3d11 { return Err("HEVC requires the D3D11 backend".into()); }
         let runtime = Runtime::new()?;
         let gpu = if d3d11 { Some(crate::mf_d3d11::Device::new()?) } else { None };
-        let (transform, layout) = make_transform(dimensions, gpu.as_ref())?;
-        Ok(Self {transform, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
+        let (transform, layout) = make_transform(codec, dimensions, gpu.as_ref())?;
+        Ok(Self {transform, codec, allow_hevc: codec == Codec::HevcMain, layout, pending: VecDeque::new(), ready: VecDeque::new(), generation:None, dimensions, gpu, direct_present, stats:Default::default(), _runtime:runtime})
     }
+    pub(crate) fn hevc_enabled(&self) -> bool { self.allow_hevc }
+
+    pub(crate) fn enable_hevc(&mut self) -> Result<()> {
+        if self.gpu.is_none() { return Err("HEVC requires the D3D11 backend".into()); }
+        probe_hevc(self.direct_present)?;
+        self.allow_hevc = true;
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pending.clear();
         self.ready.clear();
         self.generation = None;
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?; }
-        let (transform, layout) = make_transform(self.dimensions, self.gpu.as_ref())?;
+        let (transform, layout) = make_transform(self.codec, self.dimensions, self.gpu.as_ref())?;
         self.transform = transform;
         self.layout = layout;
         Ok(())
@@ -273,9 +365,25 @@ impl Decoder {
     pub(crate) fn pop_ready(&mut self) -> Option<Output> { self.ready.pop_front() }
 
     pub(crate) fn decode(&mut self, deadline: Instant, packet: &Frame) -> Result<Option<Output>> {
+        if packet.codec == Codec::HevcMain && (!self.allow_hevc || self.gpu.is_none()) {
+            return Err("HEVC not enabled on this decoder".into());
+        }
+        if self.generation == Some(packet.generation) && self.codec != packet.codec {
+            return Err("codec changed within one video generation".into());
+        }
         if self.generation != Some(packet.generation) {
             if !packet.keyframe { return Ok(None); }
-            if self.generation.is_some() {
+            if self.codec != packet.codec {
+                // Retain the D3D11 device and presenter; discard all old
+                // outputs and start a fresh transform on the new codec.
+                self.pending.clear();
+                self.ready.clear();
+                self.generation = None;
+                let (transform, layout) = make_transform(packet.codec, self.dimensions, self.gpu.as_ref())?;
+                self.transform = transform;
+                self.layout = layout;
+                self.codec = packet.codec;
+            } else if self.generation.is_some() {
                 self.reset()?;
             }
             self.generation = Some(packet.generation);
@@ -462,7 +570,7 @@ mod tests {
                 let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (W,H)));
                 let encoded = encoder.encode(&yuv).unwrap();
                 (encoded.frame_type() != FrameType::Skip).then(|| Frame {
-                    ownership_epoch: id, generation: id, pts_us: t as u64 * 33333,
+                    codec: Codec::H264, ownership_epoch: id, generation: id, pts_us: t as u64 * 33333,
                     keyframe: encoded.frame_type() == FrameType::IDR, annex_b: encoded.to_vec(),
                 })
             }).collect()
@@ -499,6 +607,15 @@ mod tests {
         }).collect();
         let totals: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         println!("dual_decode aggregate_delivered_fps={:.1}", (totals[0].0 + totals[1].0) as f64 / totals[0].1.max(totals[1].1));
+    }
+
+    /// Tiny original synthetic HEVC Main/8-bit 64x64 red frames, generated
+    /// with FFmpeg libx265 (zerolatency, AUDs, no B frames, no SEI).
+    /// Explicitly run on Windows with a native HEVC extension installed.
+    #[test]
+    #[ignore = "requires installed HEVC Media Foundation decoder and D3D11 device"]
+    fn native_hevc_main_d3d11_synthetic() {
+        probe_hevc(true).unwrap();
     }
 
     #[test]

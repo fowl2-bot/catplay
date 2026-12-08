@@ -27,14 +27,30 @@ macaddr = "1.0.1"
 futures = "0.3.31"
 thiserror = "2.0.17"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+plist = { version = "=1.10.1", optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.2.17"
 
 [features]
 # The usb-gadget dependency is not available on riscv32.
 default = []
+# Experimental host-mode control-plane adapter; no device access.
+usb-host = ["tokio/io-util"]
+usb-host-system-mux = ["usb-host", "tokio/net", "tokio/time", "dep:plist", "dep:rustls", "dep:tokio-rustls"]
 usb = ["dep:catplay_iap2_usb", "dep:catplay_iap2_usb_gadget"]
 
 # Optional Linux lab presentation; never enabled by firmware/default builds.
 desktop = ["dep:catplay_desktop", "dep:catplay_desktop_receiver"]
 desktop-mic = ["desktop", "catplay_desktop_receiver/cpal-capture"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Already present in workspace; generate ephemeral test-only TLS certificates.
+openssl = "=0.10.75"
+
+[[example]]
+name = "wired_host_probe"
+required-features = ["usb-host-system-mux"]

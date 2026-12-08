@@ -774,6 +774,43 @@ mod signer_tests {
     }
 
     #[test]
+    fn wifi_direct_mode_is_exclusive_and_validates_iface_and_ssid() {
+        let base = ["--live", "default", "auto", "CatPlay", "--local-mfi-dir", "DIR", "--wifi-direct"];
+        let parsed = parse_args(&args(&base)).unwrap();
+        assert_eq!(parsed.6, NetworkMode::WifiDirect);
+        assert_eq!(parsed.1, "auto");
+        assert_eq!(parsed.2, "CatPlay");
+        // An explicit virtual-adapter selector parses the same way; its
+        // inventory validation happens in the read-only preflight.
+        let mut explicit = args(&base);
+        explicit[2] = "{12345678-1234-1234-1234-1234567890AB}".into();
+        assert_eq!(parse_args(&explicit).unwrap().6, NetworkMode::WifiDirect);
+        // The two network modes are mutually exclusive in either order.
+        for extra in [["--existing-lan"], ["--wifi-direct"]] {
+            let mut v = args(&base);
+            v.extend(args(&extra));
+            assert!(parse_args(&v).is_err(), "expected failure for {extra:?}");
+        }
+        let mut lan_first = args(&["--live", "default", "WiFi", "Home", "--local-mfi-dir", "DIR", "--existing-lan"]);
+        lan_first.push("--wifi-direct".into());
+        assert!(parse_args(&lan_first).is_err());
+        // Existing-LAN phone-selection options cannot leak into hotspot mode.
+        for extra in [&["--choose-phone"] as &[&str], &["--all-paired-peers"], &["--gui-phone-picker"], &["--phone", "Work"]] {
+            let mut v = args(&base);
+            v.extend(args(extra));
+            assert!(parse_args(&v).is_err(), "expected failure for {extra:?}");
+        }
+        // IFACE (or auto) and a 1-32 byte SSID are required.
+        for (iface, ssid) in [(" ", "CatPlay"), ("auto", ""), ("auto", &"x".repeat(33))] {
+            let mut v = args(&base);
+            v[2] = iface.into();
+            v[3] = ssid.into();
+            assert!(parse_args(&v).is_err(), "expected failure for iface={iface:?} ssid={ssid:?}");
+        }
+        assert!(parse_args(&args(&["--live", "default", "auto", &"x".repeat(32), "--local-mfi-dir", "DIR", "--wifi-direct"])).is_ok());
+    }
+
+    #[test]
     fn explicit_existing_lan_mode() {
         let (_, _, _, _, _, _, mode, _, _) = parse_args(&args(&[
             "--live", "default", "WiFi", "Home", "127.0.0.1:19002", "--existing-lan"

@@ -258,6 +258,8 @@ pub struct DesktopSettings {
     pub volume_percent: u8,
     pub log_level: crate::diagnostics::Level,
     pub auto_reconnect: bool,
+    /// Allow HEVC when the native decoder passes its self-test (restart to apply).
+    pub allow_hevc: bool,
 }
 
 impl Default for DesktopSettings {
@@ -281,6 +283,7 @@ impl Default for DesktopSettings {
             volume_percent: 100,
             log_level: crate::diagnostics::Level::Normal,
             auto_reconnect: true,
+            allow_hevc: true,
         }
     }
 }
@@ -535,6 +538,7 @@ impl DesktopSettings {
             // Older builds still understand their binary diagnostic toggle.
             "trace_enabled": self.log_level >= crate::diagnostics::Level::Diagnostic,
             "auto_reconnect": self.auto_reconnect,
+            "allow_hevc": self.allow_hevc,
         })
     }
 
@@ -600,6 +604,7 @@ impl DesktopSettings {
             if json_bool(x, "trace_enabled")? { s.log_level = crate::diagnostics::Level::Diagnostic; }
         }
         if let Some(x) = obj.get("auto_reconnect") { s.auto_reconnect = json_bool(x, "auto_reconnect")?; }
+        if let Some(x) = obj.get("allow_hevc") { s.allow_hevc = json_bool(x, "allow_hevc")?; }
         s.validate()?;
         Ok(s)
     }
@@ -1477,5 +1482,18 @@ mod tests {
             assert_eq!(fs::read(&victim).unwrap(), b"original");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod hevc_preference_tests {
+    use super::*;
+    #[test]
+    fn hevc_defaults_on_and_opt_out_round_trips() {
+        assert!(DesktopSettings::default().allow_hevc);
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({})).unwrap().allow_hevc);
+        let s = DesktopSettings { allow_hevc: false, ..DesktopSettings::default() };
+        assert!(!DesktopSettings::from_json_value(&s.to_json_value()).unwrap().allow_hevc);
+        assert!(DesktopSettings::from_json_value(&serde_json::json!({"allow_hevc":"false"})).is_err());
     }
 }
