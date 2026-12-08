@@ -142,7 +142,6 @@ impl ScreenTransmitSink for ScreenTransmitProxy {
             self.needs_keyframe = true;
             event_select!(self.notify_frame_consumed);
         }
-
     }
 }
 
@@ -228,6 +227,39 @@ mod tests {
         assert!(sink.push_frame(frame(640, false)).now_or_never().is_none());
         queue.lock().unwrap().clear();
         assert!(matches!(sink.push_frame(frame(640, false)).await, Err((ScreenTransmitError::NeedsKeyframe, _))));
+    }
+
+    #[tokio::test]
+    async fn resumed_full_queue_submission_preserves_continuity() {
+        let (mut sink, queue) = proxy(1);
+        let consumed = sink.notify_frame_consumed.clone();
+        sink.push_frame(frame(800, true)).await.unwrap();
+        {
+            let mut pending = Box::pin(sink.push_frame(frame(800, false)));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            assert_eq!(queue.lock().unwrap().len(), 2);
+            queue.lock().unwrap().clear();
+            consumed.notify();
+            pending.await.unwrap();
+        }
+        assert!(!sink.needs_keyframe());
+        {
+            let ops = queue.lock().unwrap();
+            assert_eq!(ops.len(), 1);
+            assert!(matches!(&ops[0], ScreenTransmitOp::Frame(f) if !f.is_known_keyframe()));
+        }
+        {
+            let mut pending = Box::pin(sink.push_frame(frame(640, true)));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            assert_eq!(queue.lock().unwrap().len(), 1);
+            queue.lock().unwrap().clear();
+            consumed.notify();
+            pending.await.unwrap();
+        }
+        let ops = queue.lock().unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(&ops[0], ScreenTransmitOp::Configure(c) if c.width == 640));
+        assert!(matches!(&ops[1], ScreenTransmitOp::Frame(f) if f.is_known_keyframe()));
     }
 
     #[tokio::test]
