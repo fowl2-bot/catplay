@@ -186,6 +186,12 @@ impl Router {
         self.contacts[i] = down.then_some(c);
         (c != old).then_some(c)
     }
+    /// Release all captured pointers without retiring a surface or changing
+    /// explicit audio/microphone grants. The caller dispatches old releases.
+    pub fn cancel_input(&mut self) -> [Option<Contact>; 2] {
+        self.keyboard = None;
+        self.contacts.each_mut().map(|contact| contact.take().map(|c| Contact { down: false, ..c }))
+    }
     pub fn focus_keyboard(&mut self, session: Option<Session>) -> bool {
         if session.is_some_and(|s| !self.current(s)) {
             return false;

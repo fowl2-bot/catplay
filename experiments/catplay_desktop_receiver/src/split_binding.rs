@@ -9,6 +9,7 @@ use crate::{
 use catplay_desktop::{
     input::Action,
     split::{Contact, Layout, Pane, Raster, Rect, Router, Session, Surface},
+    split_window::{self, Backend},
 };
 use catplay_hid::TouchScreenSingleReport;
 use std::{sync::Arc, time::Instant};
@@ -56,6 +57,7 @@ pub struct SplitBinding {
     lanes: [Option<Lane>; 2],
     incarnation: [u64; 2],
     router: Router,
+    reported_errors: [Option<String>; 2],
 }
 impl SplitBinding {
     /// The caller must be the sole video-queue consumer of each bound receiver.
@@ -74,6 +76,7 @@ impl SplitBinding {
             self.lanes[i] = Some(Lane::new()?);
         }
         self.unbind(pane);
+        self.reported_errors[i] = None;
         self.slots[i] = Some(Slot {
             source,
             active: None,
@@ -246,9 +249,9 @@ impl SplitBinding {
         self.router.surface(pane).map(|s| s.session)
     }
     /// Compose bounded CPU raster; revalidate after composition and erase a
-    /// pane if receiver ownership changed while sampling. Native submitters
-    /// must revalidate again immediately before handing off their buffer.
-    pub fn compose(&mut self, layout: Layout, width: u32, height: u32, out: &mut [u32]) -> bool {
+    /// pane if receiver ownership changed while sampling. Return the exact
+    /// session tags associated with this buffer, never a later observation.
+    pub fn compose_sessions(&mut self, layout: Layout, width: u32, height: u32, out: &mut [u32]) -> Option<[Option<Session>; 2]> {
         self.prepare();
         let frames = self.slots.each_ref().map(|s| {
             s.as_ref().and_then(|s| s.frame.as_ref()).map(|f| Raster {
@@ -258,22 +261,28 @@ impl SplitBinding {
                 pixels: &f.decoded.pixels,
             })
         });
+        let mut submitted = frames.each_ref().map(|f| {
+            f.as_ref()
+                .map(|f| f.session)
+                .filter(|s| self.router.current(*s))
+        });
         if !self.router.compose(layout, width, height, frames, out) {
-            return false;
+            return None;
         }
         self.refresh_all();
-        for (pane, rect) in [Pane::A, Pane::B]
-            .into_iter()
-            .zip(layout.rects(width, height))
-        {
-            if self.router.surface(pane).is_none() {
+        for (session, rect) in submitted.iter_mut().zip(layout.rects(width, height)) {
+            if session.is_none_or(|s| !self.router.current(s)) {
                 for y in rect.y..rect.y + rect.h {
                     let start = y as usize * width as usize + rect.x as usize;
                     out[start..start + rect.w as usize].fill(0);
                 }
+                *session = None;
             }
         }
-        true
+        Some(submitted)
+    }
+    pub fn compose(&mut self, layout: Layout, width: u32, height: u32, out: &mut [u32]) -> bool {
+        self.compose_sessions(layout, width, height, out).is_some()
     }
     fn dispatch(&self, contact: Contact) -> bool {
         let Some(slot) = &self.slots[index(contact.session.pane)] else {
@@ -295,9 +304,20 @@ impl SplitBinding {
     /// Call only on a fresh physical down edge, never on an old held pointer
     /// after ownership loss or replacement. Input is serialized by the caller.
     pub fn begin(&mut self, pointer: u64, rects: [Rect; 2], x: f64, y: f64) -> Option<Contact> {
+        self.begin_checked(None, pointer, rects, x, y)
+    }
+    /// Native input may address only the session represented by the last
+    /// submitted raster. Recheck after refreshing receiver state.
+    pub fn begin_visible(&mut self, expected: Session, pointer: u64, rects: [Rect; 2], x: f64, y: f64) -> Option<Contact> {
+        self.begin_checked(Some(expected), pointer, rects, x, y)
+    }
+    fn begin_checked(&mut self, expected: Option<Session>, pointer: u64, rects: [Rect; 2], x: f64, y: f64) -> Option<Contact> {
         self.prepare();
+        if expected.is_some_and(|s| !self.router.current(s)) {
+            return None;
+        }
         let contact = self.router.begin(pointer, rects, x, y)?;
-        if self.dispatch(contact) {
+        if expected.is_none_or(|s| s == contact.session) && self.dispatch(contact) {
             Some(contact)
         } else {
             self.router.update(pointer, rects, None, false);
@@ -315,6 +335,12 @@ impl SplitBinding {
             None
         }
     }
+    pub fn cancel_input(&mut self) {
+        self.prepare();
+        for release in self.router.cancel_input().into_iter().flatten() {
+            self.dispatch(release);
+        }
+    }
     /// A queued keyboard action must carry the exact focus session it was
     /// created for; a late key cannot follow focus to another phone.
     pub fn keyboard(&mut self, session: Session, action: Action) -> bool {
@@ -330,6 +356,59 @@ impl SplitBinding {
         })
     }
 }
+/// Shared native window backend. Does not create listeners or devices.
+/// Mouse capture uses pointer 1; physical multitouch is a later adapter.
+impl Backend for SplitBinding {
+    fn poll(&mut self) {
+        for (i, result) in SplitBinding::poll(self, Instant::now())
+            .into_iter()
+            .enumerate()
+        {
+            if let Err(error) = result {
+                if self.reported_errors[i].as_ref() != Some(&error) {
+                    eprintln!("split pane {:?}: {error}", [Pane::A, Pane::B][i]);
+                    self.reported_errors[i] = Some(error);
+                }
+            } else if self.slots[i].as_ref().is_some_and(|s| s.frame.is_some()) {
+                self.reported_errors[i] = None;
+            }
+        }
+    }
+    fn compose(&mut self, layout: Layout, size: (u32, u32), pixels: &mut [u32]) -> [Option<Session>; 2] {
+        self.compose_sessions(layout, size.0, size.1, pixels)
+            .unwrap_or_else(|| {
+                pixels.fill(0);
+                [None; 2]
+            })
+    }
+    fn current(&mut self, session: Session) -> bool {
+        self.session(session.pane) == Some(session)
+    }
+    fn focus(&mut self) -> Option<Session> {
+        self.prepare();
+        self.router.keyboard()
+    }
+    fn begin(&mut self, expected: Session, rects: [Rect; 2], x: f64, y: f64) {
+        self.begin_visible(expected, 1, rects, x, y);
+    }
+    fn update(&mut self, rects: [Rect; 2], pos: Option<(f64, f64)>, down: bool) {
+        SplitBinding::update(self, 1, rects, pos, down);
+    }
+    fn cancel_input(&mut self) {
+        SplitBinding::cancel_input(self);
+    }
+    fn keyboard(&mut self, expected: Session, action: Action) {
+        SplitBinding::keyboard(self, expected, action);
+    }
+}
+
+/// Opt-in native CPU presenter for caller-owned receiver instances. The caller
+/// is responsible for transport lifecycle, sole queue consumption and running
+/// this function on the UI thread. No microphone or speaker is opened here.
+pub fn run_native(binding: &mut SplitBinding, smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+    split_window::run(binding, "CatPlay receiver split | Tab layout | Esc", smoke)
+}
+
 impl Drop for SplitBinding {
     fn drop(&mut self) {
         self.unbind(Pane::A);
