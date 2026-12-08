@@ -106,6 +106,11 @@ impl BluetoothManager {
         }
     }
 
+    /// Observe this registration epoch, not a future replacement service.
+    pub fn subscribe_iap2_registration(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.service.as_ref().map(|service| service.registration())
+    }
+
     pub fn is_iap2_registered(&self) -> bool {
         self.service
             .as_ref()

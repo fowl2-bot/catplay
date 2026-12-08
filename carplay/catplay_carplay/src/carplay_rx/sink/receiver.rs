@@ -322,6 +322,19 @@ impl AirPlayReceiver {
         self.state = AirPlayReceiverState::Closed(RtspError::NotEncrypted);
         let enrollment = self.homekit.subscribe_revocation(&controller, &key)
             .ok_or(RtspError::NotEncrypted)?;
+        self.install_pinned_enrollment(controller, key, enrollment)
+    }
+
+    pub(super) fn pin_carplay_controller_with_enrollment(&mut self, controller: uuid::Uuid, key: [u8;32], enrollment: catplay_hap::PairingRevocation) -> RtspResult<()> {
+        if self.profile != AirPlayReceiverProfile::CarPlay || self.sink_had_init || self.pinned_carplay {
+            return Err(RtspError::ProtocolViolation("pinned CarPlay requires a fresh CarPlay receiver"));
+        }
+        self.reject_pinned_carplay();
+        self.install_pinned_enrollment(controller, key, enrollment)
+    }
+
+    fn install_pinned_enrollment(&mut self, controller: uuid::Uuid, key: [u8;32], enrollment: catplay_hap::PairingRevocation) -> RtspResult<()> {
+        if enrollment.revoked() { return Err(RtspError::NotEncrypted); }
         self.pairing = PairingHelperRx::new_verify_only_pinned(self.homekit.clone(), controller, key)?;
         self.enrollment_check = Some(enrollment);
         self.state = AirPlayReceiverState::Pairing;

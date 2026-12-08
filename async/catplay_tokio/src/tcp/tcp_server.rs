@@ -53,6 +53,12 @@ where
         Ok(Self::start(task, token))
     }
 
+    /// The receiver also detects a clean or unexpected task exit when
+    /// the status sender is dropped, even if the last value was Ok.
+    pub fn subscribe_status(&self) -> watch::Receiver<Result<(), ArcBox<io::Error>>> {
+        self.listener_status.clone()
+    }
+
     fn start(task: TcpServerTask<T>, token: CancellationToken) -> Self {
         let (status_tx, status_rx) = watch::channel(Ok(()));
 

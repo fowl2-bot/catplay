@@ -10,7 +10,9 @@ use catplay_carplay::carplay_rx::{
 use catplay_hap::{HomekitStorageRef, PairingRevocation};
 use catplay_iap2_bt::{BluetoothManager, BluetoothPeerRoute};
 use catplay_mfi::MfiDeficeRef;
-use catplay_util::{AsyncShutdown, EventSleeper, EventToken};
+use catplay_util::{ArcBox, AsyncShutdown, EventSleeper, EventToken};
+use catplay_bonjour::RegistrationStatus;
+use tokio::sync::watch;
 use macaddr::MacAddr6;
 use crate::{CarPlayServerSession, CarPlaySessionIdentity};
 
@@ -46,6 +48,35 @@ impl Enrollment {
     }
 }
 
+fn watch_healthy<T>(rx: &watch::Receiver<T>, healthy: impl Fn(&T) -> bool) -> bool {
+    rx.has_changed().is_ok() && healthy(&*rx.borrow())
+}
+
+async fn wait_unhealthy<T>(rx: &mut watch::Receiver<T>, healthy: impl Fn(&T) -> bool) {
+    // wait_for observes the current value, so cancelling/restarting the
+    // future does not lose a terminal event. Sender loss is also failure.
+    let _ = rx.wait_for(|value| !healthy(value)).await;
+}
+
+struct PeerHealth {
+    listener: watch::Receiver<Result<(), ArcBox<io::Error>>>,
+    advertisement: watch::Receiver<RegistrationStatus>,
+}
+
+impl PeerHealth {
+    fn healthy(&self) -> bool {
+        watch_healthy(&self.listener, Result::is_ok)
+            && watch_healthy(&self.advertisement, |s| *s == RegistrationStatus::Active)
+    }
+
+    async fn wait_unhealthy(&mut self) {
+        tokio::select! {
+            _ = wait_unhealthy(&mut self.listener, Result::is_ok) => {},
+            _ = wait_unhealthy(&mut self.advertisement, |s| *s == RegistrationStatus::Active) => {},
+        }
+    }
+}
+
 struct PreparedReceiver {
     enrollment: Enrollment,
     route: BluetoothPeerRoute,
@@ -53,6 +84,7 @@ struct PreparedReceiver {
     network_mac: MacAddr6,
     shared: AirPlayServerShared,
     server: AirPlayServer,
+    health: Option<PeerHealth>,
 }
 
 /// One registration owner and one independent, initially unbound AirPlay
@@ -62,6 +94,7 @@ pub struct PreparedWirelessReceivers {
     bluetooth: BluetoothManager,
     receivers: HashMap<MacAddr6, PreparedReceiver>,
     admission: Arc<AtomicBool>,
+    bluetooth_health: Option<watch::Receiver<bool>>,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -138,22 +171,21 @@ impl PreparedWirelessReceivers {
             }
             let gate = admission.clone();
             let route_gate = route.clone();
-            let controller = homekit.paired_ids().into_iter().find(|id| id.as_bytes() == &enrollment.controller)
-                .ok_or_else(|| invalid("controller enrollment changed during preparation"))?;
-            let enrolled = homekit.subscribe_revocation(&controller, &enrollment.public_key)
-                .ok_or_else(|| invalid("controller enrollment changed during preparation"))?;
+            // Reuse the original subscription; never resubscribe to a
+            // restored key after preparation.
+            let enrolled = enrollment.revocation.clone();
             let server = AirPlayServer::new_with_endpoint(&endpoint, network_mac, &iface,
                 homekit, mfi, shared.clone(), AirPlayReceiverProfile::CarPlay, sink)
                 .with_pinned_carplay_controller(enrollment.controller, enrollment.public_key)?
                 .with_pinned_admission(move || gate.load(Ordering::Acquire)
                     && route_gate.is_active() && !enrolled.revoked())?;
-            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, network_mac, shared, server });
+            receivers.insert(peer, PreparedReceiver { enrollment, route, endpoint, network_mac, shared, server, health: None });
         }
         let mut bluetooth = BluetoothManager::new_routed(false, adapter, routes)
             .map_err(|_| invalid("invalid strict Bluetooth routes"))?;
         let gate = admission.clone();
         bluetooth.set_connection_admission(move || gate.load(Ordering::Acquire));
-        Ok(Self { bluetooth, receivers, admission })
+        Ok(Self { bluetooth, receivers, admission, bluetooth_health: None })
     }
 
     pub fn len(&self) -> usize { self.receivers.len() }
@@ -194,7 +226,15 @@ impl PreparedWirelessReceivers {
         let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
         let steps = shared_activation::plan(&ids)?;
         let mut group = shared_activation::transaction(self, steps).await?;
-        if group.validate_activation().is_err() || !group.bluetooth.is_iap2_registered() {
+        group.bluetooth_health = group.bluetooth.subscribe_iap2_registration();
+        for receiver in group.receivers.values_mut() {
+            receiver.health = receiver.server.subscribe_listener()
+                .zip(receiver.server.subscribe_advertisement())
+                .map(|(listener, advertisement)| PeerHealth { listener, advertisement });
+        }
+        if group.validate_activation().is_err() ||
+            !group.bluetooth_health.as_ref().is_some_and(|rx| watch_healthy(rx, |v| *v))
+            || group.receivers.values().any(|r| !r.health.as_ref().is_some_and(PeerHealth::healthy)) {
             group.shutdown().await;
             return Err(invalid("candidate lost admission prerequisites"));
         }
@@ -208,6 +248,25 @@ impl PreparedWirelessReceivers {
         let revoked: Vec<_> = self.receivers.iter().filter_map(|(peer, receiver)| {
             receiver.enrollment.revocation.revoked().then_some(*peer)
         }).collect();
+        self.remove_all(revoked).await
+    }
+
+    /// Drive from sleep() in the eventual live owner. Peer transport loss
+    /// is isolated; shared registration loss closes every route first.
+    pub async fn reconcile_health(&mut self) -> usize {
+        if self.bluetooth_health.as_ref().is_some_and(|rx| !watch_healthy(rx, |v| *v)) {
+            let count = self.receivers.len();
+            self.shutdown().await;
+            return count;
+        }
+        let failed: Vec<_> = self.receivers.iter().filter_map(|(peer, receiver)| {
+            (receiver.enrollment.revocation.revoked()
+                || receiver.health.as_ref().is_some_and(|health| !health.healthy())).then_some(*peer)
+        }).collect();
+        self.remove_all(failed).await
+    }
+
+    async fn remove_all(&mut self, revoked: Vec<MacAddr6>) -> usize {
         for peer in &revoked {
             if let Some(receiver) = self.receivers.get(peer) {
                 receiver.route.deactivate();
@@ -225,11 +284,17 @@ impl PreparedWirelessReceivers {
         let Some(mut receiver) = self.receivers.remove(&peer) else { return false; };
         receiver.route.deactivate();
         receiver.server.shutdown().await;
+        if self.receivers.is_empty() && self.bluetooth_health.is_some() {
+            self.admission.store(false, Ordering::Release);
+            self.bluetooth_health = None;
+            self.bluetooth.shutdown().await;
+        }
         true
     }
 
     pub async fn shutdown(&mut self) {
         self.invalidate_routes();
+        self.bluetooth_health = None;
         self.bluetooth.shutdown().await;
         for (_, mut receiver) in self.receivers.drain() {
             receiver.server.shutdown().await;
@@ -240,10 +305,25 @@ impl PreparedWirelessReceivers {
 impl EventSleeper for PreparedWirelessReceivers {
     async fn sleep(&mut self) -> Option<EventToken> {
         if self.receivers.is_empty() { return None; }
-        let waits: Vec<_> = self.receivers.values_mut().map(|r|
-            Box::pin(r.enrollment.revocation.sleep())).collect();
-        let (event, _, _) = futures::future::select_all(waits).await;
-        event
+        let waits: Vec<_> = self.receivers.values_mut().map(|r| Box::pin(async move {
+            match &mut r.health {
+                Some(health) => tokio::select! {
+                    _ = r.enrollment.revocation.sleep() => {},
+                    _ = health.wait_unhealthy() => {},
+                },
+                None => { r.enrollment.revocation.sleep().await; }
+            }
+        })).collect();
+        tokio::select! {
+            _ = futures::future::select_all(waits) => {},
+            _ = async {
+                match &mut self.bluetooth_health {
+                    Some(rx) => wait_unhealthy(rx, |v| *v).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {},
+        }
+        Some(EventToken(1))
     }
 }
 
@@ -316,6 +396,41 @@ mod tests {
             network_mac: mac(0),
             sink: Box::new(|| NullSink),
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_health_removes_failed_peer_and_closes_group_on_registration_loss() {
+        use std::time::Duration;
+        let a = spec(1);
+        let mut b = spec(2);
+        b.network_mac = mac(8);
+        let mut group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        let route_a = group.receivers[&mac(1)].route.clone();
+        let route_b = group.receivers[&mac(2)].route.clone();
+        let (bt_tx, bt_rx) = watch::channel(true);
+        group.bluetooth_health = Some(bt_rx);
+        let mut owners = HashMap::new();
+        for (peer, r) in &mut group.receivers {
+            let (listener, listener_rx) = watch::channel(Ok(()));
+            let (advertisement, advertisement_rx) = watch::channel(RegistrationStatus::Active);
+            r.health = Some(PeerHealth { listener: listener_rx, advertisement: advertisement_rx });
+            owners.insert(*peer, (listener, advertisement));
+        }
+        group.admission.store(true, Ordering::Release);
+        assert!(tokio::time::timeout(Duration::from_millis(10),group.sleep()).await.is_err());
+        // A clean task exit drops its sender, even without an error.
+        owners.remove(&mac(1));
+        assert!(tokio::time::timeout(Duration::from_secs(1),group.sleep()).await.unwrap().is_some());
+        assert_eq!(group.reconcile_health().await,1);
+        assert!(!route_a.is_active());
+        assert!(route_b.is_active());
+        assert!(group.admission.load(Ordering::Acquire));
+        bt_tx.send_replace(false);
+        assert!(tokio::time::timeout(Duration::from_secs(1),group.sleep()).await.unwrap().is_some());
+        assert_eq!(group.reconcile_health().await,1);
+        assert!(!route_b.is_active());
+        assert!(!group.admission.load(Ordering::Acquire));
+        assert!(group.is_empty());
     }
 
     #[tokio::test]

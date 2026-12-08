@@ -49,6 +49,7 @@ impl From<std::io::Error> for HomekitStorageError {
 /// Sticky, per-enrollment revocation signal. A removed or replaced key
 /// remains revoked for existing subscribers even if subsequently restored.
 #[cfg(feature = "std")]
+#[derive(Clone)]
 pub struct PairingRevocation(pub(super) tokio::sync::watch::Receiver<bool>);
 
 #[cfg(feature = "std")]

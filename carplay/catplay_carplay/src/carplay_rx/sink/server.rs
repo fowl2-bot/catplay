@@ -1,7 +1,7 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
 use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType, RegistrationStatus};
-use catplay_hap::HomekitStorageRef;
+use catplay_hap::{HomekitStorageRef, PairingRevocation};
 use catplay_mfi::MfiDeficeRef;
 use catplay_tokio::TcpServer;
 use catplay_util::AsyncShutdown;
@@ -71,7 +71,7 @@ pub struct AirPlayServer {
     shared: AirPlayServerShared,
     sink: AirPlayReceiverSinkCallback,
     profile: AirPlayReceiverProfile,
-    pinned_controller: Option<(uuid::Uuid, [u8; 32])>,
+    pinned_controller: Option<(uuid::Uuid, [u8; 32], PairingRevocation)>,
     pinned_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -132,7 +132,9 @@ impl AirPlayServer {
             || self.homekit.find_paired_by_id(&controller) != Some(key) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pinned CarPlay enrollment"));
         }
-        self.pinned_controller = Some((controller, key));
+        let enrollment = self.homekit.subscribe_revocation(&controller, &key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid pinned CarPlay enrollment"))?;
+        self.pinned_controller = Some((controller, key, enrollment));
         Ok(self)
     }
 
@@ -182,7 +184,7 @@ impl AirPlayServer {
         let iface = self.iface.clone();
         let profile = self.profile;
         let mac_addr = self.mac_addr;
-        let pinned_controller = self.pinned_controller;
+        let pinned_controller = self.pinned_controller.clone();
         let pinned_admission = self.pinned_admission.clone();
 
         move |peer| {
@@ -190,12 +192,12 @@ impl AirPlayServer {
             let sink = (callback)();
 
             let mut session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
-            if let Some((controller, key)) = pinned_controller {
+            if let Some((controller, key, enrollment)) = &pinned_controller {
                 // Failure is intentionally represented by a closed strict
                 // receiver, so revoked keys can never fall back to legacy.
                 if pinned_admission.as_ref().is_some_and(|admit| !admit()) {
                     session.reject_pinned_carplay();
-                } else if session.pin_carplay_controller(controller, key).is_err() {
+                } else if session.pin_carplay_controller_with_enrollment(*controller, *key, enrollment.clone()).is_err() {
                     debug!("Pinned CarPlay enrollment no longer valid");
                 }
             }
@@ -274,6 +276,11 @@ impl AirPlayServer {
 
     /// Event-driven readiness and failure notifications for an active
     /// registration. Pending is not proof that advertising succeeded.
+    /// Listener task health, including loss of its status sender.
+    pub fn subscribe_listener(&self) -> Option<tokio::sync::watch::Receiver<Result<(), catplay_util::ArcBox<io::Error>>>> {
+        self.listener_handle.as_ref().map(|listener| listener.subscribe_status())
+    }
+
     pub fn subscribe_advertisement(&self) -> Option<tokio::sync::watch::Receiver<RegistrationStatus>> {
         self.bonjour_entry.as_ref().map(|h| h.subscribe_registration())
     }
@@ -339,11 +346,8 @@ impl AirPlayServer {
 
 impl AsyncShutdown for AirPlayServer {
     async fn shutdown(&mut self) {
-        self.stop_inviting();
+        self.stop_advertising();
         self.bound_addresses.clear();
-        self.phone_discovery.take();
-        self.bonjour_entry.take();
-        self.bonjour.take();
         if let Some(mut listener) = self.listener_handle.take() {
             listener.shutdown().await;
         }
@@ -415,6 +419,8 @@ mod endpoint_tests {
         let mut resp = RtspResponse::new(None, HttpStatus::Ok);
         assert!(good.process_request(&req, &mut resp).await.is_ok());
         store.add_paired(id, [3;32]).unwrap();
+        // Restoration must not allow a newly accepted socket on the old listener.
+        store.add_paired(id, [2;32]).unwrap();
         let mut rejected = factory(peer);
         assert!(rejected.strict_control());
         assert_eq!(rejected.process_request(&req, &mut resp).await, Err(RtspError::Closed));
