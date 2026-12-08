@@ -864,3 +864,42 @@ async fn manager_audio_anchor_timeout_drop_and_authority_revoke() {
         expect_screen_eof(&mut source.phone).await;
     }
 }
+
+#[tokio::test]
+async fn relay_rejects_unselected_and_retired_phone_operations() {
+    let mut f = fixture().await;
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, tasks_rx) = mpsc::unbounded();
+        let (close, close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+                None, clock, tasks, "lo", false, close,
+            ),
+        );
+        (handle, tasks_rx, close_rx)
+    };
+    let (ha, _ta, _ca) = make_handle();
+    let (hb, _tb, _cb) = make_handle();
+    let (hc, _tc, _cc) = make_handle();
+    let a = PhoneSession::default();
+    let b = PhoneSession::default();
+    let c = PhoneSession::default();
+    let op = |source: &PhoneSession, action| TxAdapterOp { source: source.clone(), action };
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneConnected { handle: ha }));
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&a));
+    f.manager.dispatch_tx_op(op(&b, TxAdapterAction::IphoneConnected { handle: hb }));
+    assert!(b.retired());
+    f.manager.dispatch_tx_op(op(&b, TxAdapterAction::IphoneDisconnected));
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&a));
+
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneDisconnected));
+    assert!(a.retired());
+    f.manager.dispatch_tx_op(op(&c, TxAdapterAction::IphoneConnected { handle: hc }));
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::IphoneDisconnected));
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&c));
+    let (enabled, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(op(&a, TxAdapterAction::NegotiateFeatures { offered: vec![], enabled }));
+    assert!(result.await.is_err(), "stale negotiation must not reach selected output");
+    assert!(f.manager.iphone_peer.is_some());
+}
