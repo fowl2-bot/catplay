@@ -1067,3 +1067,129 @@ fn split_binding_real_receivers_protocol_to_hid() {
     assert!(hid(&mut final_receiver).is_empty());
     assert!(hid(&mut b).is_empty());
 }
+
+#[test]
+fn split_microphone_focus_fences_real_recorder_leases() {
+    use catplay_carplay::audio::{
+        AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription,
+        RingBuffer,
+    };
+    use catplay_desktop::split::Pane;
+    use catplay_desktop_mic::{MicrophoneConfig, MicrophonePermission, SyntheticMicrophoneSource};
+    use catplay_desktop_receiver::{Desktop, split_binding::SplitBinding};
+
+    fn source() -> Desktop {
+        Desktop::with_microphone_source(MicrophonePermission::grant_user_consent(), || {
+            (MicrophoneConfig::default(), SyntheticMicrophoneSource::new())
+        })
+    }
+    fn screen(h: &mut Harness) -> Box<dyn ScreenReceiverSink> {
+        let mut mode = AirPlayModeState::default();
+        mode.screen = ResourceState::ControllerHas;
+        mode.main_audio = ResourceState::ControllerHas;
+        block_on(h.receiver.on_modes(&mode));
+        h.advertise_info();
+        let mut encoder = SyntheticEncoder::new().unwrap();
+        encoder.request_keyframe();
+        let packet = encoder.next_packet(1, 1).unwrap().unwrap();
+        let (cfg, slice, key) = split_annex_b_for_airplay(&packet.annex_b);
+        assert!(key && !cfg.is_empty());
+        let mut screen = h.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+        block_on(screen.process_frame(EncodedVideoFrame {
+            pts: Pts(Instant::now()),
+            width: SYNTH_WIDTH as u32,
+            height: SYNTH_HEIGHT as u32,
+            data: BytesMut::from(slice.as_slice()),
+            config: None,
+            nal_offsets: None,
+            is_keyframe: None,
+            header_buf: BytesMut::new(),
+            chacha_tag_buf: BytesMut::new(),
+        })).unwrap();
+        screen
+    }
+    fn settle(binding: &mut SplitBinding) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let now = Instant::now() + Duration::from_millis(500);
+        loop {
+            let [a,b] = binding.poll(now);
+            a.unwrap();
+            b.unwrap();
+            if !binding.decoding(Pane::A) && !binding.decoding(Pane::B) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    fn open(h: &mut Harness, format: AudioStreamBasicDescription) -> Result<AudioRecorderBox<i16>,RtspError> {
+        block_on(h.receiver.open_microphone(StreamType::MainAudio, AudioType::SpeechRecognition, format))
+    }
+    fn start(mic: &mut AudioRecorderBox<i16>, format: AudioStreamBasicDescription) -> AudioRecorderControl {
+        let (ring, _consumer) = RingBuffer::spsc(64);
+        let control = AudioRecorderControl::default();
+        mic.init(ring,format,control.clone()).unwrap();
+        mic.on_event(AudioRecorderEvent::Start);
+        assert!(control.is_running());
+        control
+    }
+    let format = AudioStreamBasicDescription::fill_pcm(16000,16,16,1,false);
+    let mut a = Harness::attach(source());
+    let mut b = Harness::attach(source());
+    let mut binding = SplitBinding::default();
+    binding.bind(Pane::A,a.desktop.clone()).unwrap();
+    binding.bind(Pane::B,b.desktop.clone()).unwrap();
+    let _sa = screen(&mut a);
+    let _sb = screen(&mut b);
+    settle(&mut binding);
+    let sa = binding.session(Pane::A).unwrap();
+    let sb = binding.session(Pane::B).unwrap();
+    assert_eq!(sa.generation,sb.generation);
+    // Negotiation remains based on explicit consent; focus gates recorder
+    // creation, not playback or advertised capability.
+    let _pa = block_on(a.receiver.open_audio(Duration::ZERO,StreamType::MainAudio,AudioType::SpeechRecognition,
+        AudioFormat::PCM_16000_MONO,format,true)).unwrap();
+    let _pb = block_on(b.receiver.open_audio(Duration::ZERO,StreamType::MainAudio,AudioType::SpeechRecognition,
+        AudioFormat::PCM_16000_MONO,format,true)).unwrap();
+    assert!(open(&mut a,format).is_err());
+    assert!(open(&mut b,format).is_err());
+    let ga = binding.grant_microphone(Some(sa)).unwrap().unwrap();
+    assert!(binding.microphone_grant_valid(ga));
+    let mut ma = open(&mut a,format).unwrap();
+    let ca = start(&mut ma,format);
+    assert!(open(&mut b,format).is_err());
+
+    let gb = binding.grant_microphone(Some(sb)).unwrap().unwrap();
+    assert!(ca.is_failed());
+    assert!(!binding.microphone_grant_valid(ga));
+    assert!(open(&mut a,format).is_err());
+    let mut mb = open(&mut b,format).unwrap();
+    let cb = start(&mut mb,format);
+    let ga2 = binding.grant_microphone(Some(sa)).unwrap().unwrap();
+    assert_ne!(ga,ga2);
+    assert!(cb.is_failed());
+    assert!(!binding.microphone_grant_valid(gb));
+    ma.on_event(AudioRecorderEvent::Start);
+    assert!(!ca.is_running());
+    let mut ma2 = open(&mut a,format).unwrap();
+    let ca2 = start(&mut ma2,format);
+    assert!(binding.microphone_grant_valid(ga2));
+
+    // A protocol generation reset fences capture immediately, before any
+    // UI poll. The peer retains its independently bound projection.
+    a.desktop.decoder_failed(sa.generation);
+    assert!(ca2.is_failed());
+    assert!(open(&mut a,format).is_err());
+    assert!(!binding.microphone_grant_valid(ga2));
+    assert!(binding.grant_microphone(Some(sa)).is_err());
+    assert_eq!(binding.session(Pane::B),Some(sb));
+
+    let gb2 = binding.grant_microphone(Some(sb)).unwrap().unwrap();
+    let mut mb2 = open(&mut b,format).unwrap();
+    let cb2 = start(&mut mb2,format);
+    binding.unbind(Pane::B);
+    assert!(cb2.is_failed());
+    assert!(!binding.microphone_grant_valid(gb2));
+    assert!(b.desktop.microphone_enabled()); // consent not destroyed
+    assert!(open(&mut b,format).is_err()); // unbind cannot restore implicit permission
+}

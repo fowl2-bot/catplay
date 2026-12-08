@@ -247,6 +247,15 @@ enum LastTouch {
     Multi([u8; 12]),
 }
 
+/// Split focus is additional to explicit capture consent. An unmanaged
+/// receiver retains the historical single-source behavior.
+#[derive(Default)]
+enum SplitMicFocus {
+    #[default]
+    Unmanaged,
+    Managed(Option<catplay_desktop::split::Grant>),
+}
+
 struct State {
     sequence: u64,
     ownership_epoch: u64,
@@ -291,6 +300,7 @@ struct State {
     output_audio_id: u64,
     telemetry: DesktopTelemetry,
     microphone_factory: Option<MicrophoneFactory>,
+    split_mic_focus: SplitMicFocus,
     microphone_device: Option<String>,
     microphone_reconnect_required: bool,
     microphone: Weak<MicrophoneLease>,
@@ -336,6 +346,7 @@ impl State {
         }
     }
     fn bump_epoch(&mut self) {
+        self.revoke_split_mic_focus();
         self.ownership_epoch = self
             .ownership_epoch
             .checked_add(1)
@@ -346,12 +357,32 @@ impl State {
         self.telemetry.ownership_revocations += 1;
     }
     fn reset_video(&mut self) {
+        self.revoke_split_mic_focus();
         self.release_touch();
         let generation = self.next();
         self.video_generation = Some(generation);
         self.queue.start(generation);
         self.telemetry.generation_changes += 1;
     }
+    fn revoke_split_mic_focus(&mut self) {
+        if let SplitMicFocus::Managed(grant) = &mut self.split_mic_focus {
+            *grant = None;
+            self.revoke_microphone();
+        }
+    }
+
+    fn microphone_focus_allows_capture(&self) -> bool {
+        match &self.split_mic_focus {
+            SplitMicFocus::Unmanaged => true,
+            SplitMicFocus::Managed(grant) => grant.is_some_and(|g| {
+                g.channel == catplay_desktop::split::Channel::Mic
+                    && self.visible && self.configured && self.screen.is_some()
+                    && self.session.is_some()
+                    && self.video_generation == Some(g.session.generation)
+            }),
+        }
+    }
+
     fn revoke_microphone(&mut self) {
         if let Some(lease) = self.microphone.upgrade() {
             lease.revoke();
@@ -491,6 +522,7 @@ impl Desktop {
             output_audio_id: 1,
             telemetry: DesktopTelemetry::default(),
             microphone_factory: None,
+            split_mic_focus: SplitMicFocus::default(),
             microphone_device: None,
             microphone_reconnect_required: false,
             microphone: Weak::new(),
@@ -532,6 +564,7 @@ impl Desktop {
     pub fn set_microphone_enabled(&self, enabled: bool) -> Result<(), &'static str> {
         let mut s = self.0.lock().unwrap();
         if !enabled {
+            s.revoke_split_mic_focus();
             s.revoke_microphone();
             s.microphone_factory = None;
             eprintln!("MIC_PERMISSION enabled=false");
@@ -562,6 +595,7 @@ impl Desktop {
         if s.microphone_device.as_deref() == device {
             return false;
         }
+        s.revoke_split_mic_focus();
         s.revoke_microphone();
         s.microphone_device = device.map(str::to_owned);
         if s.session.is_some() && s.microphone_factory.is_some() {
@@ -1597,7 +1631,8 @@ impl AirPlayReceiverSink for Receiver {
                     s.main_audio.as_ref().is_some_and(|a| a.duplex_stream == Some(stream)));
                 return Err(RtspError::NotSupported);
             }
-            if s.microphone_reconnect_required {
+            if s.microphone_reconnect_required || !s.microphone_focus_allows_capture() {
+                eprintln!("MIC_REJECT reason=reconnect_or_split_focus");
                 return Err(RtspError::NotSupported);
             }
             let factory = s.microphone_factory.clone().ok_or_else(|| {

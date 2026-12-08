@@ -142,3 +142,23 @@ rather than bypassing the actual receiver's queues. On DawnHA, source the
 canonical native host environment before running Cargo. The native path is
 CPU reference rendering; physical multitouch, GPU, sound and real concurrent
 wireless connectivity are still separate.
+
+### Exclusive split microphone focus (#875)
+
+Binding a Desktop opts it into managed capture focus with no grant. Existing
+explicit microphone consent and capability advertisement are retained, but
+recorder creation requires an explicit `SplitBinding::grant_microphone` for
+the current displayed session. A grant authorizes a fresh recorder, not
+device startup; the existing negotiated duplex/main-audio ownership,
+capture permission and reconnect checks still apply. Switches revoke all
+previous capture leases synchronously before granting a new destination.
+Screen generation/epoch changes, removal, consent removal and device
+selection changes revoke managed focus. A stale grant cannot authorize a
+replacement, including A/B/A changes. Dropping or unbinding the split
+presenter leaves the receiver managed and denied; construct a fresh Desktop
+for an unmanaged single-source session.
+
+This API is offline-testable and not connected to a native microphone
+selection UI. It does not mix microphones, route playback into capture,
+or change advertised duplex capability merely because focus changes.
+A phone may need to renegotiate its recorder after a focus switch.
