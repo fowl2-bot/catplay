@@ -94,3 +94,30 @@ The retained stripped binary is 367512 bytes, SHA256 dc29eb8b16ab34e093d56b67784
 Readelf confirms ELF32 little-endian ARM EABI5 hard-float, Cortex-A7 ARMv7, Thumb2, VFPv4 and NEON, with no PT_INTERP or dynamic section. The stripped image requests a 16 MiB GNU_STACK extent; that is not measured resident memory. The alternate musl build is not proof of equivalence to the production Yocto toolchain. No target execution, device transfer, boot or persistent device change was performed.
 
 For a future approved, leased RAM-only target run, verify the retained binary hash, target ABI and available memory, then run the executable with 300 iterations and capture both JSON records and peak RSS. Coordinate with firmware #835 before acquiring the physical device. This qualifies CPU heap-buffer copy only, not DMA/codec concurrency.
+
+### ARM execution smoke test (#887)
+
+The exact stripped Cortex-A7 executable from #879 passed QEMU user-mode
+execution with both 1 and 300 iterations. The expected fixture and padding
+checks passed in both packed and padded cases (four verified=true records,
+exit status 0). Evidence: Orch op-6992-k5eevq.
+
+QEMU 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1) came from the signed Debian
+trixie package repository using private APT lists/cache. The downloaded
+qemu-user amd64 package matched the signed package metadata SHA256
+ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336.
+Only usr/bin/qemu-arm was extracted into scratch, not installed.
+The existing APT cleanup hook emitted a permission-denied warning; no
+system archive cleanup succeeded.
+
+```sh
+b=/data/workspace/nv12-bench-879
+q="$b/qemu-smoke/extract/usr/bin/qemu-arm"
+"$q" -cpu cortex-a7 "$b/nv12-compose-armv7-stripped" 1
+"$q" -cpu cortex-a7 "$b/nv12-compose-armv7-stripped" 300
+```
+
+Emulated timing is deliberately not reported as hardware performance.
+This establishes a functional 32-bit ARM execution smoke test only:
+no device access, physical DMA mapping, actual Cortex-A7 timing, kernel
+compatibility or codec concurrency is established by QEMU.
