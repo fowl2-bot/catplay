@@ -562,3 +562,6 @@ mod tests {
         assert_eq!(nv12_to_rgb_padded(&padded,layout,4).unwrap(), [0,0xffffff,0xffffff,0]);
     }
 }
+
+#[cfg(test)]
+mod shared_composition_test;
