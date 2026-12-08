@@ -46,3 +46,35 @@ and GPU paths unchanged.
 
 Run portable policy and reference compositor tests with:
 `cargo test --offline --locked --manifest-path experiments/catplay_desktop/Cargo.toml --lib split::`
+
+## Native synthetic preview (#832)
+
+The standalone `catplay-split-preview` binary uses the opt-in
+`split-preview` feature (software H.264 and minifb, not the audio or GPU
+receiver stack). Two independent workers own their codec, bounded queue,
+source clock and one latest decoded RGB frame each. A is landscape at
+nominal 30 fps; B is portrait at nominal 20 fps. A failed source retires
+only its own pane; replacing either allocates a fresh incarnation, clears
+its focus, and starts a new codec. Stalling a source retains its last
+frame while the other continues. Input dispatch produces synthetic HID
+logs only, never sends to a phone.
+
+```sh
+cargo test --offline --locked --manifest-path experiments/catplay_desktop/Cargo.toml --features split-preview
+cargo run --offline --locked --manifest-path experiments/catplay_desktop/Cargo.toml --features split-preview --bin catplay-split-preview -- --headless
+cargo run --offline --locked --manifest-path experiments/catplay_desktop/Cargo.toml --features split-preview --bin catplay-split-preview
+```
+
+In the resizable native window: Tab switches layout, 1/2 pause/resume
+the respective source, F2/F3 replace the respective source, F4/F5 inject a source-local failure, Esc exits.
+Click/drag routes one mouse contact to its original pane; arrows,
+Enter, Home and Backspace emit discrete HID pulses for keyboard focus.
+Changing focus or losing the window requires a fresh key/button edge.
+`--smoke` opens the window for three seconds and checks both sources
+were submitted; it requires a desktop display. `--headless` checks
+concurrent decoding, acknowledged stall, failure isolation, replacement and composition without opening a window.
+
+This is a CPU reference path, not a change to the existing single-phone
+presentation. Native simultaneous physical touch, actual receiver sink
+binding, audio/mic capture gating and physical dual-phone acceptance
+are still separate work.

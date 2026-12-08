@@ -8,6 +8,8 @@ pub mod diagnostics;
 pub mod input;
 pub mod lab;
 pub mod split;
+#[cfg(feature = "software-video")]
+pub mod split_preview;
 
 /// Explicit access-unit codec; never infer the codec from payload bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
