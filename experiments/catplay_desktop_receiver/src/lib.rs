@@ -3273,24 +3273,35 @@ mod tests {
         use futures::executor::block_on;
         let d = Desktop::new();
         let (_r, mut screen) = open_configured_screen(&d);
-        block_on(screen.process_frame(make_encoded_frame(0x65, 0))).unwrap();
-        // Far-future PTS should not block presentation recovery.
-        block_on(screen.process_frame(make_encoded_frame(0x41, 10_000_000))).unwrap();
+        let now = Instant::now();
+        let mut key = make_encoded_frame(0x65, 0);
+        key.pts.0 = now;
+        block_on(screen.process_frame(key)).unwrap();
+        // Increasing but implausibly distant PTS passes queue admission
+        // and is rejected by the presentation deadline check.
+        let mut future = make_encoded_frame(0x41, 0);
+        future.pts.0 = now + Duration::from_secs(60);
+        block_on(screen.process_frame(future)).unwrap();
         let (_, frame) = d.pop_video().unwrap();
         assert!(frame.keyframe);
         assert!(d.pop_video().is_none());
         let first = d.telemetry();
         assert_eq!(first.invalid_timestamps, 1);
-        assert_eq!(first.queue.invalid_timestamps, 1);
+        assert_eq!(first.queue.invalid_timestamps, 0);
         assert_eq!(d.telemetry(), first, "telemetry snapshots must not accumulate queue counts");
-        {
-            let mut s = d.0.lock().unwrap();
-            s.telemetry.invalid_timestamps = 2;
-        }
-        let with_push_invalid = d.telemetry();
-        assert_eq!(with_push_invalid.invalid_timestamps, 3);
-        assert_eq!(with_push_invalid.queue.invalid_timestamps, 1);
-        assert_eq!(d.telemetry(), with_push_invalid, "push-side counts must remain separate from snapshot aggregation");
+
+        // A backward PTS exercises the distinct queue-admission counter.
+        let mut regressing = make_encoded_frame(0x41, 0);
+        regressing.pts.0 = now;
+        block_on(screen.process_frame(regressing)).unwrap();
+        let combined = d.telemetry();
+        assert_eq!(combined.invalid_timestamps, 2);
+        assert_eq!(combined.queue.invalid_timestamps, 1);
+        assert_eq!(d.telemetry(), combined, "queue counts must not be double counted");
+        let mut recovery = make_encoded_frame(0x65, 0);
+        recovery.pts.0 = Instant::now();
+        block_on(screen.process_frame(recovery)).unwrap();
+        assert!(d.pop_video().unwrap().1.keyframe);
     }
 
     #[test]
