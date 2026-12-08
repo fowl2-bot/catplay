@@ -54,6 +54,11 @@ impl ControllerHandle {
     pub fn active(&self) -> bool {
         !self.tx.is_closed()
     }
+    /// Resolves when this exact owner stops accepting commands, including
+    /// listener failure. Does not wait for asynchronous radio cleanup.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
     pub fn pairing_mode(&self) -> PairingMode {
         self.mode
     }

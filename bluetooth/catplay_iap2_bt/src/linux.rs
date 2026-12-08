@@ -60,6 +60,19 @@ fn peer_admitted(routes: Option<&PeerRoutes<BluetoothPeerRoute>>, peer: MacAddr6
     routes.is_none_or(|routes| routes.get(peer).is_some_and(BluetoothPeerRoute::is_active))
 }
 
+// The owner channel closes before radio cleanup completes. Reuse the
+// registration epoch's cancellation signal, never publish into a newer epoch.
+async fn watch_kernel_registration(
+    registration: tokio::sync::watch::Sender<bool>,
+    owner_closed: impl std::future::Future<Output = ()>,
+) {
+    let mut stop = registration.subscribe();
+    tokio::select! {
+        _ = owner_closed => { registration.send_replace(false); }
+        _ = stop.wait_for(|live| !*live) => {}
+    }
+}
+
 pub struct BluetoothManager {
     hcihacks: bool,
     carplay: bool,
@@ -129,6 +142,16 @@ impl BluetoothManager {
     pub fn is_iap2_registered(&self) -> bool {
         self.kernel.as_ref().is_some_and(|owner| owner.handle().active())
             || self.bluez.as_ref().is_some_and(BluezManager::is_iap2_active)
+    }
+
+    /// Observe the exact kernel registration epoch. BlueZ's separate
+    /// profile lifecycle is not represented by this subscription.
+    pub fn subscribe_iap2_registration(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let owner = self.kernel.as_ref()?.handle();
+        if !owner.active() {
+            self.registration_live.send_replace(false);
+        }
+        Some(self.registration_live.subscribe())
     }
 
     /// Sets Powered = true on Bluetooth adapter.
@@ -208,7 +231,12 @@ impl BluetoothManager {
                     return Err(error.into());
                 }
             };
-            self.mac_addr = Some(owner.handle().address().to_string());
+            let handle = owner.handle();
+            self.mac_addr = Some(handle.address().to_string());
+            let registration = self.registration_live.clone();
+            tokio::spawn(async move {
+                watch_kernel_registration(registration, handle.closed()).await;
+            });
             self.enabled = true;
             self.kernel = Some(owner);
             return Ok(());
@@ -621,3 +649,36 @@ mod runtime_rfcomm_socket_tests {
     }
 }
 
+
+#[cfg(test)]
+mod registration_health_tests {
+    use super::*;
+    use tokio::sync::{oneshot, watch};
+
+    #[tokio::test]
+    async fn kernel_owner_loss_revokes_exact_epoch() {
+        let (registration, mut observed) = watch::channel(true);
+        let (new_registration, replacement) = watch::channel(true);
+        let (owner, gone) = oneshot::channel::<()>();
+        let monitor = tokio::spawn(watch_kernel_registration(registration, async {
+            let _ = gone.await;
+        }));
+        drop(owner);
+        observed.wait_for(|live| !*live).await.unwrap();
+        monitor.await.unwrap();
+        assert!(!*observed.borrow());
+        assert!(*replacement.borrow());
+        drop(new_registration);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_registration_watcher_while_owner_alive() {
+        let (registration, observed) = watch::channel(true);
+        let monitor = tokio::spawn(watch_kernel_registration(
+            registration.clone(), std::future::pending(),
+        ));
+        registration.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(1), monitor).await.unwrap().unwrap();
+        assert!(!*observed.borrow());
+    }
+}
