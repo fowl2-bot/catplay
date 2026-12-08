@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub const HISTOGRAM_BUCKETS: usize = 16;
 
-/// Fixed-space duration/count accumulator. Bucket `i` covers values from
-/// `2^(i-1)` (inclusive) to `2^i` (exclusive) for buckets above zero;
-/// bucket zero includes zero and one, and the final bucket is the overflow bin.
+/// Fixed-space duration/count accumulator. Bucket zero covers zero and one;
+/// bucket `i` (1 through 14) covers `2^i` through `2^(i+1) - 1`, and bucket
+/// 15 covers all values greater than or equal to `2^15` (the overflow bin).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CounterHistogram {
     pub count: u64,
@@ -84,8 +84,10 @@ impl PipelineProfileV1 {
         let stage = match stage {
             Some(value) => {
                 if value.count > Self::MAX_COUNT
-                    || value.sum > Self::MAX_COUNT.saturating_mul(Self::MAX_DURATION_NS)
+                    || value.sum > value.count.saturating_mul(Self::MAX_DURATION_NS)
                     || value.max > Self::MAX_DURATION_NS
+                    || (value.count == 0 && (value.sum != 0 || value.max != 0))
+                    || (value.count != 0 && value.max > value.sum)
                     || value.histogram.iter().map(|&v| u64::from(v)).sum::<u64>() != value.count
                 {
                     return None;
@@ -158,5 +160,48 @@ mod tests {
         let mut too_long = CounterHistogram::default();
         too_long.record(PipelineProfileV1::MAX_DURATION_NS + 1);
         assert!(PipelineProfileV1::new("x".into(), Some(too_long), None, None).is_none());
+    }
+
+    #[test]
+    fn stage_counters_enforce_zero_count_and_maximum_consistency() {
+        let mut zero_sum = CounterHistogram::default();
+        zero_sum.max = 1;
+        assert!(PipelineProfileV1::new("x".into(), Some(zero_sum), None, None).is_none());
+
+        let mut zero_max = CounterHistogram::default();
+        zero_max.sum = 1;
+        assert!(PipelineProfileV1::new("x".into(), Some(zero_max), None, None).is_none());
+
+        let mut max_exceeds_sum = CounterHistogram::default();
+        max_exceeds_sum.count = 1;
+        max_exceeds_sum.sum = 4;
+        max_exceeds_sum.max = 5;
+        max_exceeds_sum.histogram[2] = 1;
+        assert!(PipelineProfileV1::new("x".into(), Some(max_exceeds_sum), None, None).is_none());
+
+        let mut valid_empty = CounterHistogram::default();
+        assert!(PipelineProfileV1::new("x".into(), Some(valid_empty), None, None).is_some());
+        valid_empty.record(5);
+        assert!(PipelineProfileV1::new("x".into(), Some(valid_empty), None, None).is_some());
+    }
+
+    #[test]
+    fn stage_sum_is_bounded_by_count_times_maximum_duration() {
+        let mut at_limit = CounterHistogram::default();
+        at_limit.count = 2;
+        at_limit.sum = 2 * PipelineProfileV1::MAX_DURATION_NS;
+        at_limit.max = PipelineProfileV1::MAX_DURATION_NS;
+        at_limit.histogram[15] = 2;
+        assert!(PipelineProfileV1::new("x".into(), Some(at_limit), None, None).is_some());
+
+        at_limit.sum += 1;
+        assert!(PipelineProfileV1::new("x".into(), Some(at_limit), None, None).is_none());
+
+        let mut near_u64_max = CounterHistogram::default();
+        near_u64_max.count = PipelineProfileV1::MAX_COUNT;
+        near_u64_max.sum = u64::MAX;
+        near_u64_max.max = PipelineProfileV1::MAX_DURATION_NS;
+        near_u64_max.histogram[15] = PipelineProfileV1::MAX_COUNT as u32;
+        assert!(PipelineProfileV1::new("x".into(), Some(near_u64_max), None, None).is_none());
     }
 }
