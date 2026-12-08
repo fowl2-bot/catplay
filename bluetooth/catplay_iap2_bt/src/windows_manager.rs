@@ -19,7 +19,7 @@ use macaddr::MacAddr6;
 use tokio::io::duplex;
 use windows::core::GUID;
 
-use super::{registration_admitted, while_registration_live, peer_routes::PeerRoutes};
+use super::{BluetoothPeerRoute, registration_admitted, while_registration_live, peer_routes::PeerRoutes};
 
 #[derive(thiserror::Error, Debug)]
 pub enum BluetoothError {
@@ -36,36 +36,6 @@ pub enum BluetoothError {
 pub type BluetoothResult<T> = Result<T, BluetoothError>;
 
 type ConnectionHandler = Arc<dyn Fn(WindowsRfcommStream, Option<MacAddr6>) -> bool + Send + Sync>;
-
-/// Explicit route for an operator-selected Bluetooth peer. The socket address
-/// is a routing key, not a substitute for iAP2 authentication.
-#[derive(Clone)]
-pub struct BluetoothPeerRoute {
-    peer: MacAddr6,
-    csm: CsmSessionCallback,
-    live: tokio::sync::watch::Sender<bool>,
-    last_connect: Arc<Mutex<Option<MacAddr6>>>,
-}
-
-impl BluetoothPeerRoute {
-    pub fn new<T: CsmSession, F: Fn() -> T + Send + Sync + 'static>(peer: MacAddr6, csm: F) -> Self {
-        Self {
-            peer,
-            csm: Arc::new(move || Box::new(csm())),
-            live: tokio::sync::watch::channel(true).0,
-            last_connect: Default::default(),
-        }
-    }
-
-    pub fn peer(&self) -> MacAddr6 { self.peer }
-
-    /// One-way deactivation; existing sessions are cancelled without restarting
-    /// the shared registration. A new route is required to reactivate.
-    pub fn deactivate(&self) { self.live.send_replace(false); }
-    pub fn is_active(&self) -> bool { *self.live.borrow() }
-    pub fn last_connected(&self) -> Option<MacAddr6> { *self.last_connect.lock().unwrap() }
-}
-
 
 // Opt-in, fixed stage labels only. Never emit addresses or packet contents.
 fn bt_trace(stage: &str) {

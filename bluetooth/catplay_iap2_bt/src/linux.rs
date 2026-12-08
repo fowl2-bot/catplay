@@ -1,4 +1,4 @@
-use super::{registration_admitted, while_registration_live, peer_routes::PeerRoutes};
+use super::{BluetoothPeerRoute, registration_admitted, while_registration_live, peer_routes::PeerRoutes};
 use std::{io, str::FromStr};
 use std::{net::TcpStream, os::fd::OwnedFd, sync::Mutex};
 use std::{sync::Arc, time::Duration};
@@ -56,36 +56,8 @@ fn prepare_rfcomm_socket(fd: OwnedFd) -> io::Result<tokio::net::TcpStream> {
 // Conservative initial embedded limit; not a measured hardware capacity.
 const MAX_ROUTED_PEERS: usize = 2;
 
-/// Explicit, revocable kernel RFCOMM route. A Bluetooth address selects
-/// a session factory; it does not authenticate the AirPlay controller.
-#[derive(Clone)]
-pub struct KernelPeerRoute {
-    peer: MacAddr6,
-    csm: CsmSessionCallback,
-    live: tokio::sync::watch::Sender<bool>,
-    permit: Arc<tokio::sync::Semaphore>,
-    last_connect: Arc<Mutex<Option<MacAddr6>>>,
-}
-
-impl KernelPeerRoute {
-    pub fn new<T: CsmSession, F: Fn() -> T + Send + Sync + 'static>(peer: MacAddr6, csm: F) -> Self {
-        Self {
-            peer,
-            csm: Arc::new(move || Box::new(csm())),
-            live: tokio::sync::watch::channel(true).0,
-            permit: Arc::new(tokio::sync::Semaphore::new(1)),
-            last_connect: Default::default(),
-        }
-    }
-
-    pub fn peer(&self) -> MacAddr6 { self.peer }
-    pub fn deactivate(&self) { self.live.send_replace(false); }
-    pub fn is_active(&self) -> bool { *self.live.borrow() }
-    pub fn last_connected(&self) -> Option<MacAddr6> { *self.last_connect.lock().unwrap() }
-}
-
-fn peer_admitted(routes: Option<&PeerRoutes<KernelPeerRoute>>, peer: MacAddr6) -> bool {
-    routes.is_none_or(|routes| routes.get(peer).is_some_and(KernelPeerRoute::is_active))
+fn peer_admitted(routes: Option<&PeerRoutes<BluetoothPeerRoute>>, peer: MacAddr6) -> bool {
+    routes.is_none_or(|routes| routes.get(peer).is_some_and(BluetoothPeerRoute::is_active))
 }
 
 pub struct BluetoothManager {
@@ -99,7 +71,7 @@ pub struct BluetoothManager {
     bluez: Option<BluezManager>,
     kernel: Option<KernelController>,
     csm: Option<CsmSessionCallback>,
-    routes: Option<PeerRoutes<KernelPeerRoute>>,
+    routes: Option<PeerRoutes<BluetoothPeerRoute>>,
 
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
     registration_live: tokio::sync::watch::Sender<bool>,
@@ -119,7 +91,10 @@ impl BluetoothManager {
     }
 
     /// Experimental kernel-only registration. No default factory or radio operations.
-    pub fn new_kernel_routed(adapter: &str, routes: Vec<KernelPeerRoute>) -> BluetoothResult<Self> {
+    pub fn new_routed(server: bool, adapter: &str, routes: Vec<BluetoothPeerRoute>) -> BluetoothResult<Self> {
+        if server {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "routed kernel Bluetooth supports accessory mode only").into());
+        }
         if routes.len() > MAX_ROUTED_PEERS {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many embedded Bluetooth peer routes").into());
         }
@@ -129,7 +104,7 @@ impl BluetoothManager {
 
     fn with_factory(
         server: bool, hcihacks: bool, carplay: bool, adapter: &str,
-        csm: Option<CsmSessionCallback>, routes: Option<PeerRoutes<KernelPeerRoute>>,
+        csm: Option<CsmSessionCallback>, routes: Option<PeerRoutes<BluetoothPeerRoute>>,
     ) -> Self {
         Self {
             server,
@@ -567,11 +542,12 @@ mod runtime_rfcomm_socket_tests {
     #[test]
     fn routed_configuration_rejects_empty_duplicate_and_excess_peers() {
         use catplay_iap2_client::CsmSessionCallbacks;
-        let route = |n| KernelPeerRoute::new(MacAddr6::new(2, 0, 0, 0, 0, n), CsmSessionCallbacks::noop);
-        assert!(BluetoothManager::new_kernel_routed("hci0", vec![]).is_err());
-        assert!(BluetoothManager::new_kernel_routed("hci0", vec![route(1), route(1)]).is_err());
-        assert!(BluetoothManager::new_kernel_routed("hci0", vec![route(1), route(2), route(3)]).is_err());
-        assert!(BluetoothManager::new_kernel_routed("hci0", vec![route(1), route(2)]).is_ok());
+        let route = |n| BluetoothPeerRoute::new(MacAddr6::new(2, 0, 0, 0, 0, n), CsmSessionCallbacks::noop);
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![]).is_err());
+        assert!(BluetoothManager::new_routed(true, "hci0", vec![route(1)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(1)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(2), route(3)]).is_err());
+        assert!(BluetoothManager::new_routed(false, "hci0", vec![route(1), route(2)]).is_ok());
     }
 
     #[tokio::test]
@@ -582,13 +558,13 @@ mod runtime_rfcomm_socket_tests {
         let peer = |n| MacAddr6::new(2, 0, 0, 0, 0, n);
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
-        let make_route = |n, count: Arc<AtomicUsize>| KernelPeerRoute::new(peer(n), move || {
+        let make_route = |n, count: Arc<AtomicUsize>| BluetoothPeerRoute::new(peer(n), move || {
             count.fetch_add(1, Ordering::SeqCst);
             CsmSessionCallbacks::noop()
         });
         let a = make_route(1, count_a.clone());
         let b = make_route(2, count_b.clone());
-        let manager = BluetoothManager::new_kernel_routed("hci0", vec![a.clone(), b.clone()]).unwrap();
+        let manager = BluetoothManager::new_routed(false, "hci0", vec![a.clone(), b.clone()]).unwrap();
         manager.registration_live.send_replace(true);
         let callback = manager.iap_callback(true);
         // Real callback path, but local Unix socket pairs instead of Bluetooth.
