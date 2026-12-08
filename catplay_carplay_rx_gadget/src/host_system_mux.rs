@@ -2,6 +2,7 @@
 //! configurations, installs drivers, pairs a device or starts a daemon.
 //! Only a specifically selected USB device with an existing pairing record
 //! is eligible. No secrets are included in error messages.
+use crate::host_ncm_linux::canonical_udid;
 use crate::{CarkitStream, HostNcmInterface, HostUsbAttachment, resolve_paired_host_ncm};
 use plist::{Dictionary, Value};
 use rustls::{
@@ -131,7 +132,15 @@ fn require_request(reply: &Dictionary, kind: &str) -> Result<()> {
     }
     Ok(())
 }
-fn selected_id(reply: &Dictionary, udid: &str) -> Result<u32> {
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedDevice {
+    id: u32,
+    // Use the exact daemon-advertised spelling for ReadPairRecord.
+    serial: String,
+}
+
+fn selected_device(reply: &Dictionary, udid: &str) -> Result<SelectedDevice> {
+    let canonical = canonical_udid(udid).ok_or_else(|| bad("invalid selected USB device identifier"))?;
     let devices = reply
         .get("DeviceList")
         .and_then(Value::as_array)
@@ -145,13 +154,24 @@ fn selected_id(reply: &Dictionary, udid: &str) -> Result<u32> {
             .get("Properties")
             .and_then(Value::as_dictionary)
             .ok_or_else(|| bad("invalid usbmux properties"))?;
-        if p.get("ConnectionType").and_then(Value::as_string) != Some("USB")
-            || p.get("SerialNumber").and_then(Value::as_string) != Some(udid)
-        {
+        if p.get("ConnectionType").and_then(Value::as_string) != Some("USB") {
+            continue;
+        }
+        let Some(serial) = p.get("SerialNumber").and_then(Value::as_string) else {
+            continue;
+        };
+        if canonical_udid(serial).as_deref() != Some(canonical.as_str()) {
             continue;
         }
         let id = u32::try_from(number(d, "DeviceID")?).map_err(|_| bad("invalid usbmux device ID"))?;
-        if id == 0 || found.replace(id).is_some() {
+        if id == 0
+            || found
+                .replace(SelectedDevice {
+                    id,
+                    serial: serial.to_owned(),
+                })
+                .is_some()
+        {
             return Err(bad("ambiguous selected USB device"));
         }
     }
@@ -167,8 +187,9 @@ struct Pairing {
 }
 impl Pairing {
     fn parse(d: &Dictionary, udid: &str) -> Result<Self> {
+        let canonical = canonical_udid(udid).ok_or_else(|| bad("invalid pairing identifier"))?;
         if let Some(v) = d.get("UDID") {
-            if v.as_string() != Some(udid) {
+            if v.as_string().and_then(canonical_udid).as_deref() != Some(canonical.as_str()) {
                 return Err(denied("pairing record device mismatch"));
             }
         }
@@ -350,16 +371,16 @@ impl SystemMux {
     async fn exchange(&self, d: &Dictionary) -> Result<Dictionary> {
         mux_exchange(&mut UnixStream::connect(&self.socket).await?, d, 1).await
     }
-    async fn device_id(&self, udid: &str) -> Result<u32> {
-        selected_id(&self.exchange(&request("ListDevices")).await?, udid)
+    async fn selected_device(&self, udid: &str) -> Result<SelectedDevice> {
+        selected_device(&self.exchange(&request("ListDevices")).await?, udid)
     }
-    async fn connect_port(&self, udid: &str, id: u32, port: u16) -> Result<UnixStream> {
-        if port == 0 || self.device_id(udid).await? != id {
+    async fn connect_port(&self, udid: &str, device: &SelectedDevice, port: u16) -> Result<UnixStream> {
+        if port == 0 || self.selected_device(udid).await? != *device {
             return Err(denied("USB device changed"));
         }
         let mut s = UnixStream::connect(&self.socket).await?;
         let mut d = request("Connect");
-        d.insert("DeviceID".into(), Value::Integer(u64::from(id).into()));
+        d.insert("DeviceID".into(), Value::Integer(u64::from(device.id).into()));
         d.insert("PortNumber".into(), Value::Integer(u64::from(port.to_be()).into()));
         let reply = mux_exchange(&mut s, &d, 1).await?;
         if reply.get("MessageType").and_then(Value::as_string) != Some("Result") || number(&reply, "Number")? != 0 {
@@ -385,7 +406,7 @@ impl SystemMux {
     /// This experimental entry point opens only the control plane. Caller
     /// must separately verify configuration 6, NCM/AV association and MFi.
     pub async fn open_carkit(&self, udid: &str) -> Result<HostCarkitStream> {
-        if udid.is_empty() || udid.len() > 128 || !udid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        if canonical_udid(udid).is_none() {
             return Err(bad("invalid selected device identifier"));
         }
         timeout(REQUEST_TIMEOUT, self.open(udid))
@@ -393,13 +414,13 @@ impl SystemMux {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carkit setup timed out"))?
     }
     async fn open(&self, udid: &str) -> Result<HostCarkitStream> {
-        let id = self.device_id(udid).await?;
+        let device = self.selected_device(udid).await?;
         let mut read_pair = request("ReadPairRecord");
-        read_pair.insert("PairRecordID".into(), Value::String(udid.into()));
+        read_pair.insert("PairRecordID".into(), Value::String(device.serial.clone()));
         let reply = self.exchange(&read_pair).await?;
         let pairing = Pairing::parse(&decode(bytes(&reply, "PairRecordData")?.to_vec())?, udid)?;
         let config = pairing.tls_config()?;
-        let mut raw = self.connect_port(udid, id, LOCKDOWN_PORT).await?;
+        let mut raw = self.connect_port(udid, &device, LOCKDOWN_PORT).await?;
         let mut start = lockdown_request("StartSession");
         start.insert("HostID".into(), Value::String(pairing.host_id));
         start.insert("SystemBUID".into(), Value::String(pairing.system_buid));
@@ -418,8 +439,8 @@ impl SystemMux {
             return Err(denied("carkit TLS required"));
         }
         let port = u16::try_from(number(&reply, "Port")?).map_err(|_| bad("invalid carkit port"))?;
-        let service = upgrade(self.connect_port(udid, id, port).await?, config).await?;
-        if self.device_id(udid).await? != id {
+        let service = upgrade(self.connect_port(udid, &device, port).await?, config).await?;
+        if self.selected_device(udid).await? != device {
             return Err(denied("USB device changed"));
         }
         Ok(CarkitStream::new(service, lockdown))
@@ -440,6 +461,21 @@ mod tests {
     use tokio::io::duplex;
     use tokio_rustls::TlsAcceptor;
 
+    fn selected_id(reply: &Dictionary, udid: &str) -> Result<u32> {
+        Ok(selected_device(reply, udid)?.id)
+    }
+
+    #[test]
+    fn canonical_aliases_match_but_duplicate_aliases_are_rejected() {
+        let dashed = "00008140-0011223344556677";
+        let raw = "000081400011223344556677";
+        let reply = devices(vec![device(dashed, "USB", 8)]);
+        let chosen = selected_device(&reply, raw).unwrap();
+        assert_eq!(chosen.serial, dashed);
+        assert_eq!(chosen.id, 8);
+        assert!(selected_device(&devices(vec![device(dashed, "USB", 8), device(raw, "USB", 9)]), raw).is_err());
+        assert!(selected_device(&reply, "abc").is_err());
+    }
     fn dict<const N: usize>(fields: [(&str, Value); N]) -> Dictionary {
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
     }
@@ -464,18 +500,34 @@ mod tests {
 
     #[test]
     fn selects_only_one_exact_usb_device() {
-        let usb = device("abc", "USB", 8);
+        let usb = device("00008140-0011223344556677", "USB", 8);
         assert_eq!(
             selected_id(
-                &devices(vec![device("abc", "Network", 7), device("def", "USB", 9), usb.clone()]),
-                "abc"
+                &devices(vec![
+                    device("00008140-0011223344556677", "Network", 7),
+                    device("00008140-0011223344556678", "USB", 9),
+                    usb.clone()
+                ]),
+                "00008140-0011223344556677"
             )
             .unwrap(),
             8
         );
-        assert!(selected_id(&devices(vec![usb.clone(), usb]), "abc").is_err());
-        assert!(selected_id(&devices(vec![device("abc", "Network", 8)]), "abc").is_err());
-        assert!(selected_id(&devices(vec![device("abc", "USB", 0)]), "abc").is_err());
+        assert!(selected_id(&devices(vec![usb.clone(), usb]), "00008140-0011223344556677").is_err());
+        assert!(
+            selected_id(
+                &devices(vec![device("00008140-0011223344556677", "Network", 8)]),
+                "00008140-0011223344556677"
+            )
+            .is_err()
+        );
+        assert!(
+            selected_id(
+                &devices(vec![device("00008140-0011223344556677", "USB", 0)]),
+                "00008140-0011223344556677"
+            )
+            .is_err()
+        );
     }
 
     async fn read_mux(s: &mut (impl AsyncReadExt + Unpin)) -> (u32, Dictionary) {
@@ -593,7 +645,7 @@ mod tests {
     }
     fn record(device: &TestCert, host: &TestCert) -> Dictionary {
         dict([
-            ("UDID", text("abc")),
+            ("UDID", text("00008140-0011223344556677")),
             ("HostID", text("host")),
             ("SystemBUID", text("system")),
             ("DeviceCertificate", Value::Data(device.cert.to_pem().unwrap())),
@@ -616,8 +668,11 @@ mod tests {
         let host = TestCert::new("host");
         let other = TestCert::new("other");
         let pair = record(&device, &host);
-        assert!(Pairing::parse(&pair, "def").is_err());
-        let config = Pairing::parse(&pair, "abc").unwrap().tls_config().unwrap();
+        assert!(Pairing::parse(&pair, "00008140-0011223344556678").is_err());
+        let config = Pairing::parse(&pair, "00008140-0011223344556677")
+            .unwrap()
+            .tls_config()
+            .unwrap();
         for (server, expected) in [(&device, true), (&other, false)] {
             let (a, b) = UnixStream::pair().unwrap();
             let accept = acceptor(server);
@@ -651,7 +706,7 @@ mod tests {
             .with_no_client_auth()
             .with_cert_resolver(resolver);
         let accept = TlsAcceptor::from(Arc::new(server));
-        let config = Pairing::parse(&record(&device, &host), "abc")
+        let config = Pairing::parse(&record(&device, &host), "00008140-0011223344556677")
             .unwrap()
             .tls_config()
             .unwrap();
@@ -693,9 +748,9 @@ mod tests {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let (tag, d) = read_mux(&mut s).await;
                 match d.get("MessageType").unwrap().as_string().unwrap() {
-                    "ListDevices" => write_mux(&mut s, tag, &devices(vec![self::device("abc", "USB", 8)])).await,
+                    "ListDevices" => write_mux(&mut s, tag, &devices(vec![self::device("00008140-0011223344556677", "USB", 8)])).await,
                     "ReadPairRecord" => {
-                        assert_eq!(string(&d, "PairRecordID").unwrap(), "abc");
+                        assert_eq!(string(&d, "PairRecordID").unwrap(), "00008140-0011223344556677");
                         write_mux(&mut s, tag, &dict([("PairRecordData", Value::Data(pair_bytes.clone()))])).await;
                     }
                     "Connect" => {
@@ -753,7 +808,10 @@ mod tests {
             }
         };
         let client = async {
-            let mut stream = SystemMux::new(path).open_carkit("abc").await.unwrap();
+            let mut stream = SystemMux::new(path)
+                .open_carkit("00008140-0011223344556677")
+                .await
+                .unwrap();
             stream.write_all(b"test").await.unwrap();
             stream.flush().await.unwrap();
             let mut buf = [0; 4];
