@@ -322,3 +322,11 @@ mod tests {
         assert_eq!(checked_size((0,720)).unwrap(),None);
     }
 }
+
+#[cfg(test)]
+impl GpuFrame {
+    pub(crate) fn benchmark_surface(&self) -> (&ID3D11Texture2D,u32,RECT) {
+        (&self.texture,self.slice,RECT{left:self.x as i32,top:self.y as i32,
+            right:(self.x+self.width) as i32,bottom:(self.y+self.height) as i32})
+    }
+}
