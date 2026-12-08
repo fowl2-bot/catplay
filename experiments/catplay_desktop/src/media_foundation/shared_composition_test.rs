@@ -221,6 +221,7 @@ struct HardwareEncoder {
     output_id:u32,
     submitted:Vec<(u64,Instant)>,
     completed:Vec<(u64,std::time::Duration,usize)>,
+    format_changes:u32,
 }
 impl HardwareEncoder {
     fn new(gpu:&Device)->Result<Self>{
@@ -268,7 +269,7 @@ impl HardwareEncoder {
             let events=transform.cast::<IMFMediaEventGenerator>()?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
-            Ok(Self{transform,events,input_id:ins[0],output_id:outs[0],submitted:Vec::new(),completed:Vec::new()})
+            Ok(Self{transform,events,input_id:ins[0],output_id:outs[0],submitted:Vec::new(),completed:Vec::new(),format_changes:0})
         }
     }
     fn event(&self,deadline:Instant)->Result<u32>{
@@ -285,7 +286,6 @@ impl HardwareEncoder {
         }
     }
     fn take_output(&mut self)->Result<()> {
-        for _ in 0..4 {
         unsafe {
             let info=self.transform.GetOutputStreamInfo(self.output_id)?;
             let provided=info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 !=0;
@@ -302,6 +302,8 @@ impl HardwareEncoder {
             drop(ManuallyDrop::take(&mut out[0].pEvents));
             if let Err(e)=result {
                 if e.code()!=MF_E_TRANSFORM_STREAM_CHANGE {return Err(e.into());}
+                self.format_changes+=1;
+                if self.format_changes>4 {return Err("too many encoder output format changes".into());}
                 let mut configured=false;
                 for i in 0..32 {
                     let ty=match self.transform.GetOutputAvailableType(self.output_id,i) {
@@ -318,7 +320,9 @@ impl HardwareEncoder {
                     break;
                 }
                 if !configured{return Err("no compatible changed encoder output type".into());}
-                continue;
+                // Async MFT permits one ProcessOutput per HaveOutput event.
+                // A format change consumes that event; wait for the next.
+                return Ok(());
             }
             let sample=sample.ok_or("encoder returned no output")?;
             let ts=u64::try_from(sample.GetSampleTime()?)?;
@@ -327,10 +331,8 @@ impl HardwareEncoder {
             let index=self.submitted.iter().position(|(t,_)|*t==ts).ok_or("unexpected encoder timestamp")?;
             let (_,begin)=self.submitted.remove(index);
             self.completed.push((ts,begin.elapsed(),size));
-            return Ok(());
+            Ok(())
         }
-        }
-        Err("too many consecutive encoder output format changes".into())
     }
     fn wait_input(&mut self)->Result<()> {
         let deadline=Instant::now()+std::time::Duration::from_secs(5);
