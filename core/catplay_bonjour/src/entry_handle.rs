@@ -36,6 +36,12 @@ impl BonjourEntryHandle {
         status_of(&self.status)
     }
 
+    /// Observe the current registration and subsequent backend transitions.
+    /// Hold no watch borrow across an await. Pending is not ready.
+    pub fn subscribe_registration(&self) -> tokio::sync::watch::Receiver<RegistrationStatus> {
+        self.status.subscribe()
+    }
+
     pub fn is_healthy(&self) -> bool {
         matches!(self.registration_status(), RegistrationStatus::Pending | RegistrationStatus::Active)
     }

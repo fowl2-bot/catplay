@@ -308,7 +308,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         sync::{
             Arc,
-            atomic::{AtomicU8, Ordering},
+            atomic::Ordering,
         },
         time::Duration,
     };
@@ -375,7 +375,7 @@ mod tests {
 
     impl FakeBackend {
         fn new(status: RegistrationStatus, reannounce_outcome: ReannounceOutcome) -> Self {
-            let token = Arc::new(AtomicU8::new(status as u8));
+            let token = crate::backend::registration_token(status);
             Self {
                 token,
                 reannounce_outcome,

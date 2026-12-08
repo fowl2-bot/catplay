@@ -639,7 +639,7 @@ impl NativeWorker {
     }
 
     fn register(&mut self, meta: BonjourMeta) -> io::Result<RegistrationToken> {
-        self.start_registration(meta, Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8)))
+        self.start_registration(meta, crate::backend::registration_token(RegistrationStatus::Pending))
     }
 
     fn start_registration(&mut self, meta: BonjourMeta, token: RegistrationToken) -> io::Result<RegistrationToken> {
@@ -976,12 +976,7 @@ impl NativeWorker {
                     if let Some(reg) = self.registrations.get(&fullname).filter(|registration| registration.id == registration_id) {
                         // Move Pending->Active on first successful family callback; keep
                         // Active if another family already confirmed.
-                        let _ = reg.token.compare_exchange(
-                            RegistrationStatus::Pending as u8,
-                            RegistrationStatus::Active as u8,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                        crate::backend::mark_active(&reg.token);
                     }
                 }
                 if deregistering || status != ERROR_SUCCESS {
@@ -1361,7 +1356,7 @@ mod tests {
             NativeRegistration {
                 id: 2,
                 meta: meta.clone(),
-                token: Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Active as u8)),
+                token: crate::backend::registration_token(RegistrationStatus::Active),
                 auto_ips: false,
                 families: Vec::new(),
             },

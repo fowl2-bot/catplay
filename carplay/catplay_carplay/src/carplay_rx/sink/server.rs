@@ -251,6 +251,12 @@ impl AirPlayServer {
         self.bonjour_entry.as_ref().map(|h| h.registration_status())
     }
 
+    /// Event-driven readiness and failure notifications for an active
+    /// registration. Pending is not proof that advertising succeeded.
+    pub fn subscribe_advertisement(&self) -> Option<tokio::sync::watch::Receiver<RegistrationStatus>> {
+        self.bonjour_entry.as_ref().map(|h| h.subscribe_registration())
+    }
+
     /// Explicit reannounce; returns whether backend actually reannounced.
     pub fn reannounce_advertisement(&self) -> Option<catplay_bonjour::ReannounceOutcome> {
         self.bonjour_entry.as_ref().map(|h| h.reannounce())

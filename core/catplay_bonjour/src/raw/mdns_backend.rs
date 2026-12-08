@@ -205,7 +205,7 @@ impl RawMdnsBackend {
         names.insert(meta.hostname.to_ascii_lowercase());
         names.insert("_services._dns-sd._udp.local.".to_string());
 
-        let canceled = Arc::new(std::sync::atomic::AtomicU8::new(RegistrationStatus::Pending as u8));
+        let canceled = crate::backend::registration_token(RegistrationStatus::Pending);
         let reg = RegisteredService {
             meta: meta.clone(),
             packet: Arc::new(packet),
