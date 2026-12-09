@@ -566,6 +566,46 @@ impl Lab {
         }
         self.view_area_editor.is_some()
     }
+    pub fn view_area_select(&mut self, index: usize) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.select(index)).unwrap_or(false)
+    }
+    pub fn view_area_rename(&mut self, name: &str) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.rename_selected(name.to_string())).unwrap_or(false)
+    }
+    pub fn view_area_move(&mut self, x: u16, y: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.move_selected(x, y)).unwrap_or(false)
+    }
+    pub fn view_area_resize(&mut self, width: u16, height: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.resize_selected(width, height)).unwrap_or(false)
+    }
+    pub fn view_area_duplicate(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.duplicate_selected()).unwrap_or(false)
+    }
+    pub fn view_area_delete(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.delete_selected()).unwrap_or(false)
+    }
+    pub fn view_area_set_safe_insets(&mut self, insets: crate::view_area_editor::SafeAreaInsets) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.set_safe_insets(insets)).unwrap_or(false)
+    }
+    pub fn view_area_coordinates(&self) -> Option<(u16, u16, u16, u16)> {
+        self.view_area_editor.as_ref().map(|e| e.selected_coordinates())
+    }
+    pub fn view_area_validation_ok(&self) -> bool {
+        self.view_area_editor.as_ref().map(|e| e.validate().is_ok()).unwrap_or(false)
+    }
+    pub fn view_area_status_text(&self) -> String {
+        match &self.view_area_editor {
+            None => "unavailable".into(),
+            Some(e) => {
+                let (x, y, w, h) = e.selected_coordinates();
+                let validation = match e.validate() {
+                    Ok(()) => "valid".into(),
+                    Err(err) => format!("invalid: {err}"),
+                };
+                format!("areas={} selected={} coords={}x{}+{}x{} {}", e.area_count(), e.selected_index(), x, y, w, h, validation)
+            }
+        }
+    }
     pub fn navigate(&mut self, direction: i32) {
         self.select_page((self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize);
     }
@@ -1437,18 +1477,23 @@ mod tests {
         assert_eq!(entries.last().unwrap().sequence, TIMELINE_CAPACITY as u64 + 2);
     }
     #[test]
-    fn view_area_editor_stages_geometry_in_lab() {
+    fn lab_edits_and_reports_staged_view_areas() {
         let mut lab = Lab::default();
         assert!(lab.ensure_view_area_editor(800, 480));
-        let editor = lab.view_area_editor_mut().unwrap();
-        assert!(editor.duplicate_selected());
-        assert!(editor.rename_selected("Navigation"));
-        assert!(editor.move_selected(100, 80));
-        assert!(editor.resize_selected(300, 200));
-        assert!(editor.set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
-        assert_eq!(editor.selected_coordinates(), (100, 80, 300, 200));
-        assert_eq!(editor.validation_message(), None);
-        assert_eq!(editor.area_count(), 2);
+        assert!(lab.view_area_duplicate());
+        assert!(lab.view_area_rename("Navigation"));
+        assert!(lab.view_area_move(100, 80));
+        assert!(lab.view_area_resize(300, 200));
+        assert!(lab.view_area_set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
+        assert_eq!(lab.view_area_coordinates(), Some((100, 80, 300, 200)));
+        assert!(lab.view_area_validation_ok());
+        assert!(lab.view_area_status_text().contains("coords=100x80+300x200"));
+        assert!(lab.view_area_status_text().contains("valid"));
+        assert!(!lab.view_area_move(799, 80));
+        assert!(!lab.view_area_resize(0, 200));
+        assert!(lab.view_area_validation_ok());
+        assert!(lab.view_area_delete());
+        assert_eq!(lab.view_area_coordinates(), Some((0, 0, 800, 480)));
     }
     #[test]
     fn history_is_bounded_and_export_is_typed() {

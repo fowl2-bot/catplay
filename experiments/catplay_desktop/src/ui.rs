@@ -247,6 +247,46 @@ impl SettingsPanel {
     pub fn view_area_validation(&self) -> Option<Result<(), &'static str>> {
         self.view_area_editor.as_ref().map(|e| e.validate())
     }
+    pub fn view_area_select(&mut self, index: usize) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.select(index)).unwrap_or(false)
+    }
+    pub fn view_area_rename(&mut self, name: &str) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.rename_selected(name.to_string())).unwrap_or(false)
+    }
+    pub fn view_area_move(&mut self, x: u16, y: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.move_selected(x, y)).unwrap_or(false)
+    }
+    pub fn view_area_resize(&mut self, width: u16, height: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.resize_selected(width, height)).unwrap_or(false)
+    }
+    pub fn view_area_duplicate(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.duplicate_selected()).unwrap_or(false)
+    }
+    pub fn view_area_delete(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.delete_selected()).unwrap_or(false)
+    }
+    pub fn view_area_set_safe_insets(&mut self, insets: crate::view_area_editor::SafeAreaInsets) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.set_safe_insets(insets)).unwrap_or(false)
+    }
+    pub fn view_area_coordinates(&self) -> Option<(u16, u16, u16, u16)> {
+        self.view_area_editor.as_ref().map(|e| e.selected_coordinates())
+    }
+    pub fn view_area_validation_ok(&self) -> bool {
+        self.view_area_editor.as_ref().map(|e| e.validate().is_ok()).unwrap_or(false)
+    }
+    pub fn view_area_status_text(&self) -> String {
+        match &self.view_area_editor {
+            None => "unavailable".into(),
+            Some(e) => {
+                let (x, y, w, h) = e.selected_coordinates();
+                let validation = match e.validate() {
+                    Ok(()) => "valid".into(),
+                    Err(err) => format!("invalid: {err}"),
+                };
+                format!("areas={} selected={} coords={}x{}+{}x{} {}", e.area_count(), e.selected_index(), x, y, w, h, validation)
+            }
+        }
+    }
 
     pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
         self.microphone_state = state;
@@ -606,6 +646,10 @@ impl SettingsPanel {
                 canvas.draw_text(x0+panel_w-27,y,"[+]",fg);
             }
             y += 20;
+        }
+        let view_area_y = y;
+        if self.view_area_editor.is_some() {
+            canvas.draw_text(x0 + 12, view_area_y, &truncate(&format!("View areas: {}", self.view_area_status_text()), (panel_w.saturating_sub(24)) / 8), 0x0090C8C0);
         }
         let status_y = y0 + panel_h - 52;
         let status = if self.reconnect_required {
@@ -1240,16 +1284,23 @@ mod tests {
     }
 
     #[test]
-    fn settings_panel_stages_view_area_editor() {
+    fn settings_panel_edits_and_reports_staged_view_areas() {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         assert!(p.ensure_view_area_editor());
-        let e = p.view_area_editor_mut().unwrap();
-        assert!(e.duplicate_selected());
-        assert!(e.rename_selected("Navigation"));
-        assert!(e.move_selected(100, 80));
-        assert!(e.resize_selected(300, 200));
-        assert_eq!(e.selected_coordinates(), (100, 80, 300, 200));
-        assert_eq!(e.validation_message(), None);
-        assert!(p.view_area_validation().unwrap().is_ok());
+        assert!(p.view_area_duplicate());
+        assert!(p.view_area_rename("Navigation"));
+        assert!(p.view_area_move(100, 80));
+        assert!(p.view_area_resize(300, 200));
+        assert!(p.view_area_set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
+        assert_eq!(p.view_area_coordinates(), Some((100, 80, 300, 200)));
+        assert!(p.view_area_validation_ok());
+        assert!(p.view_area_status_text().contains("coords=100x80+300x200"));
+        assert!(p.view_area_status_text().contains("valid"));
+        // invalid bounds/even dimensions are rejected and reported.
+        assert!(!p.view_area_move(799, 80));
+        assert!(!p.view_area_resize(0, 200));
+        assert!(p.view_area_validation_ok());
+        assert!(p.view_area_delete());
+        assert_eq!(p.view_area_coordinates(), Some((0, 0, 800, 480)));
     }
 }
