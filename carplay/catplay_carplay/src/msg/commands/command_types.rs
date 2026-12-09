@@ -30,6 +30,7 @@ pub enum CommandType {
     // updateDisplayPanels
     // updateVocoderInfo
     UpdateViewArea,
+    RequestViewArea,
     // changeUIContext
     // uiAppearanceUpdate
     // mapAppearanceUpdate
@@ -67,6 +68,7 @@ impl FromStr for CommandType {
             "iAPSendMessage" => CommandType::IApSendMessage,
             "changeMapZoomLevel" => CommandType::ChangeMapZoomLevel,
             "updateViewArea" => CommandType::UpdateViewArea,
+            "requestViewArea" => CommandType::RequestViewArea,
 
             _ => return Err(()),
         };
@@ -92,6 +94,7 @@ impl AsRef<str> for CommandType {
             CommandType::IApSendMessage => "iAPSendMessage",
             CommandType::ChangeMapZoomLevel => "changeMapZoomLevel",
             CommandType::UpdateViewArea => "updateViewArea",
+            CommandType::RequestViewArea => "requestViewArea",
         }
     }
 }
@@ -103,6 +106,7 @@ impl CommandType {
             | CommandType::UnduckAudio
             | CommandType::DisableBluetooth
             | CommandType::ModesChanged
+            | CommandType::RequestViewArea
             | CommandType::HidSetInputMode => CommandDirection::FromDevice,
 
             CommandType::ChangeModes

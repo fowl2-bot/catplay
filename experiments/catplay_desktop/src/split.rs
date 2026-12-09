@@ -132,11 +132,8 @@ impl Router {
         Ok(release)
     }
     fn point(surface: Surface, rect: Rect, x: f64, y: f64, clamp: bool) -> Option<(u16, u16)> {
-        Viewport {
-            window: (rect.w, rect.h),
-            display: surface.display,
-        }
-        .map(x - f64::from(rect.x), y - f64::from(rect.y), clamp)
+        Viewport::new((rect.w, rect.h), surface.display)
+            .map(x - f64::from(rect.x), y - f64::from(rect.y), clamp)
     }
     /// At most one single-touch contact per pane; independent physical pointers
     /// can interact with both panes. Native multitouch reports are a later adapter.

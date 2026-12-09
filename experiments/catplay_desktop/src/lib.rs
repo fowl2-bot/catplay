@@ -165,6 +165,9 @@ pub trait PresentationSource: Send + Sync + 'static {
     }
     /// HID coordinate range, which is independent of decoded raster size.
     fn display_size(&self) -> (u16, u16);
+    /// Active in-band view-area crop in display coordinates, once the phone
+    /// has confirmed a declared view area. `None` keeps the full-display map.
+    fn active_view_rect(&self) -> Option<ViewRect> { None }
     /// Confirmed negotiated geometry of an active session, not staged settings.
     fn active_display(&self) -> Option<(u16, u16, u32)> { None }
     /// Output gain, read on the audio callback without taking a UI lock.
@@ -381,26 +384,76 @@ impl VideoQueue {
     }
 }
 
+/// Active view-area rectangle within a display, in display pixels.
+///
+/// This is the crop the phone reports in-band on the screen stream, not a new
+/// negotiated geometry: the HID logical range stays the full display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+impl ViewRect {
+    pub fn full(display: (u16, u16)) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: display.0,
+            height: display.1,
+        }
+    }
+    pub fn is_valid_within(self, display: (u16, u16)) -> bool {
+        self.width > 0
+            && self.height > 0
+            && u32::from(self.x) + u32::from(self.width) <= u32::from(display.0)
+            && u32::from(self.y) + u32::from(self.height) <= u32::from(display.1)
+    }
+}
+
 /// Maps physical client coordinates into the advertised HID range.
+///
+/// `view` is the active view-area crop. Window dragging/resizing only changes
+/// `window`, so local scaling remains immediate and never generates protocol
+/// traffic. When `view` is absent or invalid the historical full-display
+/// mapping is used unchanged.
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
     pub window: (u32, u32),
     pub display: (u16, u16),
+    pub view: Option<ViewRect>,
 }
 impl Viewport {
+    pub fn new(window: (u32, u32), display: (u16, u16)) -> Self {
+        Self { window, display, view: None }
+    }
+    pub fn with_view(window: (u32, u32), display: (u16, u16), view: ViewRect) -> Self {
+        Self { window, display, view: Some(view) }
+    }
+    /// Valid crop, or the full display when absent/invalid (fail closed to the
+    /// historical mapping).
+    pub fn active_view(self) -> ViewRect {
+        self.view
+            .filter(|v| v.is_valid_within(self.display))
+            .unwrap_or_else(|| ViewRect::full(self.display))
+    }
     pub fn map(self, x: f64, y: f64, clamp: bool) -> Option<(u16, u16)> {
+        let view = self.active_view();
         let (ww, wh) = (f64::from(self.window.0), f64::from(self.window.1));
-        let (dw, dh) = (f64::from(self.display.0), f64::from(self.display.1));
-        if ww <= 0. || wh <= 0. || dw <= 0. || dh <= 0. || !x.is_finite() || !y.is_finite() {
+        let (vw, vh) = (f64::from(view.width), f64::from(view.height));
+        if ww <= 0. || wh <= 0. || vw <= 0. || vh <= 0. || !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let scale = (ww / dw).min(wh / dh);
-        let (w, h) = (dw * scale, dh * scale);
+        let scale = (ww / vw).min(wh / vh);
+        let (w, h) = (vw * scale, vh * scale);
         let (x, y) = ((x - (ww - w) / 2.) / w, (y - (wh - h) / 2.) / h);
         if !clamp && (!(0. ..1.).contains(&x) || !(0. ..1.).contains(&y)) {
             return None;
         }
-        Some(((x.clamp(0., 1.) * dw).round() as u16, (y.clamp(0., 1.) * dh).round() as u16))
+        let display_x = f64::from(view.x) + x.clamp(0., 1.) * vw;
+        let display_y = f64::from(view.y) + y.clamp(0., 1.) * vh;
+        Some((display_x.round() as u16, display_y.round() as u16))
     }
 }
 
@@ -631,10 +684,7 @@ mod tests {
     }
     #[test]
     fn touch_letterbox_and_release() {
-        let v = Viewport {
-            window: (1000, 1000),
-            display: (800, 480),
-        };
+        let v = Viewport::new((1000, 1000), (800, 480));
         assert_eq!(v.map(500., 500., false), Some((400, 240)));
         assert_eq!(v.map(500., 50., false), None);
         let mut t = Touch::default();
@@ -684,10 +734,7 @@ mod tests {
 
     #[test]
     fn touch_focus_regain_requires_fresh_physical_down() {
-        let v = Viewport {
-            window: (1000, 1000),
-            display: (800, 480),
-        };
+        let v = Viewport::new((1000, 1000), (800, 480));
         let mut t = Touch::default();
         assert_eq!(
             t.update(v, true, Some((500., 500.)), true),
@@ -710,11 +757,44 @@ mod tests {
     }
 
     #[test]
+    fn touch_maps_through_active_view_area() {
+        // 800x480 display with an active 400x480 area at x=200. The HID range
+        // stays the full display; only the window->display map follows the crop.
+        let view = ViewRect { x: 200, y: 0, width: 400, height: 480 };
+        let v = Viewport::with_view((800, 480), (800, 480), view);
+        assert_eq!(v.map(400., 240., false), Some((400, 240)), "center");
+        assert_eq!(v.map(200., 240., false), Some((200, 240)), "left edge");
+        assert_eq!(v.map(599., 240., false), Some((599, 240)), "right edge");
+        assert_eq!(v.map(100., 240., false), None, "outside the drawn crop");
+        assert_eq!(v.map(100., 240., true), Some((200, 240)), "clamped");
+    }
+
+    #[test]
+    fn view_area_mapping_preserves_local_drag_scaling() {
+        // Dragging/resizing only changes `window`: the same normalized point
+        // maps identically, with no protocol involvement.
+        let view = ViewRect { x: 100, y: 50, width: 300, height: 200 };
+        let small = Viewport::with_view((600, 400), (800, 480), view);
+        let large = Viewport::with_view((1200, 800), (800, 480), view);
+        assert_eq!(small.map(400., 300., false), large.map(800., 600., false));
+        assert_eq!(small.map(400., 300., false), Some((300, 200)));
+    }
+
+    #[test]
+    fn invalid_view_area_falls_back_to_full_display() {
+        // An area that escapes the display is ignored, preserving the old map.
+        let v = Viewport::with_view(
+            (1000, 1000),
+            (800, 480),
+            ViewRect { x: 700, y: 0, width: 400, height: 480 },
+        );
+        assert_eq!(v.active_view(), ViewRect::full((800, 480)));
+        assert_eq!(v.map(500., 500., false), Some((400, 240)));
+    }
+
+    #[test]
     fn touch_up_uses_final_coordinate_when_valid() {
-        let v = Viewport {
-            window: (1000, 1000),
-            display: (800, 480),
-        };
+        let v = Viewport::new((1000, 1000), (800, 480));
         let mut t = Touch::default();
         assert_eq!(
             t.update(v, true, Some((500., 500.)), true),

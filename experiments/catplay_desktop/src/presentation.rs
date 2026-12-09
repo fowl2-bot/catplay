@@ -1,7 +1,7 @@
 //! Native window/audio implementation, independent of CatPlay transport.
 //! Software decoding is a lab fallback, not a certified live receiver.
 use crate::{
-    DisplayGeometry, PcmFormat, PresentationSource, Touch, Viewport,
+    DisplayGeometry, PcmFormat, PresentationSource, Touch, ViewRect, Viewport,
     audio::{AudioConverter, AudioSpec},
     inhibit::{AsyncDisplayInhibitor, IdleInhibitorBackend, default_backend},
     software::DecodedFrame,
@@ -105,6 +105,7 @@ impl PresentationSource for VolumeSource {
     fn audio_epoch(&self, id: u64) -> u64 { self.inner.audio_epoch(id) }
     fn audio_valid(&self, id: u64) -> bool { self.inner.audio_valid(id) }
     fn display_size(&self) -> (u16, u16) { self.inner.display_size() }
+    fn active_view_rect(&self) -> Option<ViewRect> { self.inner.active_view_rect() }
     fn active_display(&self) -> Option<(u16, u16, u32)> { self.inner.active_display() }
     fn playback_volume(&self) -> u8 { self.volume.load(Ordering::Relaxed) }
 }
@@ -1470,6 +1471,8 @@ fn run_source_combined(
             let viewport = Viewport {
                 window: (ww as u32, wh as u32),
                 display: (dw, dh),
+                // The active in-band crop, once the phone confirms a switch.
+                view: source.active_view_rect(),
             };
             let active = window.is_active()
                 && source.display_size() == (dw, dh)

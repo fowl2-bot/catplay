@@ -12,7 +12,11 @@ use catplay_carplay::{
     audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::{AirPlayModeState, EntityEnum},
-    msg::{AudioFormat, AudioType, ControllerFeature, HevcInfo, Display, DisplayFeature, HidDevice, InfoMessageResponse, PrimaryInputDevice, StreamType},
+    msg::{
+        AudioFormat, AudioType, ControllerFeature, Display, DisplayFeature, HevcInfo, HidDevice, InfoMessageResponse,
+        PrimaryInputDevice, StreamType, ViewAreaCropObservation, ViewAreaDeclaration, ViewAreaSwitchDecision,
+        ViewAreaTransitionState,
+    },
     rtsp_frame::{RtspError, RtspResult},
     screen::rx::{ScreenReceiverSink, ScreenReceiverSinkBox},
     video::{AnnexBConverter, AvccConfigExtended, EncodedVideoFrame, NalType},
@@ -187,13 +191,16 @@ impl Audio {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct DisplayConfig {
     width: u16,
     height: u16,
     fps: u32,
     right_hand_drive: bool,
     initial_night_mode: Option<bool>,
+    /// Multi-area declaration. `None` keeps the historical single-area shape.
+    /// Changing it while a session is active requires an explicit reconnect.
+    view_area_declaration: Option<ViewAreaDeclaration>,
 }
 
 impl Default for DisplayConfig {
@@ -204,6 +211,7 @@ impl Default for DisplayConfig {
             fps: 30,
             right_hand_drive: false,
             initial_night_mode: None,
+            view_area_declaration: None,
         }
     }
 }
@@ -220,6 +228,18 @@ fn hid_for_display(display: &DisplayConfig, multi: bool) -> HidDevice {
         },
         ..Default::default()
     }
+}
+
+/// Convert a declared view area into the committed touch-map rectangle.
+/// Negative or oversized values are refused (iOS would tear the session down
+/// for odd/invalid geometry anyway).
+fn view_rect_from_area(area: &catplay_carplay::msg::ViewArea) -> Option<catplay_desktop::ViewRect> {
+    Some(catplay_desktop::ViewRect {
+        x: u16::try_from(area.origin_x_pixels).ok()?,
+        y: u16::try_from(area.origin_y_pixels).ok()?,
+        width: u16::try_from(area.width_pixels).ok()?,
+        height: u16::try_from(area.height_pixels).ok()?,
+    })
 }
 
 fn control_devices() -> [HidDevice; 2] {
@@ -276,6 +296,12 @@ struct State {
     lab_started: Instant,
     lab_sequence: u64,
     reconnect_required: bool,
+    /// Runtime view-area switch state; `None` when no multi-area declaration
+    /// is active (historical single-area behavior).
+    view_area: Option<ViewAreaTransitionState>,
+    /// Committed in-band crop used for touch mapping. Never changes on an
+    /// unconfirmed or unmanaged crop.
+    active_view_rect: Option<catplay_desktop::ViewRect>,
     pending_queue_limits: Option<(usize, usize)>,
     last_touch: Option<LastTouch>,
     // Capability is published by the actual presentation decoder, not an
@@ -364,6 +390,63 @@ impl State {
         self.video_generation = Some(generation);
         self.queue.start(generation);
         self.telemetry.generation_changes += 1;
+        self.active_view_rect = None;
+        if let Some(view_area) = self.view_area.as_mut() {
+            view_area.set_generation(generation);
+        }
+    }
+
+    /// Keep the runtime switch state in sync with the (gated) declaration.
+    /// An invalid declaration fails closed to single-area behavior.
+    fn sync_view_area_declaration(&mut self, gate_enabled: bool) {
+        let declaration = gate_enabled
+            .then(|| self.display.view_area_declaration.clone())
+            .flatten();
+        match declaration {
+            Some(declaration) => {
+                if self
+                    .view_area
+                    .as_ref()
+                    .is_none_or(|state| state.declaration() != &declaration)
+                {
+                    self.view_area = ViewAreaTransitionState::new(DISPLAY_UUID, declaration).ok();
+                    self.active_view_rect = None;
+                }
+            }
+            None => {
+                self.view_area = None;
+                self.active_view_rect = None;
+            }
+        }
+    }
+
+    /// Feed the in-band screen-stream crop. A crop-only `VideoConfig` is not a
+    /// new video epoch, so this never resets the decoder or touch.
+    fn observe_view_area_crop(&mut self, rect: Option<catplay_carplay::video::VideoViewRect>) {
+        let (Some(view_area), Some(generation), Some(rect)) =
+            (self.view_area.as_mut(), self.video_generation, rect)
+        else {
+            return;
+        };
+        match view_area.observe_crop(rect, generation) {
+            ViewAreaCropObservation::Committed(index)
+            | ViewAreaCropObservation::TransitionCommitted(index) => {
+                self.active_view_rect =
+                    view_rect_from_area(&view_area.declaration().view_areas[index as usize]);
+            }
+            ViewAreaCropObservation::Unmanaged
+            | ViewAreaCropObservation::Unchanged
+            | ViewAreaCropObservation::StaleGeneration => {}
+        }
+    }
+
+    /// Answer an explicit request immediately; an invalid index is refused
+    /// rather than passed through (iOS would silently clamp it to 0).
+    fn request_view_area_now(&mut self, target: u64) -> Option<catplay_carplay::msg::CommandUpdateViewArea> {
+        match self.view_area.as_mut()?.request_now(target) {
+            ViewAreaSwitchDecision::Send(command) => Some(command),
+            ViewAreaSwitchDecision::Deferred | ViewAreaSwitchDecision::Rejected(_) => None,
+        }
     }
     fn revoke_split_mic_focus(&mut self) {
         if let SplitMicFocus::Bound(grant) = &mut self.split_mic_focus {
@@ -412,6 +495,8 @@ impl State {
         self.handle = None;
         self.session = None;
         self.microphone_reconnect_required = false;
+        self.view_area = None;
+        self.active_view_rect = None;
         self.visible = false;
         self.configured = false;
         self.main_audio_visible = false;
@@ -483,6 +568,7 @@ impl Desktop {
             fps: fps.clamp(1, 120),
             right_hand_drive: false,
             initial_night_mode: None,
+            view_area_declaration: None,
         };
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self(Arc::new(Mutex::new(State {
@@ -504,6 +590,8 @@ impl Desktop {
             lab_started: Instant::now(),
             lab_sequence: 0,
             reconnect_required: false,
+            view_area: None,
+            active_view_rect: None,
             pending_queue_limits: None,
             last_touch: None,
             hevc_decoder_ready: false,
@@ -658,12 +746,19 @@ impl Desktop {
     }
 
     fn stage_display(s: &mut State, width: u16, height: u16, fps: u32, right_hand_drive: bool, initial_night_mode: Option<bool>) -> bool {
+        let view_area_declaration = s
+            .pending_display
+            .as_ref()
+            .unwrap_or(&s.display)
+            .view_area_declaration
+            .clone();
         let next = DisplayConfig {
             width: width.clamp(320, 1920),
             height: height.clamp(240, 1080),
             fps: fps.clamp(1, 120),
             right_hand_drive,
             initial_night_mode,
+            view_area_declaration,
         };
         if s.display == next {
             s.pending_display = None;
@@ -686,6 +781,45 @@ impl Desktop {
 
     pub fn reconnect_required(&self) -> bool {
         self.0.lock().unwrap().reconnect_required
+    }
+
+    /// Stage or apply a multi-area view declaration.
+    ///
+    /// The declared set is negotiated in `/info`, so changing it during an
+    /// active session cannot take effect in-session: it is staged and returns
+    /// `true` until the caller reconnects. Selecting among already-declared
+    /// areas never needs a reconnect.
+    pub fn set_view_area_declaration(&self, declaration: Option<ViewAreaDeclaration>) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let mut current = s.pending_display.clone().unwrap_or_else(|| s.display.clone());
+        if current.view_area_declaration == declaration {
+            return s.reconnect_required;
+        }
+        current.view_area_declaration = declaration;
+        let session_active = s.session.is_some() || s.screen.is_some() || s.handle.is_some();
+        if session_active {
+            s.pending_display = Some(current);
+            s.reconnect_required = true;
+            true
+        } else {
+            s.display = current;
+            s.pending_display = None;
+            s.reconnect_required = false;
+            false
+        }
+    }
+
+    /// Answer an explicit view-area request now. Returns the validated command
+    /// for the receiver to send, or `None` when the request is refused or
+    /// duplicates an in-flight switch.
+    pub fn request_view_area(&self, index: u64) -> Option<catplay_carplay::msg::CommandUpdateViewArea> {
+        self.0.lock().unwrap().request_view_area_now(index)
+    }
+
+    /// Committed in-band crop for touch mapping, if the phone has confirmed a
+    /// declared view area.
+    pub fn active_view_rect(&self) -> Option<catplay_desktop::ViewRect> {
+        self.0.lock().unwrap().active_view_rect
     }
 
     pub fn negotiated_display(&self) -> (u16, u16, u32) {
@@ -1335,6 +1469,9 @@ impl PresentationSource for Desktop {
         let s = self.0.lock().unwrap();
         (s.display.width, s.display.height)
     }
+    fn active_view_rect(&self) -> Option<catplay_desktop::ViewRect> {
+        self.0.lock().unwrap().active_view_rect
+    }
     fn active_display(&self) -> Option<(u16, u16, u32)> {
         let s = self.0.lock().unwrap();
         (s.session.is_some() && s.screen.is_some() && s.configured && s.visible)
@@ -1394,7 +1531,18 @@ impl AirPlayReceiverSink for Receiver {
             return vec![];
         }
         s.hevc_negotiated = s.hevc_session_ready && s.hevc_decoder_ready && offered.contains(&ControllerFeature::Hevc);
-        if s.hevc_negotiated { vec![ControllerFeature::Hevc] } else { vec![] }
+        // Default-off dual gate: never advertise viewAreas unless both the
+        // declaration is valid and the caller opted in.
+        s.sync_view_area_declaration(catplay_carplay::msg::view_area_declaration_enabled(false));
+        let view_areas =
+            offered.contains(&ControllerFeature::ViewAreas) && s.view_area.is_some();
+        if let Some(view_area) = s.view_area.as_mut() {
+            view_area.set_negotiated(view_areas);
+        }
+        let mut features = Vec::new();
+        if s.hevc_negotiated { features.push(ControllerFeature::Hevc); }
+        if view_areas { features.push(ControllerFeature::ViewAreas); }
+        features
     }
 
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -1415,7 +1563,8 @@ impl AirPlayReceiverSink for Receiver {
         info.hevc_info = (s.hevc_session_ready && s.hevc_decoder_ready).then(HevcInfo::default);
         info.right_hand_drive = s.display.right_hand_drive.into();
         info.night_mode = s.display.initial_night_mode.map(Into::into);
-        info.displays.push(Display {
+        s.sync_view_area_declaration(catplay_carplay::msg::view_area_declaration_enabled(false));
+        let mut display = Display {
             features: if s.multi_advertised { DisplayFeature::HIGHFI_TOUCH } else { DisplayFeature::default() },
             primary_input_device: s.multi_advertised.then_some(PrimaryInputDevice::TouchScreen),
             uuid: DISPLAY_UUID.into(),
@@ -1423,7 +1572,14 @@ impl AirPlayReceiverSink for Receiver {
             height_pixels: u32::from(s.display.height),
             max_fps: Some(s.display.fps),
             ..Default::default()
-        });
+        };
+        if let Some(declaration) = s.display.view_area_declaration.as_ref() {
+            display.apply_view_area_declaration_gated(
+                declaration,
+                catplay_carplay::msg::view_area_declaration_enabled(false),
+            );
+        }
+        info.displays.push(display);
         info.hid_devices.push(s.hid.clone());
         info.hid_devices.extend(control_devices());
         // Core inserts generic duplex defaults before invoking this sink hook.
@@ -1454,6 +1610,16 @@ impl AirPlayReceiverSink for Receiver {
             audio_output_rows: info.audio_formats.iter().filter(|a| a.audio_output_formats.is_some()).count(),
             audio_latency_rows: info.audio_latencies.len(),
         });
+    }
+    async fn on_view_area_request(
+        &mut self,
+        request: &catplay_carplay::msg::CommandRequestViewArea,
+    ) -> Option<catplay_carplay::msg::CommandUpdateViewArea> {
+        let mut s = self.desktop.0.lock().unwrap();
+        if self.id.is_none() || s.session != self.id || request.uuid != DISPLAY_UUID {
+            return None;
+        }
+        s.request_view_area_now(u64::from(request.view_area_index))
     }
     async fn on_modes(&mut self, modes: &AirPlayModeState) {
         let mut s = self.desktop.0.lock().unwrap();
@@ -1831,13 +1997,21 @@ impl ScreenReceiverSink for Screen {
         // The phone may repeat identical VideoConfig before IDRs. Treating
         // each repeat as a new screen epoch clears the presented raster and
         // touch, and requesting another IDR can create a feedback loop.
-        // Only an actual config change (or genuine ownership loss) invalidates.
-        if s.configured && self.config.as_ref() == Some(&config) {
+        // Only an actual codec change (or genuine ownership loss) invalidates.
+        //
+        // A view-area transition changes ONLY the in-band view rect while the
+        // coded stream stays valid: it must not reset the decoder, bump the
+        // video generation or drop touch. The crop is committed to the touch
+        // transform only when it matches a declared area.
+        if s.configured && self.config.as_ref().is_some_and(|old| old.same_codec(&config)) {
+            s.observe_view_area_crop(config.view_rect);
+            self.config = Some(config);
             return Ok(());
         }
         s.release_touch();
         s.bump_epoch();
         s.reset_video();
+        s.observe_view_area_crop(config.view_rect);
         s.configured = true;
         s.lab_event("Video configuration changed");
         if catplay_desktop::diagnostics::video() {
@@ -1858,7 +2032,7 @@ impl ScreenReceiverSink for Screen {
             .ok_or(RtspError::UnexpectedState("no video config".into()))?;
         if frame.width != config.width
             || frame.height != config.height
-            || frame.config.as_ref().is_some_and(|c| c != config)
+            || frame.config.as_ref().is_some_and(|c| !c.same_codec(config))
         {
             return Err(RtspError::NotSupported);
         }
@@ -3406,6 +3580,116 @@ mod tests {
         let state = d.0.lock().unwrap();
         assert_eq!((state.queue.max_frames(), state.queue.max_bytes()), (4, VIDEO_QUEUE_BYTES_STANDARD));
         assert!(state.video_generation.is_none());
+    }
+    fn view_area_declaration() -> catplay_carplay::msg::ViewAreaDeclaration {
+        use catplay_carplay::msg::{ViewArea, ViewAreaDeclaration};
+        let area = |width, height| ViewArea {
+            origin_x_pixels: 0,
+            origin_y_pixels: 0,
+            width_pixels: width,
+            height_pixels: height,
+            safe_area: None,
+            view_area_status_bar_edge: Some(1),
+            view_area_transition_control: None,
+        };
+        ViewAreaDeclaration {
+            view_areas: vec![area(800, 480), area(480, 480)],
+            initial_view_area: 0,
+            adjacent_view_areas: vec![1],
+            view_area_transition_control: true,
+        }
+    }
+
+    #[test]
+    fn declared_set_change_requires_reconnect_but_area_selection_does_not() {
+        let d = Desktop::new();
+        let declaration = view_area_declaration();
+        assert!(!d.set_view_area_declaration(Some(declaration.clone())));
+        assert!(!d.reconnect_required());
+
+        let _session = setup_session(&d);
+        {
+            let mut s = d.0.lock().unwrap();
+            s.sync_view_area_declaration(true);
+            let view_area = s.view_area.as_mut().unwrap();
+            view_area.set_negotiated(true);
+            view_area.set_generation(1);
+        }
+        // Selecting an already-declared area is in-session.
+        assert!(d.request_view_area(1).is_some());
+        assert!(!d.reconnect_required());
+        // The declared set itself is negotiated in /info: stage + reconnect.
+        let mut changed = declaration.clone();
+        changed.adjacent_view_areas = vec![];
+        assert!(d.set_view_area_declaration(Some(changed)));
+        assert!(d.reconnect_required());
+    }
+
+    #[test]
+    fn view_area_request_refuses_undeclared_active_and_duplicate_targets() {
+        let d = Desktop::new();
+        d.set_view_area_declaration(Some(view_area_declaration()));
+        {
+            let mut s = d.0.lock().unwrap();
+            s.sync_view_area_declaration(true);
+            let view_area = s.view_area.as_mut().unwrap();
+            view_area.set_negotiated(true);
+            view_area.set_generation(1);
+        }
+        assert!(d.request_view_area(1).is_some());
+        assert!(d.request_view_area(1).is_none(), "in-flight target is not duplicated");
+        assert!(d.request_view_area(2).is_none(), "undeclared index");
+        assert!(d.request_view_area(0).is_none(), "already active");
+    }
+
+    #[test]
+    fn crop_only_video_config_keeps_generation_and_commits_touch_rect() {
+        use catplay_carplay::video::{AvccConfig, AvccConfigExtended, VideoViewRect};
+        use futures::executor::block_on;
+
+        let d = Desktop::new();
+        d.set_view_area_declaration(Some(view_area_declaration()));
+        {
+            let mut s = d.0.lock().unwrap();
+            s.sync_view_area_declaration(true);
+            s.view_area.as_mut().unwrap().set_negotiated(true);
+        }
+        let (_r, mut screen) = open_configured_screen(&d);
+        let generation = d.0.lock().unwrap().video_generation.unwrap();
+
+        // Same codec parameters, only the in-band crop moves to area 1.
+        let cfg = AvccConfigExtended {
+            hevc: false,
+            width: 800,
+            height: 480,
+            video_latency: Duration::ZERO,
+            respect_timestamps: true,
+            view_rect: Some(VideoViewRect {
+                origin_x: 0,
+                origin_y: 0,
+                width: 480,
+                height: 480,
+            }),
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
+            },
+        };
+        block_on(screen.set_avcc_config(cfg)).unwrap();
+        assert_eq!(
+            d.0.lock().unwrap().video_generation,
+            Some(generation),
+            "a view-area transition must not create a new video epoch"
+        );
+        assert_eq!(
+            d.active_view_rect(),
+            Some(catplay_desktop::ViewRect {
+                x: 0,
+                y: 0,
+                width: 480,
+                height: 480
+            })
+        );
     }
 }
 

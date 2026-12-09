@@ -15,7 +15,10 @@ use crate::{
     carplay_rx::sink::AirPlayServerShared,
     clock::MediaClockBox,
     modes::{AirPlayModeState, AppState, ChangeModes, Resource, ResourceConstraint, ResourceID, ResourceTransferPriority},
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, HidDevice, InfoMessageResponse, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, CommandRequestViewArea, CommandUpdateViewArea, ControllerFeature, HidDevice,
+        InfoMessageResponse, StreamType,
+    },
     rtp::RtpReceiverError,
     rtsp_frame::{HttpStatus, RtspError, RtspFuture, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
@@ -207,6 +210,15 @@ pub trait AirPlayReceiverSink: AsyncShutdownDyn + EventReconcilerDyn<Error = Rts
     /// Allows raw response to incoming AirPlay commands; this is called before additional convenience callbacks for given command, if any.
     async fn on_command_raw(&mut self, command: &Command) -> RtspResult<RtspResponse> {
         Ok(RtspResponse::new(None, HttpStatus::Ok))
+    }
+
+    /// Answer the phone's advisory `requestViewArea`.
+    ///
+    /// Return the `updateViewArea` command to send when the request is
+    /// acceptable, or `None` to refuse it. The receiver is the authority:
+    /// the phone does not move the picture until this answer is sent.
+    async fn on_view_area_request(&mut self, _request: &CommandRequestViewArea) -> Option<CommandUpdateViewArea> {
+        None
     }
 
     /// Perform final overrides on the `Info` message.
