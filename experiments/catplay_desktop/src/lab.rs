@@ -293,6 +293,85 @@ pub struct Sample {
 }
 const HISTORY: usize = 120;
 const EVENTS: usize = 64;
+pub const TIMELINE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineDirection {
+    Incoming,
+    Outgoing,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineCategory {
+    Rtsp,
+    Iap2,
+    Session,
+    Diagnostic,
+}
+
+/// A safe, bounded timeline value; details must be allowlisted summaries, not payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineEntry {
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    pub direction: TimelineDirection,
+    pub category: TimelineCategory,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimelineFilter {
+    pub direction: Option<TimelineDirection>,
+    pub category: Option<TimelineCategory>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Timeline {
+    entries: VecDeque<TimelineEntry>,
+    next_sequence: u64,
+}
+
+impl Timeline {
+    pub fn push(
+        &mut self,
+        elapsed_ms: u64,
+        direction: TimelineDirection,
+        category: TimelineCategory,
+        summary: impl Into<String>,
+    ) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        if self.entries.len() == TIMELINE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(TimelineEntry {
+            sequence,
+            elapsed_ms,
+            direction,
+            category,
+            summary: summary.into(),
+        });
+        sequence
+    }
+
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &TimelineEntry> {
+        self.entries.iter()
+    }
+
+    pub fn search<'a>(
+        &'a self,
+        query: &str,
+        filter: TimelineFilter,
+    ) -> impl Iterator<Item = &'a TimelineEntry> + 'a {
+        let query = query.trim().to_lowercase();
+        self.entries.iter().filter(move |entry| {
+            filter.direction.is_none_or(|value| entry.direction == value)
+                && filter.category.is_none_or(|value| entry.category == value)
+                && (query.is_empty() || entry.summary.to_lowercase().contains(&query))
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -1263,6 +1342,37 @@ mod render {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeline_is_bounded_ordered_and_filterable() {
+        let mut timeline = Timeline::default();
+        assert_eq!(timeline.push(10, TimelineDirection::Incoming, TimelineCategory::Rtsp, "SETUP observed"), 0);
+        assert_eq!(timeline.push(20, TimelineDirection::Outgoing, TimelineCategory::Iap2, "session requested"), 1);
+        assert_eq!(timeline.push(30, TimelineDirection::Local, TimelineCategory::Diagnostic, "decoder ready"), 2);
+
+        let filter = TimelineFilter {
+            direction: Some(TimelineDirection::Incoming),
+            category: Some(TimelineCategory::Rtsp),
+        };
+        let matches: Vec<_> = timeline.search("setup", filter).collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].sequence, 0);
+        assert!(timeline.search("absent", TimelineFilter::default()).next().is_none());
+        assert_eq!(
+            timeline
+                .search("", TimelineFilter::default())
+                .map(|entry| entry.sequence)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        for n in 3..(TIMELINE_CAPACITY as u64 + 3) {
+            timeline.push(n * 10, TimelineDirection::Local, TimelineCategory::Diagnostic, "sampled");
+        }
+        let entries: Vec<_> = timeline.entries().collect();
+        assert_eq!(entries.len(), TIMELINE_CAPACITY);
+        assert_eq!(entries.first().unwrap().sequence, 3);
+        assert_eq!(entries.last().unwrap().sequence, TIMELINE_CAPACITY as u64 + 2);
+    }
     #[test]
     fn history_is_bounded_and_export_is_typed() {
         let mut lab = Lab::default();
