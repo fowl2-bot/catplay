@@ -281,22 +281,22 @@ fn merge_playback_attributes(current: &mut NowPlayingUpdatePlaybackAttributes, u
 impl IdentificationInformation {
     pub fn strip_rejected(&mut self, rejected: &IdentificationRejected) {
         if rejected.name == CsmFlag::Yes {
-            self.name = Default::default();
+            self.name = None;
         }
         if rejected.model_identifier == CsmFlag::Yes {
-            self.model_identifier = Default::default();
+            self.model_identifier = None;
         }
         if rejected.manufacturer == CsmFlag::Yes {
-            self.manufacturer = Default::default();
+            self.manufacturer = None;
         }
         if rejected.serial_number == CsmFlag::Yes {
-            self.serial_number = Default::default();
+            self.serial_number = None;
         }
         if rejected.firmware_version == CsmFlag::Yes {
-            self.firmware_version = Default::default();
+            self.firmware_version = None;
         }
         if rejected.hardware_version == CsmFlag::Yes {
-            self.hardware_version = Default::default();
+            self.hardware_version = None;
         }
         if let Some(rejected_ids) = &rejected.messages_sent_by_accessory {
             let rejected: Vec<u16> = rejected_ids.to_vec();
@@ -307,10 +307,10 @@ impl IdentificationInformation {
             self.messages_received_from_device.retain(|id| !rejected.contains(id));
         }
         if rejected.power_providing_capability == CsmFlag::Yes {
-            self.power_providing_capability = Default::default();
+            self.power_providing_capability = None;
         }
         if rejected.maximum_current_drawn_from_device == CsmFlag::Yes {
-            self.maximum_current_drawn_from_device = 0;
+            self.maximum_current_drawn_from_device = None;
         }
         if rejected.supported_external_accessory_protocol == CsmFlag::Yes {
             self.supported_external_accessory_protocol.clear();
@@ -319,7 +319,7 @@ impl IdentificationInformation {
             self.app_match_team_id = None;
         }
         if rejected.current_language == CsmFlag::Yes {
-            self.current_language = Default::default();
+            self.current_language = None;
         }
         if rejected.supported_language == CsmFlag::Yes {
             self.supported_language.clear();
@@ -367,7 +367,7 @@ impl IdentificationInformation {
             self.road_object_detection_component.clear();
         }
         if rejected.product_plan_uid == CsmFlag::Yes {
-            self.product_plan_uid = Default::default();
+            self.product_plan_uid = None;
         }
         if rejected.maximum_current_drawn_in_uhpm.is_some() {
             self.maximum_current_drawn_in_uhpm = None;
@@ -376,30 +376,5 @@ impl IdentificationInformation {
             self.power_during_sleep = None;
         }
     }
-
-    pub fn strip_rejected_parameters(&mut self, rejected: &IdentificationRejected) {
-        self.strip_rejected(rejected);
-    }
-    pub fn strip_rejected_params(&mut self, rejected: &IdentificationRejected) {
-        self.strip_rejected(rejected);
-    }
-    pub fn strip_rejected_ids(&mut self, rejected: &IdentificationRejected) {
-        self.strip_rejected(rejected);
-    }
-    pub fn apply_rejected(&mut self, rejected: &IdentificationRejected) {
-        self.strip_rejected(rejected);
-    }
 }
 
-impl IdentificationRejected {
-    pub fn rejected_parameter_ids(&self) -> Vec<u16> {
-        let mut out = Vec::new();
-        if let Some(ids) = &self.messages_sent_by_accessory {
-            out.extend(ids.iter().copied());
-        }
-        if let Some(ids) = &self.messages_received_from_device {
-            out.extend(ids.iter().copied());
-        }
-        out
-    }
-}

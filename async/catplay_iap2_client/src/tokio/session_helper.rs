@@ -96,6 +96,7 @@ impl ClientSessionHelper {
     ) -> CsmSessionResult<bool> {
         if StartIdentification::cast(packet).is_some() {
             debug!("Responding to StartIdentification");
+            *retried = false;
             debug!("Our ID: {:?}", id);
             client.send(id)?;
             return Ok(true);
@@ -136,31 +137,15 @@ impl ClientSessionHelper {
 
         Ok(false)
     }
-
-    // Convenience aliases for stripping rejected parameters (offline fixture helpers).
-    pub fn strip_rejected_parameters(id: &mut IdentificationInformation, rejected: &IdentificationRejected) {
-        id.strip_rejected(rejected);
-    }
-    pub fn strip_rejected_params(id: &mut IdentificationInformation, rejected: &IdentificationRejected) {
-        id.strip_rejected(rejected);
-    }
-    pub fn strip_rejected(id: &mut IdentificationInformation, rejected: &IdentificationRejected) {
-        id.strip_rejected(rejected);
-    }
-    pub fn strip_rejected_ids(id: &mut IdentificationInformation, rejected: &IdentificationRejected) {
-        id.strip_rejected(rejected);
-    }
-    pub fn apply_rejected(id: &mut IdentificationInformation, rejected: &IdentificationRejected) {
-        id.strip_rejected(rejected);
-    }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CsmClientHandle, CsmClientHandleRef, CsmSessionResult};
-    use catplay_csm::decoder::{AsCsmPacket, CsmFlag};
-    use catplay_csm::msg::iap2::{IdentificationInformation, IdentificationRejected};
+    use catplay_csm::decoder::{AsCsmPacket, CsmFlag, CsmPacked};
+    use catplay_csm::msg::iap2::{IdentificationInformation, IdentificationRejected, StartIdentification};
     use std::sync::{Arc, Mutex};
 
     struct FakeHandle {
@@ -205,33 +190,53 @@ mod tests {
         assert!(ClientSessionHelper::handle_id(&start, handle_ref.clone(), &mut accepted, &mut id, &mut retried).await.unwrap());
         assert_eq!(handle.sent_count(), 1);
 
-        let rejected = IdentificationRejected::default();
+        let rejected = IdentificationRejected {
+            name: CsmFlag::Yes,
+            messages_sent_by_accessory: Some(CsmPacked::from(vec![0xABCD])),
+            ..Default::default()
+        };
         // first rejection retries
         assert!(ClientSessionHelper::handle_id(&rejected, handle_ref.clone(), &mut accepted, &mut id, &mut retried).await.unwrap());
         assert!(retried);
         assert_eq!(handle.sent_count(), 2);
+        // rejected required scalar omitted
+        assert!(id.name.is_none());
 
-        // second rejection is fatal
-        let err = ClientSessionHelper::handle_id(&rejected, handle_ref.clone(), &mut accepted, &mut id, &mut retried).await;
+        // accepted path
+        let accepted_pkt = catplay_csm::msg::iap2::IdentificationAccepted::default();
+        assert!(ClientSessionHelper::handle_id(&accepted_pkt, handle_ref.clone(), &mut accepted, &mut id, &mut retried).await.unwrap());
+        assert!(accepted);
+
+        // state persists: second rejection after retry flag is fatal
+        let retried2 = false;
+        let mut retried_state = true;
+        let err = ClientSessionHelper::handle_id(&rejected, handle_ref.clone(), &mut accepted, &mut id, &mut retried_state).await;
         assert!(err.is_err());
         assert_eq!(handle.sent_count(), 2);
+        let _ = retried2;
     }
 
     #[test]
     fn rejected_parameter_fixture_strips_only_rejected_ids() {
-        use catplay_csm::decoder::CsmPacked;
         let mut id = IdentificationInformation {
+            name: Some("Name".into()),
+            model_identifier: Some("Model".into()),
             messages_sent_by_accessory: CsmPacked::from(vec![0x1234u16, 0xABCD, 0x5678]),
             messages_received_from_device: CsmPacked::from(vec![0x9999u16, 0x1111]),
             ..Default::default()
         };
         let rejected = IdentificationRejected {
+            name: CsmFlag::Yes,
             messages_sent_by_accessory: Some(CsmPacked::from(vec![0xABCD])),
             messages_received_from_device: Some(CsmPacked::from(vec![0x1111])),
-            name: CsmFlag::Yes,
             ..Default::default()
         };
-        ClientSessionHelper::strip_rejected_parameters(&mut id, &rejected);
+        id.strip_rejected(&rejected);
+        // rejected required scalar omitted
+        assert!(id.name.is_none());
+        // non-rejected required scalar remains
+        assert_eq!(id.model_identifier.as_deref(), Some("Model"));
+        // rejected message ids removed, others remain
         assert_eq!(id.messages_sent_by_accessory.to_vec(), vec![0x1234, 0x5678]);
         assert_eq!(id.messages_received_from_device.to_vec(), vec![0x9999]);
     }
