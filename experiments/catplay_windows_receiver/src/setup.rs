@@ -241,6 +241,29 @@ impl ChildWatch {
     }
 }
 
+/// Availability of the setup actions, shared by the dialog buttons and the
+/// tray menu so both surfaces offer the same operations in the same states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActionState {
+    pub(crate) running: bool,
+    pub(crate) stopping: bool,
+    pub(crate) preparing: bool,
+    pub(crate) cancel_prepare: bool,
+    pub(crate) closing: bool,
+}
+
+impl ActionState {
+    pub(crate) fn can_start(self) -> bool { !self.running && !self.preparing && !self.closing }
+    pub(crate) fn can_stop(self) -> bool {
+        (self.running && !self.stopping) || (self.preparing && !self.cancel_prepare)
+    }
+    /// Reconnect needs a live receiver that is neither stopping nor being
+    /// re-validated; the dialog's Reconnect button uses the same condition.
+    pub(crate) fn can_reconnect(self) -> bool {
+        self.running && !self.stopping && !self.preparing && !self.closing
+    }
+}
+
 /// A queued switch may restart only after the old child exits successfully.
 /// Cancellation and uncertain or failed shutdown discard the request.
 #[derive(Default)]
@@ -311,6 +334,7 @@ mod native {
     const STATIC: u16 = 0x82;
     const EDIT_CLASS: u16 = 0x81;
     const BUTTON_CLASS: u16 = 0x80;
+    const GROUP: u32 = CHILD | 0x7; // BS_GROUPBOX: a visual frame, never a tab stop.
 
     struct Launch { args: Vec<String>, password: String, managed_hotspot: bool, expected_peer: Option<u64> }
 
@@ -539,38 +563,59 @@ mod native {
         let mut item = |id, class, style, rect, text| {
             control(&mut v, id, class, style, rect, text); count += 1;
         };
-        item(HOTSPOT,BUTTON_CLASS,CHECK,[10,6,345,12],"Managed Wi-Fi Direct hotspot (experimental)");
-        item(MODE_HELP, STATIC, CHILD, [10,19,345,10], "Existing LAN: use the same trusted Wi-Fi network.");
+        // Status first: a two-line wrapping STATIC so long receiver phases are
+        // readable instead of being clipped in a single fixed line.
+        item(STATUS,STATIC,CHILD,[10,4,345,20],"Stopped. Ready to configure.");
+
+        // Phone: every phone choice (profile, saved picker, choose/all,
+        // forget, preferences) in one group instead of three separate areas.
+        item(-1,BUTTON_CLASS,GROUP,[10,27,345,84],"Phone");
+        item(-1, STATIC, CHILD, [10,38,102,13], "Phone profile (optional)");
+        item(PHONE_PROFILE,EDIT_CLASS,EDIT,[116,35,168,17],"");
+        item(PICK_PROFILE,BUTTON_CLASS,BUTTON,[288,35,67,17],"Saved...");
+        item(CHOOSE,BUTTON_CLASS,CHECK,[10,56,345,14],"Choose a different paired phone");
+        item(ALL,BUTTON_CLASS,CHECK,[10,72,345,14],"Show all paired devices (if iPhone is not listed)");
+        item(FORGET_PHONE,BUTTON_CLASS,BUTTON,[10,90,95,15],"Forget phone");
+        item(PHONE_PREFERENCES,BUTTON_CLASS,BUTTON,[110,90,133,15],"Phone preferences...");
+
+        // Network: everyday SSID/password with their help text adjacent;
+        // hotspot mode stays first because it swaps the fields below it.
+        item(-1,BUTTON_CLASS,GROUP,[10,114,345,90],"Network");
+        item(HOTSPOT,BUTTON_CLASS,CHECK,[10,123,250,14],"Managed Wi-Fi Direct hotspot (experimental)");
+        item(MODE_HELP, STATIC, CHILD, [10,138,345,10], "Existing LAN: use the same trusted Wi-Fi network.");
+        item(-1, STATIC, CHILD, [10,154,102,13], "Wi-Fi network (SSID)");
+        item(SSID, EDIT_CLASS, EDIT, [116,151,168,17], "");
+        item(DETECT,BUTTON_CLASS,BUTTON,[288,151,67,17],"Detect Wi-Fi");
+        item(-1, STATIC, CHILD, [10,173,102,13], "Wi-Fi password (optional)");
+        item(PASSWORD, EDIT_CLASS, EDIT | 0x20, [116,170,239,17], "");
+        item(PASSWORD_HELP,STATIC,CHILD,[10,189,345,12],"Leave password blank to use the saved Windows WLAN passphrase.");
+
+        // Input: launch-time consent/defaults, unchanged ids and defaults.
+        item(-1,BUTTON_CLASS,GROUP,[10,207,345,26],"Input");
+        item(MIC,BUTTON_CLASS,CHECK | if cfg!(feature="desktop-mic") {0} else {0x08000000},[10,217,165,14],"Enable microphone (calls / Siri)");
+        item(MULTI,BUTTON_CLASS,CHECK,[183,217,172,14],"Experimental multitouch");
+
+        // Advanced: file-system and adapter selection, out of the everyday path.
+        item(-1,BUTTON_CLASS,GROUP,[10,236,345,83],"Advanced");
         for (i,(id,label)) in [(ADAPTER,"Bluetooth adapter"),(IFACE,"Network interface"),
-            (SSID,"Wi-Fi network (SSID)"),(MFI,"MFi credential directory"),
-            (STATE,"Receiver state directory"),(PASSWORD,"Wi-Fi password (optional)")].into_iter().enumerate() {
-            let y = 30 + 23*i as u16;
+            (MFI,"MFi credential directory"),(STATE,"Receiver state directory")].into_iter().enumerate() {
+            let y = 246 + 18*i as u16;
             item(-1, STATIC, CHILD, [10,y+3,102,13], label);
-            item(id, EDIT_CLASS, EDIT | if id==PASSWORD { 0x20 } else { 0 },
+            item(id, EDIT_CLASS, EDIT,
                 [116,y,if [IFACE,MFI,STATE].contains(&id) {168} else {239},17], "");
         }
-        item(DETECT,BUTTON_CLASS,BUTTON,[288,53,67,17],"Detect Wi-Fi");
-        item(BROWSE_MFI,BUTTON_CLASS,BUTTON,[288,99,67,17],"Browse...");
-        item(BROWSE_STATE,BUTTON_CLASS,BUTTON,[288,122,67,17],"Browse...");
-        item(-1,STATIC,CHILD,[10,171,102,13],"Phone profile (optional)");
-        item(PHONE_PROFILE,EDIT_CLASS,EDIT,[116,168,168,17],"");
-        item(PICK_PROFILE,BUTTON_CLASS,BUTTON,[288,168,67,17],"Saved...");
-        item(MIC,BUTTON_CLASS,CHECK | if cfg!(feature="desktop-mic") {0} else {0x08000000},[10,194,165,14],"Enable microphone (calls / Siri)");
-        item(MULTI,BUTTON_CLASS,CHECK,[183,194,172,14],"Experimental multitouch");
-        item(CHOOSE,BUTTON_CLASS,CHECK,[10,213,345,14],"Choose a different paired phone");
-        item(ALL,BUTTON_CLASS,CHECK,[10,230,345,14],"Show all paired devices (if iPhone is not listed)");
-        item(PASSWORD_HELP,STATIC,CHILD,[10,247,345,14],"Leave password blank to use the saved Windows WLAN passphrase.");
-        item(STATUS,STATIC,CHILD,[10,265,345,17],"Stopped. Ready to configure.");
-        item(START,BUTTON_CLASS,BUTTON|1,[10,292,85,15],"Save and connect");
-        item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,292,65,15],"Disconnect");
-        item(RECONNECT,BUTTON_CLASS,BUTTON|0x08000000,[170,292,80,15],"Reconnect");
-        item(LOGS,BUTTON_CLASS,BUTTON,[254,292,49,15],"Logs");
-        item(CANCEL,BUTTON_CLASS,BUTTON,[307,292,48,15],"Quit");
-        item(HIDE,BUTTON_CLASS,BUTTON,[10,313,91,15],"Hide to tray");
-        item(LOGIN,BUTTON_CLASS,CHECK,[110,313,245,15],"Open CatPlay at Windows login");
-        item(READINESS,BUTTON_CLASS,BUTTON,[10,333,105,15],"Check readiness");
-        item(FORGET_PHONE,BUTTON_CLASS,BUTTON,[121,333,95,15],"Forget phone");
-        item(PHONE_PREFERENCES,BUTTON_CLASS,BUTTON,[222,333,133,15],"Phone preferences...");
+        item(BROWSE_MFI,BUTTON_CLASS,BUTTON,[288,282,67,17],"Browse...");
+        item(BROWSE_STATE,BUTTON_CLASS,BUTTON,[288,300,67,17],"Browse...");
+
+        // Actions: explicit start/stop/reconnect, then secondary actions.
+        item(START,BUTTON_CLASS,BUTTON|1,[10,321,85,14],"Save and connect");
+        item(STOP,BUTTON_CLASS,BUTTON|0x08000000,[100,321,65,14],"Disconnect");
+        item(RECONNECT,BUTTON_CLASS,BUTTON|0x08000000,[170,321,80,14],"Reconnect");
+        item(LOGS,BUTTON_CLASS,BUTTON,[254,321,49,14],"Logs");
+        item(CANCEL,BUTTON_CLASS,BUTTON,[307,321,48,14],"Quit");
+        item(READINESS,BUTTON_CLASS,BUTTON,[10,338,100,14],"Check readiness");
+        item(HIDE,BUTTON_CLASS,BUTTON,[115,338,85,14],"Hide to tray");
+        item(LOGIN,BUTTON_CLASS,CHECK,[205,338,150,14],"Open CatPlay at Windows login");
         drop(item);
         v[4] = count;
         if v.len()%2!=0 {v.push(0);}
@@ -1044,6 +1089,11 @@ mod native {
         }
     }
 
+    fn reconnect(h: HWND) {
+        let result=CURRENT.with(|cell| cell.borrow_mut().as_mut().and_then(|d|d.running.as_mut()).map(|r|r.reconnect()));
+        if let Some(Err(e))=result{alert(h,&format!("Reconnect request failed: {e}"));}
+    }
+
     fn tray_command(h: HWND, command: u32) {
         use windows::core::w;
         if LOG_VIEWER.with(|cell| cell.borrow().is_some()) || NESTED_MODAL.with(|m| m.get()) {
@@ -1052,22 +1102,26 @@ mod native {
         if command == win::WM_LBUTTONUP || command == win::WM_LBUTTONDBLCLK {
             tray::show(h);
         } else if command == win::WM_RBUTTONUP {
-            let (can_start, can_stop) = CURRENT.with(|cell| {
-                cell.borrow().as_ref().map_or((false, false), |d| (
-                    d.running.is_none() && d.preparing.is_none() && !d.closing,
-                    d.running.as_ref().is_some_and(|r| r.stopping.is_none())
-                        || d.preparing.is_some() && !d.cancel_prepare,
-                ))
+            let actions = CURRENT.with(|cell| {
+                cell.borrow().as_ref().map_or(ActionState::default(), |d| ActionState {
+                    running: d.running.is_some(),
+                    stopping: d.running.as_ref().is_some_and(|r| r.stopping.is_some()),
+                    preparing: d.preparing.is_some(),
+                    cancel_prepare: d.cancel_prepare,
+                    closing: d.closing,
+                })
             });
             match tray::menu(h, &[
                 (SHOW, true, w!("Show receiver setup")),
-                (START, can_start, w!("Start receiver")),
-                (STOP, can_stop, w!("Stop receiver")),
+                (START, actions.can_start(), w!("Start receiver")),
+                (STOP, actions.can_stop(), w!("Stop receiver")),
+                (RECONNECT, actions.can_reconnect(), w!("Reconnect receiver")),
                 (CANCEL, true, w!("Quit CatPlay")),
             ]) {
                 Ok(SHOW) => tray::show(h),
                 Ok(START) => { tray::show(h); start(h); }
                 Ok(STOP) => stop(h, false),
+                Ok(RECONNECT) => { tray::show(h); reconnect(h); }
                 Ok(CANCEL) => stop(h, true),
                 _ => {}
             }
@@ -1146,11 +1200,7 @@ mod native {
                 }
                 CANCEL => {stop(h,true);1}
                 STOP => {stop(h,false);1}
-                RECONNECT => {
-                    let result=CURRENT.with(|cell|cell.borrow_mut().as_mut().and_then(|d|d.running.as_mut()).map(|r|r.reconnect()));
-                    if let Some(Err(e))=result{alert(h,&format!("Reconnect request failed: {e}"));}
-                    1
-                }
+                RECONNECT => {reconnect(h);1}
                 LOGS => {
                     if CURRENT.with(|cell| cell.borrow().as_ref().is_none_or(|d| d.closing)) {
                         return 1;
@@ -2058,6 +2108,26 @@ mod tests {
         assert_eq!(watch.tick(ChildPoll::Exited(false),t0+Duration::from_secs(1)),ChildTick::Exited(false));
         assert_eq!(watch.tick(ChildPoll::Exited(true),t0+Duration::from_secs(2)),ChildTick::Exited(true));
         assert_eq!(watch.tick(ChildPoll::Unavailable,t0+Duration::from_secs(3)),ChildTick::Unconfirmed);
+    }
+
+    #[test]
+    fn tray_actions_mirror_dialog_button_enable_matrix() {
+        let idle=ActionState::default();
+        assert!(idle.can_start() && !idle.can_stop() && !idle.can_reconnect());
+        // Live receiver: start disabled; stop and reconnect available.
+        let running=ActionState{running:true,..Default::default()};
+        assert!(!running.can_start() && running.can_stop() && running.can_reconnect());
+        // Teardown in progress: nothing may be restarted or reconnected.
+        let stopping=ActionState{running:true,stopping:true,..Default::default()};
+        assert!(!stopping.can_start() && !stopping.can_stop() && !stopping.can_reconnect());
+        // Preflight: stop cancels it, reconnect waits for the outcome.
+        let preparing=ActionState{preparing:true,..Default::default()};
+        assert!(!preparing.can_start() && preparing.can_stop() && !preparing.can_reconnect());
+        let cancelling=ActionState{preparing:true,cancel_prepare:true,..Default::default()};
+        assert!(!cancelling.can_stop());
+        // A closing dialog exposes no restart or reconnect.
+        let closing=ActionState{running:true,closing:true,..Default::default()};
+        assert!(!closing.can_start() && !closing.can_reconnect());
     }
 
     #[test]
