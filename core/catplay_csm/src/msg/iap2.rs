@@ -2931,27 +2931,27 @@ packet_type! {
     strings = Iap2String;
     pub struct IdentificationInformation: 0x1D01 {
         #[csm_id(0)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall match the accessory's markings and packaging. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub name: CsmString,
         #[csm_id(1)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall match the accessory's markings and packaging. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub model_identifier: CsmString,
         #[csm_id(2)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall match the accessory's markings and packaging. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub manufacturer: CsmString,
         #[csm_id(3)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall match the accessory's markings and packaging. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub serial_number: CsmString,
         #[csm_id(4)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall uniquely reflect the current revision of the accessory's firmware. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub firmware_version: CsmString,
         #[csm_id(5)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall uniquely reflect the current revision of the accessory's hardware. An empty string is not allowed. Will appear in Settings > General > About > '[Name]' when the accessory is connected.
         pub hardware_version: CsmString,
         #[csm_id(6)]
@@ -2965,10 +2965,10 @@ packet_type! {
         /// The exhaustive set of unique messages this accessory expects to receive. This set is expressed as an array of uint16 message identifiers.
         pub messages_received_from_device: u16,
         #[csm_id(8)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         pub power_providing_capability: PowerProvidingCapability,
         #[csm_id(9)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Maximum current drawn by accessory from Accessory Power pin in mA. Shall be 0 if accessory does not draw power from the device.
         pub maximum_current_drawn_from_device: u16,
         #[csm_id(10)]
@@ -2979,7 +2979,7 @@ packet_type! {
         /// Team ID assigned by the Apple Developer Program. See featureAppMatch.
         pub app_match_team_id: CsmString,
         #[csm_id(12)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// The accessory's current active language setting. Shall be one of the supported languages.
         pub current_language: CsmString,
         #[csm_id(13)]
@@ -3029,7 +3029,7 @@ packet_type! {
         #[csm_count(zero_or_more)]
         pub road_object_detection_component: RoadObjectDetectionComponent,
         #[csm_id(34)]
-        #[csm_count(one)]
+        #[csm_count(optional)]
         /// Shall match the accessory's 16 character Product Plan UID. The UID is different from the Product Plan ID. An empty string is not allowed.
         pub product_plan_uid: CsmString,
         #[csm_id(35)]

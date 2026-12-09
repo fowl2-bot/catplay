@@ -277,3 +277,104 @@ fn merge_playback_attributes(current: &mut NowPlayingUpdatePlaybackAttributes, u
         current.playback_queue_list_content_transfer = CsmFlag::Yes;
     }
 }
+
+impl IdentificationInformation {
+    pub fn strip_rejected(&mut self, rejected: &IdentificationRejected) {
+        if rejected.name == CsmFlag::Yes {
+            self.name = None;
+        }
+        if rejected.model_identifier == CsmFlag::Yes {
+            self.model_identifier = None;
+        }
+        if rejected.manufacturer == CsmFlag::Yes {
+            self.manufacturer = None;
+        }
+        if rejected.serial_number == CsmFlag::Yes {
+            self.serial_number = None;
+        }
+        if rejected.firmware_version == CsmFlag::Yes {
+            self.firmware_version = None;
+        }
+        if rejected.hardware_version == CsmFlag::Yes {
+            self.hardware_version = None;
+        }
+        if let Some(rejected_ids) = &rejected.messages_sent_by_accessory {
+            let rejected: Vec<u16> = rejected_ids.to_vec();
+            self.messages_sent_by_accessory.retain(|id| !rejected.contains(id));
+        }
+        if let Some(rejected_ids) = &rejected.messages_received_from_device {
+            let rejected: Vec<u16> = rejected_ids.to_vec();
+            self.messages_received_from_device.retain(|id| !rejected.contains(id));
+        }
+        if rejected.power_providing_capability == CsmFlag::Yes {
+            self.power_providing_capability = None;
+        }
+        if rejected.maximum_current_drawn_from_device == CsmFlag::Yes {
+            self.maximum_current_drawn_from_device = None;
+        }
+        if rejected.supported_external_accessory_protocol == CsmFlag::Yes {
+            self.supported_external_accessory_protocol.clear();
+        }
+        if rejected.app_match_team_id == CsmFlag::Yes {
+            self.app_match_team_id = None;
+        }
+        if rejected.current_language == CsmFlag::Yes {
+            self.current_language = None;
+        }
+        if rejected.supported_language == CsmFlag::Yes {
+            self.supported_language.clear();
+        }
+        if rejected.uart_transport_component == CsmFlag::Yes {
+            self.uart_transport_component = None;
+        }
+        if rejected.usb_device_transport_component == CsmFlag::Yes {
+            self.usb_device_transport_component = None;
+        }
+        if rejected.usb_host_transport_component == CsmFlag::Yes {
+            self.usb_host_transport_component = None;
+        }
+        if rejected.bluetooth_transport_component == CsmFlag::Yes {
+            self.bluetooth_transport_component.clear();
+        }
+        if rejected.iap2_hid_component.iter().any(|f| *f == CsmFlag::Yes) {
+            self.iap2_hid_component.clear();
+        }
+        if rejected.vehicle_information_component == CsmFlag::Yes {
+            self.vehicle_information_component = None;
+        }
+        if rejected.vehicle_status_component == CsmFlag::Yes {
+            self.vehicle_status_component = None;
+        }
+        if rejected.location_information_component == CsmFlag::Yes {
+            self.location_information_component = None;
+        }
+        if rejected.usb_host_hid_component.iter().any(|f| *f == CsmFlag::Yes) {
+            self.usb_host_hid_component.clear();
+        }
+        if rejected.wireless_car_play_transport_component.iter().any(|f| *f == CsmFlag::Yes) {
+            self.wireless_car_play_transport_component.clear();
+        }
+        if rejected.ble_transport_component == CsmFlag::Yes {
+            self.ble_transport_component = None;
+        }
+        if rejected.bluetooth_hid_component == CsmFlag::Yes {
+            self.bluetooth_hid_component = None;
+        }
+        if rejected.route_guidance_display_component.iter().any(|f| *f == CsmFlag::Yes) {
+            self.route_guidance_display_component.clear();
+        }
+        if rejected.road_object_detection_component.iter().any(|f| *f == CsmFlag::Yes) {
+            self.road_object_detection_component.clear();
+        }
+        if rejected.product_plan_uid == CsmFlag::Yes {
+            self.product_plan_uid = None;
+        }
+        if rejected.maximum_current_drawn_in_uhpm.is_some() {
+            self.maximum_current_drawn_in_uhpm = None;
+        }
+        if rejected.power_during_sleep == CsmFlag::Yes {
+            self.power_during_sleep = None;
+        }
+    }
+}
+

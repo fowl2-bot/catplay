@@ -43,11 +43,11 @@ fn test_risky_packets() {
     assert_packet(
         &mut snap,
         &IdentificationInformation {
-            name: "Name".into(),
-            model_identifier: "Model".into(),
-            manufacturer: "Manufacturer".into(),
-            serial_number: "Serial".into(),
-            firmware_version: "FirmwareVersion".into(),
+            name: Some("Name".into()),
+            model_identifier: Some("Model".into()),
+            manufacturer: Some("Manufacturer".into()),
+            serial_number: Some("Serial".into()),
+            firmware_version: Some("FirmwareVersion".into()),
             messages_sent_by_accessory: CsmPacked::from(vec![
                 AccessoryWiFiConfigurationInformation::PACKET_ID,
                 StartNowPlayingUpdates::PACKET_ID,
