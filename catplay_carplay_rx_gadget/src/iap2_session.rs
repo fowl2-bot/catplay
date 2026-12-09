@@ -28,6 +28,7 @@ pub struct CarPlayServerSession {
     start: Instant,
 
     id: IdentificationInformation,
+    identification_retried: bool,
     wifi: Option<AccessoryWiFiConfigurationInformation>,
 
     now_playing: Option<NowPlayingUpdate>,
@@ -241,6 +242,7 @@ impl CarPlayServerSession {
                 mfi,
                 start: Instant::now(),
                 id: Self::id(&identity),
+                identification_retried: false,
                 wifi: Self::wifi(&identity),
                 identity,
                 now_playing: None,
@@ -499,7 +501,7 @@ impl CsmSession for CarPlayServerSession {
         let mut accepted = false;
         let mut responded_to_wifi = false;
 
-        if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &self.id).await? {
+        if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &mut self.id, &mut self.identification_retried).await? {
             debug!("Handled id");
             if accepted { handshake_trace("identification_accepted"); }
             return Ok(());
