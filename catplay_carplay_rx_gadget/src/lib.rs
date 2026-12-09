@@ -3,12 +3,14 @@ mod carkit_stream;
 #[cfg(feature = "usb-host")]
 pub use carkit_stream::CarkitStream;
 mod iap2_session;
+pub mod location;
 #[cfg(feature = "usb")]
 mod server;
 mod server_wireless;
 mod wireless_identity;
 
 pub use iap2_session::*;
+pub use location::{GprmcStatus, LocationError, SyntheticGnssFix};
 #[cfg(feature = "usb")]
 pub use server::*;
 pub use server_wireless::*;
