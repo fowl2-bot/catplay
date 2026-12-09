@@ -1461,6 +1461,9 @@ mod native {
     const LOG_EXPORT_ID: i32 = 125;
     const LOG_REFRESH_ID: i32 = 126;
     const LOG_COMPONENT: i32 = 127;
+    const LOG_SEARCH_LABEL: i32 = 128;
+    const LOG_COMPONENT_LABEL: i32 = 129;
+    const PICKER_PROMPT: i32 = 130;
 
     fn log_template() -> Vec<u32> {
         let mut words = Vec::new();
@@ -1470,22 +1473,22 @@ mod native {
         words.extend(wide("CatPlay - Receiver logs"));
         words.push(9);
         words.extend(wide("Segoe UI"));
-        control(&mut words, -1, STATIC, CHILD, [8, 8, 30, 10], "Search:");
+        control(&mut words, LOG_SEARCH_LABEL, STATIC, CHILD, [8, 8, 30, 10], "Search:");
         control(&mut words, LOG_SEARCH, EDIT_CLASS, EDIT, [40, 6, 104, 14], "");
-        control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [148, 6, 64, 14], "Level: Normal");
-        control(&mut words, -1, STATIC, CHILD, [216, 8, 52, 10], "Component:");
+        control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [148, 6, 72, 14], "Level: Normal");
+        control(&mut words, LOG_COMPONENT_LABEL, STATIC, CHILD, [216, 8, 52, 10], "Component:");
         control_named(&mut words, LOG_COMPONENT, "COMBOBOX",
             CHILD | TAB | 0x0003 /*CBS_DROPDOWNLIST*/ | 0x00200000 /*WS_VSCROLL*/,
             [270, 6, 108, 120], "");
         control(&mut words, LOG_PAUSE, BUTTON_CLASS, BUTTON, [382, 6, 50, 14], "Pause");
-        control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [436, 6, 48, 14], "Refresh");
+        control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [436, 6, 56, 14], "Refresh");
         control_named(&mut words, LOG_LIST, "SysListView32",
             CHILD | TAB | 0x0001 /*LVS_REPORT*/ | 0x1000 /*LVS_OWNERDATA*/ | 0x0008 /*LVS_SHOWSELALWAYS*/ | 0x00800000 /*WS_BORDER*/,
             [8, 26, 544, 244], "");
-        control(&mut words, LOG_COPY, BUTTON_CLASS, BUTTON, [8, 278, 48, 14], "Copy");
-        control(&mut words, LOG_CLEAR, BUTTON_CLASS, BUTTON, [60, 278, 62, 14], "Clear view");
-        control(&mut words, LOG_FOLDER_ID, BUTTON_CLASS, BUTTON, [126, 278, 78, 14], "Open log folder");
-        control(&mut words, LOG_EXPORT_ID, BUTTON_CLASS, BUTTON, [208, 278, 100, 14], "Export safe summary");
+        control(&mut words, LOG_COPY, BUTTON_CLASS, BUTTON, [8, 278, 54, 14], "Copy");
+        control(&mut words, LOG_CLEAR, BUTTON_CLASS, BUTTON, [66, 278, 74, 14], "Clear view");
+        control(&mut words, LOG_FOLDER_ID, BUTTON_CLASS, BUTTON, [144, 278, 96, 14], "Open log folder");
+        control(&mut words, LOG_EXPORT_ID, BUTTON_CLASS, BUTTON, [244, 278, 118, 14], "Export safe summary");
         control(&mut words, CANCEL, BUTTON_CLASS, BUTTON, [494, 278, 58, 14], "Close");
         if words.len() % 2 != 0 { words.push(0); }
         words.chunks_exact(2).map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16)).collect()
@@ -1711,6 +1714,38 @@ mod native {
         }
     }
 
+    fn text_width_px(hwnd: HWND, text: &str) -> i32 {
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject};
+            use windows::Win32::Foundation::SIZE;
+            let hdc = GetDC(hwnd);
+            if hdc.0.is_null() { return text.chars().count() as i32 * 7; }
+            let font = win::SendMessageW(hwnd, 0x0031 /*WM_GETFONT*/, WPARAM(0), LPARAM(0));
+            let old = if font.0 != 0 {
+                Some(SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0 as _)))
+            } else { None };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+            if let Some(prev) = old { let _ = SelectObject(hdc, prev); }
+            let _ = ReleaseDC(hwnd, hdc);
+            size.cx.max(0)
+        }
+    }
+
+    fn window_text(hwnd: HWND) -> String {
+        let len = unsafe { win::GetWindowTextLengthW(hwnd) };
+        let mut buf = vec![0u16; (len.max(0) as usize) + 1];
+        let n = unsafe { win::GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..n]).into_owned()
+    }
+
+    fn control_text_width_px(parent: HWND, id: i32, fallback_chars: i32) -> i32 {
+        let Ok(c) = (unsafe { win::GetDlgItem(parent, id) }) else { return fallback_chars * 7; };
+        let text = window_text(c);
+        if text.is_empty() { fallback_chars * 7 } else { text_width_px(c, &text) }
+    }
+
     fn layout_log_view(h: HWND) {
         unsafe {
             let mut rc = windows::Win32::Foundation::RECT::default();
@@ -1718,18 +1753,59 @@ mod native {
             let w = (rc.right - rc.left).max(0);
             let ht = (rc.bottom - rc.top).max(0);
             let margin = 8;
-            let top_h = 18;
-            let bottom_h = 18;
-            let list_top = margin + top_h + 6;
+            let gap = 6;
+            let top_h = 22;
+            let bottom_h = 24;
+            let btn_pad = 18; // horizontal padding inside a button (px)
+
+            // Top row: [Search:] [edit] [Level btn] [Component:] [combo] [Pause] [Refresh]
+            let search_label_w = (control_text_width_px(h, LOG_SEARCH_LABEL, 6) + 4).max(30);
+            let filter_w = (control_text_width_px(h, LOG_FILTER, 11) + btn_pad).max(72);
+            let component_label_w = (control_text_width_px(h, LOG_COMPONENT_LABEL, 9) + 4).max(52);
+            let pause_w = (control_text_width_px(h, LOG_PAUSE, 5) + btn_pad).max(56);
+            let refresh_w = (control_text_width_px(h, LOG_REFRESH_ID, 6) + btn_pad).max(56);
+            let right_w = pause_w + gap + refresh_w;
+
+            let mut x = margin;
+            if let Ok(c) = win::GetDlgItem(h, LOG_SEARCH_LABEL) { let _ = win::MoveWindow(c, x, margin + 2, search_label_w, top_h - 4, true); }
+            x += search_label_w + 2;
+            let search_w = ((w - margin * 2) / 6).clamp(90, 180);
+            if let Ok(c) = win::GetDlgItem(h, LOG_SEARCH) { let _ = win::MoveWindow(c, x, margin - 1, search_w, top_h, true); }
+            x += search_w + gap;
+            if let Ok(c) = win::GetDlgItem(h, LOG_FILTER) { let _ = win::MoveWindow(c, x, margin - 1, filter_w, top_h, true); }
+            x += filter_w + gap;
+            if let Ok(c) = win::GetDlgItem(h, LOG_COMPONENT_LABEL) { let _ = win::MoveWindow(c, x, margin + 2, component_label_w, top_h - 4, true); }
+            x += component_label_w + 2;
+            let combo_w = (w - margin - right_w - x - gap).max(70);
+            if let Ok(c) = win::GetDlgItem(h, LOG_COMPONENT) { let _ = win::MoveWindow(c, x, margin - 1, combo_w, 140 /*dropdown list height*/, true); }
+            let pause_x = w - margin - right_w;
+            if let Ok(c) = win::GetDlgItem(h, LOG_PAUSE) { let _ = win::MoveWindow(c, pause_x, margin - 1, pause_w, top_h, true); }
+            if let Ok(c) = win::GetDlgItem(h, LOG_REFRESH_ID) { let _ = win::MoveWindow(c, pause_x + pause_w + gap, margin - 1, refresh_w, top_h, true); }
+
+            let list_top = margin + top_h + 8;
+            // Bottom row: action buttons sized to text, Close right-aligned.
+            // If buttons don't fit on one row, keep them on one row but shrink gap to 2 (better than clipping).
+            let copy_w = (control_text_width_px(h, LOG_COPY, 4) + btn_pad).max(48);
+            let clear_w = (control_text_width_px(h, LOG_CLEAR, 10) + btn_pad).max(70);
+            let folder_w = (control_text_width_px(h, LOG_FOLDER_ID, 12) + btn_pad).max(90);
+            let export_w = (control_text_width_px(h, LOG_EXPORT_ID, 17) + btn_pad).max(110);
+            let close_w = (control_text_width_px(h, CANCEL, 5) + btn_pad).max(58);
+            let buttons_total = copy_w + clear_w + folder_w + export_w + close_w + gap * 4;
+            let use_gap = if buttons_total + margin * 2 <= w { gap } else { 2 };
             let list_h = (ht - list_top - bottom_h - margin - 6).max(40);
             let _ = win::MoveWindow(log_list(h), margin, list_top, (w - margin * 2).max(80), list_h, true);
             let y = list_top + list_h + 6;
-            for (id, x, bw) in [(LOG_COPY, 8, 48), (LOG_CLEAR, 60, 62), (LOG_FOLDER_ID, 126, 78), (LOG_EXPORT_ID, 208, 100)] {
-                if let Ok(c) = win::GetDlgItem(h, id) { let _ = win::MoveWindow(c, x, y, bw, bottom_h, true); }
+            let mut bx = margin;
+            for (id, bw) in [(LOG_COPY, copy_w), (LOG_CLEAR, clear_w), (LOG_FOLDER_ID, folder_w), (LOG_EXPORT_ID, export_w)] {
+                if let Ok(c) = win::GetDlgItem(h, id) { let _ = win::MoveWindow(c, bx, y, bw, bottom_h, true); }
+                bx += bw + use_gap;
             }
-            if let Ok(c) = win::GetDlgItem(h, CANCEL) { let _ = win::MoveWindow(c, (w - 66).max(8), y, 58, bottom_h, true); }
+            let close_x = (w - margin - close_w).max(bx);
+            if let Ok(c) = win::GetDlgItem(h, CANCEL) { let _ = win::MoveWindow(c, close_x, y, close_w, bottom_h, true); }
+
             use windows::Win32::UI::Controls::{LVCOLUMNW, LVCF_WIDTH};
-            let col_w = (w - margin*2 - 90 - 60 - 110 - 24).max(120);
+            let fixed_cols = 90 + 60 + 110;
+            let col_w = (w - margin * 2 - fixed_cols - 24).max(120);
             let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: col_w, ..Default::default() };
             let _ = win::SendMessageW(log_list(h), 0x1000 + 96 /*LVM_SETCOLUMNW*/, WPARAM(3), LPARAM(&col as *const _ as isize));
         }
@@ -1750,6 +1826,28 @@ mod native {
                 sync_log_view(h, true);
                 unsafe { let _ = win::SetTimer(h, 2, 250, None); }
                 return 1;
+            }
+            win::WM_GETMINMAXINFO => {
+                let mmi = unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
+                // Compute minimum width from measured button text so scaled DPI / longer labels don't clip.
+                let margin = 8;
+                let gap = 6;
+                let btn_pad = 18;
+                let copy_w = (control_text_width_px(h, LOG_COPY, 4) + btn_pad).max(48);
+                let clear_w = (control_text_width_px(h, LOG_CLEAR, 10) + btn_pad).max(70);
+                let folder_w = (control_text_width_px(h, LOG_FOLDER_ID, 12) + btn_pad).max(90);
+                let export_w = (control_text_width_px(h, LOG_EXPORT_ID, 17) + btn_pad).max(110);
+                let close_w = (control_text_width_px(h, CANCEL, 5) + btn_pad).max(58);
+                let bottom = margin + copy_w + gap + clear_w + gap + folder_w + gap + export_w + gap + close_w + margin;
+                let search_label_w = (control_text_width_px(h, LOG_SEARCH_LABEL, 6) + 4).max(30);
+                let filter_w = (control_text_width_px(h, LOG_FILTER, 11) + btn_pad).max(72);
+                let component_label_w = (control_text_width_px(h, LOG_COMPONENT_LABEL, 9) + 4).max(52);
+                let pause_w = (control_text_width_px(h, LOG_PAUSE, 5) + btn_pad).max(56);
+                let refresh_w = (control_text_width_px(h, LOG_REFRESH_ID, 6) + btn_pad).max(56);
+                let top = margin + search_label_w + 2 + 90 + gap + filter_w + gap + component_label_w + 2 + 70 + gap + pause_w + gap + refresh_w + margin;
+                mmi.ptMinTrackSize.x = bottom.max(top).max(520);
+                mmi.ptMinTrackSize.y = 260;
+                return 0;
             }
             win::WM_SIZE => { layout_log_view(h); return 0; }
             win::WM_TIMER => { if w.0 == 2 { sync_log_view(h, false); } return 1; }
@@ -2008,7 +2106,33 @@ mod native {
         empty_hint: String,
     }
     thread_local! { static LIST_PICKER: RefCell<Option<ListPicker>> = const { RefCell::new(None) }; }
-    unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,_:LPARAM)->isize {
+    fn layout_picker(h: HWND) {
+        unsafe {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if win::GetClientRect(h, &mut rc).is_err() { return; }
+            let w = (rc.right - rc.left).max(0);
+            let ht = (rc.bottom - rc.top).max(0);
+            let margin = 10;
+            let gap = 8;
+            let btn_h = 22;
+            let btn_pad = 18;
+            let ok_w = (control_text_width_px(h, START, 7) + btn_pad).max(72);
+            let cancel_w = (control_text_width_px(h, CANCEL, 6) + btn_pad).max(64);
+            let prompt_h = 28;
+            if let Ok(c) = win::GetDlgItem(h, PICKER_PROMPT) { let _ = win::MoveWindow(c, margin, 8, (w - margin * 2).max(80), prompt_h, true); }
+            let list_top = 8 + prompt_h + 4;
+            let list_h = (ht - list_top - btn_h - margin - 6).max(50);
+            if let Ok(c) = win::GetDlgItem(h, PHONE_LIST) { let _ = win::MoveWindow(c, margin, list_top, (w - margin * 2).max(80), list_h, true); }
+            let y = list_top + list_h + 6;
+            let total = ok_w + gap + cancel_w;
+            let mut x = (w - margin - total).max(margin);
+            if let Ok(c) = win::GetDlgItem(h, START) { let _ = win::MoveWindow(c, x, y, ok_w, btn_h, true); }
+            x += ok_w + gap;
+            if let Ok(c) = win::GetDlgItem(h, CANCEL) { let _ = win::MoveWindow(c, x, y, cancel_w, btn_h, true); }
+        }
+    }
+
+    unsafe extern "system" fn phone_proc(h: HWND,msg:u32,w:WPARAM,l:LPARAM)->isize {
         match msg {
             win::WM_INITDIALOG => {
                 tray::set_window_icon(h);
@@ -2022,8 +2146,16 @@ mod native {
                     alert(h,"Could not populate the selection list.");
                     unsafe{let _=win::EndDialog(h,0);}
                 }
+                layout_picker(h);
                 1
             }
+            win::WM_GETMINMAXINFO => {
+                let mmi = unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
+                mmi.ptMinTrackSize.x = 320;
+                mmi.ptMinTrackSize.y = 220;
+                return 0;
+            }
+            win::WM_SIZE => { layout_picker(h); return 0; }
             win::WM_TIMER=>{if catplay_desktop::bootstrap::shutdown_requested(){unsafe{let _=win::EndDialog(h,0);}}1}
             win::WM_DESTROY=>{unsafe{let _=win::KillTimer(h,2);}1}
             win::WM_COMMAND if w.0 >> 16 == 0 => match (w.0 & 0xffff) as i32 {
@@ -2055,12 +2187,13 @@ mod native {
     ) -> Result<Option<usize>, Box<dyn Error>> {
         let _modal = ModalGuard::enter(parent != HWND::default());
         let mut v=Vec::new();
-        dword(&mut v,0x80c808c0);dword(&mut v,0);
+        dword(&mut v,0x80c808c0 | 0x00040000 /*WS_THICKFRAME*/);dword(&mut v,0);
         v.extend([4,0,0,280,160,0,0]);v.extend(wide(title));
         v.push(9);v.extend(wide("Segoe UI"));
-        control(&mut v,-1,STATIC,CHILD,[10,8,260,22],prompt);
+        control(&mut v,PICKER_PROMPT,STATIC,CHILD,[10,8,260,22],prompt);
         control(&mut v,PHONE_LIST,0x83,CHILD|TAB|0x00800000|0x00200000|1,[10,32,260,99],"");
-        control(&mut v,START,BUTTON_CLASS,BUTTON|1,[155,139,62,15],ok_label);
+        // Initial positions; WM_SIZE/WM_INITDIALOG layout adjusts for actual text/DPI.
+        control(&mut v,START,BUTTON_CLASS,BUTTON|1,[145,139,72,15],ok_label);
         control(&mut v,CANCEL,BUTTON_CLASS,BUTTON,[222,139,48,15],"Cancel");
         if v.len()%2!=0{v.push(0);}
         let t:Vec<u32>=v.chunks_exact(2).map(|w|u32::from(w[0])|(u32::from(w[1])<<16)).collect();
