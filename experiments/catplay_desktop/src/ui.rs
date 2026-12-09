@@ -147,7 +147,7 @@ impl PanelLayout {
         let (w,h)=(width.saturating_mul(1000)/scale,height.saturating_mul(1000)/scale);
         let pw=w.min(720).saturating_sub(40).max(280).min(w);
         let ph=h.min(520).saturating_sub(40).max(240).min(h);
-        let rows=(ph.saturating_sub(112)/20).max(1);
+        let rows=(ph.saturating_sub(112+96)/20).max(1);
         Some(Self { scale, x:(w-pw)/2, y:(h-ph)/2, width:pw, height:ph, rows,
             first:selected.saturating_sub(rows-1).min(Field::ALL.len().saturating_sub(rows)) })
     }
@@ -533,6 +533,10 @@ impl SettingsPanel {
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
             Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close | Field::ViewAreaEditor => return UiAction::None,
         }
+        if (self.settings.display_width, self.settings.display_height) != (prev.display_width, prev.display_height) {
+            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+            self.view_area_editor_active = false;
+        }
         if self.settings != prev {
             self.dirty = true;
             if self.settings.allow_hevc != prev.allow_hevc {
@@ -557,6 +561,8 @@ impl SettingsPanel {
                 self.settings.display_width=w;
                 self.settings.display_height=h;
                 self.settings.aspect_ratio=AspectRatio::Native;
+                self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+                self.view_area_editor_active = false;
                 if self.settings==prev { return UiAction::None; }
                 self.dirty=true;
                 self.reconnect_required |= self.settings.reconnect_required_for(&prev);
@@ -1354,18 +1360,53 @@ mod tests {
     fn settings_panel_view_area_editor_ui_mode_wires_actions() {
         let mut p = SettingsPanel::new(DesktopSettings::default());
         p.visible = true;
+        // create a partial (non-full-display) area so moves are observable
+        assert!(p.ensure_view_area_editor());
+        assert!(p.view_area_duplicate());
+        assert!(p.view_area_move(100, 80));
+        assert!(p.view_area_resize(300, 200));
         p.selected = Field::ALL.iter().position(|f| *f == Field::ViewAreaEditor).unwrap();
         assert_eq!(p.handle_key(UiKey::Enter), UiAction::SettingsChanged);
         assert!(p.view_area_editor_active);
         let before = p.view_area_coordinates().unwrap();
         assert_eq!(p.handle_key(UiKey::Right), UiAction::SettingsChanged);
         let after = p.view_area_coordinates().unwrap();
-        assert!(after.0 >= before.0);
+        assert!(after.0 > before.0, "right move should change x");
+        assert_eq!(p.handle_key(UiKey::Tab), UiAction::SettingsChanged);
+        assert_eq!(p.handle_key(UiKey::Enter), UiAction::SettingsChanged);
+        assert_eq!(p.handle_key(UiKey::Space), UiAction::SettingsChanged);
         assert!(p.view_area_status_text().contains("coords="));
         assert_eq!(p.handle_key(UiKey::Escape), UiAction::None);
         assert!(!p.view_area_editor_active);
-        // visible area list rendering does not panic
-        let mut buf = vec![0u32; 640 * 480];
-        p.render(&mut buf, 640, 480);
+
+        // produce an invalid staged state and check visible invalid feedback
+        let editor = p.view_area_editor_mut().unwrap();
+        let idx = editor.selected_index();
+        editor.areas_mut()[idx].width = 801;
+        assert!(editor.validate().is_err());
+        assert!(p.view_area_status_text().contains("invalid:"));
+        // even-dimension/bounds behavior through panel access
+        assert!(!p.view_area_resize(0, 200));
+        assert!(!p.view_area_move(799, 80));
+        // Lab access reports the same invalid feedback
+        let mut lab = crate::lab::Lab::default();
+        assert!(lab.ensure_view_area_editor(800, 480));
+        let le = lab.view_area_editor_mut().unwrap();
+        le.areas_mut()[0].height = 481;
+        assert!(!lab.view_area_validation_ok());
+        assert!(lab.view_area_status_text().contains("invalid:"));
+    }
+
+    #[test]
+    fn settings_panel_view_area_render_shows_rows_insets_hint() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert!(p.ensure_view_area_editor());
+        assert!(p.view_area_set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
+        p.visible = true;
+        let mut buf = vec![0u32; 800 * 480];
+        p.render(&mut buf, 800, 480);
+        // Rendered something non-background in the panel (rows/insets/hint)
+        assert!(buf.iter().any(|&px| px != 0));
     }
 }
+

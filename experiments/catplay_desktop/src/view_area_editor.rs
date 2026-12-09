@@ -77,6 +77,13 @@ impl ViewAreaEditor {
 
     pub fn display_size(&self) -> (u16, u16) { (self.display_width, self.display_height) }
     pub fn areas(&self) -> &[ViewArea] { &self.areas }
+    pub fn areas_mut(&mut self) -> &mut [ViewArea] { &mut self.areas }
+    pub fn set_display_size(&mut self, width: u16, height: u16) -> bool {
+        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 { return false; }
+        self.display_width = width;
+        self.display_height = height;
+        true
+    }
     pub fn selected_index(&self) -> usize { self.selected }
     pub fn safe_insets(&self) -> SafeAreaInsets { self.safe_insets }
     pub fn selected_area(&self) -> &ViewArea { &self.areas[self.selected] }

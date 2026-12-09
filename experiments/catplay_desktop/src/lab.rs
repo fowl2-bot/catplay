@@ -493,6 +493,12 @@ impl Lab {
     }
     pub fn sample(&mut self, s: Sample) {
         self.changed();
+        if let Some(session) = s.session {
+            if let Some(advertised) = session.advertised {
+                let (w, h, _) = advertised.display;
+                let _ = self.ensure_view_area_editor(w, h);
+            }
+        }
         if let Some(prev) = self.history.back().copied() {
             if let (Some(a), Some(b)) = (prev.session, s.session) {
                 if a.connected != b.connected {
