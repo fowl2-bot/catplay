@@ -1,5 +1,7 @@
 use std::{fmt, time::Instant};
 
+// location module is used by tests and future source wiring
+
 use async_trait::async_trait;
 use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
 use catplay_mfi::MfiDeficeRef;
@@ -518,6 +520,47 @@ impl CsmSession for CarPlayServerSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::location;
+    use catplay_iap2_client::{CsmClientHandle, CsmRemote, CsmSessionStatus};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct FakeHandle {
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl FakeHandle {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+        fn sent_count(&self) -> usize {
+            self.sent.lock().unwrap().len()
+        }
+    }
+
+    impl CsmClientHandle for FakeHandle {
+        fn disconnect(&self) {}
+        fn is_server(&self) -> bool { true }
+        fn is_closed(&self) -> bool { false }
+        fn is_downgrade(&self) -> bool { false }
+        fn is_writable(&self) -> bool { true }
+        fn remote(&self) -> &CsmRemote { unimplemented!("not used by location tests") }
+        fn status(&self) -> CsmSessionStatus { unimplemented!("not used by location tests") }
+        fn send(&self, _packet: &dyn catplay_csm::decoder::AsCsmPacket) -> CsmSessionResult<()> {
+            self.sent.lock().unwrap().push("packet".into());
+            Ok(())
+        }
+        fn send_all(&self, packets: &[CsmPacketBox]) -> CsmSessionResult<()> {
+            self.sent.lock().unwrap().extend(packets.iter().map(|_| "packet".into()));
+            Ok(())
+        }
+        fn send_file_reserve(&self) -> Option<u8> { None }
+        fn send_file(&self, _file_id: u8, _file_type: u16, _setup_data: &[u8], _source: Vec<u8>) {}
+    }
+
+    fn test_session(has_gps: bool) -> (CarPlayServerSession, mpsc::UnboundedSender<CarPlayServerSessionEventRx>, mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>) {
+        CarPlayServerSession::new(None, CarPlaySessionIdentity { has_gps, ..Default::default() })
+    }
 
     #[test]
     fn default_usb_and_wireless_identity_do_not_advertise_gnss() {
@@ -536,6 +579,71 @@ mod tests {
             assert_ne!(id.messages_sent_by_accessory, with_source.messages_sent_by_accessory);
             assert_ne!(id.messages_received_from_device, with_source.messages_received_from_device);
         }
+    }
+
+    #[test]
+    fn session_starts_without_gps_subscription() {
+        let (session, _feed_tx, _ev_rx) = test_session(true);
+        assert!(!session.gps_sub);
+        let (session2, _feed_tx2, _ev_rx2) = test_session(false);
+        assert!(!session2.gps_sub);
+    }
+
+    #[test]
+    fn feed_gps_drops_when_not_subscribed_and_sends_when_subscribed() {
+        let (mut session, _feed_tx, _ev_rx) = test_session(true);
+        let handle = FakeHandle::new();
+        let handle_ref: CsmClientHandleRef = handle.clone();
+
+        let gprmc = crate::location::SyntheticGnssFix::synthetic_test_fixture().to_gprmc_sentence().unwrap();
+        let packet = GPRMCDataStatusValuesNotification {
+            gprmc_data_status_value_a: CsmFlag::Yes,
+            gprmc_data_status_value_v: CsmFlag::Yes,
+            gprmc_data_status_value_x: CsmFlag::No,
+        };
+
+        // Not subscribed: must not send.
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet.clone()), handle_ref.clone());
+        assert_eq!(handle.sent_count(), 0);
+
+        // Subscribed: forwards.
+        session.gps_sub = true;
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet), handle_ref.clone());
+        assert_eq!(handle.sent_count(), 1);
+
+        // NMEA feed also forwards only while subscribed.
+        let nmea = LocationInformation { nmea_sentence: vec![gprmc.clone().into()] };
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsNmea(nmea), handle_ref.clone());
+        assert_eq!(handle.sent_count(), 2);
+
+        // Stop subscription: drop again.
+        session.gps_sub = false;
+        let nmea2 = LocationInformation { nmea_sentence: vec![gprmc.into()] };
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsNmea(nmea2), handle_ref);
+        assert_eq!(handle.sent_count(), 2);
+    }
+
+    #[test]
+    fn advertised_location_component_matches_supported_sentences_only() {
+        let id = CarPlayServerSession::id(&CarPlaySessionIdentity { has_gps: true, ..Default::default() });
+        let loc = id.location_information_component.expect("has_gps advertises component");
+        assert_eq!(loc.global_positioning_system_fix_data, CsmFlag::Yes);
+        assert_eq!(loc.recommended_minimum_specific_gps_transit_data, CsmFlag::Yes);
+        assert_eq!(loc.vehicle_speed_data, CsmFlag::Yes);
+        assert_eq!(loc.gps_satellites_in_view, CsmFlag::No);
+        assert_eq!(loc.vehicle_gyro_data, CsmFlag::No);
+        assert_eq!(loc.vehicle_accelerometer_data, CsmFlag::No);
+        assert_eq!(loc.vehicle_heading_data, CsmFlag::No);
+    }
+
+    #[test]
+    fn synthetic_nmea_fixture_is_not_real_location_and_is_valid() {
+        let fix = crate::location::SyntheticGnssFix::synthetic_test_fixture();
+        let gprmc = fix.to_gprmc_sentence().unwrap();
+        assert!(gprmc.starts_with("$GPRMC,"));
+        assert!(crate::location::validate_nmea_sentence(&gprmc).is_ok());
+        // Must not contain a real-looking non-zero coordinate in this synthetic fixture.
+        assert!(gprmc.contains(",0000.0000,N,00000.0000,E,"));
     }
 }
 
