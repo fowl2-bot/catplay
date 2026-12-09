@@ -3,6 +3,7 @@
 
 mod knob;
 mod media_buttons;
+mod media_transport;
 mod proximity;
 mod telephony;
 mod touch_single;
@@ -11,6 +12,7 @@ mod touchpad;
 
 pub use knob::*;
 pub use media_buttons::*;
+pub use media_transport::*;
 pub use proximity::*;
 pub use telephony::*;
 pub use touch_single::*;
