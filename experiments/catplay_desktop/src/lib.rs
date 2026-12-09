@@ -4,6 +4,7 @@ use catplay_hid::TouchScreenSingleReport;
 use std::{collections::VecDeque, time::Instant};
 
 pub mod settings;
+pub mod view_area_editor;
 pub mod diagnostics;
 pub mod input;
 pub mod lab;
