@@ -459,6 +459,7 @@ pub struct Lab {
     pending: Option<(Command, u64, u64, Receipt)>,
     touch_target: (u16, u16),
     touch_hold: Option<(u64, (u16, u16), u64)>,
+    view_area_editor: Option<crate::view_area_editor::ViewAreaEditor>,
 }
 impl Default for Lab {
     fn default() -> Self {
@@ -479,6 +480,7 @@ impl Default for Lab {
             pending: None,
             touch_target: (500, 500),
             touch_hold: None,
+            view_area_editor: None,
         }
     }
 }
@@ -551,6 +553,18 @@ impl Lab {
         self.visible = !self.visible;
         self.offset = 0;
         self.changed();
+    }
+    pub fn view_area_editor(&self) -> Option<&crate::view_area_editor::ViewAreaEditor> {
+        self.view_area_editor.as_ref()
+    }
+    pub fn view_area_editor_mut(&mut self) -> Option<&mut crate::view_area_editor::ViewAreaEditor> {
+        self.view_area_editor.as_mut()
+    }
+    pub fn ensure_view_area_editor(&mut self, width: u16, height: u16) -> bool {
+        if self.view_area_editor.is_none() {
+            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(width, height);
+        }
+        self.view_area_editor.is_some()
     }
     pub fn navigate(&mut self, direction: i32) {
         self.select_page((self.page as i32 + direction).rem_euclid(Page::ALL.len() as i32) as usize);
@@ -1421,6 +1435,20 @@ mod tests {
         assert_eq!(entries.len(), TIMELINE_CAPACITY);
         assert_eq!(entries.first().unwrap().sequence, 3);
         assert_eq!(entries.last().unwrap().sequence, TIMELINE_CAPACITY as u64 + 2);
+    }
+    #[test]
+    fn view_area_editor_stages_geometry_in_lab() {
+        let mut lab = Lab::default();
+        assert!(lab.ensure_view_area_editor(800, 480));
+        let editor = lab.view_area_editor_mut().unwrap();
+        assert!(editor.duplicate_selected());
+        assert!(editor.rename_selected("Navigation"));
+        assert!(editor.move_selected(100, 80));
+        assert!(editor.resize_selected(300, 200));
+        assert!(editor.set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
+        assert_eq!(editor.selected_coordinates(), (100, 80, 300, 200));
+        assert_eq!(editor.validation_message(), None);
+        assert_eq!(editor.area_count(), 2);
     }
     #[test]
     fn history_is_bounded_and_export_is_typed() {

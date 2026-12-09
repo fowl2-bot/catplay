@@ -80,6 +80,14 @@ impl ViewAreaEditor {
     pub fn selected_index(&self) -> usize { self.selected }
     pub fn safe_insets(&self) -> SafeAreaInsets { self.safe_insets }
     pub fn selected_area(&self) -> &ViewArea { &self.areas[self.selected] }
+    pub fn selected_coordinates(&self) -> (u16, u16, u16, u16) {
+        let a = &self.areas[self.selected];
+        (a.x, a.y, a.width, a.height)
+    }
+    pub fn area_count(&self) -> usize { self.areas.len() }
+    pub fn validation_message(&self) -> Option<&'static str> {
+        self.validate().err()
+    }
 
     /// Validate the complete staged declaration before any caller applies it.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -245,6 +253,16 @@ mod tests {
         assert!(!editor.set_safe_insets(SafeAreaInsets { left: 400, right: 400, ..SafeAreaInsets::default() }));
         assert!(editor.set_safe_insets(SafeAreaInsets { top: 20, right: 40, bottom: 20, left: 40 }));
         assert_eq!(editor.validate(), Ok(()));
+    }
+
+    #[test]
+    fn selected_coordinates_and_validation_message_are_exposed() {
+        let mut editor = ViewAreaEditor::new(800, 480).unwrap();
+        assert_eq!(editor.selected_coordinates(), (0, 0, 800, 480));
+        assert_eq!(editor.area_count(), 1);
+        assert_eq!(editor.validation_message(), None);
+        assert!(!editor.rename_selected("   "));
+        assert_eq!(editor.validation_message(), None);
     }
 
     #[test]

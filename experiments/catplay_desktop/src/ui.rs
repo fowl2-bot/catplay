@@ -175,6 +175,7 @@ pub struct SettingsPanel {
     audio_status: String,
     microphone_state: crate::MicrophoneState,
     control_window_available:bool,
+    view_area_editor: Option<crate::view_area_editor::ViewAreaEditor>,
 }
 
 impl SettingsPanel {
@@ -182,7 +183,7 @@ impl SettingsPanel {
         Self {
             visible: false,
             selected: 0,
-            settings,
+            settings: settings.clone(),
             dirty: false,
             reconnect_required: false,
             active_display: None,
@@ -195,6 +196,7 @@ impl SettingsPanel {
             audio_status: "waiting".into(),
             microphone_state: crate::MicrophoneState::Unavailable,
             control_window_available:false,
+            view_area_editor: crate::view_area_editor::ViewAreaEditor::new(settings.display_width, settings.display_height),
         }
     }
 
@@ -234,6 +236,17 @@ impl SettingsPanel {
     }
 
     pub fn set_control_window_available(&mut self,available:bool){self.control_window_available=available;}
+    pub fn view_area_editor(&self) -> Option<&crate::view_area_editor::ViewAreaEditor> { self.view_area_editor.as_ref() }
+    pub fn view_area_editor_mut(&mut self) -> Option<&mut crate::view_area_editor::ViewAreaEditor> { self.view_area_editor.as_mut() }
+    pub fn ensure_view_area_editor(&mut self) -> bool {
+        if self.view_area_editor.is_none() {
+            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+        }
+        self.view_area_editor.is_some()
+    }
+    pub fn view_area_validation(&self) -> Option<Result<(), &'static str>> {
+        self.view_area_editor.as_ref().map(|e| e.validate())
+    }
 
     pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
         self.microphone_state = state;
@@ -1224,5 +1237,19 @@ mod tests {
         assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
         assert_eq!(p.settings().performance_preset(), None);
         assert_eq!(p.field_value(Field::PerformancePreset), "Custom (q=12)");
+    }
+
+    #[test]
+    fn settings_panel_stages_view_area_editor() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert!(p.ensure_view_area_editor());
+        let e = p.view_area_editor_mut().unwrap();
+        assert!(e.duplicate_selected());
+        assert!(e.rename_selected("Navigation"));
+        assert!(e.move_selected(100, 80));
+        assert!(e.resize_selected(300, 200));
+        assert_eq!(e.selected_coordinates(), (100, 80, 300, 200));
+        assert_eq!(e.validation_message(), None);
+        assert!(p.view_area_validation().unwrap().is_ok());
     }
 }
