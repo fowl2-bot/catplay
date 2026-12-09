@@ -2151,7 +2151,15 @@ mod native {
             }
             win::WM_GETMINMAXINFO => {
                 let mmi = unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
-                mmi.ptMinTrackSize.x = 320;
+                // Measure button/prompt text so high DPI or long localized labels don't clip.
+                let margin = 10;
+                let gap = 8;
+                let btn_pad = 18;
+                let ok_w = (control_text_width_px(h, START, 7) + btn_pad).max(72);
+                let cancel_w = (control_text_width_px(h, CANCEL, 6) + btn_pad).max(64);
+                let prompt_w = (control_text_width_px(h, PICKER_PROMPT, 24) + margin * 2).max(220);
+                let buttons_w = margin + ok_w + gap + cancel_w + margin;
+                mmi.ptMinTrackSize.x = prompt_w.max(buttons_w).max(320);
                 mmi.ptMinTrackSize.y = 220;
                 return 0;
             }
