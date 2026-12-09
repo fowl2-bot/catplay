@@ -1634,8 +1634,11 @@ mod native {
             format!("Level: {}", v.level.label()), if v.follow { "Pause" } else { "Resume" }
         )));
         if let Some((level, pause)) = labels {
-            set(h, LOG_FILTER, &level);
-            set(h, LOG_PAUSE, pause);
+            // Button widths are measured from their text, so a changed label
+            // (filter level, Pause/Resume) must reflow the layout immediately.
+            let level_changed = set_if_changed(h, LOG_FILTER, &level);
+            let pause_changed = set_if_changed(h, LOG_PAUSE, &pause);
+            if level_changed || pause_changed { layout_log_view(h); }
         }
     }
 
@@ -1714,12 +1717,38 @@ mod native {
         }
     }
 
+    /// One character is about four horizontal dialog units; the base unit is
+    /// message-font derived, so this stays DPI/text aware without a device context.
+    fn dialog_base_char_width_px() -> i32 {
+        unsafe { ((win::GetDialogBaseUnits() & 0xffff) as i32).max(1) }
+    }
+
+    /// Average character width for the window's message font, in device pixels.
+    /// Derived from real font metrics (or dialog base units) so estimates scale
+    /// with DPI and the user's text size instead of assuming a fixed 7 px/char.
+    fn avg_char_width_px(hwnd: HWND) -> i32 {
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW};
+            let hdc = GetDC(hwnd);
+            if hdc.0.is_null() { return dialog_base_char_width_px(); }
+            let font = win::SendMessageW(hwnd, 0x0031 /*WM_GETFONT*/, WPARAM(0), LPARAM(0));
+            let old = if font.0 != 0 {
+                Some(SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0 as _)))
+            } else { None };
+            let mut metrics = TEXTMETRICW::default();
+            let measured = GetTextMetricsW(hdc, &mut metrics).as_bool() && metrics.tmAveCharWidth > 0;
+            if let Some(prev) = old { let _ = SelectObject(hdc, prev); }
+            let _ = ReleaseDC(hwnd, hdc);
+            if measured { metrics.tmAveCharWidth } else { dialog_base_char_width_px() }
+        }
+    }
+
     fn text_width_px(hwnd: HWND, text: &str) -> i32 {
         unsafe {
             use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject};
             use windows::Win32::Foundation::SIZE;
             let hdc = GetDC(hwnd);
-            if hdc.0.is_null() { return text.chars().count() as i32 * 7; }
+            if hdc.0.is_null() { return text.chars().count() as i32 * dialog_base_char_width_px(); }
             let font = win::SendMessageW(hwnd, 0x0031 /*WM_GETFONT*/, WPARAM(0), LPARAM(0));
             let old = if font.0 != 0 {
                 Some(SelectObject(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font.0 as _)))
@@ -1734,16 +1763,32 @@ mod native {
     }
 
     fn window_text(hwnd: HWND) -> String {
-        let len = unsafe { win::GetWindowTextLengthW(hwnd) };
-        let mut buf = vec![0u16; (len.max(0) as usize) + 1];
-        let n = unsafe { win::GetWindowTextW(hwnd, &mut buf) } as usize;
-        String::from_utf16_lossy(&buf[..n]).into_owned()
+        let len = unsafe { win::GetWindowTextLengthW(hwnd) }.max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = unsafe { win::GetWindowTextW(hwnd, &mut buf) }.clamp(0, buf.len() as i32) as usize;
+        String::from_utf16_lossy(&buf[..n])
     }
 
     fn control_text_width_px(parent: HWND, id: i32, fallback_chars: i32) -> i32 {
-        let Ok(c) = (unsafe { win::GetDlgItem(parent, id) }) else { return fallback_chars * 7; };
-        let text = window_text(c);
-        if text.is_empty() { fallback_chars * 7 } else { text_width_px(c, &text) }
+        match unsafe { win::GetDlgItem(parent, id) } {
+            Ok(c) => {
+                let text = window_text(c);
+                if text.is_empty() { fallback_chars.max(0) * avg_char_width_px(c) }
+                else { text_width_px(c, &text) }
+            }
+            // WM_GETMINMAXINFO can arrive before the controls exist; measure the
+            // message font instead of assuming a fixed pixel width per character.
+            Err(_) => fallback_chars.max(0) * avg_char_width_px(parent),
+        }
+    }
+
+    /// Update a control's label and report whether it actually changed, so
+    /// callers can reflow the layout only when the measured text changes.
+    fn set_if_changed(h: HWND, id: i32, text: &str) -> bool {
+        let Ok(c) = (unsafe { win::GetDlgItem(h, id) }) else { return false; };
+        if window_text(c) == text { return false; }
+        set(h, id, text);
+        true
     }
 
     fn layout_log_view(h: HWND) {
@@ -1813,7 +1858,7 @@ mod native {
 
     fn pause_follow(h: HWND) {
         LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.follow = false; });
-        set(h, LOG_PAUSE, "Resume");
+        if set_if_changed(h, LOG_PAUSE, "Resume") { layout_log_view(h); }
     }
 
     unsafe extern "system" fn log_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
