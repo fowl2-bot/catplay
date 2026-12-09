@@ -336,11 +336,15 @@ mod native {
     const BUTTON_CLASS: u16 = 0x80;
     const GROUP: u32 = CHILD | 0x7; // BS_GROUPBOX: a visual frame, never a tab stop.
 
-    struct Launch { args: Vec<String>, password: String, managed_hotspot: bool, expected_peer: Option<u64> }
+    struct Launch {
+        args: Vec<String>, password: String, managed_hotspot: bool,
+        expected_peer: Option<u64>, fallback: Option<crate::fallback::Plan>,
+    }
 
     enum Preflight {
         Check,
         Start(String, Option<u64>),
+        ResumeFallback(String, crate::fallback::Plan),
     }
 
     enum Prepared {
@@ -351,6 +355,7 @@ mod native {
         child: Child, input: Option<ChildStdin>, phase: Arc<Mutex<Phase>>,
         stopping: Option<Instant>,
         password: String,
+        fallback: Option<crate::fallback::Plan>,
         advertisement: Arc<Mutex<control::AdvertisementSample>>,
         show_control: Arc<AtomicBool>,
         ring: Arc<Mutex<crate::log_server::Ring>>,
@@ -446,7 +451,13 @@ mod native {
             for (key, value) in super::launch_password_env(launch.managed_hotspot, &launch.password) {
                 cmd.env(key, value);
             }
-            cmd.env_remove(control::EXPECTED_PEER);
+            cmd.env_remove(control::EXPECTED_PEER)
+                .env_remove(control::EXPECTED_PROFILE_ID)
+                .env_remove(control::FALLBACK_ENABLED);
+            if let Some(plan)=&launch.fallback {
+                cmd.env(control::EXPECTED_PROFILE_ID, &plan.current().id);
+                if plan.has_next() { cmd.env(control::FALLBACK_ENABLED, "1"); }
+            }
             if let Some(peer)=launch.expected_peer {
                 cmd.env(control::EXPECTED_PEER,peer.to_string());
             }
@@ -488,9 +499,10 @@ mod native {
                     drain_supervisor_output(stderr, crate::log_server::Stream::Stderr, ring_sink, dirty_sink, phase_sink, advertisement_sink, show_sink, secrets_sink);
                 }).map_err(|e| format!("start supervisor stderr drain thread: {e}"))?;
             }
-            Ok(Self{child,input,phase,stopping:None,password:launch.password,advertisement,show_control,ring,dirty,watch:super::ChildWatch::default()})
+            Ok(Self{child,input,phase,stopping:None,password:launch.password,fallback:launch.fallback,advertisement,show_control,ring,dirty,watch:super::ChildWatch::default()})
         }
         fn stop(&mut self) {
+            if let Some(plan)=self.fallback.as_mut() { plan.cancel(); }
             if self.stopping.is_none() {
                 // EOF is the shutdown request; no blocking write on UI thread.
                 self.input.take();
@@ -498,6 +510,7 @@ mod native {
             }
         }
         fn reconnect(&mut self)->std::io::Result<()> {
+            if let Some(plan)=self.fallback.as_mut() { plan.cancel(); }
             let input=self.input.as_mut().ok_or_else(||std::io::Error::other("Receiver is stopping"))?;
             input.write_all(b"R")?;
             if let Ok(mut sample)=self.advertisement.lock() { sample.clear(); }
@@ -760,7 +773,7 @@ mod native {
         impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
         unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;}
         let _apartment=Apartment;
-        let args = c.args()?;
+        let mut args = c.args()?;
         if c.managed_hotspot {
             crate::wifi_direct::preflight(&c.iface)?;
         } else {
@@ -771,7 +784,10 @@ mod native {
         if signer.read_certificate().map_err(|_| "Cannot read the local MFi certificate. Check the credential files.")?.is_empty() {
             return Err("The local MFi certificate is empty. Select a valid credential directory.".into());
         }
-        let Preflight::Start(manual, expected_peer) = operation else {
+        let (manual, mut expected_peer, mut fallback) = match operation {
+            Preflight::Start(password, expected) => (password, expected, None),
+            Preflight::ResumeFallback(password, plan) => (password, None, Some(plan)),
+            Preflight::Check => {
             let mut report = readiness_report(&c);
             if c.managed_hotspot {
                 report.insert(3, "Phone pairing and AP association require live Start; no radio activation attempted.".into());
@@ -792,27 +808,56 @@ mod native {
             }
             report.insert(3, "Paired phone candidate: OK (at least one candidate available)".into());
             return Ok(Prepared::Checked(report.join("\n")));
+            }
         };
         if c.managed_hotspot {
             if !manual.is_empty() && (!(8..=63).contains(&manual.len()) || !manual.bytes().all(|b| (32..=126).contains(&b))) {
                 return Err("Hotspot passphrase must contain 8-63 printable ASCII bytes".into());
             }
-            return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true, expected_peer: None }));
+            return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true, expected_peer: None, fallback: None }));
         }
-        if let Some(expected)=expected_peer {
-            let name=c.phone_profile.as_deref().ok_or("Switch target missing")?;
-            let paths=catplay_carplay_rx_gadget::WirelessIdentityPaths::new(c.state.as_str());
-            if crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,name)?!=expected {
-                return Err("Switch target identity changed".into());
+        let paths=catplay_carplay_rx_gadget::WirelessIdentityPaths::new(c.state.as_str());
+        if !c.choose_phone && !c.all_paired && c.phone_profile.is_none() && expected_peer.is_none() {
+            let order=crate::phone_profiles::automatic_fallback_order(&paths,&crate::lan::PeerOptions::default())?;
+            if let Some(plan)=fallback.as_mut() {
+                if plan.stopped(true,&order).is_none() {
+                    return Err("Automatic fallback cancelled: phone preferences changed or exhausted".into());
+                }
+            } else if order.len()>1 {
+                let paired=crate::lan::paired_profile_addresses()?;
+                if let Some(candidate)=order.iter().find(|p| paired.contains(&p.address)).cloned() {
+                    fallback=crate::fallback::Plan::new(order,&candidate);
+                }
             }
-            crate::lan::check_profile_ready(&paths,name)?;
+            if let Some(plan)=&fallback {
+                // Keep the persisted setup in automatic mode. Pin only this
+                // child launch to the current saved profile.
+                let candidate=plan.current();
+                if crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,&candidate.name)?!=candidate.address {
+                    return Err("Automatic fallback target identity changed".into());
+                }
+                crate::lan::check_profile_ready(&paths,&candidate.name)?;
+                expected_peer=Some(candidate.address);
+                args.extend(["--phone".into(), candidate.name.clone()]);
+            }
+        } else if fallback.is_some() {
+            return Err("Automatic fallback cancelled by manual selection".into());
+        }
+        if fallback.is_none() {
+            if let Some(expected)=expected_peer {
+                let name=c.phone_profile.as_deref().ok_or("Switch target missing")?;
+                if crate::phone_profiles::lookup_profile_peer_address_readonly(&paths,name)?!=expected {
+                    return Err("Switch target identity changed".into());
+                }
+                crate::lan::check_profile_ready(&paths,name)?;
+            }
         }
         let listener = crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT);
         if listener.blocks_start() {
             return Err(listener.report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT).into());
         }
         let password = crate::wlan_profile::password(&c.iface, &c.ssid, manual)?;
-        Ok(Prepared::Launch(c, Launch { args, password, managed_hotspot: false, expected_peer }))
+        Ok(Prepared::Launch(c, Launch { args, password, managed_hotspot: false, expected_peer, fallback }))
     }
     fn detect(h: HWND) -> Result<(),Box<dyn Error>> {
         use windows::Networking::Connectivity::{NetworkInformation,NetworkConnectivityLevel};
@@ -936,7 +981,7 @@ mod native {
         }
     }
     fn tick(h:HWND) {
-        enum Action {None,Status(&'static str),Exited(bool,bool),Switch(String,String,u64),Failed,Abandoned(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
+        enum Action {None,Status(&'static str),Exited(bool,bool),Switch(String,String,u64),Fallback(crate::fallback::Plan,String),Failed,Abandoned(bool),Cancelled,Prepared(Result<Prepared,String>,PathBuf)}
         let action=CURRENT.with(|cell|{
             let mut cell=cell.borrow_mut();
             let Some(d)=cell.as_mut() else{return Action::None};
@@ -953,11 +998,11 @@ mod native {
             let Some(r)=d.running.as_mut() else{return Action::None};
             // Classify the poll first, then decide; failed polls request stop
             // immediately (EOF shutdown) and are bounded by ChildWatch.
-            enum Outcome {Exited(bool),Running(&'static str),Unconfirmed,Unrecoverable}
+            enum Outcome {Exited(bool,bool),Running(&'static str),Unconfirmed,Unrecoverable}
             let outcome=match r.child.try_wait() {
                 Ok(Some(status))=>{
                     r.watch.tick(super::ChildPoll::Exited(status.success()),Instant::now());
-                    Outcome::Exited(status.success())
+                    Outcome::Exited(status.success(), status.code()==Some(control::FALLBACK_EXIT))
                 },
                 Ok(None)=>{
                     r.watch.tick(super::ChildPoll::Running,Instant::now());
@@ -980,8 +1025,20 @@ mod native {
                 },
             };
             match outcome {
-                Outcome::Exited(success)=>{
+                Outcome::Exited(success, fallback_exit)=>{
+                    let mut next=None;
+                    if fallback_exit && !d.closing && r.stopping.is_none() && !NESTED_MODAL.with(|m| m.get()) {
+                        if let Some(mut plan)=r.fallback.take() {
+                            let peer=plan.current().clone();
+                            if plan.request(&peer,crate::fallback::Attempt::PagingWindowElapsed,false) {
+                                next=Some((plan,r.password.clone()));
+                            }
+                        }
+                    }
                     d.running=None;
+                    if let Some((plan,password))=next {
+                        return Action::Fallback(plan,password);
+                    }
                     if let Some((name,password,address))=d.pending_switch.exited(success,d.closing) {
                         Action::Switch(name,password,address)
                     } else { Action::Exited(success,d.closing) }
@@ -1033,6 +1090,12 @@ mod native {
                     Err(e)=>{controls(h,false,false);receiver_status(h,"Setup check failed. Correct the setup and retry.");alert(h,&e.to_string());},
                 }
             }
+            Action::Fallback(plan,password)=>{
+                let config=CURRENT.with(|cell|cell.borrow().as_ref().map(|d|d.config.clone()));
+                if let Some(config)=config {
+                    begin_preflight_config(h,config,Preflight::ResumeFallback(password,plan));
+                }
+            },
             Action::Switch(name,password,address)=>{
                 let config=CURRENT.with(|cell|cell.borrow().as_ref().map(|d|d.config.clone()));
                 let Some(mut config)=config else{return;};

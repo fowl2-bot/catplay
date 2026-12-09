@@ -34,6 +34,12 @@ impl Plan {
         Some(Self { order, index, armed: true, pending: false })
     }
 
+    pub fn current(&self) -> &Candidate { &self.order[self.index] }
+
+    pub fn has_next(&self) -> bool {
+        self.armed && self.index + 1 < self.order.len()
+    }
+
     pub fn cancel(&mut self) {
         self.armed = false;
         self.pending = false;
