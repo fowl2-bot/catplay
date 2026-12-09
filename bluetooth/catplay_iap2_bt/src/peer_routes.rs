@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct BluetoothPeerRoute {
     peer: MacAddr6,
-    pub(crate) csm: CsmSessionCallback,
+    csm: CsmSessionCallback,
     pub(crate) live: tokio::sync::watch::Sender<bool>,
+    active: Arc<Mutex<bool>>,
     #[cfg(target_os = "linux")]
     pub(crate) permit: Arc<tokio::sync::Semaphore>,
     pub(crate) last_connect: Arc<Mutex<Option<MacAddr6>>>,
@@ -28,6 +29,7 @@ impl BluetoothPeerRoute {
             peer,
             csm: Arc::new(move || Box::new(csm())),
             live: tokio::sync::watch::channel(true).0,
+            active: Arc::new(Mutex::new(true)),
             #[cfg(target_os = "linux")]
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             last_connect: Default::default(),
@@ -36,9 +38,26 @@ impl BluetoothPeerRoute {
 
     pub fn peer(&self) -> MacAddr6 { self.peer }
     /// One-way revocation; does not stop other peer routes.
-    pub fn deactivate(&self) { self.live.send_replace(false); }
-    pub fn is_active(&self) -> bool { *self.live.borrow() }
+    pub fn deactivate(&self) {
+        *self.active.lock().unwrap() = false;
+        self.live.send_replace(false);
+    }
+    pub fn is_active(&self) -> bool { *self.active.lock().unwrap() }
     pub fn last_connected(&self) -> Option<MacAddr6> { *self.last_connect.lock().unwrap() }
+
+    /// Atomically checks route liveness and invokes the factory. A deactivated
+    /// route never constructs a session.
+    pub(crate) fn session_if_active(&self) -> Option<Box<dyn CsmSession>> {
+        let active = self.active.lock().unwrap();
+        if !*active {
+            return None;
+        }
+        Some((self.csm)())
+    }
+
+    pub(crate) fn record_last_connected(&self, peer: MacAddr6) {
+        *self.last_connect.lock().unwrap() = Some(peer);
+    }
 }
 
 #[derive(Clone)]
@@ -105,6 +124,45 @@ mod tests {
         assert!(*b.borrow());
         registration.send_replace(false);
         tokio::time::timeout(std::time::Duration::from_secs(1), tb).await.unwrap().unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn deactivated_route_cannot_construct_session_after_liveness_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use catplay_iap2_client::{CsmClientHandleRef, CsmSession, CsmSessionResult};
+        use catplay_csm::decoder::CsmPacketBox;
+        use async_trait::async_trait;
+
+        struct Noop;
+        #[async_trait]
+        impl CsmSession for Noop {
+            async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> { Ok(()) }
+            async fn respond(&mut self, _packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> { Ok(()) }
+        }
+
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let route = BluetoothPeerRoute::new(MacAddr6::new(2, 1, 2, 3, 4, 5), move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Noop
+        });
+
+        assert!(route.is_active());
+        // Simulate TOCTOU: liveness observed, then route deactivated before construction.
+        route.deactivate();
+        assert!(route.session_if_active().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "deactivated route must not invoke factory");
+
+        // Active route still constructs exactly once per call.
+        let live_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen_live = live_calls.clone();
+        let live = BluetoothPeerRoute::new(MacAddr6::new(2, 1, 2, 3, 4, 6), move || {
+            seen_live.fetch_add(1, Ordering::SeqCst);
+            Noop
+        });
+        assert!(live.session_if_active().is_some());
+        assert_eq!(live_calls.load(Ordering::SeqCst), 1);
     }
 
 }

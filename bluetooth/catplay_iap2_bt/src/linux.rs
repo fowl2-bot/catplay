@@ -406,14 +406,14 @@ impl BluetoothManager {
         move |conn| {
             if !registration_admitted(&registration, admission.as_ref()) { return false; }
             // Acquire the per-peer permit before scheduling any work.
-            let (csm, route, route_permit, last_connect) = if let Some(routes) = &routes {
+            let (csm, route_obj, route, route_permit, last_connect) = if let Some(routes) = &routes {
                 let Some(route) = routes.get(conn.peer) else { return false; };
                 if !route.is_active() { return false; }
                 let Ok(permit) = route.permit.clone().try_acquire_owned() else { return false; };
-                (route.csm.clone(), Some(route.live.subscribe()), Some(permit), route.last_connect.clone())
+                (None, Some(route.clone()), Some(route.live.subscribe()), Some(permit), route.last_connect.clone())
             } else {
                 let Some(csm) = &csm else { return false; };
-                (csm.clone(), None, None, last_connect.clone())
+                (Some(csm.clone()), None, None, None, last_connect.clone())
             };
             let permit = if kernel {
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -430,11 +430,14 @@ impl BluetoothManager {
                 }
             };
             if !registration_admitted(&registration, admission.as_ref()) || route.as_ref().is_some_and(|live| !*live.borrow()) { return false; }
-            let previous = last_connect.lock().unwrap().replace(conn.peer);
+            let previous = *last_connect.lock().unwrap();
             if previous == Some(conn.peer) {
                 info!("Bluetooth iAP2 reconnect from peer: {}", conn.peer);
             } else {
                 info!("Bluetooth iAP2 fresh connection from peer: {}", conn.peer);
+            }
+            if route_obj.is_none() {
+                last_connect.lock().unwrap().replace(conn.peer);
             }
             let registration = registration.clone();
             let admission = admission.clone();
@@ -443,7 +446,17 @@ impl BluetoothManager {
                 let _permit = permit;
                 let _route_permit = route_permit;
                 if !registration_admitted(&registration, admission.as_ref()) || route.as_ref().is_some_and(|live| !*live.borrow()) { return; }
-                let session = (csm)();
+                let session = if let Some(route_obj) = route_obj.as_ref() {
+                    // Atomically recheck liveness and invoke the factory. A
+                    // deactivated route must never construct a session.
+                    let Some(session) = route_obj.session_if_active() else {
+                        return;
+                    };
+                    route_obj.record_last_connected(conn.peer);
+                    session
+                } else {
+                    (csm.as_ref().unwrap())()
+                };
                 let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
                 let mut t = AsyncClientStream::new(task.0, task.1, socket);
                 while_registration_live(registration, async {

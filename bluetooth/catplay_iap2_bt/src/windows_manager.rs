@@ -260,9 +260,10 @@ impl BluetoothManager {
 
             let registration = registration.clone();
             let admission = admission.clone();
-            let Some(csm) = route.as_ref().map_or_else(|| csm.clone(), |r| Some(r.csm.clone())) else {
+            let csm = csm.clone();
+            if route.is_none() && csm.is_none() {
                 return false;
-            };
+            }
             let last_connect = route.as_ref().map_or_else(|| last_connect.clone(), |r| r.last_connect.clone());
             let route_live = route.as_ref().map(|r| r.live.subscribe());
             if route_live.is_none() { last_connect.lock().unwrap().replace(peer); }
@@ -272,10 +273,20 @@ impl BluetoothManager {
                     || route_live.as_ref().is_some_and(|live| !*live.borrow()) {
                     return;
                 }
-                if route_live.is_some() { last_connect.lock().unwrap().replace(peer); }
                 let (app, rfcomm) = duplex(64 * 1024);
                 let bridge = tokio::spawn(async move { stream.bridge(rfcomm).await });
-                let session = (csm)();
+                let session = if let Some(route) = route.as_ref() {
+                    // Atomically recheck liveness and invoke the factory. A
+                    // deactivated route must never construct a session.
+                    let Some(session) = route.session_if_active() else {
+                        return;
+                    };
+                    route.record_last_connected(peer);
+                    session
+                } else {
+                    let Some(csm) = csm.as_ref() else { return; };
+                    (csm)()
+                };
                 let task = AsyncClient::new(server, CsmRemote::bluetooth(peer, local), session);
                 let mut t = AsyncClientStream::new(task.0, task.1, app);
                 bt_trace("iap2_session_started");

@@ -709,6 +709,7 @@ version = "0.1.0"
 name = "catplay_iap2_bt"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "catplay_bt",
  "catplay_csm",
  "catplay_iap2_client",
