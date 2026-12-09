@@ -246,7 +246,7 @@ mod tests {
 
         // A frame already delivered to the old owner has no acknowledgement.
         // Detach must cancel the wait rather than timing out the phone.
-        let (result, new) = tokio::join!(
+        let (result, (new, old_ack, old)) = tokio::join!(
             screen.process_frame(frame(true)),
             async {
                 let Some(ScreenProxyOp::IphoneFrame { consumed, .. }) = old.next().await else {
@@ -254,13 +254,14 @@ mod tests {
                 };
                 route.detach();
                 let next = route.attach().unwrap();
-                // This late acknowledgement cannot affect the next attachment.
-                let _ = consumed.send(());
-                drop(old);
-                next
+                // Keep BOTH the old receiver and acknowledgement alive
+                // until the upstream call completes: only detach can wake it.
+                (next, consumed, old)
             }
         );
         result.unwrap();
+        assert!(old_ack.send(()).is_err(), "old frame wait must already be cancelled");
+        drop(old);
         let mut new = new;
         assert!(matches!(new.next().await, Some(ScreenProxyOp::IphoneStreamStart { .. })));
         assert!(matches!(new.next().await, Some(ScreenProxyOp::IphoneConfig { config: c }) if c == config(2)));
