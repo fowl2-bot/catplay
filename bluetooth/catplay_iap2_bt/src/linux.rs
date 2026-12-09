@@ -619,8 +619,6 @@ mod runtime_rfcomm_socket_tests {
         assert!(!connect(3).0);
         assert!(!connect(1).0);
         assert!(!connect(2).0);
-        assert_eq!(a.last_connected(), Some(peer(1)));
-        assert_eq!(b.last_connected(), Some(peer(2)));
         assert!(manager.last_connect.lock().unwrap().is_none());
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -630,6 +628,11 @@ mod runtime_rfcomm_socket_tests {
         }).await.unwrap();
         assert_eq!(count_a.load(Ordering::SeqCst), 1);
         assert_eq!(count_b.load(Ordering::SeqCst), 1);
+        // Routed last_connected is recorded inside the spawned session task,
+        // so it is only observable once that task has been polled (the busy
+        // count wait above guarantees it), never synchronously after connect.
+        assert_eq!(a.last_connected(), Some(peer(1)));
+        assert_eq!(b.last_connected(), Some(peer(2)));
 
         a.deactivate();
         assert!(!peer_admitted(manager.routes.as_ref(), peer(1)));

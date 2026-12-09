@@ -130,6 +130,8 @@ mod tests {
     #[test]
     fn deactivated_route_cannot_construct_session_after_liveness_check() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
         use catplay_iap2_client::{CsmClientHandleRef, CsmSession, CsmSessionResult};
         use catplay_csm::decoder::CsmPacketBox;
         use async_trait::async_trait;
@@ -141,28 +143,54 @@ mod tests {
             async fn respond(&mut self, _packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> { Ok(()) }
         }
 
+        // The factory announces entry, then blocks until released. It runs
+        // while `session_if_active` holds the route lock.
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        let route = BluetoothPeerRoute::new(MacAddr6::new(2, 1, 2, 3, 4, 5), move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-            Noop
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release = std::sync::Arc::new(Barrier::new(2));
+        let route = BluetoothPeerRoute::new(MacAddr6::new(2, 1, 2, 3, 4, 5), {
+            let calls = calls.clone();
+            let release = release.clone();
+            move || {
+                entered_tx.lock().unwrap().send(()).unwrap();
+                release.wait();
+                calls.fetch_add(1, Ordering::SeqCst);
+                Noop
+            }
         });
 
-        assert!(route.is_active());
-        // Simulate TOCTOU: liveness observed, then route deactivated before construction.
-        route.deactivate();
+        // Construct a session on another thread; the factory blocks mid-call.
+        let constructing = route.clone();
+        let constructor = std::thread::spawn(move || constructing.session_if_active());
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("active route must enter the factory");
+
+        // Deactivate from another thread. It must not complete while the
+        // factory is in flight, because both take the same route lock.
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let (deactivated_tx, deactivated_rx) = mpsc::channel();
+        let revoking = route.clone();
+        let deactivator = std::thread::spawn(move || {
+            attempt_tx.send(()).unwrap();
+            revoking.deactivate();
+            deactivated_tx.send(()).unwrap();
+        });
+        attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = deactivated_rx.recv_timeout(Duration::from_millis(250));
+
+        // Always release the factory before asserting so no thread is stranded.
+        release.wait();
+        let session = constructor.join().unwrap();
+        deactivator.join().unwrap();
+
+        assert!(early.is_err(), "deactivate completed while the factory was in flight");
+        assert!(session.is_some(), "active route constructs a session");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!route.is_active());
+
+        // Once deactivated, the factory is never entered again.
         assert!(route.session_if_active().is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "deactivated route must not invoke factory");
-
-        // Active route still constructs exactly once per call.
-        let live_calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let seen_live = live_calls.clone();
-        let live = BluetoothPeerRoute::new(MacAddr6::new(2, 1, 2, 3, 4, 6), move || {
-            seen_live.fetch_add(1, Ordering::SeqCst);
-            Noop
-        });
-        assert!(live.session_if_active().is_some());
-        assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "deactivated route must not invoke factory");
     }
 
 }
