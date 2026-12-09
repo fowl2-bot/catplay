@@ -131,6 +131,15 @@ plist_struct! {
     }
 }
 
+// Phone -> receiver. Advisory request to select a pre-declared view area.
+// The receiver is the authority and answers with `updateViewArea`.
+plist_struct! {
+    pub struct CommandRequestViewArea {
+        pub uuid: String,
+        pub view_area_index: u32,
+    }
+}
+
 plist_struct! {
     pub struct CommandUpdateVehicleInformation {
         // TODO

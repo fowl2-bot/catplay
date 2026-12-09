@@ -1,7 +1,13 @@
+use std::time::Duration;
+
 use crate::{
     common::{AirPlayFeature, AirPlayStatus},
     modes::ChangeModes,
-    msg::{AudioFormat, AudioType, DisplayFeature, ExtendedFeature, LimitedUIElement, PrimaryInputDevice, StreamType},
+    msg::{
+        AudioFormat, AudioType, CommandUpdateViewArea, DisplayFeature, ExtendedFeature, LimitedUIElement,
+        PrimaryInputDevice, StreamType,
+    },
+    video::VideoViewRect,
 };
 use catplay_plist::{FlexBool, FlexU64, PlistByteArray, downcast_enum_to_legacy_u64, plist_struct};
 use serde::Deserialize;
@@ -175,6 +181,360 @@ plist_struct! {
     }
 }
 
+/// Rectangle of one view area in display coordinates.
+///
+/// The runtime switch command carries only an index; this rectangle is what
+/// the in-band `VideoConfig` view rect is matched against to confirm that the
+/// phone actually adopted the requested area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewAreaRect {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl From<&ViewArea> for ViewAreaRect {
+    fn from(area: &ViewArea) -> Self {
+        Self {
+            origin_x: area.origin_x_pixels,
+            origin_y: area.origin_y_pixels,
+            width: area.width_pixels,
+            height: area.height_pixels,
+        }
+    }
+}
+
+impl ViewAreaRect {
+    /// Convert the in-band screen-stream view rect. Returns `None` when a
+    /// value cannot be represented in the signed display space.
+    pub fn from_video_view_rect(rect: VideoViewRect) -> Option<Self> {
+        Some(Self {
+            origin_x: i32::try_from(rect.origin_x).ok()?,
+            origin_y: i32::try_from(rect.origin_y).ok()?,
+            width: i32::try_from(rect.width).ok()?,
+            height: i32::try_from(rect.height).ok()?,
+        })
+    }
+
+    pub fn contains(&self, other: &ViewAreaRect) -> bool {
+        other.origin_x >= self.origin_x
+            && other.origin_y >= self.origin_y
+            && other.origin_x.saturating_add(other.width) <= self.origin_x.saturating_add(self.width)
+            && other.origin_y.saturating_add(other.height) <= self.origin_y.saturating_add(self.height)
+    }
+}
+
+/// Default animation envelope sent in `updateViewArea`. Apple's Simulator and
+/// WWDC demo use 3000 ms; iOS honours the value literally (10 ms..10 s).
+pub const DEFAULT_VIEW_AREA_ANIMATION_MILLIS: u32 = 3000;
+
+/// Default quiet period before a requested area switch is emitted. Local
+/// window geometry changes (drag/resize) arrive as a burst; only a stable
+/// target is meaningful.
+pub const DEFAULT_VIEW_AREA_SWITCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Why a runtime view-area switch was not emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewAreaSwitchRejection {
+    /// The `viewAreas` controller feature was not negotiated.
+    NotNegotiated,
+    /// No such declared view-area index.
+    Undeclared(u64),
+    /// The index is not adjacent to the currently advertised area.
+    NotAdjacent(u64),
+    /// This area is already active.
+    AlreadyActive(u64),
+}
+
+/// Result of offering a target to [`ViewAreaTransitionState::request`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewAreaSwitchDecision {
+    /// Emit this command now.
+    Send(CommandUpdateViewArea),
+    /// Valid but still debouncing or deferred during a drag; `tick` may emit.
+    Deferred,
+    /// Never send this target.
+    Rejected(ViewAreaSwitchRejection),
+}
+
+/// What the in-band screen-stream crop says about the declared areas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewAreaCropObservation {
+    /// Crop matches a declared area and was adopted as active.
+    Committed(u64),
+    /// Crop matches the area we requested; the switch is confirmed.
+    TransitionCommitted(u64),
+    /// Crop does not match any declared area; keep the previous transform.
+    Unmanaged,
+    /// Same crop as the previous observation.
+    Unchanged,
+    /// Observation belongs to an older video generation.
+    StaleGeneration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingViewAreaSwitch {
+    target: u64,
+    last_request_ms: u64,
+}
+
+/// Runtime state for one display's view-area switching.
+///
+/// Pure and time-injected: no clock, no I/O. It enforces the negotiated
+/// feature, declared index, adjacency the phone was actually told, a debounce
+/// window, drag deferral, a video-generation fence, and crop confirmation
+/// before the active area (and therefore the touch/display transform) moves.
+#[derive(Debug, Clone)]
+pub struct ViewAreaTransitionState {
+    display_uuid: String,
+    declaration: ViewAreaDeclaration,
+    negotiated: bool,
+    active_index: u64,
+    /// Adjacency last advertised to the phone for the active area.
+    adjacency: Vec<u64>,
+    pending: Option<PendingViewAreaSwitch>,
+    /// Target already sent, awaiting an in-band crop confirmation.
+    in_flight: Option<u64>,
+    observed: Option<ViewAreaRect>,
+    generation: Option<u64>,
+    animation_duration_millis: u32,
+    debounce: Duration,
+}
+
+impl ViewAreaTransitionState {
+    pub fn new(display_uuid: impl Into<String>, declaration: ViewAreaDeclaration) -> Result<Self, ViewAreaValidationError> {
+        declaration.validate()?;
+        Ok(Self {
+            display_uuid: display_uuid.into(),
+            active_index: declaration.initial_view_area,
+            adjacency: declaration.adjacent_view_areas.clone(),
+            declaration,
+            negotiated: false,
+            pending: None,
+            in_flight: None,
+            observed: None,
+            generation: None,
+            animation_duration_millis: DEFAULT_VIEW_AREA_ANIMATION_MILLIS,
+            debounce: DEFAULT_VIEW_AREA_SWITCH_DEBOUNCE,
+        })
+    }
+
+    pub fn with_debounce(mut self, debounce: Duration) -> Self {
+        self.debounce = debounce;
+        self
+    }
+
+    pub fn with_animation_duration_millis(mut self, millis: u32) -> Self {
+        self.animation_duration_millis = millis;
+        self
+    }
+
+    pub fn declaration(&self) -> &ViewAreaDeclaration {
+        &self.declaration
+    }
+
+    pub fn display_uuid(&self) -> &str {
+        &self.display_uuid
+    }
+
+    pub fn negotiated(&self) -> bool {
+        self.negotiated
+    }
+
+    pub fn set_negotiated(&mut self, negotiated: bool) {
+        self.negotiated = negotiated;
+        if !negotiated {
+            self.pending = None;
+            self.in_flight = None;
+        }
+    }
+
+    pub fn active_index(&self) -> u64 {
+        self.active_index
+    }
+
+    /// Rectangle committed for touch/display mapping. Changes only when an
+    /// observed crop confirms a declared area.
+    pub fn committed_rect(&self) -> ViewAreaRect {
+        ViewAreaRect::from(&self.declaration.view_areas[self.active_index as usize])
+    }
+
+    pub fn observed_rect(&self) -> Option<ViewAreaRect> {
+        self.observed
+    }
+
+    pub fn pending_target(&self) -> Option<u64> {
+        self.pending.map(|p| p.target).or(self.in_flight)
+    }
+
+    /// Adjacency we advertise for `index`: every other declared area, which
+    /// matches the device-tested receiver policy for two areas.
+    pub fn adjacency_from(&self, index: u64) -> Vec<u64> {
+        (0..self.declaration.view_areas.len() as u64)
+            .filter(|i| *i != index)
+            .collect()
+    }
+
+    /// Bind to the current screen-stream generation. A different generation
+    /// is a new video epoch: drop pending work and return to the declared
+    /// initial area.
+    pub fn set_generation(&mut self, generation: u64) {
+        if self.generation == Some(generation) {
+            return;
+        }
+        self.generation = Some(generation);
+        self.pending = None;
+        self.in_flight = None;
+        self.observed = None;
+        self.active_index = self.declaration.initial_view_area;
+        self.adjacency = self.declaration.adjacent_view_areas.clone();
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// Abandon a switch that was sent but never confirmed (for example a
+    /// timeout or an ownership change).
+    pub fn abandon_in_flight(&mut self) {
+        self.in_flight = None;
+    }
+
+    fn validate_target(&self, target: u64) -> Result<(), ViewAreaSwitchRejection> {
+        if !self.negotiated {
+            return Err(ViewAreaSwitchRejection::NotNegotiated);
+        }
+        if target >= self.declaration.view_areas.len() as u64 {
+            return Err(ViewAreaSwitchRejection::Undeclared(target));
+        }
+        if target == self.active_index {
+            return Err(ViewAreaSwitchRejection::AlreadyActive(target));
+        }
+        if !self.adjacency.contains(&target) {
+            return Err(ViewAreaSwitchRejection::NotAdjacent(target));
+        }
+        Ok(())
+    }
+
+    /// Explicit request (phone Dock button or user action): validate and emit
+    /// immediately, without the local-geometry debounce.
+    pub fn request_now(&mut self, target: u64) -> ViewAreaSwitchDecision {
+        if let Err(rejection) = self.validate_target(target) {
+            return ViewAreaSwitchDecision::Rejected(rejection);
+        }
+        if self.in_flight == Some(target) {
+            return ViewAreaSwitchDecision::Deferred;
+        }
+        self.pending = None;
+        ViewAreaSwitchDecision::Send(self.emit(target))
+    }
+
+    /// Offer a geometry-driven target. `now_ms` is a monotonic millisecond
+    /// timestamp; `dragging` defers emission while local window geometry is
+    /// moving, and the target must stay stable for the debounce window.
+    pub fn request(&mut self, target: u64, now_ms: u64, dragging: bool) -> ViewAreaSwitchDecision {
+        if let Err(rejection) = self.validate_target(target) {
+            return ViewAreaSwitchDecision::Rejected(rejection);
+        }
+        if self.in_flight == Some(target) {
+            return ViewAreaSwitchDecision::Deferred;
+        }
+
+        match self.pending {
+            Some(p) if p.target == target => {
+                self.pending = Some(PendingViewAreaSwitch {
+                    target,
+                    last_request_ms: p.last_request_ms,
+                });
+                if dragging {
+                    return ViewAreaSwitchDecision::Deferred;
+                }
+                if now_ms.saturating_sub(p.last_request_ms) >= self.debounce.as_millis() as u64 {
+                    self.pending = None;
+                    return ViewAreaSwitchDecision::Send(self.emit(target));
+                }
+                ViewAreaSwitchDecision::Deferred
+            }
+            _ => {
+                // A new target restarts the quiet period.
+                self.pending = Some(PendingViewAreaSwitch {
+                    target,
+                    last_request_ms: now_ms,
+                });
+                if !dragging && self.debounce.is_zero() {
+                    self.pending = None;
+                    return ViewAreaSwitchDecision::Send(self.emit(target));
+                }
+                ViewAreaSwitchDecision::Deferred
+            }
+        }
+    }
+
+    /// Emit a deferred switch once the target has been stable for the
+    /// debounce window and the local geometry is no longer moving.
+    pub fn tick(&mut self, now_ms: u64, dragging: bool) -> Option<CommandUpdateViewArea> {
+        if dragging {
+            return None;
+        }
+        let pending = self.pending?;
+        if now_ms.saturating_sub(pending.last_request_ms) < self.debounce.as_millis() as u64 {
+            return None;
+        }
+        self.pending = None;
+        Some(self.emit(pending.target))
+    }
+
+    fn emit(&mut self, target: u64) -> CommandUpdateViewArea {
+        self.in_flight = Some(target);
+        CommandUpdateViewArea {
+            uuid: self.display_uuid.clone(),
+            view_area_index: target as u32,
+            animation_duration_millis: self.animation_duration_millis,
+            adjacent_view_areas: self
+                .adjacency_from(target)
+                .into_iter()
+                .map(|i| i as u32)
+                .collect(),
+        }
+    }
+
+    /// Feed the in-band `VideoConfig` view rect. The active area (and thus the
+    /// committed transform) changes only for a matching declared rectangle.
+    pub fn observe_crop(&mut self, rect: VideoViewRect, generation: u64) -> ViewAreaCropObservation {
+        if self.generation != Some(generation) {
+            return ViewAreaCropObservation::StaleGeneration;
+        }
+        let Some(rect) = ViewAreaRect::from_video_view_rect(rect) else {
+            return ViewAreaCropObservation::Unmanaged;
+        };
+        if self.observed == Some(rect) {
+            return ViewAreaCropObservation::Unchanged;
+        }
+        self.observed = Some(rect);
+
+        let matched = self
+            .declaration
+            .view_areas
+            .iter()
+            .position(|area| ViewAreaRect::from(area) == rect)
+            .map(|index| index as u64);
+        let Some(index) = matched else {
+            return ViewAreaCropObservation::Unmanaged;
+        };
+
+        let was_in_flight = self.in_flight == Some(index);
+        self.active_index = index;
+        self.adjacency = self.adjacency_from(index);
+        self.in_flight = None;
+        if was_in_flight {
+            ViewAreaCropObservation::TransitionCommitted(index)
+        } else {
+            ViewAreaCropObservation::Committed(index)
+        }
+    }
+}
+
 // Rectangle of the video stream in which CarPlay draws its UI. The pixel values are signed, because negative values
 // have been observed in the safe area of some setups.
 plist_struct! {
@@ -186,6 +546,10 @@ plist_struct! {
         pub safe_area: Option<SafeArea>,
         /// Edge on which CarPlay places the dock (for example, 1 is bottom and 2 is driver side).
         pub view_area_status_bar_edge: Option<u64>,
+        /// Enables the in-CarPlay resize affordance for this area when true.
+        /// Apple's SDK emits this key per area on the main display; the
+        /// receiver remains the authority for the actual switch.
+        pub view_area_transition_control: Option<FlexBool>,
     }
 }
 
@@ -363,7 +727,12 @@ impl Display {
     /// Returns `true` if the declaration was applied, `false` if gated off or invalid
     /// (fail closed to single-area / no declaration).
     pub fn apply_view_area_declaration(&mut self, declaration: &ViewAreaDeclaration, explicit_opt_in: bool) -> bool {
-        if !view_area_declaration_enabled(explicit_opt_in) {
+        self.apply_view_area_declaration_gated(declaration, view_area_declaration_enabled(explicit_opt_in))
+    }
+
+    /// Pure gate-injected form of [`Self::apply_view_area_declaration`].
+    pub fn apply_view_area_declaration_gated(&mut self, declaration: &ViewAreaDeclaration, gate_enabled: bool) -> bool {
+        if !gate_enabled {
             return false;
         }
         if declaration.validate().is_err() {
@@ -373,8 +742,16 @@ impl Display {
         }
         self.initial_view_area = Some(declaration.initial_view_area);
         self.adjacent_view_areas = Some(declaration.adjacent_view_areas.clone());
-        self.view_areas = Some(declaration.view_areas.clone());
-        self.view_area_transition_control = Some(FlexBool::from(declaration.view_area_transition_control));
+        // `viewAreaTransitionControl` belongs INSIDE each view area, not on the
+        // display: Apple's `_AirPlayScreenDictSetViewAreas` emits it per area for
+        // type-110 displays. Keep the display-level field only for proxying
+        // what a head unit sent, never for our own declaration.
+        let mut areas = declaration.view_areas.clone();
+        for area in &mut areas {
+            area.view_area_transition_control = Some(FlexBool::from(declaration.view_area_transition_control));
+        }
+        self.view_areas = Some(areas);
+        self.view_area_transition_control = None;
         true
     }
 
@@ -676,6 +1053,7 @@ mod display_tests {
                 height_pixels: height,
             }),
             view_area_status_bar_edge: Some(0),
+            view_area_transition_control: None,
         }
     }
 
@@ -857,6 +1235,223 @@ mod display_tests {
             decl.validate_switch_target(0, 0),
             Err(ViewAreaValidationError::TargetSameAsCurrent(0))
         );
+    }
+    fn three_area_declaration() -> ViewAreaDeclaration {
+        ViewAreaDeclaration {
+            view_areas: vec![
+                sample_view_area(1920, 720, 0, 0),
+                sample_view_area(1200, 720, 0, 0),
+                sample_view_area(800, 480, 0, 0),
+            ],
+            initial_view_area: 0,
+            adjacent_view_areas: vec![1, 2],
+            view_area_transition_control: true,
+        }
+    }
+
+    #[test]
+    fn view_area_declaration_sets_transition_control_per_area() {
+        let mut display = Display {
+            width_pixels: 1920,
+            height_pixels: 720,
+            width_physical: 292,
+            height_physical: 110,
+            features: crate::msg::DisplayFeature::default(),
+            uuid: "main".into(),
+            ..Default::default()
+        };
+        assert!(display.apply_view_area_declaration_gated(&sample_declaration(), true));
+        // Per public evidence the key belongs inside each area, not on the display.
+        assert!(display.view_area_transition_control.is_none());
+        for area in display.view_areas.as_ref().unwrap() {
+            assert_eq!(area.view_area_transition_control, Some(FlexBool::from(true)));
+        }
+        let mut binary = Vec::new();
+        to_writer_binary(&mut binary, &display).unwrap();
+        let Value::Dictionary(encoded) = from_bytes::<Value>(&binary).unwrap() else {
+            panic!("expected a dictionary");
+        };
+        assert!(encoded.get("viewAreaTransitionControl").is_none());
+        let Some(Value::Array(areas)) = encoded.get("viewAreas") else {
+            panic!("expected viewAreas");
+        };
+        for area in areas {
+            let Value::Dictionary(area) = area else { panic!("area dict") };
+            assert_eq!(area.get("viewAreaTransitionControl"), Some(&Value::Boolean(true)));
+        }
+    }
+
+    #[test]
+    fn view_area_switch_requires_negotiation_and_declared_adjacency() {
+        let mut state = ViewAreaTransitionState::new("main", sample_declaration())
+            .unwrap()
+            .with_debounce(Duration::ZERO);
+        assert_eq!(
+            state.request(1, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::NotNegotiated)
+        );
+        state.set_negotiated(true);
+        assert_eq!(
+            state.request(0, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::AlreadyActive(0))
+        );
+        assert_eq!(
+            state.request(2, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::Undeclared(2))
+        );
+        let ViewAreaSwitchDecision::Send(cmd) = state.request(1, 0, false) else {
+            panic!("expected send");
+        };
+        assert_eq!(cmd.uuid, "main");
+        assert_eq!(cmd.view_area_index, 1);
+        assert_eq!(cmd.adjacent_view_areas, vec![0]);
+        assert_eq!(cmd.animation_duration_millis, DEFAULT_VIEW_AREA_ANIMATION_MILLIS);
+        // A second request for the in-flight target is a no-op, never a duplicate.
+        assert_eq!(state.request(1, 0, false), ViewAreaSwitchDecision::Deferred);
+    }
+
+    #[test]
+    fn view_area_switch_debounces_and_coalesces_to_the_latest_target() {
+        let mut state = ViewAreaTransitionState::new("main", three_area_declaration())
+            .unwrap()
+            .with_debounce(Duration::from_millis(100));
+        state.set_negotiated(true);
+
+        assert_eq!(state.request(1, 0, false), ViewAreaSwitchDecision::Deferred);
+        // A newer target restarts the quiet window instead of emitting area 1.
+        assert_eq!(state.request(2, 50, false), ViewAreaSwitchDecision::Deferred);
+        assert_eq!(state.tick(120, false), None);
+        let cmd = state.tick(150, false).expect("debounced switch");
+        assert_eq!(cmd.view_area_index, 2);
+        assert_eq!(cmd.adjacent_view_areas, vec![0, 1]);
+        assert_eq!(state.pending_target(), Some(2));
+        assert_eq!(state.active_index(), 0, "active area waits for the in-band crop");
+    }
+
+    #[test]
+    fn view_area_switch_defers_while_dragging() {
+        let mut state = ViewAreaTransitionState::new("main", sample_declaration())
+            .unwrap()
+            .with_debounce(Duration::from_millis(100));
+        state.set_negotiated(true);
+
+        assert_eq!(state.request(1, 0, true), ViewAreaSwitchDecision::Deferred);
+        assert_eq!(state.tick(10_000, true), None, "no switch during drag");
+        let cmd = state
+            .tick(10_000, false)
+            .expect("switch after drag settles");
+        assert_eq!(cmd.view_area_index, 1);
+    }
+
+    #[test]
+    fn view_area_transform_commits_only_on_matching_in_band_crop() {
+        let mut state = ViewAreaTransitionState::new("main", sample_declaration())
+            .unwrap()
+            .with_debounce(Duration::ZERO);
+        state.set_negotiated(true);
+        state.set_generation(7);
+        let initial = state.committed_rect();
+
+        let ViewAreaSwitchDecision::Send(_) = state.request(1, 0, false) else {
+            panic!("expected send");
+        };
+        assert_eq!(state.active_index(), 0);
+        assert_eq!(state.committed_rect(), initial);
+
+        // Intermediate/unmanaged crop: keep the committed transform.
+        assert_eq!(
+            state.observe_crop(
+                VideoViewRect {
+                    origin_x: 100,
+                    origin_y: 0,
+                    width: 1000,
+                    height: 720
+                },
+                7
+            ),
+            ViewAreaCropObservation::Unmanaged
+        );
+        assert_eq!(state.active_index(), 0);
+        assert_eq!(state.committed_rect(), initial);
+
+        let target = ViewAreaRect::from(&state.declaration().view_areas[1]);
+        assert_eq!(
+            state.observe_crop(
+                VideoViewRect {
+                    origin_x: target.origin_x as u32,
+                    origin_y: target.origin_y as u32,
+                    width: target.width as u32,
+                    height: target.height as u32,
+                },
+                7
+            ),
+            ViewAreaCropObservation::TransitionCommitted(1)
+        );
+        assert_eq!(state.active_index(), 1);
+        assert_eq!(state.committed_rect(), target);
+        // Adjacency now comes from area 1.
+        assert_eq!(state.adjacency_from(1), vec![0]);
+    }
+
+    #[test]
+    fn view_area_crop_observations_are_generation_fenced() {
+        let mut state = ViewAreaTransitionState::new("main", sample_declaration())
+            .unwrap()
+            .with_debounce(Duration::ZERO);
+        state.set_negotiated(true);
+        state.set_generation(1);
+        let area1 = ViewAreaRect::from(&state.declaration().view_areas[1]);
+        let rect = VideoViewRect {
+            origin_x: area1.origin_x as u32,
+            origin_y: area1.origin_y as u32,
+            width: area1.width as u32,
+            height: area1.height as u32,
+        };
+        assert_eq!(state.observe_crop(rect, 2), ViewAreaCropObservation::StaleGeneration);
+        assert_eq!(state.active_index(), 0);
+        // A new video epoch returns to the declared initial area and drops pending work.
+        state.set_generation(2);
+        assert_eq!(state.active_index(), 0);
+        assert_eq!(state.pending_target(), None);
+        assert_eq!(state.observe_crop(rect, 2), ViewAreaCropObservation::Committed(1));
+    }
+
+    #[test]
+    fn view_area_rect_converts_and_contains_video_view_rect() {
+        let rect = VideoViewRect {
+            origin_x: 10,
+            origin_y: 20,
+            width: 100,
+            height: 50,
+        };
+        let area = ViewAreaRect::from_video_view_rect(rect).unwrap();
+        assert_eq!(
+            area,
+            ViewAreaRect {
+                origin_x: 10,
+                origin_y: 20,
+                width: 100,
+                height: 50
+            }
+        );
+        assert!(area.contains(&ViewAreaRect {
+            origin_x: 20,
+            origin_y: 30,
+            width: 10,
+            height: 10
+        }));
+        assert!(!area.contains(&ViewAreaRect {
+            origin_x: 0,
+            origin_y: 30,
+            width: 10,
+            height: 10
+        }));
+        assert!(!area.contains(&ViewAreaRect {
+            origin_x: 100,
+            origin_y: 30,
+            width: 20,
+            height: 10
+        }));
     }
 }
 

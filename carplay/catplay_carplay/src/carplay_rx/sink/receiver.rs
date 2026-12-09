@@ -1477,6 +1477,16 @@ impl AirPlayReceiver {
 
                 Ok(RtspResponse::new(None, HttpStatus::Ok))
             }
+            Command::RequestViewArea(request) => {
+                // The phone's request is advisory. Only a validated answer moves
+                // the picture; an invalid index would be silently clamped to 0.
+                if let Some(update) = self.sink.on_view_area_request(&request).await {
+                    if let Some(handle) = self.streams.handle.as_ref() {
+                        handle.send_command_and_forget(Command::UpdateViewArea(update));
+                    }
+                }
+                Ok(RtspResponse::new(None, HttpStatus::Ok))
+            }
             Command::IApSendMessage(cmd) => {
                 if let Some(iap2) = self.streams.iap2.as_mut() {
                     iap2.read_frame_buf(&cmd.data);
@@ -1500,6 +1510,7 @@ impl AirPlayReceiver {
 mod tests {
     use super::*;
     use crate::carplay_rx::AirPlayReceiverSink;
+    use crate::msg::{CommandRequestViewArea, CommandUpdateViewArea};
     use async_trait::async_trait;
     use bytes::BytesMut;
     use catplay_hap::HomekitStorageFile;
@@ -1669,6 +1680,7 @@ mod tests {
                         height_pixels: 720,
                         safe_area: Some(SafeArea { origin_x_pixels: 0, origin_y_pixels: 0, width_pixels: 1920, height_pixels: 720 }),
                         view_area_status_bar_edge: Some(0),
+                        view_area_transition_control: None,
                     },
                     ViewArea {
                         origin_x_pixels: 0,
@@ -1677,6 +1689,7 @@ mod tests {
                         height_pixels: 720,
                         safe_area: Some(SafeArea { origin_x_pixels: 0, origin_y_pixels: 0, width_pixels: 1200, height_pixels: 720 }),
                         view_area_status_bar_edge: Some(2),
+                        view_area_transition_control: None,
                     },
                 ]),
                 view_area_transition_control: Some(catplay_plist::FlexBool::from(true)),
@@ -1722,6 +1735,54 @@ mod tests {
         assert!(d.view_area_transition_control.is_none());
     }
 
+
+    struct RequestingSink {
+        answered: std::sync::Arc<std::sync::Mutex<Option<CommandUpdateViewArea>>>,
+    }
+
+    impl AsyncShutdown for RequestingSink {}
+    impl EventSleeper for RequestingSink {}
+    impl EventReconciler for RequestingSink {
+        type Error = RtspError;
+    }
+
+    #[async_trait]
+    impl AirPlayReceiverSink for RequestingSink {
+        async fn on_view_area_request(&mut self, request: &CommandRequestViewArea) -> Option<CommandUpdateViewArea> {
+            let answer = CommandUpdateViewArea {
+                uuid: request.uuid.clone(),
+                view_area_index: request.view_area_index,
+                animation_duration_millis: 3000,
+                adjacent_view_areas: vec![0],
+            };
+            *self.answered.lock().unwrap() = Some(answer.clone());
+            Some(answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn request_view_area_reaches_sink_and_is_answered() {
+        use crate::msg::{Command, CommandRequestViewArea};
+        let answered = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut receiver = carplay_receiver_with_sink(Box::new(RequestingSink { answered: answered.clone() }));
+        receiver.pairing.state = PairingStateRx::Encrypted { key: [0; 32] };
+        let payload = Command::RequestViewArea(CommandRequestViewArea {
+            uuid: "main".into(),
+            view_area_index: 1,
+        })
+        .serialize()
+        .unwrap();
+        let (result, status) = send(
+            &mut receiver,
+            RtspRequest::post("/command", BytesMut::from(&payload[..])),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(status, HttpStatus::Ok);
+        let answer = answered.lock().unwrap().clone().expect("sink answer");
+        assert_eq!(answer.view_area_index, 1);
+        assert_eq!(answer.uuid, "main");
+    }
 
     #[tokio::test]
     async fn paired_post_command_reaches_handler() {
