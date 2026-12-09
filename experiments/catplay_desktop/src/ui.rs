@@ -416,7 +416,7 @@ impl SettingsPanel {
         let Some(field)=Field::ALL.get(l.first+row).copied() else { return UiAction::None; };
         self.selected=l.first+row;
         if x < l.x+l.width/2 { return UiAction::None; }
-        if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) { return self.activate(); }
+        if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::ViewAreaEditor|Field::Close) { return self.activate(); }
         if x < l.x+l.width/2+24 { self.adjust(-1) } else { self.adjust(1) }
     }
 
@@ -676,7 +676,7 @@ impl SettingsPanel {
             let value = self.field_value(*field);
             canvas.draw_text(x0 + 12, y, field.label(), fg);
             let vx=x0+panel_w/2;
-            if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) {
+            if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::ViewAreaEditor|Field::Close) {
                 canvas.draw_text(vx,y,&truncate(&format!("[{}]",value),(panel_w/2-12)/6),fg);
             } else {
                 canvas.draw_text(vx,y,"[-]",fg);
@@ -1405,8 +1405,9 @@ mod tests {
         p.visible = true;
         let mut buf = vec![0u32; 800 * 480];
         p.render(&mut buf, 800, 480);
-        // Rendered something non-background in the panel (rows/insets/hint)
-        assert!(buf.iter().any(|&px| px != 0));
+        // Rendered area rows/insets/hint are visible, not just a no-panic pass.
+        let nonzero = buf.iter().filter(|&&px| px != 0).count();
+        assert!(nonzero > 1000, "expected visible view-area block, got {nonzero} nonzero pixels");
     }
 }
 
