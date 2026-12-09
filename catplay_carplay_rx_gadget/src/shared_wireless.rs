@@ -221,7 +221,6 @@ impl PreparedWirelessReceivers {
     // A subsequent physical-validation entry point must own this group and
     // drive readiness, listener health, enrollment and teardown events.
     #[allow(dead_code)]
-    #[cfg(windows)]
     async fn activate_candidate(self) -> io::Result<Self> {
         self.validate_activation()?;
         let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
@@ -233,14 +232,21 @@ impl PreparedWirelessReceivers {
                 .zip(receiver.server.subscribe_advertisement())
                 .map(|(listener, advertisement)| PeerHealth { listener, advertisement });
         }
-        if group.validate_activation().is_err() ||
-            !group.bluetooth_health.as_ref().is_some_and(|rx| watch_healthy(rx, |v| *v))
-            || group.receivers.values().any(|r| !r.health.as_ref().is_some_and(PeerHealth::healthy)) {
+        if let Err(error) = group.open_admission() {
             group.shutdown().await;
+            return Err(error);
+        }
+        Ok(group)
+    }
+
+    fn open_admission(&self) -> io::Result<()> {
+        self.validate_activation()?;
+        if !self.bluetooth_health.as_ref().is_some_and(|rx| watch_healthy(rx, |v| *v))
+            || self.receivers.values().any(|r| !r.health.as_ref().is_some_and(PeerHealth::healthy)) {
             return Err(invalid("candidate lost admission prerequisites"));
         }
-        group.admission.store(true, Ordering::Release);
-        Ok(group)
+        self.admission.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Event-driven owner reconciliation. Revoke every affected route
@@ -417,7 +423,7 @@ mod tests {
             r.health = Some(PeerHealth { listener: listener_rx, advertisement: advertisement_rx });
             owners.insert(*peer, (listener, advertisement));
         }
-        group.admission.store(true, Ordering::Release);
+        group.open_admission().unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(10),group.sleep()).await.is_err());
         // A clean task exit drops its sender, even without an error.
         owners.remove(&mac(1));
@@ -432,6 +438,38 @@ mod tests {
         assert!(!route_b.is_active());
         assert!(!group.admission.load(Ordering::Acquire));
         assert!(group.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admission_requires_live_registration_and_all_peer_health() {
+        let a = spec(1);
+        let mut b = spec(2);
+        b.network_mac = mac(8);
+        let mut group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        assert!(group.open_admission().is_err());
+        let (bt_tx, bt_rx) = watch::channel(true);
+        group.bluetooth_health = Some(bt_rx);
+        assert!(group.open_admission().is_err());
+        let owners: Vec<_> = group.receivers.values_mut().map(|r| {
+            let (listener, listener_rx) = watch::channel(Ok(()));
+            let (advertisement, advertisement_rx) = watch::channel(RegistrationStatus::Active);
+            r.health = Some(PeerHealth { listener: listener_rx, advertisement: advertisement_rx });
+            (listener, advertisement)
+        }).collect();
+        bt_tx.send_replace(false);
+        assert!(group.open_admission().is_err());
+        assert!(!group.admission.load(Ordering::Acquire));
+        // Even a sender closed with a last value of true is unhealthy.
+        let (bt_tx, bt_rx) = watch::channel(true);
+        group.bluetooth_health = Some(bt_rx);
+        drop(bt_tx);
+        assert!(group.open_admission().is_err());
+        assert!(!group.admission.load(Ordering::Acquire));
+        let routes: Vec<_> = group.receivers.values().map(|r| r.route.clone()).collect();
+        assert_eq!(group.reconcile_health().await, 2);
+        assert!(routes.iter().all(|route| !route.is_active()));
+        assert!(group.is_empty());
+        drop(owners);
     }
 
     #[tokio::test]

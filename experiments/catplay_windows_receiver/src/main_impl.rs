@@ -367,6 +367,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut last_blocked = None;
             let mut previous = None;
             let mut projection_active = false;
+            let mut last_advertisement_report: Option<(control::Advertisement, Instant)> = None;
             let mut last_error: Option<(String, Instant)> = None;
             let mut last_lan_check = Instant::now();
             let mut last_iteration = last_lan_check;
@@ -485,6 +486,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                         policy.request(Instant::now());
                     }
                     receiver = Some(make_receiver());
+                    last_advertisement_report = None;
                     previous = None;
                     last_error = None;
                     last_blocked = None;
@@ -522,6 +524,20 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                     previous = Some(receiver.state().clone());
                 }
                 if std::env::var(control::ENABLED).as_deref()==Ok("1") {
+                    if let Some(profile) = &pinned_profile {
+                        use catplay_carplay::carplay_rx::sink::PhoneAdvertisement;
+                        let observed = match receiver.child().phone_advertisement(profile.mac) {
+                            PhoneAdvertisement::ObserverUnavailable => control::Advertisement::Unavailable,
+                            PhoneAdvertisement::NotObserved => control::Advertisement::NotObserved,
+                            PhoneAdvertisement::Advertised => control::Advertisement::Advertised,
+                            PhoneAdvertisement::Ambiguous => control::Advertisement::Ambiguous,
+                        };
+                        let now = Instant::now();
+                        if last_advertisement_report.is_none_or(|(last, at)| last != observed || now.duration_since(at) >= Duration::from_secs(2)) {
+                            eprintln!("RECEIVER_PHONE_ADVERTISEMENT={}", observed.token());
+                            last_advertisement_report = Some((observed, now));
+                        }
+                    }
                     use catplay_desktop::PresentationSource;
                     let active=sink_desktop.active_display().is_some();
                     if active!=projection_active {

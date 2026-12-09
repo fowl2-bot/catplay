@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod input;
 pub mod lab;
 pub mod split;
+pub mod split_audio;
 #[cfg(any(feature = "split-preview", feature = "desktop"))]
 pub mod split_window;
 #[cfg(feature = "software-video")]

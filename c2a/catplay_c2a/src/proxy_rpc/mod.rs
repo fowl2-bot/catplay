@@ -7,6 +7,7 @@ mod overlay_default;
 mod overlay_manager;
 mod proxy_screen;
 mod rx_bridge;
+mod standby_media;
 mod tx_adapter;
 
 pub use alt_screen_manager::*;

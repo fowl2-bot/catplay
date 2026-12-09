@@ -348,8 +348,10 @@ mod tests {
         let (other_player, _other_recorder) = PcmProxyPlayer::pair();
         let route = player.revocation();
         let other = other_player.revocation();
-        a.register_audio(route.clone()).unwrap();
-        b.register_audio(other.clone()).unwrap();
+        let a_lease = a.claim_output().unwrap();
+        a_lease.register_audio(route.clone()).unwrap();
+        let b_lease = b.claim_output().unwrap();
+        b_lease.register_audio(other.clone()).unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
         let count = dropped.clone();
         route.install_guard(TeardownGuard::new(StreamType::MainAudio, move || {
@@ -388,7 +390,8 @@ mod tests {
         let phone = PhoneSession::default();
         let (player, _recorder) = PcmProxyPlayer::pair();
         let route = player.revocation();
-        phone.register_audio(route.clone()).unwrap();
+        let lease = phone.claim_output().unwrap();
+        lease.register_audio(route.clone()).unwrap();
         phone.retire();
         let drops = Arc::new(AtomicUsize::new(0));
         let count = drops.clone();
@@ -397,7 +400,7 @@ mod tests {
         })).is_err());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         let (late_player, _late_recorder) = PcmProxyPlayer::pair();
-        assert!(phone.register_audio(late_player.revocation()).is_err());
+        assert!(lease.register_audio(late_player.revocation()).is_err());
         assert!(late_player.shared.state.lock().unwrap().stopped);
     }
 
