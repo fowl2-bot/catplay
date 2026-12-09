@@ -245,6 +245,8 @@ pub enum ViewAreaSwitchRejection {
     NotAdjacent(u64),
     /// This area is already active.
     AlreadyActive(u64),
+    /// A different switch was sent and is still awaiting crop confirmation.
+    TransitionInFlight(u64),
 }
 
 /// Result of offering a target to [`ViewAreaTransitionState::request`].
@@ -291,8 +293,6 @@ pub struct ViewAreaTransitionState {
     declaration: ViewAreaDeclaration,
     negotiated: bool,
     active_index: u64,
-    /// Adjacency last advertised to the phone for the active area.
-    adjacency: Vec<u64>,
     pending: Option<PendingViewAreaSwitch>,
     /// Target already sent, awaiting an in-band crop confirmation.
     in_flight: Option<u64>,
@@ -308,7 +308,6 @@ impl ViewAreaTransitionState {
         Ok(Self {
             display_uuid: display_uuid.into(),
             active_index: declaration.initial_view_area,
-            adjacency: declaration.adjacent_view_areas.clone(),
             declaration,
             negotiated: false,
             pending: None,
@@ -368,12 +367,20 @@ impl ViewAreaTransitionState {
         self.pending.map(|p| p.target).or(self.in_flight)
     }
 
-    /// Adjacency we advertise for `index`: every other declared area, which
-    /// matches the device-tested receiver policy for two areas.
-    pub fn adjacency_from(&self, index: u64) -> Vec<u64> {
-        (0..self.declaration.view_areas.len() as u64)
-            .filter(|i| *i != index)
-            .collect()
+    /// Adjacency declared for `index`. The `/info` declaration carries one
+    /// flat `adjacentViewAreas` list describing the initial area, so those
+    /// edges are treated as undirected: a listed area is adjacent back to the
+    /// initial area, and no other pair is declared adjacent. This is the
+    /// complete policy for validation and for what `updateViewArea`
+    /// advertises; it never widens after a confirmed switch.
+    pub fn declared_adjacency(&self, index: u64) -> Vec<u64> {
+        if index == self.declaration.initial_view_area {
+            self.declaration.adjacent_view_areas.clone()
+        } else if self.declaration.adjacent_view_areas.contains(&index) {
+            vec![self.declaration.initial_view_area]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Bind to the current screen-stream generation. A different generation
@@ -388,7 +395,6 @@ impl ViewAreaTransitionState {
         self.in_flight = None;
         self.observed = None;
         self.active_index = self.declaration.initial_view_area;
-        self.adjacency = self.declaration.adjacent_view_areas.clone();
     }
 
     pub fn generation(&self) -> Option<u64> {
@@ -411,7 +417,7 @@ impl ViewAreaTransitionState {
         if target == self.active_index {
             return Err(ViewAreaSwitchRejection::AlreadyActive(target));
         }
-        if !self.adjacency.contains(&target) {
+        if !self.declared_adjacency(self.active_index).contains(&target) {
             return Err(ViewAreaSwitchRejection::NotAdjacent(target));
         }
         Ok(())
@@ -426,6 +432,11 @@ impl ViewAreaTransitionState {
         if self.in_flight == Some(target) {
             return ViewAreaSwitchDecision::Deferred;
         }
+        if let Some(in_flight) = self.in_flight {
+            // Never supersede an unconfirmed command: a late crop for the old
+            // target would otherwise be attributed to the new one.
+            return ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::TransitionInFlight(in_flight));
+        }
         self.pending = None;
         ViewAreaSwitchDecision::Send(self.emit(target))
     }
@@ -439,6 +450,10 @@ impl ViewAreaTransitionState {
         }
         if self.in_flight == Some(target) {
             return ViewAreaSwitchDecision::Deferred;
+        }
+        if let Some(in_flight) = self.in_flight {
+            // Only one unconfirmed transition may be outstanding.
+            return ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::TransitionInFlight(in_flight));
         }
 
         match self.pending {
@@ -474,7 +489,7 @@ impl ViewAreaTransitionState {
     /// Emit a deferred switch once the target has been stable for the
     /// debounce window and the local geometry is no longer moving.
     pub fn tick(&mut self, now_ms: u64, dragging: bool) -> Option<CommandUpdateViewArea> {
-        if dragging {
+        if dragging || self.in_flight.is_some() {
             return None;
         }
         let pending = self.pending?;
@@ -482,6 +497,11 @@ impl ViewAreaTransitionState {
             return None;
         }
         self.pending = None;
+        // A crop may have committed another area while this target waited;
+        // re-validate against the current area's declared adjacency.
+        if self.validate_target(pending.target).is_err() {
+            return None;
+        }
         Some(self.emit(pending.target))
     }
 
@@ -492,7 +512,7 @@ impl ViewAreaTransitionState {
             view_area_index: target as u32,
             animation_duration_millis: self.animation_duration_millis,
             adjacent_view_areas: self
-                .adjacency_from(target)
+                .declared_adjacency(target)
                 .into_iter()
                 .map(|i| i as u32)
                 .collect(),
@@ -525,7 +545,6 @@ impl ViewAreaTransitionState {
 
         let was_in_flight = self.in_flight == Some(index);
         self.active_index = index;
-        self.adjacency = self.adjacency_from(index);
         self.in_flight = None;
         if was_in_flight {
             ViewAreaCropObservation::TransitionCommitted(index)
@@ -1323,7 +1342,8 @@ mod display_tests {
         assert_eq!(state.tick(120, false), None);
         let cmd = state.tick(150, false).expect("debounced switch");
         assert_eq!(cmd.view_area_index, 2);
-        assert_eq!(cmd.adjacent_view_areas, vec![0, 1]);
+        // Only area 2's declared adjacency (back to the initial area) is advertised.
+        assert_eq!(cmd.adjacent_view_areas, vec![0]);
         assert_eq!(state.pending_target(), Some(2));
         assert_eq!(state.active_index(), 0, "active area waits for the in-band crop");
     }
@@ -1389,8 +1409,127 @@ mod display_tests {
         );
         assert_eq!(state.active_index(), 1);
         assert_eq!(state.committed_rect(), target);
-        // Adjacency now comes from area 1.
-        assert_eq!(state.adjacency_from(1), vec![0]);
+        // Adjacency now comes from the declared graph for area 1.
+        assert_eq!(state.declared_adjacency(1), vec![0]);
+    }
+
+    #[test]
+    fn view_area_switch_advertises_only_declared_adjacency() {
+        // Three areas, but only area 1 is declared adjacent to the initial area.
+        let mut declaration = three_area_declaration();
+        declaration.adjacent_view_areas = vec![1];
+        let mut state = ViewAreaTransitionState::new("main", declaration)
+            .unwrap()
+            .with_debounce(Duration::ZERO);
+        state.set_negotiated(true);
+        state.set_generation(1);
+
+        assert_eq!(
+            state.request(2, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::NotAdjacent(2))
+        );
+        let ViewAreaSwitchDecision::Send(cmd) = state.request(1, 0, false) else {
+            panic!("expected send");
+        };
+        assert_eq!(cmd.adjacent_view_areas, vec![0], "only area 1's declared adjacency");
+
+        // Confirm the switch: adjacency must not widen to area 2.
+        let area1 = ViewAreaRect::from(&state.declaration().view_areas[1]);
+        assert_eq!(
+            state.observe_crop(
+                VideoViewRect {
+                    origin_x: area1.origin_x as u32,
+                    origin_y: area1.origin_y as u32,
+                    width: area1.width as u32,
+                    height: area1.height as u32,
+                },
+                1
+            ),
+            ViewAreaCropObservation::TransitionCommitted(1)
+        );
+        assert_eq!(state.active_index(), 1);
+        assert_eq!(state.declared_adjacency(1), vec![0]);
+        assert_eq!(
+            state.request(2, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::NotAdjacent(2)),
+            "a confirmed switch must not widen adjacency"
+        );
+        let ViewAreaSwitchDecision::Send(cmd) = state.request(0, 0, false) else {
+            panic!("expected send back to the initial area");
+        };
+        assert_eq!(cmd.adjacent_view_areas, vec![1], "declared adjacency of area 0");
+    }
+
+    #[test]
+    fn unconfirmed_transition_cannot_be_superseded_by_another_target() {
+        let mut state = ViewAreaTransitionState::new("main", three_area_declaration())
+            .unwrap()
+            .with_debounce(Duration::from_millis(100));
+        state.set_negotiated(true);
+        state.set_generation(5);
+
+        let ViewAreaSwitchDecision::Send(first) = state.request_now(1) else {
+            panic!("expected send");
+        };
+        assert_eq!(first.view_area_index, 1);
+        assert_eq!(state.pending_target(), Some(1));
+
+        // A different target must not replace the unconfirmed command.
+        assert_eq!(
+            state.request_now(2),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::TransitionInFlight(1))
+        );
+        assert_eq!(
+            state.request(2, 0, false),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::TransitionInFlight(1))
+        );
+        assert_eq!(state.tick(10_000, false), None, "no overlapping command while unconfirmed");
+        assert_eq!(state.pending_target(), Some(1));
+
+        // The late crop for the in-flight target is attributed to it.
+        let area1 = ViewAreaRect::from(&state.declaration().view_areas[1]);
+        assert_eq!(
+            state.observe_crop(
+                VideoViewRect {
+                    origin_x: area1.origin_x as u32,
+                    origin_y: area1.origin_y as u32,
+                    width: area1.width as u32,
+                    height: area1.height as u32,
+                },
+                5
+            ),
+            ViewAreaCropObservation::TransitionCommitted(1)
+        );
+        assert_eq!(state.active_index(), 1);
+        assert_eq!(state.pending_target(), None);
+
+        // After confirmation, a new switch is accepted again.
+        let ViewAreaSwitchDecision::Send(back) = state.request_now(0) else {
+            panic!("expected send after confirmation");
+        };
+        assert_eq!(back.view_area_index, 0);
+    }
+
+    #[test]
+    fn abandoning_an_unconfirmed_transition_allows_a_new_target() {
+        let mut state = ViewAreaTransitionState::new("main", three_area_declaration())
+            .unwrap()
+            .with_debounce(Duration::ZERO);
+        state.set_negotiated(true);
+        let ViewAreaSwitchDecision::Send(_) = state.request_now(1) else {
+            panic!("expected send");
+        };
+        assert_eq!(
+            state.request_now(2),
+            ViewAreaSwitchDecision::Rejected(ViewAreaSwitchRejection::TransitionInFlight(1))
+        );
+        // Timeout/ownership-change path: explicit abandonment, then retry.
+        state.abandon_in_flight();
+        let ViewAreaSwitchDecision::Send(cmd) = state.request_now(2) else {
+            panic!("expected send after abandonment");
+        };
+        assert_eq!(cmd.view_area_index, 2);
+        assert_eq!(cmd.adjacent_view_areas, vec![0]);
     }
 
     #[test]
