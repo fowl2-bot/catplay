@@ -126,6 +126,49 @@ impl Drop for RestrictedSessionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        carplay_rx::{AirPlayReceiverHandle, AirPlayReceiverHandleRef},
+        clock::{MediaClock, MediaClockBox},
+        modes::{AirPlayModeState, ChangeModes},
+        msg::{Command, HidDevice},
+        rtsp_frame::{RtspError, RtspFuture, RtspResult},
+    };
+    use async_trait::async_trait;
+    use catplay_csm::decoder::CsmPacketBox;
+    use std::{sync::Arc, time::{Duration, Instant}};
+
+    #[derive(Debug)]
+    struct DummyClock;
+    impl MediaClock for DummyClock {
+        fn is_synchronized(&self) -> bool { false }
+        fn decode_remote(&self, _pts: crate::clock::NtpU64) -> Option<Instant> { None }
+        fn decode_local(&self, _pts: crate::clock::NtpU64) -> Instant { Instant::now() }
+        fn encode_local(&self, _pts: Instant) -> crate::clock::NtpU64 { crate::clock::NtpU64::from_monotonic_nanos(0) }
+        fn encode_remote(&self, _pts: Instant) -> Option<crate::clock::NtpU64> { None }
+    }
+
+    #[derive(Debug)]
+    struct DummyHandle(&'static str);
+    #[async_trait]
+    impl AirPlayReceiverHandle for DummyHandle {
+        fn media_clock(&self) -> MediaClockBox { Box::new(DummyClock) }
+        fn send_command(&self, _cmd: Command) -> RtspResult<RtspFuture> { Err(RtspError::NotSupported) }
+        fn send_command_and_forget(&self, _cmd: Command) {}
+        fn send_hid_report(&self, _ts: Instant, _device: &HidDevice, _report: &[u8]) {}
+        fn send_iap2(&self, _csm: CsmPacketBox) {}
+        fn request_keyframe(&self) {}
+        fn request_display_keyframe(&self, _uuid: &str) {}
+        fn request_ui(&self, _url: &str) {}
+        fn close(&self, _err: RtspError) {}
+        fn iface(&self) -> &str { "lo" }
+        fn is_wireless(&self) -> bool { true }
+        async fn change_modes(&self, _modes: ChangeModes) -> RtspResult<AirPlayModeState> { Err(RtspError::NotSupported) }
+        async fn change_resource_mode(&self, _resource: crate::modes::Resource) -> RtspResult<AirPlayModeState> { Err(RtspError::NotSupported) }
+        async fn change_app_state(&self, _app_state: crate::modes::AppState) -> RtspResult<AirPlayModeState> { Err(RtspError::NotSupported) }
+        fn is_car(&self) -> bool { true }
+        fn is_mirroring(&self) -> bool { false }
+    }
+    fn handle(name: &'static str) -> AirPlayReceiverHandleRef { Arc::new(DummyHandle(name)) }
 
     #[test]
     fn startup_seal_and_session_claim_are_mutually_exclusive() {
@@ -183,5 +226,27 @@ mod tests {
         assert!(b.lock_restricted().is_some());
         assert!(a_alias.lock_restricted().is_none());
         drop(replacement);
+    }
+
+    #[test]
+    fn legacy_session_lock_and_drop_are_instance_scoped() {
+        let a = AirPlayServerShared::new();
+        let a_alias = a.clone();
+        let b = AirPlayServerShared::new();
+        let guard_a = a.lock(handle("a")).expect("first receiver lock");
+        assert!(a_alias.lock(handle("a2")).is_none(), "same instance must reject second lock");
+        let guard_b = b.lock(handle("b")).expect("independent receiver lock");
+        assert!(a.borrow().is_some(), "A lock published");
+        assert!(b.borrow().is_some(), "B lock published independently");
+
+        drop(guard_a);
+        assert!(a.borrow().is_none(), "A drop unlocks A");
+        assert!(b.borrow().is_some(), "dropping A must not unlock B");
+        assert!(a.lock(handle("a3")).is_some(), "A can relock after drop");
+
+        // B still owned.
+        assert!(b.lock(handle("b2")).is_none(), "B still locked");
+        drop(guard_b);
+        assert!(b.borrow().is_none(), "B drop unlocks B");
     }
 }
