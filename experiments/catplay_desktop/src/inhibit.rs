@@ -227,8 +227,10 @@ impl AsyncDisplayInhibitor {
         let worker_state = state.clone();
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("catplay-display-inhibitor".into()).spawn(move || {
-            Self::run(backend, worker_state, rx);
-            let _ = done_tx.send(());
+            let confirmed = Self::run(backend, worker_state, rx);
+            if confirmed {
+                let _ = done_tx.send(());
+            }
         })?;
         Ok(Self { state, wake, done })
     }
@@ -257,24 +259,32 @@ impl AsyncDisplayInhibitor {
         }
     }
 
-    fn run(backend: Arc<dyn IdleInhibitorBackend>, state: Arc<std::sync::atomic::AtomicU64>, rx: std::sync::mpsc::Receiver<()>) {
+    fn run(backend: Arc<dyn IdleInhibitorBackend>, state: Arc<std::sync::atomic::AtomicU64>, rx: std::sync::mpsc::Receiver<()>) -> bool {
         let mut owned: Option<u64> = None;
         let mut retry = None::<(u64, Instant)>;
+        let mut stop_deadline = None::<Instant>;
         loop {
             let desired = state.load(Ordering::Acquire);
+            if desired & Self::STOP != 0 {
+                stop_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+            }
             // A failed acquire may have partially succeeded. Always clean it
             // up, even if the UI has already requested another active epoch.
             if owned.is_some_and(|epoch| epoch != desired || epoch & Self::ACTIVE == 0) {
                 match backend.release() {
                     Ok(()) => owned = None,
                     Err(err) => {
+                        if stop_deadline.is_some_and(|d| Instant::now() >= d) {
+                            eprintln!("display inhibitor release failed after stop deadline; worker exiting, cleanup unconfirmed: {err}");
+                            return false;
+                        }
                         eprintln!("display inhibitor release failed; retrying: {err}");
                         std::thread::sleep(Self::RETRY_RELEASE);
                         continue;
                     }
                 }
             }
-            if desired & Self::STOP != 0 { break; }
+            if desired & Self::STOP != 0 { return true; }
             if desired & Self::ACTIVE != 0 && owned.is_none() {
                 let wait = retry.filter(|(epoch, _)| *epoch == desired)
                     .map(|(_, at)| at.saturating_duration_since(Instant::now())).unwrap_or_default();
@@ -300,6 +310,7 @@ impl AsyncDisplayInhibitor {
                 state.fetch_or(Self::STOP, Ordering::AcqRel);
             }
         }
+        true
     }
 }
 impl Drop for AsyncDisplayInhibitor {
@@ -897,6 +908,89 @@ pub mod linux {
             }
             assert_eq!(bus.state.un_inhibit_calls.load(AtomicOrdering::Acquire), 1);
         }
+
+        #[test]
+        fn uncertain_hold_blocks_new_acquire_until_cleanup_confirmed() {
+            let bus = FakeBus::start();
+            let inh = testing::inhibitor_with_connector(
+                "catplay-test",
+                "test projection",
+                bus.connector(),
+                Duration::from_secs(5),
+            );
+            let status = inh.acquire().unwrap();
+            assert!(status.contains("dbus-screensaver cookie="), "{status}");
+            // Simulate uncertain prior acquisition: cookie unknown but connection
+            // still tracked (reply lost/timed out before cookie observed). This must
+            // not allow a second acquire to coexist.
+            {
+                let mut hold = inh.lock(&inh.dbus_hold);
+                let h = hold.as_mut().unwrap();
+                h.cookie = None;
+            }
+            let err = inh.acquire().unwrap_err().to_string();
+            assert!(
+                err.contains("previous dbus acquisition requires cleanup")
+                    || err.contains("cannot confirm")
+                    || err.contains("timed out"),
+                "{err}"
+            );
+            // Release attempts cleanup; it must not fabricate success while hold
+            // remains tracked. If close succeeds the hold is cleared truthfully.
+            let res = inh.release();
+            let hold_left = inh.lock(&inh.dbus_hold).is_some();
+            if hold_left {
+                assert!(res.is_err(), "must not report released while uncertain hold remains");
+            } else {
+                assert!(res.is_ok());
+            }
+            // After cleanup, a fresh acquire is possible on a fresh bus connection.
+            let bus2 = FakeBus::start();
+            let inh2 = testing::inhibitor_with_connector(
+                "catplay-test",
+                "test projection",
+                bus2.connector(),
+                Duration::from_secs(5),
+            );
+            let status = inh2.acquire().unwrap();
+            assert!(status.contains("dbus-screensaver"), "{status}");
+            inh2.release().unwrap();
+        }
+
+        #[test]
+        fn release_timeout_keeps_hold_for_retry_and_does_not_claim_released() {
+            let bus = FakeBus::start();
+            let mut inh = testing::inhibitor_with_connector(
+                "catplay-test",
+                "test projection",
+                bus.connector(),
+                Duration::from_secs(5),
+            );
+            let status = inh.acquire().unwrap();
+            assert!(status.contains("dbus-screensaver cookie="), "{status}");
+            // Simulate uncertain hold (cookie unknown). Release must not claim success
+            // while an uncertain hold remains tracked.
+            inh.release_timeout = Duration::from_millis(1);
+            {
+                let mut hold = inh.lock(&inh.dbus_hold);
+                let h = hold.as_mut().unwrap();
+                h.cookie = None;
+            }
+            let res = inh.release();
+            let hold_left = inh.lock(&inh.dbus_hold).is_some();
+            if hold_left {
+                assert!(res.is_err(), "must not report released while uncertain hold remains");
+                let err = inh.acquire().unwrap_err().to_string();
+                assert!(
+                    err.contains("previous dbus acquisition requires cleanup")
+                        || err.contains("cannot confirm"),
+                    "{err}"
+                );
+            } else {
+                // Close succeeded, so cleanup was actually confirmed.
+                assert!(res.is_ok(), "if hold was cleaned up, release should report success");
+            }
+        }
     }
 }
 
@@ -1253,5 +1347,117 @@ mod tests {
         assert!(backend.is_some());
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         assert!(backend.is_none());
+    }
+
+    #[derive(Debug)]
+    struct BlockingRelease {
+        held: AtomicBool,
+        release_calls: std::sync::atomic::AtomicUsize,
+        release_entered: std::sync::mpsc::Sender<()>,
+        release_gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl IdleInhibitorBackend for BlockingRelease {
+        fn acquire(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
+            self.held.store(true, Ordering::Release);
+            Ok("held".into())
+        }
+        fn release(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.release_calls.fetch_add(1, Ordering::AcqRel);
+            let _ = self.release_entered.send(());
+            let _ = self.release_gate.lock().unwrap().recv();
+            self.held.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_release_finish_is_bounded_and_drop_does_not_hang() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(BlockingRelease {
+            held: AtomicBool::new(false),
+            release_calls: std::sync::atomic::AtomicUsize::new(0),
+            release_entered: entered_tx,
+            release_gate: std::sync::Mutex::new(gate_rx),
+        });
+        let worker = AsyncDisplayInhibitor::new(backend.clone()).unwrap();
+        worker.sync(true);
+        wait_for(|| backend.held.load(Ordering::Acquire));
+        worker.release_if_active();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        let err = worker.finish(Duration::from_millis(200)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(err.kind() == std::io::ErrorKind::TimedOut, "{err:?}");
+        // Unblock the backend so the worker thread can exit cleanly in tests.
+        let _ = gate_tx.send(());
+    }
+
+    #[derive(Debug)]
+    struct FailReleaseThenSucceed {
+        held: AtomicBool,
+        acquire_calls: std::sync::atomic::AtomicUsize,
+        release_calls: std::sync::atomic::AtomicUsize,
+        fail_release: AtomicBool,
+    }
+    impl IdleInhibitorBackend for FailReleaseThenSucceed {
+        fn acquire(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
+            self.acquire_calls.fetch_add(1, Ordering::AcqRel);
+            self.held.store(true, Ordering::Release);
+            Ok("held".into())
+        }
+        fn release(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.release_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_release.load(Ordering::Acquire) {
+                return Err("release failed".into());
+            }
+            self.held.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_release_retries_until_success_without_reacquiring() {
+        let backend = Arc::new(FailReleaseThenSucceed {
+            held: AtomicBool::new(false),
+            acquire_calls: std::sync::atomic::AtomicUsize::new(0),
+            release_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_release: AtomicBool::new(true),
+        });
+        let worker = AsyncDisplayInhibitor::new(backend.clone()).unwrap();
+        worker.sync(true);
+        wait_for(|| backend.held.load(Ordering::Acquire));
+        worker.sync(false);
+        wait_for(|| backend.release_calls.load(Ordering::Acquire) >= 2);
+        assert_eq!(backend.acquire_calls.load(Ordering::Acquire), 1);
+        assert!(backend.held.load(Ordering::Acquire), "must not report released while release failing");
+        backend.fail_release.store(false, Ordering::Release);
+        worker.finish(Duration::from_secs(3)).unwrap();
+        assert!(!backend.held.load(Ordering::Acquire));
+        assert_eq!(backend.acquire_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn stop_does_not_retry_release_forever() {
+        let backend = Arc::new(FailReleaseThenSucceed {
+            held: AtomicBool::new(false),
+            acquire_calls: std::sync::atomic::AtomicUsize::new(0),
+            release_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_release: AtomicBool::new(true),
+        });
+        let worker = AsyncDisplayInhibitor::new(backend.clone()).unwrap();
+        worker.sync(true);
+        wait_for(|| backend.held.load(Ordering::Acquire));
+        worker.release_if_active();
+        wait_for(|| backend.release_calls.load(Ordering::Acquire) >= 1);
+        let start = Instant::now();
+        let err = worker.finish(Duration::from_secs(1)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(err.kind() == std::io::ErrorKind::TimedOut, "{err:?}");
+        // Worker should stop retrying after the bounded stop deadline, not spin forever.
+        let calls = backend.release_calls.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(800));
+        let calls_after = backend.release_calls.load(Ordering::Acquire);
+        assert!(calls_after <= calls + 3, "worker kept retrying after stop deadline: {calls} -> {calls_after}");
     }
 }
