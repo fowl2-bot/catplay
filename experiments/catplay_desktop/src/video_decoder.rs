@@ -7,7 +7,7 @@ use std::{error::Error, time::Instant};
 type Output = (Instant, DecodedFrame);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DecoderStats {
     pub outputs: u64,
     pub gpu_surfaces: u64,
@@ -98,8 +98,16 @@ impl LiveDecoder {
         }
     }
     pub(crate) fn log_stats(&mut self, enabled: bool) {
-        #[cfg(windows)]
-        if let Self::MediaFoundation(d) = self { let stats = d.take_stats(); if enabled { stats.log(); } }
+        let stats = self.take_stats();
+        if enabled { stats.log(); }
+    }
+
+    pub(crate) fn take_stats(&mut self) -> DecoderStats {
+        match self {
+            Self::Software(_) => DecoderStats::default(),
+            #[cfg(windows)]
+            Self::MediaFoundation(d) => d.take_stats(),
+        }
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {

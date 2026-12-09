@@ -276,6 +276,35 @@ pub struct Observation {
     pub protocol: Option<std::sync::Arc<ProtocolDetails>>,
     pub events: Vec<ProtocolEvent>,
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PacingSnapshot {
+    pub decode_samples: u64,
+    pub decode_lead_mean_ms: f64,
+    pub decode_lead_max_ms: f64,
+    pub decoded_wait_mean_ms: f64,
+    pub decoded_wait_max_ms: f64,
+    pub submit_late_mean_ms: f64,
+    pub submit_late_max_ms: f64,
+    pub interval_error_mean_ms: f64,
+    pub interval_error_max_ms: f64,
+    pub update_call_mean_ms: f64,
+    pub update_call_max_ms: f64,
+    pub fresh: u64,
+    pub late_over_period: u64,
+    pub blocked_ticks: u64,
+    pub redraws: u64,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderSnapshot {
+    pub outputs: u64,
+    pub gpu_surfaces: u64,
+    pub decode_us: u64,
+    pub decode_max_us: u64,
+    pub copy_us: u64,
+    pub copy_max_us: u64,
+    pub buffered: usize,
+    pub ready: usize,
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sample {
     pub elapsed_ms: u64,
@@ -290,6 +319,8 @@ pub struct Sample {
     pub source: Option<SourceDiagnostics>,
     pub session: Option<Session>,
     pub desired: Option<(u16, u16, u32)>,
+    pub pacing: Option<PacingSnapshot>,
+    pub decoder: Option<DecoderSnapshot>,
 }
 const HISTORY: usize = 120;
 const EVENTS: usize = 64;
@@ -829,8 +860,9 @@ impl Lab {
         Ok(path)
     }
     pub fn export_json(&self) -> Value {
-        json!({"schema": 2, "sample_interval": "approximately 1 second",
+        json!({"schema": 3, "sample_interval": "approximately 1 second",
             "events_are_sampled_changes": true,
+            "sample_clock":"presentation monotonic milliseconds since session start",
             "protocol_capabilities_current":self.protocol_current,
             "protocol_capabilities":self.protocol.as_ref().map(|p| &p.rows),
             "protocol_events_clock":"receiver lifetime monotonic milliseconds",
@@ -840,25 +872,42 @@ impl Lab {
     }
 }
 fn sample_json(s: &Sample) -> Value {
-    json!({"elapsed_ms": s.elapsed_ms, "backend":s.backend, "presented_fps":s.presented_fps, "decoded_fps":s.decoded_fps,
+    let mut v = json!({"elapsed_ms": s.elapsed_ms, "backend":s.backend, "presented_fps":s.presented_fps, "decoded_fps":s.decoded_fps,
         "mean_decode_ms":s.mean_decode_ms,"max_decode_ms":s.max_decode_ms,"max_late_ms":s.max_late_ms,
-        "raster":s.raster,"codec_errors":s.codec_errors,"requested_display":s.desired,
-        "source":s.source.map(|d|json!({"received":d.video_received,"accepted":d.video_accepted,"keyframes":d.video_keyframes,
+        "raster":s.raster,"codec_errors":s.codec_errors,"requested_display":s.desired});
+    let o = v.as_object_mut().unwrap();
+    o.insert("source".into(), s.source.map(|d| json!({"received":d.video_received,"accepted":d.video_accepted,"keyframes":d.video_keyframes,
+            "nals":d.video_nals,"bytes":d.video_bytes,"oversized":d.video_oversized,"stale":d.video_stale,
+            "generation_changes":d.video_generation_changes,
             "queue_depth":d.video_queue_depth,"queue_bytes":d.video_queue_bytes,"queue_oldest_us":d.video_queue_oldest_us,
-            "queue_pts_span_us":d.video_queue_pts_span_us,"queue_residence_max_us":d.video_queue_residence_max_us,
+            "queue_pts_span_us":d.video_queue_pts_span_us,"queue_popped":d.video_queue_popped,
+            "queue_residence_us":d.video_queue_residence_us,"queue_residence_max_us":d.video_queue_residence_max_us,
             "overflows":d.video_overflows,"awaiting_keyframe":d.video_awaiting_keyframe,"invalid_timestamps":d.video_invalid_timestamps,
             "pcm_main_short_frames":d.main_pcm_short_frames,"pcm_alt_short_frames":d.alt_pcm_short_frames,"pcm_lock_misses":d.pcm_lock_misses,
             "pcm_main_underrun_events":d.main_pcm_underrun_events,"pcm_alt_underrun_events":d.alt_pcm_underrun_events,
             "main_ring_readable_samples":d.main_ring_readable_samples,"alt_ring_readable_samples":d.alt_ring_readable_samples,
             "main_ring_capacity_samples":d.main_ring_capacity_samples,"alt_ring_capacity_samples":d.alt_ring_capacity_samples,
             "main_ring_overflow_samples":d.main_ring_overflow_samples,"alt_ring_overflow_samples":d.alt_ring_overflow_samples,
-            "main_recovery_skipped_samples":d.main_recovery_skipped_samples,"alt_recovery_skipped_samples":d.alt_recovery_skipped_samples})),
-        "session":s.session.map(|x|json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
+            "main_recovery_skipped_samples":d.main_recovery_skipped_samples,"alt_recovery_skipped_samples":d.alt_recovery_skipped_samples})).unwrap_or(Value::Null));
+    o.insert("pacing".into(), s.pacing.map(|p| json!({"decode_samples":p.decode_samples,"decode_lead_mean_ms":p.decode_lead_mean_ms,"decode_lead_max_ms":p.decode_lead_max_ms,
+            "decoded_wait_mean_ms":p.decoded_wait_mean_ms,"decoded_wait_max_ms":p.decoded_wait_max_ms,
+            "submit_late_mean_ms":p.submit_late_mean_ms,"submit_late_max_ms":p.submit_late_max_ms,
+            "interval_error_mean_ms":p.interval_error_mean_ms,"interval_error_max_ms":p.interval_error_max_ms,
+            "update_call_mean_ms":p.update_call_mean_ms,"update_call_max_ms":p.update_call_max_ms,
+            "fresh":p.fresh,"late_over_period":p.late_over_period,"blocked_ticks":p.blocked_ticks,"redraws":p.redraws})).unwrap_or(Value::Null));
+    o.insert("decoder".into(), s.decoder.map(|d| json!({"outputs":d.outputs,"gpu_surfaces":d.gpu_surfaces,"decode_us":d.decode_us,"decode_max_us":d.decode_max_us,
+            "copy_us":d.copy_us,"copy_max_us":d.copy_max_us,"buffered":d.buffered,"ready":d.ready})).unwrap_or(Value::Null));
+    o.insert("session".into(), s.session.map(|x| {
+        let mut sv = json!({"connected":x.connected,"screen_owned":x.screen_owned,"screen_configured":x.screen_configured,
             "active_display":x.active_display,"main":x.main,"alt":x.alt,"main_owned":x.main_owned,"alt_owned":x.alt_owned,
             "microphone_enabled":x.microphone_enabled,"microphone_negotiated":x.microphone_negotiated,"generation":x.generation,
-            "reconnect_required":x.reconnect_required,"input":{"single_touch":x.input.single_touch,"knob":x.input.knob,"media":x.input.media},"advertised":x.advertised.map(|a|json!({"display":a.display,"displays":a.displays,
+            "reconnect_required":x.reconnect_required,"input":{"single_touch":x.input.single_touch,"knob":x.input.knob,"media":x.input.media}});
+        sv.as_object_mut().unwrap().insert("advertised".into(), x.advertised.map(|a| json!({"display":a.display,"displays":a.displays,
                 "hid_devices":a.hid_devices,"audio_input_rows":a.audio_input_rows,"audio_output_rows":a.audio_output_rows,
-                "audio_latency_rows":a.audio_latency_rows}))}))})
+                "audio_latency_rows":a.audio_latency_rows})).unwrap_or(Value::Null));
+        sv
+    }).unwrap_or(Value::Null));
+    v
 }
 
 /// Split a diagnostic value on character boundaries, preferring whitespace
@@ -1387,10 +1436,46 @@ mod tests {
             });
         }
         let v = lab.export_json();
+        assert_eq!(v["schema"], 3);
+        assert_eq!(v["sample_clock"], "presentation monotonic milliseconds since session start");
         assert_eq!(v["samples"].as_array().unwrap().len(), HISTORY);
         assert_eq!(v["events"].as_array().unwrap().len(), EVENTS);
         assert_eq!(v["samples"][0]["elapsed_ms"], 80000);
         assert_eq!(v["events_are_sampled_changes"], true);
+        // New fields are present (null when not sampled) so exports are self-describing.
+        let s0 = &v["samples"][0];
+        assert!(s0.get("pacing").is_some());
+        assert!(s0.get("decoder").is_some());
+        assert!(s0["pacing"].is_null());
+        assert!(s0["decoder"].is_null());
+
+        // Populated sample exports existing counters that were previously dropped.
+        let mut lab2 = Lab::default();
+        lab2.sample(Sample {
+            elapsed_ms: 42,
+            source: Some(SourceDiagnostics {
+                video_received: 10, video_accepted: 9, video_keyframes: 2,
+                video_nals: 11, video_bytes: 2048, video_oversized: 1, video_stale: 3,
+                video_generation_changes: 4, video_queue_popped: 7, video_queue_residence_us: 9000,
+                ..Default::default()
+            }),
+            pacing: Some(PacingSnapshot { decode_samples: 5, fresh: 4, ..Default::default() }),
+            decoder: Some(DecoderSnapshot { outputs: 6, buffered: 1, ..Default::default() }),
+            ..Default::default()
+        });
+        let v2 = lab2.export_json();
+        let src = &v2["samples"][0]["source"];
+        assert_eq!(src["bytes"], 2048);
+        assert_eq!(src["nals"], 11);
+        assert_eq!(src["oversized"], 1);
+        assert_eq!(src["stale"], 3);
+        assert_eq!(src["generation_changes"], 4);
+        assert_eq!(src["queue_popped"], 7);
+        assert_eq!(src["queue_residence_us"], 9000);
+        assert_eq!(v2["samples"][0]["pacing"]["decode_samples"], 5);
+        assert_eq!(v2["samples"][0]["pacing"]["fresh"], 4);
+        assert_eq!(v2["samples"][0]["decoder"]["outputs"], 6);
+        assert_eq!(v2["samples"][0]["decoder"]["buffered"], 1);
     }
     #[test]
     fn commands_require_visible_controls_and_a_generation() {

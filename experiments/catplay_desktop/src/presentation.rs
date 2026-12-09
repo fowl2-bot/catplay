@@ -1838,9 +1838,11 @@ fn run_source_combined(
             let elapsed = now.duration_since(last_trace);
             if elapsed >= Duration::from_secs(1) {
                 let trace = crate::diagnostics::video();
-                decoder.log_stats(trace);
+                let decoder_stats = decoder.take_stats();
+                if trace { decoder_stats.log(); }
                 #[cfg(windows)]
                 if let Some(presenter) = gpu_presenter.as_mut() { presenter.log_stats(trace); }
+                let pacing_summary = pacing.summary();
                 pacing.log_and_reset(trace);
                 let seconds = elapsed.as_secs_f64();
                 let fps = presented.saturating_sub(last_presented) as f64 / seconds;
@@ -1857,6 +1859,24 @@ fn run_source_combined(
                     max_late_ms: late_us as f64 / 1000., raster: last_raster, codec_errors: stats.codec_errors,
                     source: source.diagnostics(), session: lab_session,
                     desired: ui.as_deref().map(|p| { let d=p.settings().negotiated_display(); (d.width,d.height,u32::from(d.fps)) }),
+                    pacing: Some(crate::lab::PacingSnapshot {
+                        decode_samples: pacing_summary.decode_samples,
+                        decode_lead_mean_ms: pacing_summary.decode_lead_mean_ms,
+                        decode_lead_max_ms: pacing_summary.decode_lead_max_ms,
+                        decoded_wait_mean_ms: pacing_summary.decoded_wait_mean_ms,
+                        decoded_wait_max_ms: pacing_summary.decoded_wait_max_ms,
+                        submit_late_mean_ms: pacing_summary.submit_late_mean_ms,
+                        submit_late_max_ms: pacing_summary.submit_late_max_ms,
+                        interval_error_mean_ms: pacing_summary.interval_error_mean_ms,
+                        interval_error_max_ms: pacing_summary.interval_error_max_ms,
+                        update_call_mean_ms: pacing_summary.update_call_mean_ms,
+                        update_call_max_ms: pacing_summary.update_call_max_ms,
+                        fresh: pacing_summary.fresh,
+                        late_over_period: pacing_summary.late_over_period,
+                        blocked_ticks: pacing_summary.blocked_ticks,
+                        redraws: pacing_summary.redraws,
+                    }),
+                    decoder: Some(crate::lab::DecoderSnapshot { outputs:decoder_stats.outputs, gpu_surfaces:decoder_stats.gpu_surfaces, decode_us:decoder_stats.decode_us, decode_max_us:decoder_stats.decode_max_us, copy_us:decoder_stats.copy_us, copy_max_us:decoder_stats.copy_max_us, buffered:decoder_stats.buffered, ready:decoder_stats.ready }),
                 });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
                 let title_suffix = requested_fps.map_or_else(
