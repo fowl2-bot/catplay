@@ -635,6 +635,24 @@ pub fn set_connection_preferences(
     save_store(state, &store)
 }
 
+/// Snapshot only explicitly opted-in automatic fallback candidates. A manual
+/// profile, picker, forget or all-paired launch must never create a plan.
+pub fn automatic_fallback_order(
+    state: &WirelessIdentityPaths,
+    options: &crate::lan::PeerOptions,
+) -> Result<Vec<crate::fallback::Candidate>, Box<dyn Error>> {
+    if options.choose || options.forget || options.all_paired || options.select_profile.is_some()
+        || options.profile_name.is_some() {
+        return Ok(Vec::new());
+    }
+    if !ensure_existing_private_dir_readonly(state)? { return Ok(Vec::new()); }
+    let Some(store) = load_store(state)? else { return Ok(Vec::new()); };
+    if !store.auto_connect || !store.auto_fallback { return Ok(Vec::new()); }
+    Ok(preferred_profiles(&store).map(|p| crate::fallback::Candidate {
+        id: p.id.clone(), name: p.name.clone(), address: p.peer_address,
+    }).collect())
+}
+
 /// Ordered startup candidates only. Pairing must be freshly verified separately.
 /// Fallback never broadens the set beyond explicitly configured saved profiles.
 fn preferred_profiles(store: &PhoneProfileStore) -> impl Iterator<Item = &PhoneProfile> {

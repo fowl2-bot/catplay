@@ -6,6 +6,20 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub const ENABLED: &str = "CATPLAY_GUI_CONTROL_STDIN";
 pub const EXPECTED_PEER: &str = "CATPLAY_GUI_EXPECTED_PEER";
+pub const EXPECTED_PROFILE_ID: &str = "CATPLAY_GUI_EXPECTED_PROFILE_ID";
+pub const FALLBACK_ENABLED: &str = "CATPLAY_GUI_STARTUP_FALLBACK";
+/// Reserved child exit code: the live receiver has sealed admission and
+/// completed orderly shutdown, allowing the supervisor to try the next peer.
+pub const FALLBACK_EXIT: i32 = 42;
+
+#[derive(Debug)]
+pub struct FallbackHandoff;
+impl std::fmt::Display for FallbackHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Startup phone paging window elapsed; receiver stopped")
+    }
+}
+impl std::error::Error for FallbackHandoff {}
 
 /// Optional switch pin, propagated only in the child environment.
 pub fn validate_expected_peer(expected: Option<&str>, actual: u64) -> Result<(), &'static str> {

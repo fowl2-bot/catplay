@@ -38,6 +38,8 @@ mod launcher;
 mod listener_readiness;
 mod phone_profiles;
 mod pair_retry;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fallback;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -261,6 +263,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 Err(_) => return Err("Invalid switch identity pin".into()),
             };
             control::validate_expected_peer(expected_peer.as_deref(), resolved.peer_address)?;
+            match std::env::var(control::EXPECTED_PROFILE_ID) {
+                Ok(id) if id != resolved.profile_id => return Err("Selected saved phone profile changed".into()),
+                Err(std::env::VarError::NotUnicode(_)) => return Err("Invalid expected phone profile".into()),
+                _ => {}
+            }
             eprintln!("Active phone profile: {}", resolved.profile_name);
             (Some(resolved.clone()), resolved.settings_path, resolved.settings)
         }
@@ -302,6 +309,23 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let worker_automatic = automatic.clone();
     let mut panel = SettingsPanel::new(initial);
     panel.set_control_window_available(std::env::var(control::ENABLED).as_deref()==Ok("1"));
+    // Only the setup supervisor may enable a startup handoff, and the
+    // current pinned peer must still be in the opted-in preference order.
+    let fallback_enabled = if std::env::var(control::ENABLED).as_deref()==Ok("1")
+        && std::env::var(control::FALLBACK_ENABLED).as_deref()==Ok("1")
+        && std::env::var(control::EXPECTED_PROFILE_ID).is_ok()
+        && std::env::var(control::EXPECTED_PEER).is_ok()
+    {
+        if let (Some(paths), Some(profile))=(&state,&pinned_profile) {
+            let order=phone_profiles::automatic_fallback_order(paths,&lan::PeerOptions::default())?;
+            let peer=fallback::Candidate {id:profile.profile_id.clone(),name:profile.profile_name.clone(),address:profile.peer_address};
+            fallback::Plan::new(order,&peer).is_some()
+        } else { false }
+    } else { false };
+    let handoff = Arc::new(AtomicBool::new(false));
+    let worker_handoff=handoff.clone();
+    let fallback_cancelled=Arc::new(AtomicBool::new(false));
+    let worker_fallback_cancelled=fallback_cancelled.clone();
     let worker_reconnect = reconnect.clone();
     let sink_desktop = desktop.clone();
     // Shared flag (same underlying Arc as `shutdown`): used by the worker
@@ -337,12 +361,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 Ok(())
             };
+            // Keep the startup admission latch across same-peer transport
+            // recreation (LAN recovery, for example).
+            let startup_shared=AirPlayServerShared::new();
             let make_receiver = || {
                 let sink_desktop = sink_desktop.clone();
                 let mut gadget = CarPlayWirelessGadget::new(
                 homekit.clone(),
                 Some(mfi.clone()),
-                AirPlayServerShared::new(),
+                if fallback_enabled { startup_shared.clone() } else { AirPlayServerShared::new() },
                 "CatPlay Windows Lab",
                 &bt_adapter,
                 &bound_iface,
@@ -388,6 +415,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 let new_reconnect = worker_reconnect.swap(false, Ordering::AcqRel);
+                if new_reconnect { worker_fallback_cancelled.store(true,Ordering::Release); }
                 manual_pending |= new_reconnect;
                 if waiting_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(120)) {
                     lan_failure = Some("Configured WLAN did not stabilize within two minutes; check Wi-Fi and start again".into());
@@ -543,6 +571,24 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                         eprintln!("RECEIVER_PROJECTION={}",if active {"active"} else {"inactive"});
                     }
                 }
+                // The paging task must have completed its actual retry
+                // window. No log parsing or passive discovery qualifies.
+                if fallback_enabled
+                    && !worker_fallback_cancelled.load(Ordering::Acquire)
+                    && !worker_reconnect.load(Ordering::Acquire)
+                    && !worker_shutdown.load(Ordering::Acquire)
+                    && !projection_active
+                    && phase(receiver.state()) == "inviting"
+                    && pinned_profile.as_ref().is_some_and(|profile|
+                        receiver.child().bluetooth_page_outcome(profile.mac)
+                            == Some(catplay_carplay_rx_gadget::BluetoothPageOutcome::RetryWindowElapsed))
+                    && startup_shared.seal_startup_fallback()
+                {
+                    // The session lock and seal are mutually exclusive.
+                    // Only after cleanup succeeds is a handoff emitted.
+                    worker_handoff.store(true,Ordering::Release);
+                    break;
+                }
                 tokio::select! {
                     _ = receiver.sleep() => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -589,6 +635,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
             }
             UiAction::ReconnectRequested => {
+                fallback_cancelled.store(true, Ordering::Release);
                 reconnect.store(true, Ordering::Release);
                 Some("Restart requested; waiting for active session confirmation".into())
             }
@@ -636,6 +683,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             // Propagate worker failure first (orderly worker supervision).
             if let Err(e) = worker_result {
                 return Err(e.into());
+            }
+            if handoff.load(Ordering::Acquire) && !fallback_cancelled.load(Ordering::Acquire) && !reconnect.load(Ordering::Acquire) {
+                return Err(Box::new(control::FallbackHandoff));
             }
             Ok(())
         }
@@ -771,6 +821,9 @@ fn main() {
     };
     bootstrap::mark_shutdown_complete();
     if let Err(err) = result {
+        if err.is::<control::FallbackHandoff>() {
+            std::process::exit(control::FALLBACK_EXIT);
+        }
         report_error(err.as_ref());
         std::process::exit(1);
     }
