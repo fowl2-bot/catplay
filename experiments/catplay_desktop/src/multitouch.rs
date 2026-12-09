@@ -58,7 +58,7 @@ mod tests {
     fn event(id: u32, phase: PointerPhase, x: f64) -> PointerEvent {
         PointerEvent { id, phase, x, y: 200., kind: PointerKind::Touch }
     }
-    fn vp() -> Viewport { Viewport { window: (800, 480), display: (800, 480) } }
+    fn vp() -> Viewport { Viewport::new((800, 480), (800, 480)) }
     #[test]
     fn pinch_stable_slots_release_out_of_order_and_reuse() {
         let mut t = MultiTouch::default();
