@@ -1083,6 +1083,9 @@ mod render {
                 rect(b, w, h, a, m + 2 * line, z - a - 1, line - 2, CARD);
                 text(b, w, h, a + scale, m + 2 * line + scale * 3, label, scale, TEXT);
             }
+            if self.view_area_editor.is_some() {
+                text(b, w, h, m, m + 3 * line, &self.view_area_status_text(), scale, TEXT);
+            }
             let s = self.history.back().copied().unwrap_or_default();
             let x = s.session.unwrap_or_default();
             let d = s.source;

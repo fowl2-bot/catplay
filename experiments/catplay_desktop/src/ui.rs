@@ -65,11 +65,12 @@ enum Field {
     Save,
     Reconnect,
     ControlWindow,
+    ViewAreaEditor,
     Close,
 }
 
 impl Field {
-    const ALL: [Field; 22] = [
+    const ALL: [Field; 23] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
@@ -91,6 +92,7 @@ impl Field {
         Field::Save,
         Field::Reconnect,
         Field::ControlWindow,
+        Field::ViewAreaEditor,
         Field::Close,
     ];
 
@@ -117,6 +119,7 @@ impl Field {
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
             Field::ControlWindow => "Receiver setup",
+            Field::ViewAreaEditor => "View areas (Enter edit)",
             Field::Close => "Close panel",
         }
     }
@@ -176,6 +179,7 @@ pub struct SettingsPanel {
     microphone_state: crate::MicrophoneState,
     control_window_available:bool,
     view_area_editor: Option<crate::view_area_editor::ViewAreaEditor>,
+    view_area_editor_active: bool,
 }
 
 impl SettingsPanel {
@@ -197,6 +201,7 @@ impl SettingsPanel {
             microphone_state: crate::MicrophoneState::Unavailable,
             control_window_available:false,
             view_area_editor: crate::view_area_editor::ViewAreaEditor::new(settings.display_width, settings.display_height),
+            view_area_editor_active: false,
         }
     }
 
@@ -366,6 +371,19 @@ impl SettingsPanel {
         if !self.visible {
             return UiAction::None;
         }
+        if self.view_area_editor_active {
+            match key {
+                UiKey::Escape => { self.view_area_editor_active = false; self.status = "View area editor closed".into(); return UiAction::None; }
+                UiKey::Up => { if let Some((x, y, w, h)) = self.view_area_coordinates() { let _ = self.view_area_move(x, y.saturating_sub(2)); } self.status = self.view_area_status_text(); return UiAction::SettingsChanged; }
+                UiKey::Down => { if let Some((x, y, w, h)) = self.view_area_coordinates() { let _ = self.view_area_move(x, y.saturating_add(2).min(self.settings.display_height.saturating_sub(h))); } self.status = self.view_area_status_text(); return UiAction::SettingsChanged; }
+                UiKey::Left => { if let Some((x, y, w, h)) = self.view_area_coordinates() { let _ = self.view_area_move(x.saturating_sub(2), y); } self.status = self.view_area_status_text(); return UiAction::SettingsChanged; }
+                UiKey::Right => { if let Some((x, y, w, h)) = self.view_area_coordinates() { let _ = self.view_area_move(x.saturating_add(2).min(self.settings.display_width.saturating_sub(w)), y); } self.status = self.view_area_status_text(); return UiAction::SettingsChanged; }
+                UiKey::Enter => { let ok = self.view_area_duplicate(); self.status = if ok { format!("Duplicated area: {}", self.view_area_status_text()) } else { "Duplicate failed".into() }; return UiAction::SettingsChanged; }
+                UiKey::Space => { let ok = self.view_area_delete(); self.status = if ok { format!("Deleted area: {}", self.view_area_status_text()) } else { "Delete failed (last area)".into() }; return UiAction::SettingsChanged; }
+                UiKey::Tab => { let _ = self.view_area_select((self.view_area_editor.as_ref().map(|e| e.selected_index()).unwrap_or(0) + 1) % self.view_area_editor.as_ref().map(|e| e.area_count()).unwrap_or(1).max(1)); self.status = self.view_area_status_text(); return UiAction::SettingsChanged; }
+                _ => return UiAction::None,
+            }
+        }
         match key {
             Escape => { self.visible = false; UiAction::None }
             Tab => { self.selected = (self.selected + 1) % Field::ALL.len(); UiAction::None }
@@ -513,7 +531,7 @@ impl SettingsPanel {
             }
             Field::AllowHevc => { self.settings.allow_hevc = !self.settings.allow_hevc; }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
-            Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
+            Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close | Field::ViewAreaEditor => return UiAction::None,
         }
         if self.settings != prev {
             self.dirty = true;
@@ -571,6 +589,20 @@ impl SettingsPanel {
                     UiAction::ControlWindowRequested
                 } else {
                     self.status="Launch with --setup to use the receiver control window".into();
+                    UiAction::None
+                }
+            }
+            Field::ViewAreaEditor => {
+                if self.view_area_editor.is_some() {
+                    self.view_area_editor_active = !self.view_area_editor_active;
+                    self.status = if self.view_area_editor_active {
+                        format!("View area editor active: {}", self.view_area_status_text())
+                    } else {
+                        "View area editor closed".into()
+                    };
+                    UiAction::SettingsChanged
+                } else {
+                    self.status = "View area editor unavailable".into();
                     UiAction::None
                 }
             }
@@ -648,8 +680,21 @@ impl SettingsPanel {
             y += 20;
         }
         let view_area_y = y;
-        if self.view_area_editor.is_some() {
+        if let Some(editor) = &self.view_area_editor {
             canvas.draw_text(x0 + 12, view_area_y, &truncate(&format!("View areas: {}", self.view_area_status_text()), (panel_w.saturating_sub(24)) / 8), 0x0090C8C0);
+            y += 16;
+            for (i, area) in editor.areas().iter().enumerate() {
+                let marker = if i == editor.selected_index() { ">" } else { " " };
+                let line = format!("{} {} {}x{}+{}x{}", marker, area.name, area.x, area.y, area.width, area.height);
+                canvas.draw_text(x0 + 12, y, &truncate(&line, (panel_w.saturating_sub(24)) / 8), if i == editor.selected_index() { 0x0090C8FF } else { 0x00C0D8E0 });
+                y += 14;
+            }
+            let safe = editor.safe_insets();
+            canvas.draw_text(x0 + 12, y, &truncate(&format!("Safe insets t/r/b/l: {}/{}/{}/{}", safe.top, safe.right, safe.bottom, safe.left), (panel_w.saturating_sub(24)) / 8), 0x00C0D8E0);
+            y += 14;
+            if self.view_area_editor_active {
+                canvas.draw_text(x0 + 12, y, "Editing: arrows move, Tab select, Enter dup, Space del, Esc done", 0x00FFD080);
+            }
         }
         let status_y = y0 + panel_h - 52;
         let status = if self.reconnect_required {
@@ -718,6 +763,7 @@ impl SettingsPanel {
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
             Field::ControlWindow => if self.control_window_available {"[Enter to open]".into()}else{"Unavailable (CLI mode)".into()},
+            Field::ViewAreaEditor => self.view_area_status_text(),
             Field::Close => "[Enter]".into(),
         }
     }
@@ -1302,5 +1348,24 @@ mod tests {
         assert!(p.view_area_validation_ok());
         assert!(p.view_area_delete());
         assert_eq!(p.view_area_coordinates(), Some((0, 0, 800, 480)));
+    }
+
+    #[test]
+    fn settings_panel_view_area_editor_ui_mode_wires_actions() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.visible = true;
+        p.selected = Field::ALL.iter().position(|f| *f == Field::ViewAreaEditor).unwrap();
+        assert_eq!(p.handle_key(UiKey::Enter), UiAction::SettingsChanged);
+        assert!(p.view_area_editor_active);
+        let before = p.view_area_coordinates().unwrap();
+        assert_eq!(p.handle_key(UiKey::Right), UiAction::SettingsChanged);
+        let after = p.view_area_coordinates().unwrap();
+        assert!(after.0 >= before.0);
+        assert!(p.view_area_status_text().contains("coords="));
+        assert_eq!(p.handle_key(UiKey::Escape), UiAction::None);
+        assert!(!p.view_area_editor_active);
+        // visible area list rendering does not panic
+        let mut buf = vec![0u32; 640 * 480];
+        p.render(&mut buf, 640, 480);
     }
 }

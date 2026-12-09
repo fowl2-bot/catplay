@@ -15,7 +15,7 @@ pub struct ViewArea {
 }
 
 impl ViewArea {
-    fn valid_for(&self, display_width: u16, display_height: u16) -> bool {
+    pub fn valid_for(&self, display_width: u16, display_height: u16) -> bool {
         !self.name.trim().is_empty()
             && self.width >= 2
             && self.height >= 2
@@ -87,6 +87,9 @@ impl ViewAreaEditor {
     pub fn area_count(&self) -> usize { self.areas.len() }
     pub fn validation_message(&self) -> Option<&'static str> {
         self.validate().err()
+    }
+    pub fn selected_valid(&self) -> bool {
+        self.areas[self.selected].valid_for(self.display_width, self.display_height)
     }
 
     /// Validate the complete staged declaration before any caller applies it.
@@ -253,6 +256,19 @@ mod tests {
         assert!(!editor.set_safe_insets(SafeAreaInsets { left: 400, right: 400, ..SafeAreaInsets::default() }));
         assert!(editor.set_safe_insets(SafeAreaInsets { top: 20, right: 40, bottom: 20, left: 40 }));
         assert_eq!(editor.validate(), Ok(()));
+    }
+
+    #[test]
+    fn even_dimension_and_bounds_validation_is_visible() {
+        let area = ViewArea { name: "Odd".into(), x: 0, y: 0, width: 801, height: 480 };
+        assert!(!area.valid_for(800, 480));
+        let area = ViewArea { name: "OutOfBounds".into(), x: 798, y: 0, width: 4, height: 480 };
+        assert!(!area.valid_for(800, 480));
+        let area = ViewArea { name: "EmptyName".into(), x: 0, y: 0, width: 0, height: 0 };
+        assert!(!area.valid_for(800, 480));
+        let editor = ViewAreaEditor::new(800, 480).unwrap();
+        assert!(editor.selected_valid());
+        assert!(editor.validation_message().is_none());
     }
 
     #[test]
