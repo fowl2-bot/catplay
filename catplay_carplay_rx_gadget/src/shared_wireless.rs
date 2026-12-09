@@ -217,15 +217,20 @@ impl PreparedWirelessReceivers {
         super::shared_activation::plan(&ids).map(|_| ())
     }
 
-    // Real candidate adapter is intentionally not exposed or invoked yet.
-    // A subsequent physical-validation entry point must own this group and
-    // drive readiness, listener health, enrollment and teardown events.
-    #[allow(dead_code)]
-    async fn activate_candidate(self) -> io::Result<Self> {
+    /// Prepare an explicit activation plan for this prepared group.
+    /// No radio, listener, advertisement or Bluetooth registration is started.
+    pub fn prepare_activation(&self) -> io::Result<shared_activation::ActivationPlan> {
         self.validate_activation()?;
         let ids: Vec<_> = self.receivers.iter().map(|(peer, r)| (*peer, r.network_mac)).collect();
-        let steps = shared_activation::plan(&ids)?;
-        let mut group = shared_activation::transaction(self, steps).await?;
+        shared_activation::plan(&ids)
+    }
+
+    /// Commit a prepared plan. On any failure, routes are revoked and every
+    /// attempted step is rolled back in reverse (including the failing step).
+    /// Successful commit leaves the group owned by the caller; admission opens
+    /// only after live Bluetooth/advertisement/listener health is observed.
+    pub async fn commit_activation(self, plan: shared_activation::ActivationPlan) -> io::Result<Self> {
+        let mut group = shared_activation::transaction(self, plan).await?;
         group.bluetooth_health = group.bluetooth.subscribe_iap2_registration();
         for receiver in group.receivers.values_mut() {
             receiver.health = receiver.server.subscribe_listener()
@@ -237,6 +242,15 @@ impl PreparedWirelessReceivers {
             return Err(error);
         }
         Ok(group)
+    }
+
+    // Real candidate adapter is intentionally not exposed or invoked yet.
+    // A subsequent physical-validation entry point must own this group and
+    // drive readiness, listener health, enrollment and teardown events.
+    #[allow(dead_code)]
+    async fn activate_candidate(self) -> io::Result<Self> {
+        let plan = self.prepare_activation()?;
+        self.commit_activation(plan).await
     }
 
     fn open_admission(&self) -> io::Result<()> {
@@ -284,6 +298,10 @@ impl PreparedWirelessReceivers {
         }
         revoked.len()
     }
+
+    /// Revoke only this route; the shared registration and remaining receivers
+    /// stay owned by the group. Re-enrollment requires a newly prepared group.
+    pub async fn revoke_peer(&mut self, peer: MacAddr6) -> bool { self.remove(peer).await }
 
     /// Revoke only this route; the shared registration and remaining receivers
     /// stay owned by the group. Re-enrollment requires a newly prepared group.
@@ -540,6 +558,58 @@ mod tests {
     fn shared_network_id_is_not_activation_ready() {
         let group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![spec(1),spec(2)]).unwrap();
         assert!(group.validate_activation().is_err());
+        assert!(group.prepare_activation().is_err());
+    }
+
+    #[test]
+    fn prepare_activation_is_explicit_and_audits_distinct_endpoint_routing() {
+        let mut b = spec(2);
+        b.network_mac = mac(8);
+        let a = spec(1);
+        let a_store = a.homekit.clone();
+        let id = a_store.paired_ids()[0];
+        let group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        // Distinct service labels/ports and explicit per-peer endpoints (no shared port/label).
+        assert_eq!(group.endpoint(mac(1)).unwrap().instance_name(), "receiver-1");
+        assert_eq!(group.endpoint(mac(2)).unwrap().instance_name(), "receiver-2");
+        assert_eq!(group.endpoint(mac(1)).unwrap().port(), 5001);
+        assert_eq!(group.endpoint(mac(2)).unwrap().port(), 5002);
+        let plan = group.prepare_activation().unwrap();
+        assert_eq!(plan.steps(), &[
+            super::shared_activation::Step::Bind(mac(1)),
+            super::shared_activation::Step::Bind(mac(2)),
+            super::shared_activation::Step::Advertise(mac(1)),
+            super::shared_activation::Step::Advertise(mac(2)),
+            super::shared_activation::Step::RegisterBluetooth,
+        ]);
+        // Enrollment mutation after preparation invalidates prepare; no resurrection.
+        a_store.add_paired(id, [9;32]).unwrap();
+        assert!(group.prepare_activation().is_err());
+        assert!(group.validate_activation().is_err());
+        assert!(group.current_enrollment(mac(1)).is_none());
+        assert!(group.current_enrollment(mac(2)).is_some());
+    }
+
+    #[tokio::test]
+    async fn revocation_is_scoped_and_not_resurrected_by_restored_key() {
+        let a = spec(1);
+        let mut b = spec(2);
+        b.network_mac = mac(8);
+        let store = a.homekit.clone();
+        let id = store.paired_ids()[0];
+        let mut group = PreparedWirelessReceivers::prepare("fake", mac(0), vec![a,b]).unwrap();
+        let route_a = group.receivers[&mac(1)].route.clone();
+        let route_b = group.receivers[&mac(2)].route.clone();
+        store.unpair(&id).unwrap();
+        assert!(group.revoke_peer(mac(1)).await);
+        assert!(!route_a.is_active());
+        assert!(route_b.is_active());
+        // Restoring the original key must not resurrect the removed route.
+        store.add_paired(id, [1;32]).unwrap();
+        assert!(group.current_enrollment(mac(1)).is_none());
+        assert_eq!(group.reconcile_revocations().await, 0);
+        assert!(!route_a.is_active());
+        assert!(route_b.is_active());
     }
 
     #[test]
