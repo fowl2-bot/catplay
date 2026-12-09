@@ -1839,7 +1839,7 @@ fn run_source_combined(
             if elapsed >= Duration::from_secs(1) {
                 let trace = crate::diagnostics::video();
                 let decoder_stats = decoder.take_stats();
-                if trace { decoder_stats.log(); }
+                if trace { if let Some(stats) = decoder_stats { stats.log(); } }
                 #[cfg(windows)]
                 if let Some(presenter) = gpu_presenter.as_mut() { presenter.log_stats(trace); }
                 let pacing_summary = pacing.summary();
@@ -1876,7 +1876,7 @@ fn run_source_combined(
                         blocked_ticks: pacing_summary.blocked_ticks,
                         redraws: pacing_summary.redraws,
                     }),
-                    decoder: Some(crate::lab::DecoderSnapshot { outputs:decoder_stats.outputs, gpu_surfaces:decoder_stats.gpu_surfaces, decode_us:decoder_stats.decode_us, decode_max_us:decoder_stats.decode_max_us, copy_us:decoder_stats.copy_us, copy_max_us:decoder_stats.copy_max_us, buffered:decoder_stats.buffered, ready:decoder_stats.ready }),
+                    decoder: decoder_stats.map(|stats| crate::lab::DecoderSnapshot { outputs:stats.outputs, gpu_surfaces:stats.gpu_surfaces, decode_us:stats.decode_us, decode_max_us:stats.decode_max_us, copy_us:stats.copy_us, copy_max_us:stats.copy_max_us, buffered:stats.buffered, ready:stats.ready }),
                 });
                 frame_period_ms = requested_fps.filter(|&fps| fps > 0).map(|fps| 1000.0 / f64::from(fps));
                 let title_suffix = requested_fps.map_or_else(

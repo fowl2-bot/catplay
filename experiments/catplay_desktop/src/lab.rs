@@ -1463,6 +1463,9 @@ mod tests {
             decoder: Some(DecoderSnapshot { outputs: 6, buffered: 1, ..Default::default() }),
             ..Default::default()
         });
+        let mut lab_software = Lab::default();
+        lab_software.sample(Sample { elapsed_ms: 41, decoder: None, ..Default::default() });
+        assert!(lab_software.export_json()["samples"][0]["decoder"].is_null());
         let v2 = lab2.export_json();
         let src = &v2["samples"][0]["source"];
         assert_eq!(src["bytes"], 2048);
