@@ -802,7 +802,7 @@ mod tests {
         assert!(!session.gps_wants_gpgga);
         assert!(!session.gps_wants_gprmc);
         assert!(
-            matches!(ev_rx.try_next(), Ok(None)),
+            ev_rx.try_next().is_err(),
             "an unusable request must not publish StartLocationInformation downstream"
         );
 
@@ -825,7 +825,7 @@ mod tests {
         assert!(!session.gps_sub, "no has_gps capability means no subscription");
         assert!(!session.gps_wants_gpgga);
         assert!(!session.gps_wants_gprmc);
-        assert!(matches!(ev_rx.try_next(), Ok(None)));
+        assert!(ev_rx.try_next().is_err());
     }
 
     #[tokio::test]
