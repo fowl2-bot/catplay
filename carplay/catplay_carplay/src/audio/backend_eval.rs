@@ -244,6 +244,8 @@ pub enum PcmFallbackReason {
     DuplexOrProcessingRequired,
     /// Ownership/backpressure/lifecycle not proven safe.
     UnsafeOwnershipOrLifecycle,
+    /// Car acceptance of the compressed TX format was not observed for this route.
+    UnknownCarAcceptance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,10 @@ pub struct PassthroughObservation {
     pub tx_format: AudioFormat,
     pub duplex: bool,
     pub needs_conversion: bool,
+    /// True only when the car explicitly accepted this compressed TX format for
+    /// the exact route, observed from the car's SETUP response (not inferred from
+    /// PCM sample-rate consumability). Required before any `CandidateOnly` result.
+    pub car_accepts_compressed_tx: bool,
     /// True only when packet boundaries/duration/config were validated for this
     /// exact negotiated route (not assumed from ASBD metadata alone).
     pub packetization_validated: bool,
@@ -286,6 +292,7 @@ impl PassthroughObservation {
             tx_format,
             duplex: false,
             needs_conversion: false,
+            car_accepts_compressed_tx: false,
             packetization_validated: false,
             timing_mapping_validated: false,
             crypto_rewrap_validated: false,
@@ -331,6 +338,9 @@ pub fn evaluate_passthrough(obs: PassthroughObservation) -> PassthroughDecision 
     if !obs.lifecycle_validated {
         return PassthroughDecision::PcmFallback(PcmFallbackReason::UnsafeOwnershipOrLifecycle);
     }
+    if !obs.car_accepts_compressed_tx {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnknownCarAcceptance);
+    }
     PassthroughDecision::CandidateOnly(candidate)
 }
 
@@ -361,6 +371,15 @@ mod tests {
     fn aac_lc_frame_duration_is_about_23_22_ms() {
         let e = evaluate(AudioFormat::AAC_LC_44100_STEREO).unwrap();
         assert!((e.codec_frame_ms - 23.21995).abs() < 0.001);
+        assert_eq!(e.stream_type, StreamType::MainHighAudio);
+        assert!(e.protocol_permitted);
+    }
+
+    #[test]
+    fn aac_lc_48k_frame_duration_is_about_21_33_ms() {
+        // 1024 samples / 48000 Hz = 21.333 ms. The 20 ms figure is Opus, not AAC-LC.
+        let e = evaluate(AudioFormat::AAC_LC_48000_STEREO).unwrap();
+        assert!((e.codec_frame_ms - 21.3333).abs() < 0.001);
         assert_eq!(e.stream_type, StreamType::MainHighAudio);
         assert!(e.protocol_permitted);
     }
@@ -417,6 +436,7 @@ mod tests {
             tx_format: fmt,
             duplex: false,
             needs_conversion: false,
+            car_accepts_compressed_tx: true,
             packetization_validated: true,
             timing_mapping_validated: true,
             crypto_rewrap_validated: true,
@@ -472,6 +492,7 @@ mod tests {
             (PassthroughObservation { timing_mapping_validated: false, ..base }, PcmFallbackReason::UnknownTimingMapping),
             (PassthroughObservation { crypto_rewrap_validated: false, ..base }, PcmFallbackReason::UnknownCryptoRewrap),
             (PassthroughObservation { lifecycle_validated: false, ..base }, PcmFallbackReason::UnsafeOwnershipOrLifecycle),
+            (PassthroughObservation { car_accepts_compressed_tx: false, ..base }, PcmFallbackReason::UnknownCarAcceptance),
         ];
         for (obs, reason) in cases {
             assert_eq!(evaluate_passthrough(obs), PassthroughDecision::PcmFallback(reason));
@@ -504,7 +525,8 @@ mod tests {
         let (seq2, ts2) = next_rtp(seq1, ts1, aac_lc_rtp_timestamp_step());
         assert_eq!((seq1, ts1), (101, 45_124));
         assert_eq!((seq2, ts2), (102, 46_148));
-        // Gap detection model: missing one frame means timestamp jumps by 2*1024.
+        // Timestamp arithmetic for one missing frame: the timestamp advances by 2*1024.
+        // This checks arithmetic only; gap/loss/reorder handling is not modeled here.
         let (seq3, ts3) = next_rtp(seq2, ts2, aac_lc_rtp_timestamp_step());
         let gap_ts = ts2.wrapping_add(2048);
         assert_eq!(seq3, 103);

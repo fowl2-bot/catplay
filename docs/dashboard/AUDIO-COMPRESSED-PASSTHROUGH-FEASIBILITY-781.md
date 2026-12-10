@@ -62,7 +62,7 @@ compressed-packet forwarder exists.
 | Candidate | Direction / scope | Protocol / source evidence | Packetization / timing evidence | Crypto / ownership evidence | Verdict |
 |---|---|---|---|---|---|
 | AAC-LC 44100 stereo, MainHighAudio/Media -> MainAudio/Media | Output only (car speakers) | RX `/info` advertises it; `backend_eval::protocol_permitted` allows AAC-LC only for MainHighAudio; filter maps MHA to MainAudio PCM capability | **Insufficient.** ASBD frame size is 1024 samples (23.22 ms @44.1k) but no evidence that source RTP uses one frame/packet, no source-to-car packet duration/priming contract, no timestamp/seq rewrite model tested | **Insufficient.** RX/TX cipher sessions independent; would need decrypt then TX re-encrypt with TX-specific nonce/AAD/header rewrite; no tested forwarder | **Future candidate only, fail-closed.** |
-| AAC-LC 48000 stereo, MainHighAudio/Media -> MainAudio/Media | Output only | Same as 44.1k; 20.0 ms frame metadata | Same gaps | Same gaps | **Future candidate only, fail-closed.** |
+| AAC-LC 48000 stereo, MainHighAudio/Media -> MainAudio/Media | Output only | Same as 44.1k; 21.33 ms frame duration (1024 samples at 48 kHz) | Same gaps | Same gaps | **Future candidate only, fail-closed.** |
 | AAC-ELD (any rate/channels) | Any | Not evidenced/permitted by CatPlay setup; not in opt-in candidates | No packetization/priming mapping | No TX path evidence | **Not feasible / not supported.** |
 | ALAC (any variant) | Any | Not evidenced/permitted; runtime TX does not support ALAC encode | Unknown | Unknown | **Not feasible / not supported.** |
 | Opus (mono) | Any | Present for some audio types as PCM/Opus options, but not a MainHighAudio compressed passthrough candidate; mono only | Different frame/packet model; no passthrough mapping | Independent sessions | **Not feasible for #781 passthrough scope.** |
@@ -79,9 +79,11 @@ An implementation candidate is admissible only when every item is proven:
 - Exact codec tuple match: AAC-LC, same sample rate (44100 or 48000), same
   channel count (2), same sample size/format semantics. No resample, remix,
   channel fold, gain/DSP/mix, or format conversion.
-- Car negotiates/accepts the same compressed format for the target TX setup (not
-  merely PCM consumability). `filter_audio_sample_rates` PCM checks are not
-  sufficient authorization.
+- Car accepts the same compressed format for the exact target TX setup. This is an
+  explicit required observation (`car_accepts_compressed_tx`) taken from the car's
+  SETUP response for that route. PCM sample-rate consumability in
+  `filter_audio_sample_rates` is not evidence of compressed acceptance. Absent or
+  false evidence yields `UnknownCarAcceptance`.
 - Packet framing is validated: one RTP packet boundary == one decodable AAC-LC
   access unit with expected frame duration; no unknown concatenation/splitting.
 - RTP sequence/timestamp mapping is defined: monotonic seq, timestamp delta
@@ -115,7 +117,7 @@ review and explicit authorization for the benchmark harness itself.
 ### Harness
 
 - Synthetic AAC-LC frames (or deterministic opaque payloads with valid RTP
-  headers) at 44.1 kHz / 1024 samples (23.22 ms) and 48 kHz / 1024 samples (20 ms).
+  headers) at 44.1 kHz / 1024 samples (23.22 ms) and 48 kHz / 1024 samples (21.33 ms).
 - Fixed-duration run (>= 60 s) + burst/loss/gap/reorder scenarios.
 - Warmup discarded; CPU affinity and build profile recorded.
 - Compare A vs B with identical packet schedule. No hardware decode assumption.
@@ -136,12 +138,36 @@ This change adds a pure, offline feasibility gate model and tests in
 - default/advertised RX AAC-LC does not enable passthrough (opt-in off => PCM fallback);
 - exact AAC-LC 44.1/48k stereo MainHighAudio->MainAudio is `CandidateOnly` in the
   model only when every precondition is validated (opt-in, exact format, no duplex,
-  no conversion, packetization validated, timing validated, crypto rewrap validated,
-  lifecycle validated);
-- any mismatch/unknown (route, format, duplex/conversion, packetization, timing,
-  crypto rewrap, lifecycle) rejects to an explicit PCM fallback reason;
-- RTP sequence/timestamp step model matches 1024-sample AAC-LC frames and defines
-  wrap/gap behavior (synthetic equivalence for timing arithmetic only).
+  no conversion, car acceptance recorded, packetization validated, timing validated,
+  crypto rewrap validated, lifecycle validated);
+- any mismatch/unknown (route, format, duplex/conversion, car acceptance,
+  packetization, timing, crypto rewrap, lifecycle) rejects to an explicit PCM
+  fallback reason;
+- RTP sequence/timestamp step model matches 1024-sample AAC-LC frames and checks
+  single-step wrap arithmetic (`next_rtp` at u16/u32 limits). Gap, loss, and reorder
+  policy is NOT modeled or tested; it stays an open precondition in section 2.
+- Car acceptance (`car_accepts_compressed_tx`) is required before `CandidateOnly`.
+  Each mismatch or unknown, including car acceptance, rejects to an explicit PCM
+  fallback reason.
+
+No runtime wiring is added. Existing PCM path behavior remains unchanged.
+
+## 4a. Evidence provenance for validation flags
+
+Each `PassthroughObservation` flag must be set from recorded evidence, never from
+ASBD metadata, advertisement, or PCM consumability. Before any future runtime wiring
+reads a flag, the evidence below must exist and be attached to #781.
+
+| Flag | Evidence source | Recorded artifact | Recorded by |
+|---|---|---|---|
+| `opt_in` | Explicit operator configuration for the output route. Default is off. | Configuration change record with operator identity | Operator |
+| `car_accepts_compressed_tx` | Car SETUP response for the exact route and format, from authorized hardware validation | Captured SETUP exchange and response log | Hardware validator |
+| `packetization_validated` | Captured iPhone-to-dongle RTP packets showing AU boundaries, duration, and priming | Packet capture plus analysis note | Hardware validator |
+| `timing_mapping_validated` | RTP seq/timestamp trace from the capture, plus wrap and gap policy test output | Trace file and test run output | Implementer, reviewed |
+| `crypto_rewrap_validated` | Test vectors for RX decrypt and TX re-encrypt with nonce/AAD/header rules | Test output for the vector set | Implementer, reviewed |
+| `lifecycle_validated` | Synthetic pause/flush/teardown/revocation tests, plus bench teardown evidence | Test output and bench log | Implementer, reviewed |
+
+A flag set to `true` without its artifact is a review blocker.
 
 No runtime wiring is added. Existing PCM path behavior remains unchanged.
 
@@ -149,7 +175,8 @@ No runtime wiring is added. Existing PCM path behavior remains unchanged.
 
 - Actual iPhone->dongle AAC-LC RTP packetization (frame boundaries, AU config,
   priming, packet sizes) not captured.
-- Car-side acceptance of compressed TX on the mapped route not proven.
+- Car-side acceptance of compressed TX on the mapped route not proven (gated by
+  `car_accepts_compressed_tx`; no value is recorded yet).
 - End-to-end timestamp/clock ownership across RX decrypt and TX re-encrypt/pacer.
 - Crypto AAD/nonce/header interactions for forwarded packets.
 - Backpressure/lifecycle under pause/resume/flush/teardown/revocation.
