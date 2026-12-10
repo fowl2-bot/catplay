@@ -64,12 +64,21 @@ compressed-packet forwarder exists.
 |---|---|---|---|---|---|
 | AAC-LC 44100 stereo, MainHighAudio/Media -> MainAudio/Media | Output only (car speakers) | RX `/info` advertises it; `backend_eval::evidenced_setup_path_permitted` records AAC-LC as evidenced only for MainHighAudio (offline advertisement/setup evidence, not runtime SETUP acceptance); filter maps MHA to MainAudio PCM capability | **Insufficient.** ASBD frame size is 1024 samples (23.22 ms @44.1k) but no evidence that source RTP uses one frame/packet, no source-to-car packet duration/priming contract, no timestamp/seq rewrite model tested | **Insufficient.** RX/TX cipher sessions independent; would need decrypt then TX re-encrypt with TX-specific nonce/AAD/header rewrite; no tested forwarder | **Future candidate only, fail-closed.** |
 | AAC-LC 48000 stereo, MainHighAudio/Media -> MainAudio/Media | Output only | Same as 44.1k; 21.33 ms frame duration (1024 samples at 48 kHz) | Same gaps | Same gaps | **Future candidate only, fail-closed.** |
-| AAC-ELD (any rate/channels) | Any | Not evidenced/permitted by CatPlay setup; not in opt-in candidates | No packetization/priming mapping | No TX path evidence | **Not feasible / not supported.** |
-| ALAC (any variant) | Any | Not evidenced/permitted; runtime TX does not support ALAC encode | Unknown | Unknown | **Not feasible / not supported.** |
+| AAC-ELD (any rate/channels) | Any | Not advertised by the CatPlay setup path; `backend_eval::evidenced_setup_path_permitted` rejects it and it is not an opt-in candidate. Runtime decode is separate: `RtpReceiver::init_codec` can build an FDK-AAC ELD decoder when `aac_dec` is compiled (default), which is decoder availability, not negotiation evidence. | No packetization/priming mapping | No TX path evidence | **Not feasible / not supported.** |
+| ALAC (any variant) | Any | Not advertised; `evidenced_setup_path_permitted` rejects it. Runtime decode is separate (`alac` feature), and runtime TX does not support ALAC encode. | Unknown | Unknown | **Not feasible / not supported.** |
 | Opus (mono) | Any | Not advertised in `/info` since #956 / PR #624; `backend_eval::evidenced_setup_path_permitted` rejects Opus on the implemented setup path. Not a MainHighAudio compressed passthrough candidate; mono only | Different frame/packet model; no passthrough mapping | Independent sessions | **Not feasible for #781 passthrough scope.** |
 | PCM (all currently filtered rates) | Existing path | Implemented and filtered by car PCM consumability | Implemented via RTP decode/player/recorder/pacer | Implemented independent RX/TX sessions | **Required default/fallback.** |
 | Duplex / mic / telephony / Siri | Input or duplex | Distinct PCM mic path | No compressed duplex evidence | Ownership/latency constraints stricter | **Not feasible; force PCM fallback.** |
 | Format mismatch, unknown negotiation, duck/mix/DSP/conversion needed | Any | N/A | N/A | N/A | **Not feasible; force PCM fallback.** |
+
+Decoder availability is not protocol permission. Codec-scope rows re-checked at
+CatPlay `3c41bb4e` (main after #631 / #957): the default `catplay_audio` build
+compiles the AAC-LC, AAC-ELD, ALAC and Opus decoders (PCM is always available;
+`carplay/catplay_audio/Cargo.toml`), and `RtpReceiver::init_codec` accepts any
+format that maps to a compiled decoder. `/info` still advertises only PCM on
+`MainAudio`/`AltAudio` and AAC-LC stereo on `MainHighAudio/Media`; AAC-ELD,
+ALAC and Opus (mono-only in the mask table) have no advertisement or
+negotiation evidence. The evidence table is not the runtime acceptance gate.
 
 ### Exact-match preconditions (all required before any opt-in experiment)
 
