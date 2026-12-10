@@ -303,6 +303,29 @@ Sampling:
 - Report max, deadline misses, and unmatched/missing samples, not only
   percentiles.
 
+### 5.5.1 Clock domains and evidence labels (reconciliation with #505)
+
+Every timestamp or counter in §5 belongs to exactly one clock domain, per
+`LATENCY-LAB-EVIDENCE-ADDENDUM-2026-12-11.md` §3. Cross-clock subtraction
+requires an explicit affine map, a stated validity epoch and propagated rate
+uncertainty; equal nominal rates or a shared packet timestamp do not make two
+domains one clock. USB/host timing here is `C-usb` and is not precise wire
+time.
+
+| #780 metric | Clock domain | Evidence label | Notes |
+|---|---|---|---|
+| UDC state/speed, debugfs register views | C-usb (host controller/gadget/NCM timing) | Exact read-back | Read-only; usbmon time is not precise wire time |
+| netdev tx/rx packets, bytes, drops, errors | C-usb / kernel | Exact counter | Completion at the HCD boundary, not head-unit receipt |
+| `cdc_ncm` `tx_reason_*`, `tx_ntbs`, `rx_ntbs`, overhead | C-usb | Exact counter | Aggregation dwell and flush reason, not per-packet residence |
+| `/proc/interrupts`, `/proc/softirqs`, `/proc/stat`, frequency/thermal | C-dongle (dongle monotonic) in device role; host kernel clock in host role | Exact delta | CPU/IRQ attribution, not USB service time |
+| Virtual delay `d(t)` backlog estimator | C-usb arrival/departure counts | Interval-censored | Sampling interval is an explicit censoring error |
+| CatPlay RTP sequence gaps | C-stream | Exact sequence evidence | Reported separately from kernel drops (#505 §2.4) |
+| Head-unit receipt, playout or speaker emission | C-hu | Unknown / not observable | Requires a calibrated external reference; no absolute claim |
+
+Rules carried over from #505 §4 and §5: report intervals, not bare points;
+sum systematic bounds conservatively; treat drops as loss, not infinite
+latency; and never describe accepted or buffered frames as presented.
+
 ### 5.6 Stage 2: one-knob-at-a-time (plan only; not authorised here)
 
 Only after a separate explicit authorisation, with read-back and rollback:
