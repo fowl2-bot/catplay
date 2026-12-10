@@ -1,7 +1,16 @@
 //! Live decoder selection. Software remains available for comparison and
 //! platforms without Media Foundation. Decoder and output queue live on the
 //! presentation thread, so COM objects never cross apartments.
-use crate::{Frame, software::{DecodedFrame, H264Decoder}};
+//!
+//! Backend selection is driven by [`crate::video_acceleration`], which provides
+//! fail-closed capability decisions that can be tested without GPU hardware.
+//! Actual D3D11/Media Foundation runtime validation remains a Windows hardware
+//! gate and is not claimed by this offline selection logic.
+use crate::{
+    Frame,
+    software::{DecodedFrame, H264Decoder},
+    video_acceleration::{resolve_backend, BackendCandidate, BackendRequest, PlatformVideoCapabilities},
+};
 use std::{error::Error, time::Instant};
 
 type Output = (Instant, DecodedFrame);
@@ -36,34 +45,59 @@ pub(crate) enum LiveDecoder {
 impl LiveDecoder {
     pub(crate) fn new(_dimensions: (u16, u16), allow_hevc: bool) -> Result<Self> {
         let requested = std::env::var("CATPLAY_VIDEO_DECODER").unwrap_or_else(|_| "auto".into());
-        // Automatic mode may use DXGI when it can actually decode HEVC.
-        // Preserve the previous H264 MF / OpenH264 fallback on any failure.
-        #[cfg(windows)]
-        if requested == "auto" && allow_hevc {
-            match crate::media_foundation::Decoder::new(_dimensions, true, false)
-                .and_then(|mut decoder| { decoder.enable_hevc()?; Ok(decoder) }) {
-                Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
-                Err(error) => eprintln!("video_backend: automatic HEVC unavailable: {error}; retaining H264 fallback"),
-            }
+        let request = BackendRequest::parse(&requested)?;
+        let plan = resolve_backend(request, PlatformVideoCapabilities::current(), allow_hevc);
+        if let Some(blocker) = plan.capability.fail_closed_blocker() {
+            return Err(blocker.into());
         }
-        match requested.as_str() {
-            "openh264" => Ok(Self::Software(H264Decoder::new()?)),
-            "auto" | "media-foundation" | "media-foundation-d3d11" | "media-foundation-d3d11-present" => {
+        let mut last_error: Option<Box<dyn Error>> = None;
+        for candidate in plan.candidates {
+            match candidate {
+                BackendCandidate::OpenH264Software => return Ok(Self::Software(H264Decoder::new()?)),
                 #[cfg(windows)]
-                match crate::media_foundation::Decoder::new(_dimensions, requested.starts_with("media-foundation-d3d11"), requested == "media-foundation-d3d11-present") {
-                    Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
-                    Err(error) if requested == "auto" => {
-                        eprintln!("video_backend: Media Foundation unavailable: {error}; using OpenH264");
+                BackendCandidate::MediaFoundationH264 { d3d11, direct_present } => {
+                    match crate::media_foundation::Decoder::new(_dimensions, d3d11, direct_present) {
+                        Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
+                        Err(error) if plan.allow_software_fallback => {
+                            eprintln!("video_backend: Media Foundation unavailable: {error}; using OpenH264");
+                            last_error = Some(error);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
-                if requested != "auto" {
-                    return Err("Media Foundation unavailable on this platform".into());
+                #[cfg(windows)]
+                BackendCandidate::MediaFoundationHevcD3d11Probe { direct_present } => {
+                    match crate::media_foundation::Decoder::new(_dimensions, true, direct_present)
+                        .and_then(|mut decoder| {
+                            decoder.enable_hevc()?;
+                            Ok(decoder)
+                        }) {
+                        Ok(decoder) => return Ok(Self::MediaFoundation(decoder)),
+                        Err(error) => {
+                            // Fail closed for HEVC claim, but keep H.264/software
+                            // fallback when the selection plan allows it.
+                            eprintln!("video_backend: automatic HEVC unavailable: {error}; retaining H264 fallback");
+                            last_error = Some(error);
+                        }
+                    }
                 }
-                Ok(Self::Software(H264Decoder::new()?))
+                #[cfg(not(windows))]
+                BackendCandidate::MediaFoundationH264 { .. }
+                | BackendCandidate::MediaFoundationHevcD3d11Probe { .. } => {
+                    let err = "Media Foundation unavailable on this platform";
+                    if plan.allow_software_fallback {
+                        eprintln!("video_backend: {err}; using OpenH264");
+                        last_error = Some(err.into());
+                    } else {
+                        return Err(err.into());
+                    }
+                }
             }
-            _ => Err("CATPLAY_VIDEO_DECODER must be auto, media-foundation, media-foundation-d3d11, media-foundation-d3d11-present or openh264".into()),
         }
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+        Err("no video decoder backend available".into())
     }
 
     /// No capability is published until the selected DXGI decoder path has
