@@ -1,7 +1,4 @@
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use catplay_tokio::{UdpSession, UdpSocketPeer};
 use catplay_util::{Deadline, EventSleeper};
@@ -14,12 +11,15 @@ use crate::{
     rtsp_frame::{RtspError, RtspResult},
 };
 
+use super::rtp_player::{PlaybackClock, SystemClock};
+
 #[derive(EventSleeper)]
 pub struct RtpSession<C: AudioDecoder> {
     codec: RtpCipher,
 
     player: Option<RtpPlayer<C>>,
     sink: Option<AudioPlayerBox<C::Sample>>,
+    clock: Arc<dyn PlaybackClock>,
     playing: bool,
     anchored: bool,
     stopped: bool,
@@ -47,19 +47,28 @@ impl<C: AudioDecoder> RtpSession<C> {
         Self::new_with_cipher(cipher, latency_ms, codec, sink)
     }
 
-    fn new_with_cipher(cipher: RtpCipher, latency_ms: Duration, codec: C, mut sink: AudioPlayerBox<C::Sample>) -> RtspResult<Self> {
+    fn new_with_cipher(cipher: RtpCipher, latency_ms: Duration, codec: C, sink: AudioPlayerBox<C::Sample>) -> RtspResult<Self> {
+        Self::new_with_clock(cipher, latency_ms, codec, sink, Arc::new(SystemClock))
+    }
+
+    pub(super) fn new_with_clock(
+        cipher: RtpCipher,
+        latency_ms: Duration,
+        codec: C,
+        mut sink: AudioPlayerBox<C::Sample>,
+        clock: Arc<dyn PlaybackClock>,
+    ) -> RtspResult<Self> {
         let format = codec.output_type();
         let sample_rate = format.sample_rate as usize;
         let frame_size_in_samples: usize = codec.output_type().channels_per_frame as _;
 
-        let start = Instant::now();
         // RtpPlayer -> feeds audio ring as producer
-        let (player, ring) = RtpPlayer::new(
+        let (player, ring) = RtpPlayer::new_with_clock(
             codec,
             sample_rate.try_into().unwrap(),
             frame_size_in_samples.try_into().unwrap(),
             latency_ms,
-            start,
+            clock.clone(),
         );
         sink.init(ring, format)?;
 
@@ -67,6 +76,7 @@ impl<C: AudioDecoder> RtpSession<C> {
             codec: cipher,
             player: Some(player),
             sink: Some(sink),
+            clock,
             playing: false,
             anchored: false,
             stopped: false,
@@ -87,7 +97,7 @@ impl<C: AudioDecoder> RtpSession<C> {
             .as_ref()
             .and_then(|player| player.start_deadline());
         match deadline {
-            Some(at) if Instant::now() >= at => {
+            Some(at) if self.clock.now() >= at => {
                 self.playing = true;
                 self.start_deadline = Deadline::Never;
                 if let Some(sink) = self.sink.as_mut() {
@@ -113,7 +123,7 @@ impl<C: AudioDecoder> RtpSession<C> {
         self.player.as_mut().map(|p| p.stats())
     }
 
-    fn on_recv(&mut self, data: &mut [u8]) -> RtspResult<()> {
+    pub(super) fn on_recv(&mut self, data: &mut [u8]) -> RtspResult<()> {
         if self.stopped {
             return Ok(());
         }
