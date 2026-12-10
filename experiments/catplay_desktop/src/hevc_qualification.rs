@@ -16,8 +16,15 @@ pub(super) struct Unit {
 }
 
 pub(super) fn fixture() -> Vec<Unit> {
-    include_str!("fixtures/hevc_open_gop.txt")
-        .lines()
+    parse_fixture(include_str!("fixtures/hevc_open_gop.txt"))
+}
+
+pub(super) fn numbered_fixture() -> Vec<Unit> {
+    parse_fixture(include_str!("fixtures/hevc_numbered_open_gop.txt"))
+}
+
+fn parse_fixture(text: &str) -> Vec<Unit> {
+    text.lines()
         .map(|line| {
             let mut fields = line.split_whitespace();
             let pts = fields.next().unwrap().parse().unwrap();
@@ -220,4 +227,68 @@ fn current_queue_rejects_reorder_without_changing_production_gate() {
     assert_eq!(queue.depth(), 0);
     assert_eq!(queue.stats().invalid_timestamps, 1);
     assert_eq!(queue.push(frame(7)), crate::Admission::AwaitingKeyframe);
+}
+
+// The fixture's five wide luminance stripes encode the zero-based
+// presentation frame number. Average central pixels and require strong
+// contrast; do not infer identity from the expected timestamp.
+pub(super) fn picture_number(pixels: &[u32]) -> Option<u32> {
+    if pixels.len() != 64 * 64 { return None; }
+    let mut number=0;
+    for bit in 0..5 {
+        let mut sum=0;
+        for y in 24..40 {
+            for x in (10+8*bit)..(14+8*bit) {
+                let p=pixels[y*64+x];
+                sum += ((p>>16)&255)+((p>>8)&255)+(p&255);
+            }
+        }
+        let average=sum/(16*4*3);
+        if average >= 180 { number |= 1<<bit; }
+        else if average > 80 { return None; }
+    }
+    Some(number)
+}
+
+pub(super) fn expected_picture_number(pts: u64) -> Option<u32> {
+    let n=pts.checked_mul(30)?.checked_add(500_000)? / 1_000_000;
+    if n >= 25 || (n * 1_000_000 + 15)/30 != pts { return None; }
+    Some(n as u32)
+}
+
+#[test]
+fn numbered_fixture_preserves_reorder_topology_and_unique_pts() {
+    let units=numbered_fixture();
+    let base=fixture();
+    assert_eq!(units.len(),25);
+    assert_eq!(units.len(),base.len());
+    let mut numbers=Vec::new();
+    for (a,b) in units.iter().zip(&base) {
+        assert_eq!((a.pts,a.dts),(b.pts,b.dts));
+        assert_eq!(classify(&a.bytes),classify(&b.bytes));
+        numbers.push(expected_picture_number(a.pts).unwrap());
+    }
+    numbers.sort_unstable();
+    assert_eq!(numbers,(0..25).collect::<Vec<_>>());
+    assert_eq!(expected_picture_number(1),None);
+    assert_eq!(expected_picture_number(u64::MAX),None);
+}
+
+#[test]
+fn pixel_marker_reads_number_independently_of_timestamp() {
+    for number in 0..25 {
+        let mut pixels=vec![0x606060;64*64];
+        for bit in 0..5 {
+            let p=if number & (1<<bit)!=0 {0xdddddd} else {0x202020};
+            for y in 16..48 {
+                for x in (8+8*bit)..(16+8*bit) {
+                    pixels[y*64+x]=p;
+                }
+            }
+        }
+        assert_eq!(picture_number(&pixels),Some(number));
+        assert_ne!(picture_number(&pixels),Some((number+1)%25));
+    }
+    assert_eq!(picture_number(&vec![0x808080;64*64]),None);
+    assert_eq!(picture_number(&[]),None);
 }

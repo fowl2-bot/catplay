@@ -76,3 +76,28 @@ qualification including output timestamp association and drain behavior,
 bounded metadata/queue under pressure and resets, then actual phone
 RespectTimestamps/clock behavior. Keep default IDR-only/monotonic policy
 until evidence supports the alternative.
+
+## Numbered-content qualification (#847)
+
+The supplementary `hevc_numbered_open_gop.txt` fixture replaces the
+constant red source with a 25-frame binary picture marker. Same x265
+settings, PTS/DTS sequence and CRA/RASL topology as above. Source:
+64x64 yuv420p at 30 fps, background Y=96, U=V=128. For frame n (0..24),
+each of five 8x32 rectangles at x=8+8*bit, y=16 has Y=220 if the
+corresponding bit of n is set, otherwise Y=32. The remaining pixels
+are unchanged. Input to FFmpeg is rawvideo instead of lavfi:
+`-f rawvideo -pix_fmt yuv420p -s 64x64 -r 30 -i numbered.yuv`.
+Encode and extract using the earlier commands. SHA256 of the normalized
+fixture text:
+852b72fba24f31346f438cf96022117a75cbf8ed770e51d42248d417b78b8b03.
+
+FFmpeg 7.1.5 software decoding verified independent luma markers:
+all 25 pictures in order 0..24, and 17 pictures in order 8..24 after
+CRA join at index 7 excluding the initial RASL at index 8. The native
+opt-in `native_hevc_numbered_open_gop_content` test uses D3D11 decode
+with staging readback to check actual picture markers against metadata,
+not just output timestamps; retains the existing direct-surface test
+for the GPU presentation path. It checks exact output coverage, order,
+ownership, deadlines and zero residual metadata. Marker thresholds leave
+a margin for lossy encoding and YUV-to-RGB conversion. Native execution
+remains unverified; jDev and jLap build slots were occupied.
