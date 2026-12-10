@@ -1,6 +1,6 @@
 ---
 source: c2a/catplay_c2a/src/proxy_rpc/audio_info.rs
-assertion_line: 206
+assertion_line: 226
 expression: iphone
 ---
 [
@@ -36,7 +36,7 @@ expression: iphone
         audio_input_formats: None,
         audio_output_formats: Some(
             AudioFormat(
-                PCM_48000_STEREO | OPUS_48000_MONO,
+                PCM_48000_STEREO,
             ),
         ),
         stream_type: MainAudio,
@@ -47,12 +47,12 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_24000_MONO | OPUS_16000_MONO | OPUS_24000_MONO,
+                PCM_16000_MONO | PCM_24000_MONO,
             ),
         ),
         audio_output_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | OPUS_16000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         stream_type: MainAudio,
@@ -75,12 +75,12 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_24000_MONO | PCM_32000_MONO | OPUS_16000_MONO | OPUS_24000_MONO,
+                PCM_16000_MONO | PCM_24000_MONO | PCM_32000_MONO,
             ),
         ),
         audio_output_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_32000_MONO | OPUS_16000_MONO,
+                PCM_16000_MONO | PCM_32000_MONO,
             ),
         ),
         stream_type: MainAudio,
@@ -91,7 +91,7 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_24000_MONO | OPUS_24000_MONO,
+                PCM_24000_MONO,
             ),
         ),
         audio_output_formats: Some(
@@ -108,7 +108,7 @@ expression: iphone
         audio_input_formats: None,
         audio_output_formats: Some(
             AudioFormat(
-                OPUS_16000_MONO,
+                0x0,
             ),
         ),
         stream_type: AltAudio,

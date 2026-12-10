@@ -133,8 +133,7 @@ mod tests {
         filter_audio_sample_rates(&mut info, &car);
         // Supporting both media rates does not imply support for 16/24 kHz
         // microphone/voice output. Input capabilities remain unchanged.
-        let unsupported =
-            AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO;
+        let unsupported = AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO;
         for (entry, original) in info.iter().zip(original) {
             assert_eq!(
                 entry.audio_output_formats,
@@ -211,17 +210,19 @@ mod tests {
             output(&iphone, StreamType::AltAudio, AudioType::Compatibility),
             AudioFormat::empty(),
         );
+        // Advertised defaults carry no Opus (#956). This car offers only PCM 16 kHz
+        // on AltAudio, and the PCM 44.1/48 kHz AltAudio/Default default has no rate
+        // the car can consume, so no AltAudio/Default format survives.
         let alt = output(&iphone, StreamType::AltAudio, AudioType::Default);
+        assert_eq!(alt, AudioFormat::empty(), "AltAudio/Default must not offer a rate the car cannot consume: {alt:?}");
 
-        // Require a usable compressed format for wireless AltAudio.
-        assert!(
-            alt.contains(AudioFormat::OPUS_16000_MONO),
-            "AltAudio/Default must offer Opus 16 kHz: {alt:?}",
-        );
-
-        // PCM 16 kHz may also be offered, but no other rate may survive.
-        let allowed = AudioFormat::PCM_16000_MONO | AudioFormat::OPUS_16000_MONO;
-        assert!(allowed.contains(alt), "AltAudio/Default must decode to PCM 16 kHz mono: {alt:?}",);
+        let opus = AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO | AudioFormat::OPUS_48000_MONO;
+        for entry in &iphone {
+            let input = entry.audio_input_formats.unwrap_or(AudioFormat::empty());
+            let output = entry.audio_output_formats.unwrap_or(AudioFormat::empty());
+            assert!((input & opus).is_empty(), "no Opus input for {:?}/{:?}", entry.stream_type, entry.audio_type);
+            assert!((output & opus).is_empty(), "no Opus output for {:?}/{:?}", entry.stream_type, entry.audio_type);
+        }
         assert_debug_snapshot!(iphone);
     }
 }

@@ -25,7 +25,8 @@ prior art, #240/#260 secure-context probe, #281 negotiated anchor provenance,
 
 1. **Advertisement (/info).** `setup_audio_defaults` advertises AAC-LC stereo
    44.1/48 kHz for `MainHighAudio/Media` output unconditionally on the normal path.
-   It also advertises PCM/Opus capabilities for other stream/audio types and 250 ms
+   It also advertises PCM capabilities for other stream/audio types (Opus masks were
+  removed under #956 / PR #624, because the implemented setup path does not permit Opus) and 250 ms
    input/output latency micros matching the scheduling floor.
 2. **Capability filter.** `filter_audio_sample_rates` filters iPhone-offered
    output formats by the car's PCM sample-rate consumability. It maps
@@ -65,7 +66,7 @@ compressed-packet forwarder exists.
 | AAC-LC 48000 stereo, MainHighAudio/Media -> MainAudio/Media | Output only | Same as 44.1k; 21.33 ms frame duration (1024 samples at 48 kHz) | Same gaps | Same gaps | **Future candidate only, fail-closed.** |
 | AAC-ELD (any rate/channels) | Any | Not evidenced/permitted by CatPlay setup; not in opt-in candidates | No packetization/priming mapping | No TX path evidence | **Not feasible / not supported.** |
 | ALAC (any variant) | Any | Not evidenced/permitted; runtime TX does not support ALAC encode | Unknown | Unknown | **Not feasible / not supported.** |
-| Opus (mono) | Any | Present for some audio types as PCM/Opus options, but not a MainHighAudio compressed passthrough candidate; mono only | Different frame/packet model; no passthrough mapping | Independent sessions | **Not feasible for #781 passthrough scope.** |
+| Opus (mono) | Any | Not advertised in `/info` since #956 / PR #624; `backend_eval::protocol_permitted` rejects Opus on the implemented setup path. Not a MainHighAudio compressed passthrough candidate; mono only | Different frame/packet model; no passthrough mapping | Independent sessions | **Not feasible for #781 passthrough scope.** |
 | PCM (all currently filtered rates) | Existing path | Implemented and filtered by car PCM consumability | Implemented via RTP decode/player/recorder/pacer | Implemented independent RX/TX sessions | **Required default/fallback.** |
 | Duplex / mic / telephony / Siri | Input or duplex | Distinct PCM mic path | No compressed duplex evidence | Ownership/latency constraints stricter | **Not feasible; force PCM fallback.** |
 | Format mismatch, unknown negotiation, duck/mix/DSP/conversion needed | Any | N/A | N/A | N/A | **Not feasible; force PCM fallback.** |
