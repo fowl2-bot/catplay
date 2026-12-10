@@ -674,7 +674,10 @@ impl Desktop {
                 s.microphone_factory = Some(Arc::new(|lease, device| {
                     let config = MicrophoneConfig {
                         device: device.map_or(Default::default(), catplay_desktop_mic::MicrophoneDevice::Named),
-                        ..Default::default()
+                        // Source format is device-dependent; CpalMicrophoneSource
+                        // wires the NativeConverter/AudioConverter resampler seam
+                        // when the selected device format differs from negotiated.
+                        converter: None,
                     };
                     let source = catplay_desktop_mic::CpalMicrophoneSource::new(config.clone());
                     Box::new(MicrophoneCapture::new(MicrophonePermission::grant_user_consent(), config, source).with_lease(lease))

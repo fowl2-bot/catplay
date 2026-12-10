@@ -7,16 +7,20 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
 };
 
-/// Explicit opt-in token. Microphone capture must never start without one.
-/// This type is intentionally not constructible from arbitrary external code
-/// except through [`MicrophonePermission::grant_user_consent`].
+/// Explicit opt-in marker required by [`MicrophoneCapture::new`].
+///
+/// Consent is enforced by the receiver: it installs a microphone capture
+/// factory only after explicit operator opt-in, and that factory creates this
+/// marker. This type is not a runtime consent proof and constructing it does
+/// not itself obtain or verify user consent.
 #[derive(Debug, Clone, Copy)]
 pub struct MicrophonePermission {
     _private: (),
 }
 
 impl MicrophonePermission {
-    /// Caller must have obtained explicit user consent before invoking this.
+    /// Creates the marker for a capture factory that is already gated by
+    /// explicit receiver opt-in.
     pub fn grant_user_consent() -> Self {
         Self { _private: () }
     }
@@ -455,7 +459,6 @@ pub struct MicrophoneCapture<S: MicrophoneSource> {
     source: S,
     init: Option<InitState>,
     gate: Option<CaptureGate>,
-    active_generation: u64,
     started: bool,
     failed: bool,
 }
@@ -469,8 +472,8 @@ struct InitState {
 impl<S: MicrophoneSource> std::fmt::Debug for MicrophoneCapture<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MicrophoneCapture")
-            .field("active_generation", &self.active_generation)
             .field("started", &self.started)
+            .field("failed", &self.failed)
             .finish()
     }
 }
@@ -484,7 +487,6 @@ impl<S: MicrophoneSource> MicrophoneCapture<S> {
             source,
             init: None,
             gate: None,
-            active_generation: 0,
             started: false,
             failed: false,
         }
@@ -533,7 +535,6 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         if self.lease.as_ref().is_some_and(|lease| !lease.bind(gate.clone())) {
             return Err(RtspError::Closed);
         }
-        self.active_generation = self.active_generation.wrapping_add(1);
         self.gate = Some(gate);
         self.failed = false;
         control.set_discard_queued_on_pause(true);
@@ -702,6 +703,27 @@ impl CaptureHandoff {
         self.push_inner(ring, samples, channels, |ring| write_silence_to_ring(ring, samples, channels))
     }
 
+    /// Record missing capture samples as deferred timeline debt. The gap is
+    /// published immediately when ring space is available; otherwise it remains
+    /// pending and is published before the next PCM commit. No unread PCM is
+    /// overwritten.
+    #[cfg_attr(not(any(test, feature = "cpal-capture")), allow(dead_code))]
+    pub(crate) fn record_gap(&mut self, ring: &mut RingProducer<i16>, samples: usize, channels: usize) -> usize {
+        if channels == 0 {
+            return 0;
+        }
+        let aligned = (samples / channels) * channels;
+        self.pending_gap = self.pending_gap.saturating_add(aligned);
+        let stat = ring.stat();
+        let available = stat.capacity.saturating_sub(stat.readable);
+        let gap = self.pending_gap.min(available) / channels * channels;
+        if gap != 0 {
+            ring.advance_timeline(gap);
+            self.pending_gap -= gap;
+        }
+        gap
+    }
+
     fn push_inner(
         &mut self,
         ring: &mut RingProducer<i16>,
@@ -735,6 +757,20 @@ mod tests {
 
     fn format(channels: u8, rate: u32) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false)
+    }
+
+    #[test]
+    fn record_gap_publishes_stall_loss_before_next_pcm() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(64);
+        let mut handoff = CaptureHandoff::default();
+        assert_eq!(handoff.push(&mut producer, &[1, 2, 3, 4], 2), 4);
+        let published = handoff.record_gap(&mut producer, 6, 2);
+        assert_eq!(published, 6);
+        assert_eq!(handoff.push(&mut producer, &[7, 8], 2), 2);
+        let mut out = [0i16; 12];
+        let report = consumer.read(&mut out).unwrap_err();
+        assert_eq!(report.gaps, 6);
+        assert_eq!(out, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 7, 8]);
     }
 
     #[test]
@@ -789,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_on_ownership_loss_disconnect_generation_isolation() {
+    fn stop_invalidates_old_capture_before_reinit() {
         let (producer, mut consumer) = RingBuffer::spsc(256);
         let mut rec = MicrophoneCapture::new(
             MicrophonePermission::grant_user_consent(),
@@ -800,20 +836,17 @@ mod tests {
         rec.init(producer, format(1, 16_000), control).unwrap();
         rec.on_event(AudioRecorderEvent::Start);
         assert_eq!(rec.source_mut().push(&[1, 2, 3]), 3);
-        let gen_before = rec.active_generation;
         rec.on_event(AudioRecorderEvent::Stop);
-        // After stop, old source is gone and generation bumped.
+        // Stop invalidates the old source/gate before a fresh ring is attached.
         assert!(!rec.source().is_started());
         assert_eq!(rec.source_mut().push(&[9, 9]), 0);
         let mut got = [0i16; 3];
         let _ = consumer.read(&mut got);
         assert_eq!(got, [1, 2, 3]);
-        // Re-init is not allowed in same instance after stop in our design? init state is None but started false;
-        // generation was bumped. Another init should work as a fresh generation.
+        // Re-init creates a fresh source/ring ownership period.
         let (producer2, mut consumer2) = RingBuffer::spsc(64);
         let control2 = AudioRecorderControl::default();
         rec.init(producer2, format(1, 16_000), control2).unwrap();
-        assert_ne!(rec.active_generation, gen_before);
         rec.on_event(AudioRecorderEvent::Start);
         rec.source_mut().push(&[7, 8]);
         let mut got2 = [0i16; 2];
