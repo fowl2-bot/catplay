@@ -88,7 +88,7 @@ fn rtp_header(seq: u16, ts: u32) -> RtpHeader {
 }
 
 fn packet(seq: u16, ts: u32, payload: &[u8]) -> RtpPacket {
-    RtpPacket::new(rtp_header(seq, ts), payload.to_vec())
+    RtpPacket::new(rtp_header(seq, ts), payload)
 }
 
 fn datagram(seq: u16, ts: u32, payload: &[u8]) -> Vec<u8> {
