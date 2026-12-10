@@ -30,19 +30,18 @@ impl AirPlayReceiver {
         // --- Main Audio - Alert ---
         r.audio_formats.push(AudioFormatStruct {
             audio_input_formats: None,
-            audio_output_formats: Some(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO | AudioFormat::OPUS_48000_MONO),
+            audio_output_formats: Some(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO),
             stream_type: StreamType::MainAudio,
             audio_type: Some(AudioType::Alert),
         });
 
         // --- Main Audio - Default ---
+        // Advertised masks reflect demonstrated receiver support, not inferred
+        // passthrough eligibility. PCM defaults are retained; compressed formats
+        // are only advertised where the implemented setup path supports them.
         r.audio_formats.push(AudioFormatStruct {
-            audio_input_formats: Some(
-                AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO | AudioFormat::OPUS_24000_MONO | AudioFormat::OPUS_16000_MONO,
-            ),
-            audio_output_formats: Some(
-                AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO | AudioFormat::OPUS_24000_MONO | AudioFormat::OPUS_16000_MONO,
-            ),
+            audio_input_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO),
+            audio_output_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO),
             stream_type: StreamType::MainAudio,
             audio_type: Some(AudioType::Default),
         });
@@ -60,16 +59,12 @@ impl AirPlayReceiver {
             audio_input_formats: Some(
                 AudioFormat::PCM_16000_MONO
                     | AudioFormat::PCM_24000_MONO
-                    | AudioFormat::PCM_32000_MONO
-                    | AudioFormat::OPUS_16000_MONO
-                    | AudioFormat::OPUS_24000_MONO,
+                    | AudioFormat::PCM_32000_MONO,
             ),
             audio_output_formats: Some(
                 AudioFormat::PCM_16000_MONO
                     | AudioFormat::PCM_24000_MONO
-                    | AudioFormat::PCM_32000_MONO
-                    | AudioFormat::OPUS_16000_MONO
-                    | AudioFormat::OPUS_24000_MONO,
+                    | AudioFormat::PCM_32000_MONO,
             ),
 
             stream_type: StreamType::MainAudio,
@@ -78,8 +73,8 @@ impl AirPlayReceiver {
 
         // --- Main Audio - SpeechRecognition (Siri) ---
         r.audio_formats.push(AudioFormatStruct {
-            audio_input_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_24000_MONO),
-            audio_output_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_24000_MONO),
+            audio_input_formats: Some(AudioFormat::PCM_24000_MONO),
+            audio_output_formats: Some(AudioFormat::PCM_24000_MONO),
             stream_type: StreamType::MainAudio,
             audio_type: Some(AudioType::SpeechRecognition),
         });
@@ -89,10 +84,7 @@ impl AirPlayReceiver {
             audio_input_formats: None,
             audio_output_formats: Some(
                 AudioFormat::PCM_44100_STEREO
-                    | AudioFormat::PCM_48000_STEREO
-                    | AudioFormat::OPUS_48000_MONO
-                    | AudioFormat::OPUS_24000_MONO
-                    | AudioFormat::OPUS_16000_MONO,
+                    | AudioFormat::PCM_48000_STEREO,
             ),
             stream_type: StreamType::AltAudio,
             audio_type: Some(AudioType::Default),
@@ -174,5 +166,52 @@ mod tests {
                 assert_eq!(u64::from(v), 250_000, "input latency must match 250ms scheduling floor for {l:?}");
             }
         }
+    }
+
+    #[test]
+    fn advertised_audio_formats_match_demonstrated_receiver_support() {
+        // Issue #956: Opus masks were advertised but not evidenced as permitted by
+        // the CarPlay setup path CatPlay implements (backend_eval::protocol_permitted
+        // rejects Opus). Masks describe demonstrated receiver support, not inferred
+        // passthrough eligibility. Keep PCM defaults; do not advertise Opus.
+        let mut r = InfoMessageResponse::default();
+        AirPlayReceiver::setup_audio_defaults(&mut r);
+
+        let opus = AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO | AudioFormat::OPUS_48000_MONO;
+        for f in &r.audio_formats {
+            let in_mask = f.audio_input_formats.unwrap_or(AudioFormat::empty());
+            let out_mask = f.audio_output_formats.unwrap_or(AudioFormat::empty());
+            assert!(
+                (in_mask & opus).is_empty(),
+                "input mask must not advertise Opus for {:?}/{:?}: {:?}",
+                f.stream_type,
+                f.audio_type,
+                in_mask
+            );
+            assert!(
+                (out_mask & opus).is_empty(),
+                "output mask must not advertise Opus for {:?}/{:?}: {:?}",
+                f.stream_type,
+                f.audio_type,
+                out_mask
+            );
+        }
+
+        // PCM defaults remain advertised for the primary media/default paths.
+        let has_main_media_pcm = r.audio_formats.iter().any(|f| {
+            f.stream_type == StreamType::MainAudio
+                && f.audio_type == Some(AudioType::Media)
+                && f.audio_output_formats
+                    .is_some_and(|m| m.contains(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO))
+        });
+        assert!(has_main_media_pcm, "MainAudio/Media PCM default output must remain advertised");
+
+        let has_main_default_pcm = r.audio_formats.iter().any(|f| {
+            f.stream_type == StreamType::MainAudio
+                && f.audio_type == Some(AudioType::Default)
+                && f.audio_input_formats.is_some_and(|m| m.contains(AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO))
+                && f.audio_output_formats.is_some_and(|m| m.contains(AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO))
+        });
+        assert!(has_main_default_pcm, "MainAudio/Default PCM must remain advertised");
     }
 }
