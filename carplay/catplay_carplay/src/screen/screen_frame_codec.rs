@@ -1265,7 +1265,7 @@ mod tests {
 
         let mut encoded = BytesMut::new();
         server
-            .encode(ScreenFrame::config(&config), &mut encoded)
+            .encode(ScreenFrame::config(&config).unwrap(), &mut encoded)
             .unwrap();
         let decoded = client.decode(&mut encoded).unwrap().unwrap();
         assert_eq!(decoded.header.opcode, ScreenOpCode::VideoConfig);
@@ -1301,7 +1301,7 @@ mod tests {
             respect_timestamps: false,
             view_rect: None,
         };
-        let frame = ScreenFrame::config(&config);
+        let frame = ScreenFrame::config(&config).unwrap();
         let decoded = frame.config_decode(config.video_latency).unwrap();
         assert_eq!(decoded.view_rect, None);
     }
