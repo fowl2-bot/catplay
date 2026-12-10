@@ -44,12 +44,47 @@ const MAX_EVENTS: usize = 256;
 struct PointerQueue {
     events: VecDeque<PointerEvent>,
     active: [Option<PointerEvent>; 2],
+    mouse: Option<PointerEvent>,
     reset: bool,
 }
 
 impl PointerQueue {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn tracked(&self, id: u32) -> Option<PointerEvent> {
+        self.mouse.filter(|e| e.id == id).or_else(|| self.active.iter().flatten().copied().find(|e| e.id == id))
+    }
+
     fn push_event(&mut self, event: PointerEvent) {
         if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen | PointerKind::Mouse) {
+            return;
+        }
+        if matches!(event.kind, PointerKind::Mouse) {
+            let existing = self.mouse.filter(|e| e.id == event.id).is_some();
+            match event.phase {
+                PointerPhase::Down if !existing => {}
+                PointerPhase::Update | PointerPhase::Up | PointerPhase::Cancel if existing => {}
+                _ => return,
+            }
+            if event.phase == PointerPhase::Update
+                && self.events.back().is_some_and(|e| e.id == event.id && e.phase == PointerPhase::Update)
+            {
+                self.mouse = Some(event);
+                *self.events.back_mut().expect("checked above") = event;
+                return;
+            }
+            if self.events.len() == MAX_EVENTS {
+                if let Some(i) = self.events.iter().position(|e| e.phase == PointerPhase::Update) {
+                    self.events.remove(i);
+                } else {
+                    self.reset();
+                    if event.phase != PointerPhase::Down { return; }
+                }
+            }
+            self.mouse = match event.phase {
+                PointerPhase::Down | PointerPhase::Update => Some(event),
+                PointerPhase::Up | PointerPhase::Cancel => None,
+            };
+            self.events.push_back(event);
             return;
         }
         let existing = self.active.iter().position(|old| old.is_some_and(|e| e.id == event.id));
@@ -90,6 +125,7 @@ impl PointerQueue {
     fn reset(&mut self) {
         self.events.clear();
         self.active = [None; 2];
+        self.mouse = None;
         self.reset = true;
     }
 
@@ -311,7 +347,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
             };
 
             if let Ok(mut guard) = mutex.lock() {
-                let tracked = guard.queue.active.iter().flatten().find(|event| event.id == pointer_id).copied();
+                let tracked = guard.queue.tracked(pointer_id);
                 let is_cancel_like = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
                 if !has_pos && !(tracked.is_some() && is_cancel_like) {
                     // No reliable info; ignore unless it's a terminal event for tracked contact.
@@ -337,7 +373,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam:
         }
         0x0215 => { // WM_CAPTURECHANGED, cancel only a still-held mouse.
             if let Ok(mut guard) = mutex.lock() {
-                if let Some(mut last) = guard.queue.active.iter().flatten().find(|e| e.id == u32::MAX).copied() {
+                if let Some(mut last) = guard.queue.tracked(u32::MAX) {
                     last.phase = PointerPhase::Cancel;
                     guard.queue.push_event(last);
                 }
@@ -542,5 +578,20 @@ mod tests {
         assert!(reset);
         assert_eq!(events, vec![ev(2, PointerPhase::Down, 0.0, 0.0)]);
         assert!(!s.drain().0);
+    }
+
+    #[test]
+    fn mouse_does_not_consume_native_touch_slots() {
+        let mut s = PointerQueue::default();
+        let mouse = PointerEvent { id: u32::MAX, kind: PointerKind::Mouse, phase: PointerPhase::Down, x: 10.0, y: 20.0 };
+        s.push_event(mouse);
+        s.push_event(ev(1, PointerPhase::Down, 0.0, 0.0));
+        s.push_event(ev(2, PointerPhase::Down, 1.0, 1.0));
+        let (reset, events) = s.drain();
+        assert!(!reset);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().any(|e| e.id == u32::MAX && e.kind == PointerKind::Mouse));
+        assert!(events.iter().any(|e| e.id == 1));
+        assert!(events.iter().any(|e| e.id == 2));
     }
 }
