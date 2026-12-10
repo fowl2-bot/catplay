@@ -10,22 +10,45 @@ use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, PerformancePre
 /// Platform-independent settings input; the native window maps its keys here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiKey {
-    F1, Escape, Tab, BackTab, Up, Down, Left, Right, Enter, Space, Other,
+    F1, Escape, Tab, BackTab, Up, Down, Left, Right, Enter, Space, Backspace,
+    /// Printable key for text entry and editor shortcuts. Letters are lowercase
+    /// because the minifb key state carries no Shift information.
+    Char(char),
+    Other,
 }
 
 #[cfg(feature = "desktop")]
 impl From<minifb::Key> for UiKey {
     fn from(key: minifb::Key) -> Self {
+        use minifb::Key as K;
+        let letter = match key {
+            K::A => Some('a'), K::B => Some('b'), K::C => Some('c'), K::D => Some('d'),
+            K::E => Some('e'), K::F => Some('f'), K::G => Some('g'), K::H => Some('h'),
+            K::I => Some('i'), K::J => Some('j'), K::K => Some('k'), K::L => Some('l'),
+            K::M => Some('m'), K::N => Some('n'), K::O => Some('o'), K::P => Some('p'),
+            K::Q => Some('q'), K::R => Some('r'), K::S => Some('s'), K::T => Some('t'),
+            K::U => Some('u'), K::V => Some('v'), K::W => Some('w'), K::X => Some('x'),
+            K::Y => Some('y'), K::Z => Some('z'),
+            K::Key0 => Some('0'), K::Key1 => Some('1'), K::Key2 => Some('2'), K::Key3 => Some('3'),
+            K::Key4 => Some('4'), K::Key5 => Some('5'), K::Key6 => Some('6'), K::Key7 => Some('7'),
+            K::Key8 => Some('8'), K::Key9 => Some('9'),
+            K::Minus | K::NumPadMinus => Some('-'),
+            K::Equal => Some('='),
+            K::NumPadPlus => Some('+'),
+            _ => None,
+        };
+        if let Some(c) = letter { return Self::Char(c); }
         match key {
-            minifb::Key::F1 => Self::F1,
-            minifb::Key::Escape => Self::Escape,
-            minifb::Key::Tab => Self::Tab,
-            minifb::Key::Up => Self::Up,
-            minifb::Key::Down => Self::Down,
-            minifb::Key::Left => Self::Left,
-            minifb::Key::Right => Self::Right,
-            minifb::Key::Enter => Self::Enter,
-            minifb::Key::Space => Self::Space,
+            K::F1 => Self::F1,
+            K::Escape => Self::Escape,
+            K::Tab => Self::Tab,
+            K::Up => Self::Up,
+            K::Down => Self::Down,
+            K::Left => Self::Left,
+            K::Right => Self::Right,
+            K::Enter => Self::Enter,
+            K::Space => Self::Space,
+            K::Backspace => Self::Backspace,
             _ => Self::Other,
         }
     }
@@ -65,11 +88,12 @@ enum Field {
     Save,
     Reconnect,
     ControlWindow,
+    ViewAreaEditor,
     Close,
 }
 
 impl Field {
-    const ALL: [Field; 22] = [
+    const ALL: [Field; 23] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
@@ -91,6 +115,7 @@ impl Field {
         Field::Save,
         Field::Reconnect,
         Field::ControlWindow,
+        Field::ViewAreaEditor,
         Field::Close,
     ];
 
@@ -117,6 +142,7 @@ impl Field {
             Field::Save => "Save settings",
             Field::Reconnect => "Request reconnect",
             Field::ControlWindow => "Receiver setup",
+            Field::ViewAreaEditor => "View areas (Enter edit)",
             Field::Close => "Close panel",
         }
     }
@@ -144,11 +170,44 @@ impl PanelLayout {
         let (w,h)=(width.saturating_mul(1000)/scale,height.saturating_mul(1000)/scale);
         let pw=w.min(720).saturating_sub(40).max(280).min(w);
         let ph=h.min(520).saturating_sub(40).max(240).min(h);
-        let rows=(ph.saturating_sub(112)/20).max(1);
+        let rows=(ph.saturating_sub(HEADER_H+VIEW_AREA_BLOCK_H+STATUS_BAND_H)/20).max(1);
         Some(Self { scale, x:(w-pw)/2, y:(h-ph)/2, width:pw, height:ph, rows,
             first:selected.saturating_sub(rows-1).min(Field::ALL.len().saturating_sub(rows)) })
     }
+    /// Logical y where the view-area block starts, directly below the field rows.
+    fn view_area_top(&self) -> usize { self.y + HEADER_H + self.rows * 20 }
+    /// Logical y of the status band at the bottom of the panel.
+    fn status_top(&self) -> usize { self.y + self.height - STATUS_BAND_H }
 }
+
+/// Logical panel space reserved above the field rows (title and help lines).
+const HEADER_H: usize = 52;
+/// Logical panel space reserved for the view-area block below the field rows.
+const VIEW_AREA_BLOCK_H: usize = 114;
+/// Logical panel space reserved for the status, active-display, and audio lines.
+const STATUS_BAND_H: usize = 52;
+/// Most areas listed at once; the window follows the selected area.
+const VIEW_AREA_LIST_ROWS: usize = 4;
+
+/// Half-open range of area indices shown in the view-area list.
+fn view_area_window(count: usize, selected: usize) -> std::ops::Range<usize> {
+    let start = selected.saturating_sub(VIEW_AREA_LIST_ROWS - 1).min(count.saturating_sub(VIEW_AREA_LIST_ROWS));
+    start..(start + VIEW_AREA_LIST_ROWS).min(count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewAreaMode { Move, Resize, Insets, Rename }
+
+impl ViewAreaMode {
+    fn label(self) -> &'static str {
+        match self { Self::Move => "move", Self::Resize => "resize", Self::Insets => "insets", Self::Rename => "rename" }
+    }
+}
+
+/// Safe-inset edges in the order the `e` key cycles through them.
+const INSET_EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
+/// Longest name the rename mode accepts; matches `ViewAreaEditor::rename_selected`.
+const VIEW_AREA_NAME_MAX: usize = 64;
 
 const WINDOW_SIZES: [(u32, u32); 6] = [(640, 480), (800, 480), (1024, 600), (1280, 720), (1600, 900), (1920, 1080)];
 const FPS_OPTIONS: [u16; 4] = [30, 60, 45, 24];
@@ -175,6 +234,11 @@ pub struct SettingsPanel {
     audio_status: String,
     microphone_state: crate::MicrophoneState,
     control_window_available:bool,
+    view_area_editor: Option<crate::view_area_editor::ViewAreaEditor>,
+    view_area_editor_active: bool,
+    view_area_mode: ViewAreaMode,
+    view_area_inset_edge: usize,
+    view_area_rename_buf: String,
 }
 
 impl SettingsPanel {
@@ -182,7 +246,7 @@ impl SettingsPanel {
         Self {
             visible: false,
             selected: 0,
-            settings,
+            settings: settings.clone(),
             dirty: false,
             reconnect_required: false,
             active_display: None,
@@ -195,6 +259,11 @@ impl SettingsPanel {
             audio_status: "waiting".into(),
             microphone_state: crate::MicrophoneState::Unavailable,
             control_window_available:false,
+            view_area_editor: crate::view_area_editor::ViewAreaEditor::new(settings.display_width, settings.display_height),
+            view_area_editor_active: false,
+            view_area_mode: ViewAreaMode::Move,
+            view_area_inset_edge: 0,
+            view_area_rename_buf: String::new(),
         }
     }
 
@@ -234,6 +303,57 @@ impl SettingsPanel {
     }
 
     pub fn set_control_window_available(&mut self,available:bool){self.control_window_available=available;}
+    pub fn view_area_editor(&self) -> Option<&crate::view_area_editor::ViewAreaEditor> { self.view_area_editor.as_ref() }
+    pub fn view_area_editor_mut(&mut self) -> Option<&mut crate::view_area_editor::ViewAreaEditor> { self.view_area_editor.as_mut() }
+    pub fn ensure_view_area_editor(&mut self) -> bool {
+        if self.view_area_editor.is_none() {
+            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+        }
+        self.view_area_editor.is_some()
+    }
+    pub fn view_area_validation(&self) -> Option<Result<(), &'static str>> {
+        self.view_area_editor.as_ref().map(|e| e.validate())
+    }
+    pub fn view_area_select(&mut self, index: usize) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.select(index)).unwrap_or(false)
+    }
+    pub fn view_area_rename(&mut self, name: &str) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.rename_selected(name.to_string())).unwrap_or(false)
+    }
+    pub fn view_area_move(&mut self, x: u16, y: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.move_selected(x, y)).unwrap_or(false)
+    }
+    pub fn view_area_resize(&mut self, width: u16, height: u16) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.resize_selected(width, height)).unwrap_or(false)
+    }
+    pub fn view_area_duplicate(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.duplicate_selected()).unwrap_or(false)
+    }
+    pub fn view_area_delete(&mut self) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.delete_selected()).unwrap_or(false)
+    }
+    pub fn view_area_set_safe_insets(&mut self, insets: crate::view_area_editor::SafeAreaInsets) -> bool {
+        self.view_area_editor.as_mut().map(|e| e.set_safe_insets(insets)).unwrap_or(false)
+    }
+    pub fn view_area_coordinates(&self) -> Option<(u16, u16, u16, u16)> {
+        self.view_area_editor.as_ref().map(|e| e.selected_coordinates())
+    }
+    pub fn view_area_validation_ok(&self) -> bool {
+        self.view_area_editor.as_ref().map(|e| e.validate().is_ok()).unwrap_or(false)
+    }
+    pub fn view_area_status_text(&self) -> String {
+        match &self.view_area_editor {
+            None => "unavailable".into(),
+            Some(e) => {
+                let (x, y, w, h) = e.selected_coordinates();
+                let validation = match e.validate() {
+                    Ok(()) => "valid".into(),
+                    Err(err) => format!("invalid: {err}"),
+                };
+                format!("areas={} selected={} coords={}x{}+{}x{} {}", e.area_count(), e.selected_index(), x, y, w, h, validation)
+            }
+        }
+    }
 
     pub fn set_microphone_state(&mut self, state: crate::MicrophoneState) {
         self.microphone_state = state;
@@ -298,7 +418,7 @@ impl SettingsPanel {
         match key {
             UiKey::Tab | UiKey::BackTab => self.handle_key(key),
             UiKey::Up | UiKey::Down => self.handle_key(key),
-            UiKey::Left | UiKey::Right if matches!(Field::ALL[self.selected],
+            UiKey::Left | UiKey::Right if self.view_area_editor_active || matches!(Field::ALL[self.selected],
                 Field::Resolution | Field::Fps | Field::Aspect | Field::Volume) => self.handle_key(key),
             _ => UiAction::None,
         }
@@ -313,6 +433,9 @@ impl SettingsPanel {
         if !self.visible {
             return UiAction::None;
         }
+        if self.view_area_editor_active {
+            return self.handle_view_area_key(key);
+        }
         match key {
             Escape => { self.visible = false; UiAction::None }
             Tab => { self.selected = (self.selected + 1) % Field::ALL.len(); UiAction::None }
@@ -325,6 +448,179 @@ impl SettingsPanel {
             Enter | Space => self.activate(),
             _ => UiAction::None,
         }
+    }
+
+    /// Keys while the view-area editor is open. Move is the default mode. `r`
+    /// (resize), `i` (safe insets), `n` (rename), and `m` (move) switch modes.
+    /// Escape leaves a sub-mode first and closes the editor from move mode.
+    fn handle_view_area_key(&mut self, key: UiKey) -> UiAction {
+        use UiKey::*;
+        if self.view_area_mode == ViewAreaMode::Rename {
+            return self.handle_view_area_rename_key(key);
+        }
+        match key {
+            Escape => {
+                if self.view_area_mode != ViewAreaMode::Move {
+                    self.view_area_mode = ViewAreaMode::Move;
+                    self.status = "View area mode: move".into();
+                    return UiAction::SettingsChanged;
+                }
+                self.view_area_editor_active = false;
+                self.status = "View area editor closed".into();
+                UiAction::None
+            }
+            Char('m') => self.set_view_area_mode(ViewAreaMode::Move),
+            Char('r') => self.set_view_area_mode(ViewAreaMode::Resize),
+            Char('i') => self.set_view_area_mode(ViewAreaMode::Insets),
+            Char('n') => {
+                self.view_area_rename_buf.clear();
+                self.set_view_area_mode(ViewAreaMode::Rename);
+                self.status = "Rename: type a name, Enter saves, Esc cancels".into();
+                UiAction::SettingsChanged
+            }
+            Tab => {
+                let count = self.view_area_editor.as_ref().map_or(1, |e| e.area_count()).max(1);
+                let next = (self.view_area_editor.as_ref().map_or(0, |e| e.selected_index()) + 1) % count;
+                let _ = self.view_area_select(next);
+                self.status = self.view_area_status_text();
+                UiAction::SettingsChanged
+            }
+            Enter => {
+                self.status = if self.view_area_duplicate() {
+                    format!("Duplicated area: {}", self.view_area_status_text())
+                } else {
+                    "Duplicate rejected: 16 areas maximum".into()
+                };
+                UiAction::SettingsChanged
+            }
+            Space => {
+                self.status = if self.view_area_delete() {
+                    format!("Deleted area: {}", self.view_area_status_text())
+                } else {
+                    "Delete rejected: at least one area is required".into()
+                };
+                UiAction::SettingsChanged
+            }
+            _ => match self.view_area_mode {
+                ViewAreaMode::Move => self.view_area_move_by_key(key),
+                ViewAreaMode::Resize => self.view_area_resize_by_key(key),
+                ViewAreaMode::Insets => self.view_area_inset_by_key(key),
+                ViewAreaMode::Rename => UiAction::None,
+            },
+        }
+    }
+
+    fn set_view_area_mode(&mut self, mode: ViewAreaMode) -> UiAction {
+        self.view_area_mode = mode;
+        self.status = format!("View area mode: {}", mode.label());
+        UiAction::SettingsChanged
+    }
+
+    fn view_area_display(&self) -> (u16, u16) {
+        self.view_area_editor.as_ref().map_or((0, 0), |e| e.display_size())
+    }
+
+    fn view_area_move_by_key(&mut self, key: UiKey) -> UiAction {
+        let Some((x, y, w, h)) = self.view_area_coordinates() else { return UiAction::None; };
+        let (dw, dh) = self.view_area_display();
+        let (nx, ny) = match key {
+            UiKey::Left => (x.saturating_sub(2), y),
+            UiKey::Right => (x.saturating_add(2).min(dw.saturating_sub(w)), y),
+            UiKey::Up => (x, y.saturating_sub(2)),
+            UiKey::Down => (x, y.saturating_add(2).min(dh.saturating_sub(h))),
+            _ => return UiAction::None,
+        };
+        self.status = if self.view_area_move(nx, ny) {
+            self.view_area_status_text()
+        } else {
+            format!("Move rejected: {w}x{h} area does not fit in {dw}x{dh} display")
+        };
+        UiAction::SettingsChanged
+    }
+
+    fn view_area_resize_by_key(&mut self, key: UiKey) -> UiAction {
+        let Some((x, y, w, h)) = self.view_area_coordinates() else { return UiAction::None; };
+        let (nw, nh) = match key {
+            UiKey::Right => (w.saturating_add(2), h),
+            UiKey::Left => (w.saturating_sub(2), h),
+            UiKey::Down => (w, h.saturating_add(2)),
+            UiKey::Up => (w, h.saturating_sub(2)),
+            _ => return UiAction::None,
+        };
+        let (dw, dh) = self.view_area_display();
+        self.status = if self.view_area_resize(nw, nh) {
+            self.view_area_status_text()
+        } else {
+            format!("Resize rejected: {nw}x{nh} at {x},{y} must be at least 2 px and fit in {dw}x{dh}")
+        };
+        UiAction::SettingsChanged
+    }
+
+    fn view_area_inset_by_key(&mut self, key: UiKey) -> UiAction {
+        match key {
+            UiKey::Char('e') => {
+                self.view_area_inset_edge = (self.view_area_inset_edge + 1) % INSET_EDGES.len();
+                self.status = format!("Inset edge: {}", INSET_EDGES[self.view_area_inset_edge]);
+                UiAction::SettingsChanged
+            }
+            UiKey::Char('+') | UiKey::Char('=') => self.adjust_view_area_inset(2),
+            UiKey::Char('-') => self.adjust_view_area_inset(-2),
+            _ => UiAction::None,
+        }
+    }
+
+    fn adjust_view_area_inset(&mut self, delta: i32) -> UiAction {
+        let Some(mut insets) = self.view_area_editor.as_ref().map(|e| e.safe_insets()) else { return UiAction::None; };
+        let edge = INSET_EDGES[self.view_area_inset_edge];
+        let slot = match self.view_area_inset_edge {
+            0 => &mut insets.top,
+            1 => &mut insets.right,
+            2 => &mut insets.bottom,
+            _ => &mut insets.left,
+        };
+        let next = i32::from(*slot) + delta;
+        let Ok(next) = u16::try_from(next) else {
+            self.status = format!("Inset rejected: {edge} cannot go below 0");
+            return UiAction::SettingsChanged;
+        };
+        *slot = next;
+        self.status = if self.view_area_set_safe_insets(insets) {
+            format!("Inset {edge} set to {next}px")
+        } else {
+            format!("Inset rejected: {edge} {next}px leaves no display area")
+        };
+        UiAction::SettingsChanged
+    }
+
+    fn handle_view_area_rename_key(&mut self, key: UiKey) -> UiAction {
+        match key {
+            UiKey::Escape => {
+                self.view_area_rename_buf.clear();
+                self.view_area_mode = ViewAreaMode::Move;
+                self.status = "Rename cancelled".into();
+            }
+            UiKey::Enter => {
+                let name = self.view_area_rename_buf.trim().to_string();
+                if name.is_empty() {
+                    self.status = "Rename rejected: name is empty".into();
+                } else if self.view_area_rename(&name) {
+                    self.view_area_rename_buf.clear();
+                    self.view_area_mode = ViewAreaMode::Move;
+                    self.status = format!("Renamed: {}", self.view_area_status_text());
+                } else {
+                    self.status = "Rename rejected: name is not valid".into();
+                }
+            }
+            UiKey::Backspace => { self.view_area_rename_buf.pop(); }
+            UiKey::Space => {
+                if self.view_area_rename_buf.len() < VIEW_AREA_NAME_MAX { self.view_area_rename_buf.push(' '); }
+            }
+            UiKey::Char(c) => {
+                if self.view_area_rename_buf.len() < VIEW_AREA_NAME_MAX { self.view_area_rename_buf.push(c); }
+            }
+            _ => return UiAction::None,
+        }
+        UiAction::SettingsChanged
     }
 
     pub fn observe_projection_size(&mut self, size:(usize,usize)) {
@@ -345,7 +641,7 @@ impl SettingsPanel {
         let Some(field)=Field::ALL.get(l.first+row).copied() else { return UiAction::None; };
         self.selected=l.first+row;
         if x < l.x+l.width/2 { return UiAction::None; }
-        if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) { return self.activate(); }
+        if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::ViewAreaEditor|Field::Close) { return self.activate(); }
         if x < l.x+l.width/2+24 { self.adjust(-1) } else { self.adjust(1) }
     }
 
@@ -460,7 +756,11 @@ impl SettingsPanel {
             }
             Field::AllowHevc => { self.settings.allow_hevc = !self.settings.allow_hevc; }
             Field::AutoReconnect => { self.settings.auto_reconnect = !self.settings.auto_reconnect; }
-            Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close => return UiAction::None,
+            Field::MatchWindow | Field::Microphone | Field::Save | Field::Reconnect | Field::ControlWindow | Field::Close | Field::ViewAreaEditor => return UiAction::None,
+        }
+        if (self.settings.display_width, self.settings.display_height) != (prev.display_width, prev.display_height) {
+            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+            self.view_area_editor_active = false;
         }
         if self.settings != prev {
             self.dirty = true;
@@ -486,6 +786,8 @@ impl SettingsPanel {
                 self.settings.display_width=w;
                 self.settings.display_height=h;
                 self.settings.aspect_ratio=AspectRatio::Native;
+                self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(self.settings.display_width, self.settings.display_height);
+                self.view_area_editor_active = false;
                 if self.settings==prev { return UiAction::None; }
                 self.dirty=true;
                 self.reconnect_required |= self.settings.reconnect_required_for(&prev);
@@ -518,6 +820,22 @@ impl SettingsPanel {
                     UiAction::ControlWindowRequested
                 } else {
                     self.status="Launch with --setup to use the receiver control window".into();
+                    UiAction::None
+                }
+            }
+            Field::ViewAreaEditor => {
+                if self.view_area_editor.is_some() {
+                    self.view_area_editor_active = !self.view_area_editor_active;
+                    self.view_area_mode = ViewAreaMode::Move;
+                    self.view_area_rename_buf.clear();
+                    self.status = if self.view_area_editor_active {
+                        format!("View area editor active: {}", self.view_area_status_text())
+                    } else {
+                        "View area editor closed".into()
+                    };
+                    UiAction::SettingsChanged
+                } else {
+                    self.status = "View area editor unavailable".into();
                     UiAction::None
                 }
             }
@@ -585,7 +903,7 @@ impl SettingsPanel {
             let value = self.field_value(*field);
             canvas.draw_text(x0 + 12, y, field.label(), fg);
             let vx=x0+panel_w/2;
-            if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::Close) {
+            if matches!(field,Field::MatchWindow|Field::Microphone|Field::Save|Field::Reconnect|Field::ControlWindow|Field::ViewAreaEditor|Field::Close) {
                 canvas.draw_text(vx,y,&truncate(&format!("[{}]",value),(panel_w/2-12)/6),fg);
             } else {
                 canvas.draw_text(vx,y,"[-]",fg);
@@ -594,7 +912,45 @@ impl SettingsPanel {
             }
             y += 20;
         }
-        let status_y = y0 + panel_h - 52;
+        let view_area_y = l.view_area_top();
+        if let Some(editor) = &self.view_area_editor {
+            let text_w = panel_w.saturating_sub(24) / 8;
+            let count = editor.area_count();
+            let window = view_area_window(count, editor.selected_index());
+            let header = if count > VIEW_AREA_LIST_ROWS {
+                format!("View areas {}-{} of {}: {}", window.start + 1, window.end, count, self.view_area_status_text())
+            } else {
+                format!("View areas: {}", self.view_area_status_text())
+            };
+            canvas.draw_text(x0 + 12, view_area_y, &truncate(&header, text_w), 0x0090C8C0);
+            let mut line_y = view_area_y + 16;
+            for index in window {
+                let area = &editor.areas()[index];
+                let selected = index == editor.selected_index();
+                let marker = if selected { ">" } else { " " };
+                let line = format!("{} {} {}x{}+{}x{}", marker, area.name, area.x, area.y, area.width, area.height);
+                canvas.draw_text(x0 + 12, line_y, &truncate(&line, text_w), if selected { 0x0090C8FF } else { 0x00C0D8E0 });
+                line_y += 14;
+            }
+            let safe = editor.safe_insets();
+            let edge_note = if self.view_area_mode == ViewAreaMode::Insets {
+                format!(" (editing {})", INSET_EDGES[self.view_area_inset_edge])
+            } else {
+                String::new()
+            };
+            canvas.draw_text(x0 + 12, view_area_y + 72, &truncate(&format!("Safe insets t/r/b/l: {}/{}/{}/{}{}", safe.top, safe.right, safe.bottom, safe.left, edge_note), text_w), 0x00C0D8E0);
+            if self.view_area_editor_active {
+                let (mode_line, hint_line) = match self.view_area_mode {
+                    ViewAreaMode::Move => ("Mode move: arrows move, Tab select".to_string(), "r resize, i insets, n rename | Enter dup, Space del, Esc exit"),
+                    ViewAreaMode::Resize => ("Mode resize: Left/Right width, Up/Down height".to_string(), "m move, i insets, n rename | Esc move"),
+                    ViewAreaMode::Insets => ("Mode insets: e next edge, +/- change size".to_string(), "m move, r resize, n rename | Esc move"),
+                    ViewAreaMode::Rename => (format!("Rename: {}_", self.view_area_rename_buf), "Enter save, Esc cancel, Backspace delete"),
+                };
+                canvas.draw_text(x0 + 12, view_area_y + 86, &truncate(&mode_line, text_w), 0x00FFD080);
+                canvas.draw_text(x0 + 12, view_area_y + 100, &truncate(hint_line, text_w), 0x00FFD080);
+            }
+        }
+        let status_y = l.status_top();
         let status = if self.reconnect_required {
             format!("RECONNECT REQUIRED | {}", self.status)
         } else if self.dirty {
@@ -661,6 +1017,7 @@ impl SettingsPanel {
             Field::Save => if self.dirty { "[Enter to save]".into() } else { "saved".into() },
             Field::Reconnect => if self.reconnect_required { "[required]".into() } else { "[optional]".into() },
             Field::ControlWindow => if self.control_window_available {"[Enter to open]".into()}else{"Unavailable (CLI mode)".into()},
+            Field::ViewAreaEditor => self.view_area_status_text(),
             Field::Close => "[Enter]".into(),
         }
     }
@@ -1224,5 +1581,258 @@ mod tests {
         assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
         assert_eq!(p.settings().performance_preset(), None);
         assert_eq!(p.field_value(Field::PerformancePreset), "Custom (q=12)");
+    }
+
+    #[test]
+    fn settings_panel_edits_and_reports_staged_view_areas() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        assert!(p.ensure_view_area_editor());
+        assert!(p.view_area_duplicate());
+        assert!(p.view_area_rename("Navigation"));
+        assert!(p.view_area_move(100, 80));
+        assert!(p.view_area_resize(300, 200));
+        assert!(p.view_area_set_safe_insets(crate::view_area_editor::SafeAreaInsets { top: 20, right: 20, bottom: 20, left: 20 }));
+        assert_eq!(p.view_area_coordinates(), Some((100, 80, 300, 200)));
+        assert!(p.view_area_validation_ok());
+        assert!(p.view_area_status_text().contains("coords=100x80+300x200"));
+        assert!(p.view_area_status_text().contains("valid"));
+        // invalid bounds/even dimensions are rejected and reported.
+        assert!(!p.view_area_move(799, 80));
+        assert!(!p.view_area_resize(0, 200));
+        assert!(p.view_area_validation_ok());
+        assert!(p.view_area_delete());
+        assert_eq!(p.view_area_coordinates(), Some((0, 0, 800, 480)));
+    }
+
+    #[test]
+    fn settings_panel_view_area_editor_ui_mode_wires_actions() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.visible = true;
+        // create a partial (non-full-display) area so moves are observable
+        assert!(p.ensure_view_area_editor());
+        assert!(p.view_area_duplicate());
+        assert!(p.view_area_move(100, 80));
+        assert!(p.view_area_resize(300, 200));
+        p.selected = Field::ALL.iter().position(|f| *f == Field::ViewAreaEditor).unwrap();
+        assert_eq!(p.handle_key(UiKey::Enter), UiAction::SettingsChanged);
+        assert!(p.view_area_editor_active);
+        let before = p.view_area_coordinates().unwrap();
+        assert_eq!(p.handle_key(UiKey::Right), UiAction::SettingsChanged);
+        let after = p.view_area_coordinates().unwrap();
+        assert!(after.0 > before.0, "right move should change x");
+        assert_eq!(p.handle_key(UiKey::Tab), UiAction::SettingsChanged);
+        assert_eq!(p.handle_key(UiKey::Enter), UiAction::SettingsChanged);
+        assert_eq!(p.handle_key(UiKey::Space), UiAction::SettingsChanged);
+        assert!(p.view_area_status_text().contains("coords="));
+        assert_eq!(p.handle_key(UiKey::Escape), UiAction::None);
+        assert!(!p.view_area_editor_active);
+
+        // produce an invalid staged state and check visible invalid feedback
+        let editor = p.view_area_editor_mut().unwrap();
+        let idx = editor.selected_index();
+        editor.areas_mut()[idx].width = 801;
+        assert!(editor.validate().is_err());
+        assert!(p.view_area_status_text().contains("invalid:"));
+        // even-dimension/bounds behavior through panel access
+        assert!(!p.view_area_resize(0, 200));
+        assert!(!p.view_area_move(799, 80));
+        // Lab access reports the same invalid feedback
+        let mut lab = crate::lab::Lab::default();
+        assert!(lab.ensure_view_area_editor(800, 480));
+        let le = lab.view_area_editor_mut().unwrap();
+        le.areas_mut()[0].height = 481;
+        assert!(!lab.view_area_validation_ok());
+        assert!(lab.view_area_status_text().contains("invalid:"));
+    }
+
+    #[test]
+    fn view_area_block_fits_above_status_band_with_sixteen_areas() {
+        const SIZES: [(usize, usize); 3] = [(800, 480), (1024, 600), (1920, 1080)];
+        for size in SIZES {
+            let layout = PanelLayout::new(size.0, size.1, 0).unwrap();
+            assert!(layout.rows >= 1, "{size:?}");
+            assert!(layout.view_area_top() + VIEW_AREA_BLOCK_H <= layout.status_top(), "{size:?}");
+
+            let mut p = panel_with_editor_open();
+            for _ in 0..15 {
+                assert_eq!(p.handle_key(Key::Enter), UiAction::SettingsChanged);
+            }
+            assert_eq!(p.view_area_editor().unwrap().area_count(), 16);
+            assert!(p.view_area_validation_ok(), "{size:?}");
+            let selected = p.view_area_editor().unwrap().selected_index();
+            assert!(view_area_window(16, selected).contains(&selected));
+
+            // The block is drawn, and the status band is untouched by it.
+            let with_block = rendered(&p, size);
+            p.view_area_editor = None;
+            let without_block = rendered(&p, size);
+            assert_eq!(
+                band(&with_block, size, layout.status_top(), STATUS_BAND_H),
+                band(&without_block, size, layout.status_top(), STATUS_BAND_H),
+                "status band changed at {size:?}",
+            );
+            assert_ne!(
+                band(&with_block, size, layout.view_area_top(), VIEW_AREA_BLOCK_H),
+                band(&without_block, size, layout.view_area_top(), VIEW_AREA_BLOCK_H),
+                "view-area block was not drawn at {size:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn view_area_list_window_follows_selection() {
+        assert_eq!(view_area_window(3, 2), 0..3);
+        assert_eq!(view_area_window(16, 0), 0..4);
+        assert_eq!(view_area_window(16, 7), 4..8);
+        assert_eq!(view_area_window(16, 15), 12..16);
+    }
+
+    #[test]
+    fn view_area_resize_rename_and_insets_work_through_keys() {
+        let mut p = panel_with_editor_open();
+        // Duplicate creates a 400x240 area at (16,16) and selects it.
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SettingsChanged);
+        assert_eq!(p.view_area_coordinates(), Some((16, 16, 400, 240)));
+
+        // Resize: Right widens by 2 px, Down heightens by 2 px.
+        assert_eq!(p.handle_key(Key::Char('r')), UiAction::SettingsChanged);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Resize);
+        for _ in 0..4 { p.handle_key(Key::Right); }
+        for _ in 0..2 { p.handle_key(Key::Down); }
+        assert_eq!(p.view_area_coordinates(), Some((16, 16, 408, 244)));
+        // Repeats of Left/Right reach the editor while it is open.
+        assert_eq!(p.handle_key_repeat(Key::Left), UiAction::SettingsChanged);
+        assert_eq!(p.view_area_coordinates(), Some((16, 16, 406, 244)));
+        p.handle_key(Key::Right);
+        // Growing past the display edge is rejected with visible feedback.
+        for _ in 0..300 { p.handle_key(Key::Right); }
+        assert_eq!(p.view_area_coordinates(), Some((16, 16, 784, 244)));
+        assert!(p.status.contains("Resize rejected"), "{}", p.status);
+        assert!(p.view_area_validation_ok());
+
+        // Escape leaves resize mode before it closes the editor.
+        assert_eq!(p.handle_key(Key::Escape), UiAction::SettingsChanged);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Move);
+        assert!(p.view_area_editor_active);
+
+        // Rename: an empty name is rejected and keeps rename mode open.
+        p.handle_key(Key::Char('n'));
+        assert_eq!(p.view_area_mode, ViewAreaMode::Rename);
+        p.handle_key(Key::Enter);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Rename);
+        assert!(p.status.contains("name is empty"), "{}", p.status);
+        // Typed characters, Space, and Backspace edit the buffer.
+        for key in [Key::Char('n'), Key::Char('a'), Key::Char('v'), Key::Char('x'), Key::Backspace, Key::Space, Key::Char('1')] {
+            p.handle_key(key);
+        }
+        p.handle_key(Key::Enter);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Move);
+        assert_eq!(p.view_area_editor().unwrap().selected_area().name, "nav 1");
+
+        // Insets: `e` picks the edge, `+`/`-` change it by 2 px.
+        p.handle_key(Key::Char('i'));
+        assert_eq!(p.handle_key(Key::Char('+')), UiAction::SettingsChanged);
+        assert!(p.status.contains("Inset top set to 2px"), "{}", p.status);
+        p.handle_key(Key::Char('e'));
+        p.handle_key(Key::Char('='));
+        p.handle_key(Key::Char('=')); // '=' is the unshifted '+' key
+        assert_eq!(p.view_area_editor().unwrap().safe_insets(),
+            crate::view_area_editor::SafeAreaInsets { top: 2, right: 4, bottom: 0, left: 0 });
+        p.handle_key(Key::Char('e'));
+        p.handle_key(Key::Char('e'));
+        p.handle_key(Key::Char('-'));
+        assert!(p.status.contains("left cannot go below 0"), "{}", p.status);
+        // Pushing the right inset until nothing is left is rejected.
+        p.handle_key(Key::Char('e')); // wraps to top
+        p.handle_key(Key::Char('e')); // right
+        for _ in 0..400 { p.handle_key(Key::Char('+')); }
+        assert_eq!(p.view_area_editor().unwrap().safe_insets().right, 798);
+        assert!(p.status.contains("leaves no display area"), "{}", p.status);
+        assert!(p.view_area_validation_ok());
+
+        // Escape to move mode, then Escape closes the editor.
+        p.handle_key(Key::Escape);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Move);
+        assert_eq!(p.handle_key(Key::Escape), UiAction::None);
+        assert!(!p.view_area_editor_active);
+    }
+
+    #[test]
+    fn view_area_rename_escape_cancels_without_changing_name() {
+        let mut p = panel_with_editor_open();
+        p.handle_key(Key::Char('n'));
+        p.handle_key(Key::Char('q'));
+        p.handle_key(Key::Escape);
+        assert_eq!(p.view_area_mode, ViewAreaMode::Move);
+        assert!(p.view_area_editor_active);
+        assert_eq!(p.view_area_editor().unwrap().selected_area().name, "Default");
+    }
+
+    #[test]
+    fn invalid_view_area_state_is_reported_by_ui_actions() {
+        let mut p = panel_with_editor_open();
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SettingsChanged); // duplicate at (16,16,400,240)
+        // Shrinking the display without revalidating leaves the full-size area out of bounds.
+        p.view_area_editor_mut().unwrap().set_display_size(640, 480);
+        assert!(p.view_area_status_text().contains("invalid:"), "{}", p.view_area_status_text());
+        assert!(!p.view_area_validation_ok());
+
+        // Tab to the full-size area and try to move it: the move is refused and the status says so.
+        p.handle_key(Key::Tab);
+        assert_eq!(p.view_area_coordinates(), Some((0, 0, 800, 480)));
+        p.handle_key(Key::Right);
+        assert!(p.status.contains("Move rejected"), "{}", p.status);
+        assert!(p.view_area_status_text().contains("invalid:"));
+    }
+
+    #[test]
+    fn lab_revalidates_staged_areas_when_advertised_display_changes() {
+        let mut lab = crate::lab::Lab::default();
+        assert!(lab.ensure_view_area_editor(800, 480));
+        assert!(lab.view_area_duplicate());
+        assert!(lab.view_area_move(400, 240));
+        assert!(lab.view_area_validation_ok());
+
+        // Same size keeps the staged areas untouched.
+        assert!(lab.ensure_view_area_editor(800, 480));
+        assert_eq!(lab.view_area_editor().unwrap().area_count(), 2);
+
+        // A smaller advertised display keeps the areas and reports them as invalid.
+        assert!(lab.ensure_view_area_editor(640, 480));
+        assert_eq!(lab.view_area_editor().unwrap().display_size(), (640, 480));
+        assert_eq!(lab.view_area_editor().unwrap().area_count(), 2);
+        assert!(!lab.view_area_validation_ok());
+        assert!(lab.view_area_status_text().contains("invalid:"), "{}", lab.view_area_status_text());
+
+        // Returning to a valid display clears the invalid state.
+        assert!(lab.ensure_view_area_editor(800, 480));
+        assert!(lab.view_area_validation_ok());
+
+        // An unusable advertised size leaves no editor rather than a stale one.
+        assert!(!lab.ensure_view_area_editor(641, 480));
+        assert!(lab.view_area_editor().is_none());
+    }
+
+    fn panel_with_editor_open() -> SettingsPanel {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.visible = true;
+        p.selected = Field::ALL.iter().position(|f| *f == Field::ViewAreaEditor).unwrap();
+        assert_eq!(p.handle_key(Key::Enter), UiAction::SettingsChanged);
+        assert!(p.view_area_editor_active);
+        p
+    }
+
+    fn rendered(p: &SettingsPanel, (w, h): (usize, usize)) -> Vec<u32> {
+        let mut buf = vec![0u32; w * h];
+        p.render(&mut buf, w, h);
+        buf
+    }
+
+    /// Pixels for logical panel rows `top..top + height`, using the same scale as the renderer.
+    fn band(buf: &[u32], (w, h): (usize, usize), top: usize, height: usize) -> &[u32] {
+        let scale = PanelLayout::new(w, h, 0).unwrap().scale;
+        let from = (top * scale / 1000).min(h);
+        let to = ((top + height) * scale / 1000).min(h);
+        &buf[from * w..to * w]
     }
 }
