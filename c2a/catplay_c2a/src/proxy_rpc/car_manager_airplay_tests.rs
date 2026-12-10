@@ -1016,6 +1016,60 @@ async fn relay_dropped_drain_is_not_admission_acknowledgement() {
 }
 
 #[tokio::test]
+async fn relay_queued_alt_setup_and_command_are_fenced_after_disconnect() {
+    let mut f = fixture().await;
+    let _normal = normal_screen(&mut f).await;
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, _tasks_rx) = mpsc::unbounded();
+        let (close, _close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(
+                None, clock, tasks, "lo", false, close,
+            ),
+        );
+        handle
+    };
+    let a = PhoneSession::default();
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: make_handle(), admitted },
+    });
+    assert!(result.await.unwrap().is_ok());
+
+    // Both operations stay queued until the manager runs the tx queue.
+    let (_alt_tx, channel) = mpsc::unbounded();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::AltScreenChannel { channel, uuid: Some("fixture".into()) },
+    });
+    let (response, command_reply) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::Command {
+            command: catplay_carplay::msg::Command::UnduckAudio(catplay_carplay::msg::CommandUnduckAudio {
+                duration_ms: 0.0,
+                volume: 1.0,
+            }),
+            response,
+        },
+    });
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(), action: TxAdapterAction::IphoneDisconnected,
+    });
+    assert!(a.retired());
+    drive(&mut f.manager, |m| m.pending_phone_drain.is_none()).await;
+
+    // Stale queued work must never reach the car, and the command caller is
+    // released by a closed response rather than a fabricated car response.
+    assert!(f.requests.try_recv().is_err(), "retired phone reached the car");
+    assert!(command_reply.await.is_err());
+    assert!(f.manager.phone_source.is_none());
+    assert!(f.manager.iphone_peer.is_none());
+}
+
+#[tokio::test]
 async fn relay_replacement_waits_for_actual_alt_screen_teardown_ack() {
     let mut f = fixture().await;
     let _normal = normal_screen(&mut f).await;
