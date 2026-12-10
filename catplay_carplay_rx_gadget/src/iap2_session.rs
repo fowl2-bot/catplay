@@ -28,7 +28,6 @@ pub struct CarPlayServerSession {
     start: Instant,
 
     id: IdentificationInformation,
-    identification_retried: bool,
     wifi: Option<AccessoryWiFiConfigurationInformation>,
 
     now_playing: Option<NowPlayingUpdate>,
@@ -192,41 +191,41 @@ impl CarPlayServerSession {
                 }
             }
             CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
-                if packet.nmea_sentence.is_empty() {
-                    warn!("Ignoring empty NMEA GPS update");
+                if !self.gps_sub {
+                    warn!("Ignoring NMEA because GPS sub is inactive");
                     return;
                 }
-                // A LocationInformation packet may aggregate several NMEA sentences.
-                // Filter per sentence so requested types are still delivered even when
-                // unrequested or invalid sentences share the same packet, while never
-                // forwarding a sentence type the subscription did not ask for.
-                let mut accepted = Vec::with_capacity(packet.nmea_sentence.len());
+                // A LocationInformation message may aggregate several independent NMEA
+                // sentence parameters. Filter each sentence on its own: keep requested
+                // supported types in their original order and drop unrequested,
+                // unsupported or invalid ones. Nothing establishes all-or-nothing
+                // delivery for the whole message.
+                let mut accepted = Vec::new();
                 for sentence in &packet.nmea_sentence {
-                    let sentence: &str = sentence.trim();
-                    match crate::location::validate_nmea_sentence(sentence) {
-                        Ok("GPGGA") if self.gps_wants_gpgga => accepted.push(sentence.to_string()),
-                        Ok("GPRMC") if self.gps_wants_gprmc => accepted.push(sentence.to_string()),
-                        // Valid supported sentence, but not requested by this subscription.
-                        Ok("GPGGA") | Ok("GPRMC") => {}
+                    let sentence: &str = sentence.as_ref();
+                    let wanted = match crate::location::validate_nmea_sentence(sentence) {
+                        Ok("GPGGA") => self.gps_wants_gpgga,
+                        Ok("GPRMC") => self.gps_wants_gprmc,
                         Ok(_) => {
                             warn!("Ignoring unsupported NMEA GPS sentence type");
+                            continue;
                         }
                         Err(_) => {
                             warn!("Ignoring invalid NMEA GPS sentence");
+                            continue;
                         }
+                    };
+                    if wanted {
+                        accepted.push(sentence.to_owned());
                     }
                 }
                 if accepted.is_empty() {
-                    warn!("Ignoring NMEA because GPS sub is inactive or sentence not requested");
+                    warn!("Ignoring NMEA because no requested supported sentence was present");
                     return;
                 }
-                if self.gps_sub {
-                    let filtered = LocationInformation { nmea_sentence: accepted };
-                    if let Err(err) = _handle.send(&filtered) {
-                        warn!("Failed to forward NMEA iAP2 GPS update: {err}");
-                    }
-                } else {
-                    warn!("Ignoring NMEA because GPS sub is inactive");
+                let filtered = LocationInformation { nmea_sentence: accepted };
+                if let Err(err) = _handle.send(&filtered) {
+                    warn!("Failed to forward NMEA iAP2 GPS update: {err}");
                 }
             }
         }
@@ -282,7 +281,6 @@ impl CarPlayServerSession {
                 mfi,
                 start: Instant::now(),
                 id: Self::id(&identity),
-                identification_retried: false,
                 wifi: Self::wifi(&identity),
                 identity,
                 now_playing: None,
@@ -302,12 +300,12 @@ impl CarPlayServerSession {
 
     pub fn id(identity: &CarPlaySessionIdentity) -> IdentificationInformation {
         let mut id = IdentificationInformation {
-            name: Some(identity.name.clone()),
-            model_identifier: Some(identity.model_identifier.clone()),
-            manufacturer: Some(identity.manufacturer.clone()),
-            serial_number: Some(identity.serial_number.clone()),
-            firmware_version: Some(identity.firmware_version.clone()),
-            hardware_version: Some(identity.hardware_version.clone()),
+            name: identity.name.clone(),
+            model_identifier: identity.model_identifier.clone(),
+            manufacturer: identity.manufacturer.clone(),
+            serial_number: identity.serial_number.clone(),
+            firmware_version: identity.firmware_version.clone(),
+            hardware_version: identity.hardware_version.clone(),
             ..IdentificationInformation::default()
         };
 
@@ -390,10 +388,10 @@ impl CarPlayServerSession {
 
         id.messages_sent_by_accessory = IdentificationInformation::pack_ids(&flatten_wants(&wants_tx));
         id.messages_received_from_device = IdentificationInformation::pack_ids(&flatten_wants(&wants_rx));
-        id.power_providing_capability = Some(PowerProvidingCapability::Advanced);
-        id.maximum_current_drawn_from_device = Some(0u16);
+        id.power_providing_capability = PowerProvidingCapability::Advanced;
+        id.maximum_current_drawn_from_device = 0u16;
         id.supported_language = vec!["en".into()];
-        id.current_language = Some("en".into());
+        id.current_language = "en".into();
         id.vehicle_information_component = Some(VehicleInformationComponent {
             identifier: 1,
             name: "VEH_INFO_USE".into(),
@@ -552,7 +550,7 @@ impl CsmSession for CarPlayServerSession {
         let mut accepted = false;
         let mut responded_to_wifi = false;
 
-        if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &mut self.id, &mut self.identification_retried).await? {
+        if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &self.id).await? {
             debug!("Handled id");
             if accepted { handshake_trace("identification_accepted"); }
             return Ok(());
@@ -574,7 +572,6 @@ impl CsmSession for CarPlayServerSession {
 mod tests {
     use super::*;
     use crate::location;
-    use catplay_csm::decoder::AsCsmPacket;
     use catplay_iap2_client::{CsmClientHandle, CsmRemote, CsmSessionStatus};
     use std::sync::{Arc, Mutex};
 
@@ -587,11 +584,11 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self::default())
         }
-        fn sent_count(&self) -> usize {
-            self.sent.lock().unwrap().len()
-        }
         fn sent(&self) -> Vec<String> {
             self.sent.lock().unwrap().clone()
+        }
+        fn clear(&self) {
+            self.sent.lock().unwrap().clear();
         }
     }
 
@@ -603,16 +600,22 @@ mod tests {
         fn is_writable(&self) -> bool { true }
         fn remote(&self) -> &CsmRemote { unimplemented!("not used by location tests") }
         fn status(&self) -> CsmSessionStatus { unimplemented!("not used by location tests") }
-        fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
-            let label = match packet.as_csm().cast::<LocationInformation>() {
-                Some(loc) => loc.nmea_sentence.join("|"),
-                None => "packet".into(),
-            };
-            self.sent.lock().unwrap().push(label);
+        fn send(&self, packet: &dyn catplay_csm::decoder::AsCsmPacket) -> CsmSessionResult<()> {
+            let packet = packet.as_csm();
+            let mut sent = self.sent.lock().unwrap();
+            if packet.cast::<GPRMCDataStatusValuesNotification>().is_some() {
+                sent.push("GPRMC".into());
+            } else if let Some(nmea) = packet.cast::<LocationInformation>() {
+                sent.extend(nmea.nmea_sentence.iter().cloned());
+            } else {
+                sent.push("other".into());
+            }
             Ok(())
         }
         fn send_all(&self, packets: &[CsmPacketBox]) -> CsmSessionResult<()> {
-            self.sent.lock().unwrap().extend(packets.iter().map(|_| "packet".into()));
+            for packet in packets {
+                self.send(packet)?;
+            }
             Ok(())
         }
         fn send_file_reserve(&self) -> Option<u8> { None }
@@ -621,6 +624,64 @@ mod tests {
 
     fn test_session(has_gps: bool) -> (CarPlayServerSession, mpsc::UnboundedSender<CarPlayServerSessionEventRx>, mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>) {
         CarPlayServerSession::new(None, CarPlaySessionIdentity { has_gps, ..Default::default() })
+    }
+
+    fn respond(session: &mut CarPlayServerSession, packet: impl Into<CsmPacketBox>, handle: CsmClientHandleRef) {
+        futures::executor::block_on(session.respond(packet.into(), handle)).expect("respond");
+    }
+
+    fn start_location_request(gpgga: CsmFlag, gprmc: CsmFlag, satellites: CsmFlag, speed: CsmFlag) -> StartLocationInformation {
+        StartLocationInformation {
+            global_positioning_system_fix_data: gpgga,
+            recommended_minimum_specific_gps_transit_data: gprmc,
+            gps_satellites_in_view: satellites,
+            vehicle_speed_data: speed,
+            ..Default::default()
+        }
+    }
+
+    fn next_event(ev_rx: &mut mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>) -> Option<CarPlayServerSessionEventTx> {
+        // An empty but still-open channel yields Err(TryRecvError::Empty);
+        // Ok(None) only means closed and drained.
+        match ev_rx.try_next() {
+            Ok(event) => event,
+            Err(_) => None,
+        }
+    }
+
+    fn assert_start_event(ev_rx: &mut mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>, gpgga: CsmFlag, gprmc: CsmFlag) {
+        match next_event(ev_rx) {
+            Some(CarPlayServerSessionEventTx::StartLocationInformation(start)) => {
+                assert_eq!(start.global_positioning_system_fix_data, gpgga);
+                assert_eq!(start.recommended_minimum_specific_gps_transit_data, gprmc);
+            }
+            _ => panic!("expected StartLocationInformation event"),
+        }
+    }
+
+    fn assert_stop_event(ev_rx: &mut mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>) {
+        match next_event(ev_rx) {
+            Some(CarPlayServerSessionEventTx::StopLocationInformat(_)) => {}
+            _ => panic!("expected StopLocationInformation event"),
+        }
+    }
+
+    fn assert_no_event(ev_rx: &mut mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>) {
+        assert!(next_event(ev_rx).is_none(), "unexpected session event");
+    }
+
+    fn feed_nmea(session: &mut CarPlayServerSession, handle: CsmClientHandleRef, sentences: &[&str]) {
+        let packet = LocationInformation { nmea_sentence: sentences.iter().map(|s| (*s).to_owned()).collect() };
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsNmea(packet), handle);
+    }
+
+    fn feed_gprmc(session: &mut CarPlayServerSession, handle: CsmClientHandleRef) {
+        let packet = GPRMCDataStatusValuesNotification {
+            gprmc_data_status_value_a: CsmFlag::Yes,
+            gprmc_data_status_value_v: CsmFlag::Yes,
+            gprmc_data_status_value_x: CsmFlag::No,
+        };
+        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet), handle);
     }
 
     #[test]
@@ -651,258 +712,177 @@ mod tests {
     }
 
     #[test]
-    fn feed_gps_drops_when_not_subscribed_and_sends_when_subscribed() {
-        let (mut session, _feed_tx, _ev_rx) = test_session(true);
-        let handle = FakeHandle::new();
-        let handle_ref: CsmClientHandleRef = handle.clone();
-
-        let gprmc = crate::location::SyntheticGnssFix::synthetic_test_fixture().to_gprmc_sentence().unwrap();
-        let packet = GPRMCDataStatusValuesNotification {
-            gprmc_data_status_value_a: CsmFlag::Yes,
-            gprmc_data_status_value_v: CsmFlag::Yes,
-            gprmc_data_status_value_x: CsmFlag::No,
-        };
-
-        // Not subscribed: must not send.
-        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet.clone()), handle_ref.clone());
-        assert_eq!(handle.sent_count(), 0);
-
-        // Subscribed but sentence type not requested: must not send.
-        session.gps_sub = true;
-        session.gps_wants_gpgga = false;
-        session.gps_wants_gprmc = false;
-        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet.clone()), handle_ref.clone());
-        assert_eq!(handle.sent_count(), 0);
-
-        // Subscribed and requested: forwards.
-        session.gps_wants_gprmc = true;
-        session.on_event(CarPlayServerSessionEventRx::FeedGpsGprmc(packet), handle_ref.clone());
-        assert_eq!(handle.sent_count(), 1);
-
-        // NMEA feed also forwards only while subscribed/requested.
-        let nmea = LocationInformation { nmea_sentence: vec![gprmc.clone().into()] };
-        session.on_event(CarPlayServerSessionEventRx::FeedGpsNmea(nmea), handle_ref.clone());
-        assert_eq!(handle.sent_count(), 2);
-
-        // Stop subscription: drop again.
-        session.gps_sub = false;
-        let nmea2 = LocationInformation { nmea_sentence: vec![gprmc.into()] };
-        session.on_event(CarPlayServerSessionEventRx::FeedGpsNmea(nmea2), handle_ref);
-        assert_eq!(handle.sent_count(), 2);
-    }
-
-    fn start_location_request(gpgga: CsmFlag, gprmc: CsmFlag, satellites: CsmFlag, speed: CsmFlag) -> StartLocationInformation {
-        StartLocationInformation {
-            global_positioning_system_fix_data: gpgga,
-            recommended_minimum_specific_gps_transit_data: gprmc,
-            gps_satellites_in_view: satellites,
-            vehicle_speed_data: speed,
-            vehicle_gyro_data: CsmFlag::No,
-            vehicle_accelerometer_data: CsmFlag::No,
-            vehicle_heading_data: CsmFlag::No,
-            nmea_sentence_rsvd_interval_min: None,
-            nmea_sentence_gpgga_interval_min: None,
-            nmea_sentence_gprmc_interval_min: None,
-            nmea_sentence_gpgsv_interval_min: None,
-            nmea_sentence_pascd_interval_min: None,
-            nmea_sentence_pagcd_interval_min: None,
-            nmea_sentence_paacd_interval_min: None,
-            nmea_sentence_gphdt_interval_min: None,
-        }
-    }
-
-    /// Drives the real `respond` path rather than mutating private state, so a
-    /// regression in Start/Stop wiring is observable here.
-    async fn respond_packet(session: &mut CarPlayServerSession, packet: CsmPacketBox, handle: CsmClientHandleRef) {
-        session
-            .respond(packet, handle)
-            .await
-            .expect("respond should accept a location packet");
-    }
-
-    fn fixture_sentences() -> (String, String) {
-        let fix = location::SyntheticGnssFix::synthetic_test_fixture();
-        (fix.to_gpgga_sentence().unwrap(), fix.to_gprmc_sentence().unwrap())
-    }
-
-    #[tokio::test]
-    async fn start_location_packet_subscribes_and_forwards_requested_sentence() {
+    fn gprmc_feed_requires_subscription_and_request() {
         let (mut session, _feed_tx, mut ev_rx) = test_session(true);
         let handle = FakeHandle::new();
         let handle_ref: CsmClientHandleRef = handle.clone();
-        let (gpgga, gprmc) = fixture_sentences();
 
-        // Request only GPGGA through the real StartLocationInformation packet path.
-        let start = start_location_request(CsmFlag::Yes, CsmFlag::No, CsmFlag::No, CsmFlag::No);
-        respond_packet(&mut session, start.into(), handle_ref.clone()).await;
+        feed_gprmc(&mut session, handle_ref.clone());
+        assert!(handle.sent().is_empty(), "not subscribed");
 
-        assert!(session.gps_sub, "requested supported sentence must subscribe");
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::No, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::No);
+        feed_gprmc(&mut session, handle_ref.clone());
+        assert!(handle.sent().is_empty(), "subscribed but GPRMC not requested");
+
+        respond(&mut session, start_location_request(CsmFlag::No, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::No, CsmFlag::Yes);
+        feed_gprmc(&mut session, handle_ref);
+        assert_eq!(handle.sent(), vec!["GPRMC".to_string()]);
+    }
+
+    #[test]
+    fn start_location_packet_subscribes_only_requested_supported_sentences() {
+        let (mut session, _feed_tx, mut ev_rx) = test_session(true);
+        let handle = FakeHandle::new();
+        let handle_ref: CsmClientHandleRef = handle.clone();
+
+        let fix = location::SyntheticGnssFix::synthetic_test_fixture();
+        let gprmc = fix.to_gprmc_sentence().unwrap();
+        let gpgga = fix.to_gpgga_sentence().unwrap();
+
+        // GPGGA plus unsupported categories requested; GPRMC is not.
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::No, CsmFlag::Yes, CsmFlag::Yes), handle_ref.clone());
+
+        assert!(session.gps_sub);
         assert!(session.gps_wants_gpgga);
         assert!(!session.gps_wants_gprmc);
-        assert!(
-            matches!(
-                ev_rx.try_next(),
-                Ok(Some(CarPlayServerSessionEventTx::StartLocationInformation(_)))
-            ),
-            "a usable request must publish StartLocationInformation downstream"
-        );
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::No);
 
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec![gprmc.clone()] }),
-            handle_ref.clone(),
-        );
-        assert_eq!(handle.sent_count(), 0, "unrequested GPRMC must not be forwarded");
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec![gpgga.clone()] }),
-            handle_ref,
-        );
-        assert_eq!(handle.sent(), vec![gpgga], "requested GPGGA must be forwarded");
+        feed_gprmc(&mut session, handle_ref.clone());
+        assert!(handle.sent().is_empty(), "unrequested GPRMC must not be forwarded");
+
+        feed_nmea(&mut session, handle_ref.clone(), &[gpgga.as_str()]);
+        assert_eq!(handle.sent(), vec![gpgga.clone()]);
+
+        // A mixed packet still delivers the requested sentence.
+        feed_nmea(&mut session, handle_ref, &[gprmc.as_str(), gpgga.as_str()]);
+        assert_eq!(handle.sent(), vec![gpgga.clone(), gpgga]);
     }
 
-    #[tokio::test]
-    async fn stop_location_packet_clears_subscription_and_stops_forwarding() {
+    #[test]
+    fn start_location_packet_with_only_unsupported_sentences_does_not_subscribe() {
         let (mut session, _feed_tx, mut ev_rx) = test_session(true);
         let handle = FakeHandle::new();
         let handle_ref: CsmClientHandleRef = handle.clone();
-        let (gpgga, _gprmc) = fixture_sentences();
+        let gpgga = location::SyntheticGnssFix::synthetic_test_fixture().to_gpgga_sentence().unwrap();
 
-        let start = start_location_request(CsmFlag::Yes, CsmFlag::No, CsmFlag::No, CsmFlag::No);
-        respond_packet(&mut session, start.into(), handle_ref.clone()).await;
-        while matches!(ev_rx.try_next(), Ok(Some(_))) {}
-
-        respond_packet(&mut session, StopLocationInformation {}.into(), handle_ref.clone()).await;
-        assert!(!session.gps_sub);
-        assert!(!session.gps_wants_gpgga);
-        assert!(!session.gps_wants_gprmc);
-        assert!(
-            matches!(
-                ev_rx.try_next(),
-                Ok(Some(CarPlayServerSessionEventTx::StopLocationInformat(_)))
-            ),
-            "StopLocationInformation must publish downstream"
-        );
-
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec![gpgga] }),
-            handle_ref,
-        );
-        assert_eq!(handle.sent_count(), 0, "stopped session must not forward");
-    }
-
-    #[tokio::test]
-    async fn start_location_packet_with_only_unsupported_sentences_does_not_subscribe() {
-        let (mut session, _feed_tx, mut ev_rx) = test_session(true);
-        let handle = FakeHandle::new();
-        let handle_ref: CsmClientHandleRef = handle.clone();
-        let (gpgga, _gprmc) = fixture_sentences();
-
-        // Only unsupported/unmapped categories requested (satellites/speed), no GPGGA/GPRMC.
-        let start = start_location_request(CsmFlag::No, CsmFlag::No, CsmFlag::Yes, CsmFlag::Yes);
-        respond_packet(&mut session, start.into(), handle_ref.clone()).await;
+        // Satellites/speed have no NMEA source wired here; requesting only
+        // those must not subscribe or publish.
+        respond(&mut session, start_location_request(CsmFlag::No, CsmFlag::No, CsmFlag::Yes, CsmFlag::Yes), handle_ref.clone());
 
         assert!(!session.gps_sub);
         assert!(!session.gps_wants_gpgga);
         assert!(!session.gps_wants_gprmc);
-        assert!(
-            ev_rx.try_next().is_err(),
-            "an unusable request must not publish StartLocationInformation downstream"
-        );
+        assert_no_event(&mut ev_rx);
 
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec![gpgga] }),
-            handle_ref,
-        );
-        assert_eq!(handle.sent_count(), 0);
+        feed_nmea(&mut session, handle_ref, &[gpgga.as_str()]);
+        assert!(handle.sent().is_empty());
     }
 
-    #[tokio::test]
-    async fn start_location_packet_ignored_without_gps_capability() {
+    #[test]
+    fn stop_location_packet_clears_subscription_and_allows_resubscribe() {
+        let (mut session, _feed_tx, mut ev_rx) = test_session(true);
+        let handle = FakeHandle::new();
+        let handle_ref: CsmClientHandleRef = handle.clone();
+        let fix = location::SyntheticGnssFix::synthetic_test_fixture();
+        let gprmc = fix.to_gprmc_sentence().unwrap();
+        let gpgga = fix.to_gpgga_sentence().unwrap();
+
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert!(session.gps_sub);
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::Yes);
+
+        respond(&mut session, StopLocationInformation::default(), handle_ref.clone());
+        assert!(!session.gps_sub);
+        assert!(!session.gps_wants_gpgga);
+        assert!(!session.gps_wants_gprmc);
+        assert_stop_event(&mut ev_rx);
+
+        feed_nmea(&mut session, handle_ref.clone(), &[gpgga.as_str(), gprmc.as_str()]);
+        feed_gprmc(&mut session, handle_ref.clone());
+        assert!(handle.sent().is_empty(), "stopped session must not forward");
+
+        // A later Start subscribes again from the new request.
+        respond(&mut session, start_location_request(CsmFlag::No, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert!(session.gps_sub);
+        assert!(!session.gps_wants_gpgga);
+        assert!(session.gps_wants_gprmc);
+        assert_start_event(&mut ev_rx, CsmFlag::No, CsmFlag::Yes);
+        feed_gprmc(&mut session, handle_ref);
+        assert_eq!(handle.sent(), vec!["GPRMC".to_string()]);
+    }
+
+    #[test]
+    fn start_location_packet_is_ignored_without_gps_capability() {
         let (mut session, _feed_tx, mut ev_rx) = test_session(false);
         let handle = FakeHandle::new();
         let handle_ref: CsmClientHandleRef = handle.clone();
+        let gpgga = location::SyntheticGnssFix::synthetic_test_fixture().to_gpgga_sentence().unwrap();
 
-        let start = start_location_request(CsmFlag::Yes, CsmFlag::Yes, CsmFlag::No, CsmFlag::No);
-        respond_packet(&mut session, start.into(), handle_ref).await;
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
 
-        assert!(!session.gps_sub, "no has_gps capability means no subscription");
-        assert!(!session.gps_wants_gpgga);
-        assert!(!session.gps_wants_gprmc);
-        assert!(ev_rx.try_next().is_err());
+        assert!(!session.gps_sub);
+        assert_no_event(&mut ev_rx);
+        feed_nmea(&mut session, handle_ref, &[gpgga.as_str()]);
+        assert!(handle.sent().is_empty());
     }
 
-    #[tokio::test]
-    async fn mixed_nmea_batch_forwards_only_requested_sentences_in_any_order() {
-        let (mut session, _feed_tx, _ev_rx) = test_session(true);
+    #[test]
+    fn mixed_nmea_packet_filters_individual_sentences_preserving_order() {
+        let (mut session, _feed_tx, mut ev_rx) = test_session(true);
         let handle = FakeHandle::new();
         let handle_ref: CsmClientHandleRef = handle.clone();
-        let (gpgga, gprmc) = fixture_sentences();
+        let fix = location::SyntheticGnssFix::synthetic_test_fixture();
+        let gprmc = fix.to_gprmc_sentence().unwrap();
+        let gpgga = fix.to_gpgga_sentence().unwrap();
 
-        // Subscribe to GPRMC only; mixed packets must still deliver GPRMC exactly once.
-        let start = start_location_request(CsmFlag::No, CsmFlag::Yes, CsmFlag::No, CsmFlag::No);
-        respond_packet(&mut session, start.into(), handle_ref.clone()).await;
-        assert!(session.gps_sub);
-        assert!(session.gps_wants_gprmc);
-        assert!(!session.gps_wants_gpgga);
+        // Both requested: mixed order is preserved exactly.
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::Yes);
+        feed_nmea(&mut session, handle_ref.clone(), &[gprmc.as_str(), gpgga.as_str(), gprmc.as_str()]);
+        assert_eq!(handle.sent(), vec![gprmc.clone(), gpgga.clone(), gprmc.clone()]);
 
-        // Requested sentence last in the batch.
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation {
-                nmea_sentence: vec![gpgga.clone(), gprmc.clone()],
-            }),
-            handle_ref.clone(),
-        );
-        assert_eq!(
-            handle.sent(),
-            vec![gprmc.clone()],
-            "only the requested GPRMC is delivered when it trails an unrequested GPGGA"
-        );
+        // Narrow to GPRMC: mixed packet delivers only GPRMC values, in order.
+        respond(&mut session, start_location_request(CsmFlag::No, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::No, CsmFlag::Yes);
+        handle.clear();
+        feed_nmea(&mut session, handle_ref.clone(), &[gpgga.as_str(), gprmc.as_str(), gpgga.as_str(), gprmc.as_str()]);
+        assert_eq!(handle.sent(), vec![gprmc.clone(), gprmc.clone()]);
 
-        // Requested sentence first in the batch.
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation {
-                nmea_sentence: vec![gprmc.clone(), gpgga.clone()],
-            }),
-            handle_ref.clone(),
-        );
-        assert_eq!(
-            handle.sent(),
-            vec![gprmc.clone(), gprmc.clone()],
-            "requested GPRMC is delivered exactly once when it leads an unrequested GPGGA"
-        );
-
-        // A batch with no requested sentences at all is dropped entirely.
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec![gpgga] }),
-            handle_ref,
-        );
-        assert_eq!(handle.sent_count(), 2, "no requested sentence means nothing is forwarded");
+        // Reverse request: only GPGGA.
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::No, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::No);
+        handle.clear();
+        feed_nmea(&mut session, handle_ref, &[gprmc.as_str(), gpgga.as_str()]);
+        assert_eq!(handle.sent(), vec![gpgga]);
     }
 
-    #[tokio::test]
-    async fn malformed_nmea_is_dropped_but_valid_requested_sentence_in_batch_is_forwarded() {
-        let (mut session, _feed_tx, _ev_rx) = test_session(true);
+    #[test]
+    fn mixed_nmea_packet_drops_invalid_and_unsupported_sentences_only() {
+        let (mut session, _feed_tx, mut ev_rx) = test_session(true);
         let handle = FakeHandle::new();
         let handle_ref: CsmClientHandleRef = handle.clone();
-        let (_gpgga, gprmc) = fixture_sentences();
+        let fix = location::SyntheticGnssFix::synthetic_test_fixture();
+        let gprmc = fix.to_gprmc_sentence().unwrap();
+        let gpgga = fix.to_gpgga_sentence().unwrap();
+        let gpgsv = location::with_checksum("GPGSV,1,1,01,01,00,000,00");
+        let invalid = "$GPRMC,broken*00";
 
-        let start = start_location_request(CsmFlag::No, CsmFlag::Yes, CsmFlag::No, CsmFlag::No);
-        respond_packet(&mut session, start.into(), handle_ref.clone()).await;
+        respond(&mut session, start_location_request(CsmFlag::Yes, CsmFlag::Yes, CsmFlag::No, CsmFlag::No), handle_ref.clone());
+        assert_start_event(&mut ev_rx, CsmFlag::Yes, CsmFlag::Yes);
 
-        // Sole malformed sentence: nothing forwarded.
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation { nmea_sentence: vec!["$GPRMC,broken*00".into()] }),
-            handle_ref.clone(),
-        );
-        assert_eq!(handle.sent_count(), 0);
+        // Invalid and unsupported values are dropped without discarding the
+        // valid requested sentences around them.
+        feed_nmea(&mut session, handle_ref.clone(), &[invalid, gpgga.as_str(), gpgsv.as_str(), gprmc.as_str()]);
+        assert_eq!(handle.sent(), vec![gpgga.clone(), gprmc]);
 
-        // Malformed sentence alongside a valid requested one: only the valid one is forwarded.
-        session.on_event(
-            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation {
-                nmea_sentence: vec!["$GPRMC,broken*00".into(), gprmc.clone()],
-            }),
-            handle_ref,
-        );
-        assert_eq!(handle.sent(), vec![gprmc]);
+        handle.clear();
+        feed_nmea(&mut session, handle_ref.clone(), &[invalid, gpgsv.as_str()]);
+        assert!(handle.sent().is_empty(), "no requested supported sentence remains");
+
+        feed_nmea(&mut session, handle_ref, &[]);
+        assert!(handle.sent().is_empty(), "empty NMEA packet is not forwarded");
     }
 
     #[test]
