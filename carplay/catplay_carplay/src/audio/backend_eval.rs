@@ -208,6 +208,142 @@ pub fn evaluate_all() -> Vec<BackendEvaluation> {
     formats.iter().filter_map(|f| evaluate(*f)).collect()
 }
 
+/// Offline feasibility gate for issue #781 (compressed audio passthrough).
+///
+/// This is a pure decision model only: it is NOT wired into the runtime audio
+/// path and does not enable passthrough. PCM decode/bridge remains the default.
+/// A future opt-in fast path may only be considered when every precondition is
+/// proven by source evidence, synthetic equivalence tests, benchmarks, and
+/// separately authorized hardware validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassthroughDecision {
+    /// Use the existing PCM decode -> PCM bridge -> encode/transmit path.
+    PcmFallback(PcmFallbackReason),
+    /// All modeled preconditions pass for a narrow candidate. This is NOT
+    /// runtime authorization; it only means the offline gate model found no
+    /// known blocker. Actual enablement remains blocked on review/bench/hardware
+    /// evidence and explicit opt-in wiring.
+    CandidateOnly(PassthroughCandidate),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmFallbackReason {
+    /// Global opt-in is off (default).
+    OptInDisabled,
+    /// Not the narrow output-only MainHighAudio/Media -> MainAudio/Media route.
+    UnsupportedRoute,
+    /// Codec/rate/channels/format do not exactly match.
+    FormatMismatch,
+    /// Packet framing/priming/packetization is unknown or not validated.
+    UnknownPacketization,
+    /// RTP timestamp/sequence mapping is unknown or not validated.
+    UnknownTimingMapping,
+    /// RX decrypt / TX re-encrypt rewrite semantics not proven safe.
+    UnknownCryptoRewrap,
+    /// Duplex/mic/Siri/telephony/duck/mix/DSP/conversion required.
+    DuplexOrProcessingRequired,
+    /// Ownership/backpressure/lifecycle not proven safe.
+    UnsafeOwnershipOrLifecycle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassthroughCandidate {
+    pub format: AudioFormat,
+    pub sample_rate_hz: u32,
+    pub channels: u32,
+    pub samples_per_frame: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassthroughObservation {
+    pub opt_in: bool,
+    pub rx_stream_type: StreamType,
+    pub tx_stream_type: StreamType,
+    pub rx_format: AudioFormat,
+    pub tx_format: AudioFormat,
+    pub duplex: bool,
+    pub needs_conversion: bool,
+    /// True only when packet boundaries/duration/config were validated for this
+    /// exact negotiated route (not assumed from ASBD metadata alone).
+    pub packetization_validated: bool,
+    /// True only when RTP seq/timestamp/gap/wrap mapping was validated.
+    pub timing_mapping_validated: bool,
+    /// True only when RX decrypt -> header rewrite -> TX re-encrypt was validated
+    /// for the target session/nonce/AAD semantics.
+    pub crypto_rewrap_validated: bool,
+    /// True only when single-owner bounded queue + pause/flush/teardown/revocation
+    /// semantics were validated.
+    pub lifecycle_validated: bool,
+}
+
+impl PassthroughObservation {
+    pub const fn pcm_default(rx_stream_type: StreamType, tx_stream_type: StreamType, rx_format: AudioFormat, tx_format: AudioFormat) -> Self {
+        Self {
+            opt_in: false,
+            rx_stream_type,
+            tx_stream_type,
+            rx_format,
+            tx_format,
+            duplex: false,
+            needs_conversion: false,
+            packetization_validated: false,
+            timing_mapping_validated: false,
+            crypto_rewrap_validated: false,
+            lifecycle_validated: false,
+        }
+    }
+}
+
+pub fn evaluate_passthrough(obs: PassthroughObservation) -> PassthroughDecision {
+    if !obs.opt_in {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::OptInDisabled);
+    }
+    if obs.duplex || obs.needs_conversion {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::DuplexOrProcessingRequired);
+    }
+    if obs.rx_stream_type != StreamType::MainHighAudio || obs.tx_stream_type != StreamType::MainAudio {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnsupportedRoute);
+    }
+    let candidate = match (obs.rx_format, obs.tx_format) {
+        (AudioFormat::AAC_LC_44100_STEREO, AudioFormat::AAC_LC_44100_STEREO) => PassthroughCandidate {
+            format: AudioFormat::AAC_LC_44100_STEREO,
+            sample_rate_hz: 44_100,
+            channels: 2,
+            samples_per_frame: 1024,
+        },
+        (AudioFormat::AAC_LC_48000_STEREO, AudioFormat::AAC_LC_48000_STEREO) => PassthroughCandidate {
+            format: AudioFormat::AAC_LC_48000_STEREO,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            samples_per_frame: 1024,
+        },
+        _ => return PassthroughDecision::PcmFallback(PcmFallbackReason::FormatMismatch),
+    };
+    if !obs.packetization_validated {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnknownPacketization);
+    }
+    if !obs.timing_mapping_validated {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnknownTimingMapping);
+    }
+    if !obs.crypto_rewrap_validated {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnknownCryptoRewrap);
+    }
+    if !obs.lifecycle_validated {
+        return PassthroughDecision::PcmFallback(PcmFallbackReason::UnsafeOwnershipOrLifecycle);
+    }
+    PassthroughDecision::CandidateOnly(candidate)
+}
+
+/// Synthetic RTP timestamp step for one AAC-LC frame (1024 PCM samples).
+pub const fn aac_lc_rtp_timestamp_step() -> u32 {
+    1024
+}
+
+/// Model sequence/timestamp advance for one forwarded frame.
+pub fn next_rtp(seq: u16, timestamp: u32, samples_per_frame: u32) -> (u16, u32) {
+    (seq.wrapping_add(1), timestamp.wrapping_add(samples_per_frame))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +401,122 @@ mod tests {
     #[test]
     fn evaluation_is_total_for_described_formats() {
         assert_eq!(evaluate_all().len(), 9);
+    }
+
+    fn valid_aac_candidate(rate: u32) -> PassthroughObservation {
+        let fmt = match rate {
+            44_100 => AudioFormat::AAC_LC_44100_STEREO,
+            48_000 => AudioFormat::AAC_LC_48000_STEREO,
+            _ => panic!("unsupported"),
+        };
+        PassthroughObservation {
+            opt_in: true,
+            rx_stream_type: StreamType::MainHighAudio,
+            tx_stream_type: StreamType::MainAudio,
+            rx_format: fmt,
+            tx_format: fmt,
+            duplex: false,
+            needs_conversion: false,
+            packetization_validated: true,
+            timing_mapping_validated: true,
+            crypto_rewrap_validated: true,
+            lifecycle_validated: true,
+        }
+    }
+
+    #[test]
+    fn passthrough_default_is_pcm_fallback() {
+        let obs = PassthroughObservation::pcm_default(
+            StreamType::MainHighAudio,
+            StreamType::MainAudio,
+            AudioFormat::AAC_LC_44100_STEREO,
+            AudioFormat::AAC_LC_44100_STEREO,
+        );
+        assert_eq!(
+            evaluate_passthrough(obs),
+            PassthroughDecision::PcmFallback(PcmFallbackReason::OptInDisabled)
+        );
+    }
+
+    #[test]
+    fn passthrough_candidate_only_for_exact_aac_lc_match_when_fully_validated() {
+        for (rate, fmt) in [
+            (44_100u32, AudioFormat::AAC_LC_44100_STEREO),
+            (48_000u32, AudioFormat::AAC_LC_48000_STEREO),
+        ] {
+            assert_eq!(
+                evaluate_passthrough(valid_aac_candidate(rate)),
+                PassthroughDecision::CandidateOnly(PassthroughCandidate {
+                    format: fmt,
+                    sample_rate_hz: rate,
+                    channels: 2,
+                    samples_per_frame: 1024,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_rejects_mismatches_and_unknowns() {
+        let base = valid_aac_candidate(48_000);
+        let cases = [
+            (PassthroughObservation { opt_in: false, ..base }, PcmFallbackReason::OptInDisabled),
+            (PassthroughObservation { duplex: true, ..base }, PcmFallbackReason::DuplexOrProcessingRequired),
+            (PassthroughObservation { needs_conversion: true, ..base }, PcmFallbackReason::DuplexOrProcessingRequired),
+            (PassthroughObservation { rx_stream_type: StreamType::MainAudio, ..base }, PcmFallbackReason::UnsupportedRoute),
+            (PassthroughObservation { tx_stream_type: StreamType::MainHighAudio, ..base }, PcmFallbackReason::UnsupportedRoute),
+            (PassthroughObservation { tx_format: AudioFormat::AAC_LC_44100_STEREO, ..base }, PcmFallbackReason::FormatMismatch),
+            (PassthroughObservation { rx_format: AudioFormat::PCM_48000_STEREO, tx_format: AudioFormat::PCM_48000_STEREO, ..base }, PcmFallbackReason::FormatMismatch),
+            (PassthroughObservation { rx_format: AudioFormat::OPUS_48000_MONO, tx_format: AudioFormat::OPUS_48000_MONO, ..base }, PcmFallbackReason::FormatMismatch),
+            (PassthroughObservation { packetization_validated: false, ..base }, PcmFallbackReason::UnknownPacketization),
+            (PassthroughObservation { timing_mapping_validated: false, ..base }, PcmFallbackReason::UnknownTimingMapping),
+            (PassthroughObservation { crypto_rewrap_validated: false, ..base }, PcmFallbackReason::UnknownCryptoRewrap),
+            (PassthroughObservation { lifecycle_validated: false, ..base }, PcmFallbackReason::UnsafeOwnershipOrLifecycle),
+        ];
+        for (obs, reason) in cases {
+            assert_eq!(evaluate_passthrough(obs), PassthroughDecision::PcmFallback(reason));
+        }
+    }
+
+    #[test]
+    fn advertised_aac_lc_does_not_enable_passthrough_without_opt_in_and_validation() {
+        // Mirrors RX /info advertising AAC-LC while runtime bridge remains PCM.
+        let advertised = PassthroughObservation::pcm_default(
+            StreamType::MainHighAudio,
+            StreamType::MainAudio,
+            AudioFormat::AAC_LC_48000_STEREO,
+            AudioFormat::PCM_48000_STEREO,
+        );
+        assert_eq!(
+            evaluate_passthrough(advertised),
+            PassthroughDecision::PcmFallback(PcmFallbackReason::OptInDisabled)
+        );
+        assert_eq!(
+            evaluate_passthrough(PassthroughObservation { opt_in: true, ..advertised }),
+            PassthroughDecision::PcmFallback(PcmFallbackReason::FormatMismatch)
+        );
+    }
+
+    #[test]
+    fn aac_lc_rtp_timestamp_steps_match_1024_sample_frames() {
+        assert_eq!(aac_lc_rtp_timestamp_step(), 1024);
+        let (seq1, ts1) = next_rtp(100, 44_100, aac_lc_rtp_timestamp_step());
+        let (seq2, ts2) = next_rtp(seq1, ts1, aac_lc_rtp_timestamp_step());
+        assert_eq!((seq1, ts1), (101, 45_124));
+        assert_eq!((seq2, ts2), (102, 46_148));
+        // Gap detection model: missing one frame means timestamp jumps by 2*1024.
+        let (seq3, ts3) = next_rtp(seq2, ts2, aac_lc_rtp_timestamp_step());
+        let gap_ts = ts2.wrapping_add(2048);
+        assert_eq!(seq3, 103);
+        assert_eq!(ts3, 47_172);
+        assert_ne!(ts3, gap_ts);
+        assert_eq!(gap_ts - ts2, 2 * 1024);
+    }
+
+    #[test]
+    fn rtp_sequence_and_timestamp_wrap_are_defined() {
+        let (seq, ts) = next_rtp(u16::MAX, u32::MAX - 10, 1024);
+        assert_eq!(seq, 0);
+        assert_eq!(ts, 1013);
     }
 }
