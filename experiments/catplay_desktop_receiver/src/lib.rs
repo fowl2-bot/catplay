@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use catplay_carplay::{
     audio::{AudioRecorderBox, AudioPlayer, AudioPlayerBox, AudioPlayerEvent, AudioStreamBasicDescription, RingConsumer},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
-    modes::{AirPlayModeState, EntityEnum},
+    modes::{AirPlayModeState, EntityEnum, SpeechMode},
     msg::{
         AudioFormat, AudioType, ControllerFeature, Display, DisplayFeature, HevcInfo, HidDevice, InfoMessageResponse,
         PrimaryInputDevice, StreamType, ViewAreaCropObservation, ViewAreaDeclaration, ViewAreaSwitchDecision,
@@ -23,6 +23,7 @@ use catplay_carplay::{
 };
 use catplay_desktop::{Admission, Frame, PcmFormat, PresentationSource, SourceDiagnostics, VideoQueue, VideoQueueStats};
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
+use catplay_desktop::split_audio::Activity;
 use catplay_hid::{TouchScreenSingleReport, TouchScreenMultiReport, TouchContact, KnobReport, MediaButtonsReport};
 use catplay_desktop::input::{Action, Pulse};
 use catplay_desktop_mic::{MicrophoneCapture, MicrophoneConfig, MicrophoneLease, MicrophonePermission, MicrophoneSource};
@@ -94,6 +95,67 @@ fn saturating_mix_i16(dst: &mut [i16], src: &[i16], gain_q15: i32) {
     }
 }
 
+/// Mode facts that qualify a stream's audio. Set from each accepted
+/// `AirPlayModeState` update and cleared on ownership revocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AudioModeEvidence {
+    /// The phone_call app state is Controller-owned.
+    call: bool,
+    /// Speech is Controller-owned and in the RecognizingSpeech mode.
+    recognition: bool,
+}
+
+/// One stream's facts for one PCM interval. Sampled under the receiver lock.
+#[derive(Clone, Copy, Debug)]
+struct StreamSample {
+    role: AudioRole,
+    audio_type: AudioType,
+    /// Playing, with a ring and valid format, and its role is visible.
+    ready: bool,
+    /// The ring supplied real samples during this interval.
+    output: bool,
+    evidence: AudioModeEvidence,
+}
+
+/// Classify one stream's effective activity. Conservative by design: any
+/// output that is not explicitly prompt, media, or interactive is `Unknown`.
+fn classify_stream(s: StreamSample) -> Activity {
+    if !s.ready {
+        return Activity::Idle;
+    }
+    let interactive = matches!(s.audio_type, AudioType::Telephony | AudioType::SpeechRecognition)
+        || (s.role == AudioRole::Main && (s.evidence.call || s.evidence.recognition));
+    // Calls and recognition stay interactive even during silent gaps.
+    if interactive {
+        return Activity::Interactive;
+    }
+    if !s.output {
+        return Activity::Idle;
+    }
+    match (s.role, s.audio_type) {
+        (_, AudioType::Alert) => Activity::Prompt,
+        // Alt is only visible while turn-by-turn or speech is Controller-owned.
+        (AudioRole::Alt, _) => Activity::Prompt,
+        (AudioRole::Main, AudioType::Media) => Activity::Media,
+        _ => Activity::Unknown,
+    }
+}
+
+/// Merge two stream activities into one receiver activity. `Unknown` wins
+/// so an unclassified source is never silently dropped by the mixing policy.
+fn combine_activity(a: Activity, b: Activity) -> Activity {
+    fn rank(activity: Activity) -> u8 {
+        match activity {
+            Activity::Idle => 0,
+            Activity::Media => 1,
+            Activity::Prompt => 2,
+            Activity::Interactive => 3,
+            Activity::Unknown => 4,
+        }
+    }
+    if rank(b) > rank(a) { b } else { a }
+}
+
 fn drain_ring(ring: Option<&mut RingConsumer<i16>>) {
     let Some(ring) = ring else { return; };
     // The state lock serializes consumer access. Advance only over the
@@ -144,7 +206,7 @@ struct Audio {
     id: u64,
     _role: AudioRole,
     _stream_type: StreamType,
-    _audio_type: AudioType,
+    audio_type: AudioType,
     format: AudioStreamBasicDescription,
     latency: Duration,
     ring: Option<RingConsumer<i16>>,
@@ -339,6 +401,8 @@ struct State {
     /// adapters can explicitly revoke/regrant output without touching pairing.
     speaker_output_owned: bool,
     alt_audio_visible: bool,
+    /// Mode facts used to classify PCM activity returned with each read.
+    audio_mode: AudioModeEvidence,
     origin: Instant,
     queue: VideoQueue,
     /// At most one main/general and one alt/navigation stream.
@@ -580,6 +644,7 @@ impl State {
         self.configured = false;
         self.main_audio_visible = false;
         self.alt_audio_visible = false;
+        self.audio_mode = AudioModeEvidence::default();
         // Session boundary: rotate output id so stale callbacks cannot consume
         // replacement-session PCM and presentation sees boundary.
         self.output_audio_id = self.next();
@@ -685,6 +750,7 @@ impl Desktop {
             main_audio_visible: false,
             speaker_output_owned: true,
             alt_audio_visible: false,
+            audio_mode: AudioModeEvidence::default(),
             origin: Instant::now(),
             queue: VideoQueue::new(MAX_FRAMES, MAX_BYTES),
             main_audio: None,
@@ -1100,23 +1166,36 @@ impl Desktop {
     /// Returns whether samples were consumed from exactly `epoch`;
     /// `false` (including lock contention) leaves `out` silent and consumes nothing.
     fn read_pcm_epoch_locked(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+        self.read_pcm_epoch_activity(id, epoch, out).is_some()
+    }
+    /// Epoch-tagged read that also reports the receiver activity of the same
+    /// PCM interval. Activity is sampled under the same lock that consumes the
+    /// rings, so it describes exactly the audio returned.
+    ///
+    /// Returns `None` when the read is refused: wrong output id, denied
+    /// speaker output, stale `epoch`, bad geometry, or lock contention. A
+    /// refused read leaves `out` silent and consumes nothing. Returns
+    /// `Some(Idle)` for a successful read with nothing playing.
+    pub fn read_pcm_epoch_activity(&self, id: u64, epoch: u64, out: &mut [i16]) -> Option<Activity> {
         out.fill(0);
         let Ok(mut s) = self.0.try_lock() else {
             self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
+            return None;
         };
         if s.output_audio_id != id
             || !s.speaker_output_allowed()
             || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch
         {
-            return false;
+            return None;
         }
         let dc = OUTPUT_CHANNELS as usize;
         if dc == 0 || out.len() % dc != 0 {
-            return false;
+            return None;
         }
         let total_frames = out.len() / dc;
         let mut offset_frames = 0usize;
+        let mut main_output = false;
+        let mut alt_output = false;
         let mut main_short = 0u64;
         let mut alt_short = 0u64;
         let mut main_underrun = 0u64; // underrun events, not frames (see Telemetry docs)
@@ -1175,6 +1254,7 @@ impl Desktop {
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
+                                alt_output = true;
                             } else {
                                 a.silent_run_chunks = a.silent_run_chunks.saturating_add(1);
                             }
@@ -1237,6 +1317,7 @@ impl Desktop {
                             if want_src == 0 {
                             } else if got_ring_samples > 0 {
                                 a.silent_run_chunks = 0;
+                                main_output = true;
                             } else {
                                 a.silent_run_chunks = a.silent_run_chunks.saturating_add(1);
                             }
@@ -1263,6 +1344,12 @@ impl Desktop {
         s.telemetry.alt_pcm_underrun_events = s.telemetry.alt_pcm_underrun_events.saturating_add(alt_underrun);
         s.telemetry.main_recovery_skipped_samples = s.telemetry.main_recovery_skipped_samples.saturating_add(main_recovery_skipped);
         s.telemetry.alt_recovery_skipped_samples = s.telemetry.alt_recovery_skipped_samples.saturating_add(alt_recovery_skipped);
+        // Activity is computed from the same flags and mode evidence held under
+        // this lock, so it matches the PCM just returned.
+        let activity = combine_activity(
+            stream_activity(s.main_audio.as_ref(), AudioRole::Main, s.main_audio_visible, main_output, s.audio_mode),
+            stream_activity(s.alt_audio.as_ref(), AudioRole::Alt, s.alt_audio_visible, alt_output, s.audio_mode),
+        );
         // Snapshot ring occupancy/overflow for diagnostics (cheap; no allocation).
         if let Some(st) = s.main_audio.as_mut().and_then(|a| a.ring.as_mut()).map(|r| r.stat()) {
             s.telemetry.main_ring_readable_samples = st.readable as u64;
@@ -1274,8 +1361,27 @@ impl Desktop {
             s.telemetry.alt_ring_capacity_samples = st.capacity as u64;
             s.telemetry.alt_ring_overflow_samples = st.overflow as u64;
         }
-        true
+        Some(activity)
     }
+}
+
+/// Activity of one receiver-local stream, from its current readiness and
+/// the output flag accumulated over the read.
+fn stream_activity(
+    audio: Option<&Audio>,
+    role: AudioRole,
+    visible: bool,
+    output: bool,
+    evidence: AudioModeEvidence,
+) -> Activity {
+    let Some(audio) = audio else { return Activity::Idle; };
+    classify_stream(StreamSample {
+        role,
+        audio_type: audio.audio_type,
+        ready: visible && audio.is_ready(),
+        output,
+        evidence,
+    })
 }
 
 fn valid_multi_report(report: &[u8; 12], width: u16, height: u16) -> bool {
@@ -1742,6 +1848,11 @@ impl AirPlayReceiverSink for Receiver {
         // Grounded in AirPlayModeState: turn_by_turn and speech are separate app states.
         let alt_audio_visible =
             modes.turn_by_turn == EntityEnum::Controller || modes.speech.entity == EntityEnum::Controller;
+        s.audio_mode = AudioModeEvidence {
+            call: modes.phone_call == EntityEnum::Controller,
+            recognition: modes.speech.entity == EntityEnum::Controller
+                && modes.speech.mode == SpeechMode::RecognizingSpeech,
+        };
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
             s.telemetry.mode_changes += 1;
@@ -1815,12 +1926,12 @@ impl AirPlayReceiverSink for Receiver {
         &mut self,
         latency: Duration,
         stream: StreamType,
-        _audio_type: AudioType,
+        audio_type: AudioType,
         wire_format: AudioFormat,
         format: AudioStreamBasicDescription,
         duplex: bool,
     ) -> RtspResult<AudioPlayerBox<i16>> {
-        if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_SETUP session={:?} stream={stream:?} type={_audio_type:?} wire_format={wire_format:?} duplex={duplex} rate={} channels={} bits={} latency_ms={}",
+        if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_SETUP session={:?} stream={stream:?} type={audio_type:?} wire_format={wire_format:?} duplex={duplex} rate={} channels={} bits={} latency_ms={}",
             self.id, format.sample_rate, format.channels_per_frame, format.bits_per_channel, latency.as_millis()); }
         let Some(role) = AudioRole::from_stream_type(stream) else {
             if catplay_desktop::diagnostics::audio() { eprintln!("[catplay-audio] open_audio rejected: unsupported stream={:?}", stream); }
@@ -1871,7 +1982,7 @@ impl AirPlayReceiverSink for Receiver {
             id,
             _role: role,
             _stream_type: stream,
-            _audio_type: _audio_type,
+            audio_type,
             format,
             latency,
             ring: None,
@@ -2351,7 +2462,7 @@ mod tests {
             id,
             _role: role,
             _stream_type: stream,
-            _audio_type: AudioType::Default,
+            audio_type: AudioType::Default,
             format,
             latency: Duration::from_millis(250),
             ring: None,
@@ -3267,7 +3378,275 @@ mod tests {
             d.set_microphone_enabled(false).unwrap();
             assert!(!d.microphone_enabled());
         }
-}
+    }
+
+    /// Main and alt players started on one session. Modes are applied before
+    /// any PCM is written, because visibility changes drain both rings.
+    struct ActivityFixture {
+        d: Desktop,
+        out_id: u64,
+        // Receiver stays alive: dropping it stops the session and rotates the output id.
+        _receiver: Receiver,
+        // Players stay alive for the test: dropping them would close their audio slots.
+        _main: Player,
+        _alt: Player,
+        main_prod: catplay_carplay::audio::RingProducer<i16>,
+        alt_prod: catplay_carplay::audio::RingProducer<i16>,
+    }
+
+    fn activity_fixture(modes: &AirPlayModeState) -> ActivityFixture {
+        use futures::executor::block_on;
+        let d = Desktop::new();
+        let id = setup_session(&d);
+        {
+            // The speaker grant needs a configured screen, as in `setup_screen` above.
+            let mut s = d.0.lock().unwrap();
+            s.configured = true;
+            let screen = s.next();
+            s.screen = Some(screen);
+            s.reset_video();
+        }
+        let format = pcm(48000, 2);
+        let (_, out_id, mut main, main_prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 4096);
+        let (_, _, mut alt, alt_prod) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, format, 4096);
+        main.on_event(AudioPlayerEvent::Start);
+        alt.on_event(AudioPlayerEvent::Start);
+        let mut r = Receiver { desktop: d.clone(), id: Some(id) };
+        block_on(r.on_modes(modes));
+        ActivityFixture { d, out_id, _receiver: r, _main: main, _alt: alt, main_prod, alt_prod }
+    }
+
+    fn read_activity(f: &ActivityFixture, out: &mut [i16]) -> Option<Activity> {
+        let epoch = f.d.audio_epoch(f.out_id);
+        f.d.read_pcm_epoch_activity(f.out_id, epoch, out)
+    }
+
+    fn set_main_audio_type(f: &ActivityFixture, audio_type: AudioType) {
+        f.d.0.lock().unwrap().main_audio.as_mut().unwrap().audio_type = audio_type;
+    }
+
+    fn main_controlled() -> AirPlayModeState {
+        use catplay_carplay::modes::ResourceState;
+        let mut modes = AirPlayModeState::default();
+        modes.screen = ResourceState::ControllerHas;
+        modes.main_audio = ResourceState::ControllerHas;
+        modes
+    }
+
+    #[test]
+    fn classify_and_combine_table() {
+        let base = StreamSample {
+            role: AudioRole::Main,
+            audio_type: AudioType::Default,
+            ready: true,
+            output: false,
+            evidence: AudioModeEvidence::default(),
+        };
+        let call = AudioModeEvidence { call: true, recognition: false };
+        let recognition = AudioModeEvidence { call: false, recognition: true };
+        let cases = [
+            (StreamSample { ready: false, audio_type: AudioType::Telephony, ..base }, Activity::Idle),
+            (StreamSample { audio_type: AudioType::Telephony, ..base }, Activity::Interactive),
+            (StreamSample { audio_type: AudioType::SpeechRecognition, output: true, ..base }, Activity::Interactive),
+            (StreamSample { evidence: call, ..base }, Activity::Interactive),
+            (StreamSample { evidence: recognition, ..base }, Activity::Interactive),
+            (StreamSample { role: AudioRole::Alt, evidence: call, ..base }, Activity::Idle),
+            (StreamSample { output: false, ..base }, Activity::Idle),
+            (StreamSample { output: true, ..base }, Activity::Unknown),
+            (StreamSample { output: true, audio_type: AudioType::Media, ..base }, Activity::Media),
+            (StreamSample { output: true, audio_type: AudioType::Alert, ..base }, Activity::Prompt),
+            (StreamSample { role: AudioRole::Alt, output: true, ..base }, Activity::Prompt),
+            (StreamSample { role: AudioRole::Alt, output: true, audio_type: AudioType::Media, ..base }, Activity::Prompt),
+        ];
+        for (sample, expected) in cases {
+            assert_eq!(classify_stream(sample), expected, "{sample:?}");
+        }
+        assert_eq!(combine_activity(Activity::Interactive, Activity::Prompt), Activity::Interactive);
+        assert_eq!(combine_activity(Activity::Media, Activity::Prompt), Activity::Prompt);
+        assert_eq!(combine_activity(Activity::Unknown, Activity::Interactive), Activity::Unknown);
+        assert_eq!(combine_activity(Activity::Idle, Activity::Media), Activity::Media);
+        assert_eq!(combine_activity(Activity::Idle, Activity::Idle), Activity::Idle);
+    }
+
+    #[test]
+    fn idle_negotiated_streams_report_idle_and_do_not_duck_main() {
+        let mut modes = main_controlled();
+        modes.turn_by_turn = EntityEnum::Controller;
+        let mut f = activity_fixture(&modes);
+        // Alt is visible and playing with no data: idle, not a prompt.
+        for _ in 0..40 {
+            let mut out = [7i16; 8];
+            assert_eq!(read_activity(&f, &mut out), Some(Activity::Idle));
+            assert_eq!(out, [0; 8]);
+        }
+        // Once the idle alt hold has released, main plays at full gain.
+        f.main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        let mut out = [0i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Unknown));
+        assert_eq!(out[0], 1000, "idle alt stream ducked main");
+        f._main.on_event(AudioPlayerEvent::Stop);
+        f._alt.on_event(AudioPlayerEvent::Stop);
+    }
+
+    #[test]
+    fn call_and_recognition_silence_is_interactive() {
+        use catplay_carplay::modes::SpeechState;
+        // Call on main, silent interval: interactive.
+        let mut modes = main_controlled();
+        modes.phone_call = EntityEnum::Controller;
+        let f = activity_fixture(&modes);
+        let mut out = [5i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive));
+        assert_eq!(out, [0; 8]);
+
+        // Recognition on main, silent interval: interactive.
+        let mut modes = main_controlled();
+        modes.speech = SpeechState { entity: EntityEnum::Controller, mode: SpeechMode::RecognizingSpeech };
+        let f = activity_fixture(&modes);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive));
+
+        // Telephony negotiated type alone is interactive, without mode evidence.
+        let f = activity_fixture(&main_controlled());
+        set_main_audio_type(&f, AudioType::Telephony);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive));
+    }
+
+    #[test]
+    fn explicit_types_classify_output_and_unclassified_output_is_unknown() {
+        let modes = main_controlled();
+        let samples = [1000i16; 8];
+        let mut out = [0i16; 8];
+
+        let mut f = activity_fixture(&modes);
+        f.main_prod.write(&samples);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Unknown), "default main output");
+
+        let mut f = activity_fixture(&modes);
+        set_main_audio_type(&f, AudioType::Alert);
+        f.main_prod.write(&samples);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Prompt), "alert main output");
+
+        let mut f = activity_fixture(&modes);
+        set_main_audio_type(&f, AudioType::Media);
+        f.main_prod.write(&samples);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Media), "explicit media output");
+    }
+
+    #[test]
+    fn alt_output_is_prompt_with_main_and_alt_pcm_mixed() {
+        let mut modes = main_controlled();
+        modes.turn_by_turn = EntityEnum::Controller;
+        let mut f = activity_fixture(&modes);
+        f.alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        let mut out = [0i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Prompt));
+        assert_eq!(out[0], 200);
+        assert_eq!(out[1], -200);
+
+        // Main and alt both produce output, so main is ducked and the prompt is mixed in.
+        f.main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        f.alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        let mut both = [0i16; 8];
+        assert_eq!(read_activity(&f, &mut both), Some(Activity::Unknown));
+        let expected_main = (1000i32 * MAIN_DUCKED_GAIN_Q15 + 16384) / 32768;
+        assert_eq!(both[0] as i32, expected_main + 200);
+    }
+
+    #[test]
+    fn overlapping_sources_resolve_to_the_most_conservative_activity() {
+        let mut call_and_prompt = main_controlled();
+        call_and_prompt.phone_call = EntityEnum::Controller;
+        call_and_prompt.turn_by_turn = EntityEnum::Controller;
+        let mut f = activity_fixture(&call_and_prompt);
+        set_main_audio_type(&f, AudioType::Media);
+        f.main_prod.write(&[1000; 8]);
+        f.alt_prod.write(&[200; 8]);
+        let mut out = [0i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive), "call over prompt");
+
+        let prompt_only = {
+            let mut modes = main_controlled();
+            modes.turn_by_turn = EntityEnum::Controller;
+            modes
+        };
+        let mut f = activity_fixture(&prompt_only);
+        set_main_audio_type(&f, AudioType::Media);
+        f.main_prod.write(&[1000; 8]);
+        f.alt_prod.write(&[200; 8]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Prompt), "prompt over media");
+
+        let mut f = activity_fixture(&prompt_only);
+        f.main_prod.write(&[1000; 8]);
+        f.alt_prod.write(&[200; 8]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Unknown), "unknown over prompt");
+    }
+
+    #[test]
+    fn stale_epoch_is_refused_and_consumes_nothing() {
+        let mut f = activity_fixture(&main_controlled());
+        f.main_prod.write(&[1234; 16]);
+        let old = f.d.audio_epoch(f.out_id);
+        f.d.0.lock().unwrap().bump_audio_epoch();
+        let readable = |d: &Desktop| d.0.lock().unwrap().main_audio.as_mut().unwrap().ring.as_mut().unwrap().stat().readable;
+        let before = readable(&f.d);
+        assert_eq!(before, 16);
+        let mut out = [99i16; 16];
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id, old, &mut out), None);
+        assert_eq!(out, [0; 16]);
+        assert_eq!(readable(&f.d), before, "stale epoch consumed replacement PCM");
+
+        let new = f.d.audio_epoch(f.out_id);
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id, new, &mut out), Some(Activity::Unknown));
+        assert_eq!(out[0], 1234);
+        assert_eq!(readable(&f.d), 0);
+    }
+
+    #[test]
+    fn short_reads_still_report_output_and_empty_rings_are_idle() {
+        let mut modes = main_controlled();
+        modes.turn_by_turn = EntityEnum::Controller;
+        let mut f = activity_fixture(&modes);
+        let mut out = [0i16; 16];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Idle), "empty alt ring");
+        assert_eq!(out, [0; 16]);
+
+        // Two frames available for an eight-frame read: partial output is still a prompt.
+        f.alt_prod.write(&[200, -200, 200, -200]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Prompt));
+        assert_eq!(out[0], 200);
+        assert_eq!(out[1], -200);
+    }
+
+    #[test]
+    fn denied_contended_and_malformed_reads_return_none() {
+        let modes = main_controlled();
+        let f = activity_fixture(&modes);
+        let mut out = [3i16; 8];
+        let epoch = f.d.audio_epoch(f.out_id);
+
+        // Wrong output id is refused.
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id + 1000, epoch, &mut out), None);
+        assert_eq!(out, [0; 8]);
+
+        // Odd sample count is not whole stereo frames.
+        let mut odd = [3i16; 3];
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id, epoch, &mut odd), None);
+        assert_eq!(odd, [0; 3]);
+
+        // Denied speaker output is refused even with the current epoch.
+        f.d.set_speaker_output_owned(false);
+        let denied_epoch = f.d.audio_epoch(f.out_id);
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id, denied_epoch, &mut out), None);
+        assert_eq!(out, [0; 8]);
+        f.d.set_speaker_output_owned(true);
+
+        // Lock contention is not success.
+        let current = f.d.audio_epoch(f.out_id);
+        let guard = f.d.0.lock().unwrap();
+        assert_eq!(f.d.read_pcm_epoch_activity(f.out_id, current, &mut out), None);
+        drop(guard);
+        assert_eq!(out, [0; 8]);
+    }
 
     #[test]
     fn lab_hid_matching_rejects_missing_duplicate_and_foreign_devices() {
