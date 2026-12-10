@@ -8,11 +8,13 @@ const makeHarness=(overrides={})=>{
   const controls=new Map();
   class Control {
     constructor(id){this.id=id;this.disabled=false;this.checked=false;this.hidden=false;
-      this.textContent='';this.value=0;this.callbacks=new Map();this.attributes={};}
+      this.textContent='';this.value='';this.callbacks=new Map();this.attributes={};this.children=[];}
     addEventListener(event,fn){this.callbacks.set(event,fn);}
     click(){if(!this.disabled)this.callbacks.get('click')?.();}
     change(){this.callbacks.get('change')?.();}
     getAttribute(name){return this.attributes[name];}
+    replaceChildren(){this.children=[];this.value='';}
+    append(option){this.children.push(option);if(this.children.length===1)this.value=option.value;}
   }
   const before=['car','phone','unknown'].map(value=>{const el=new Control('before-'+value);el.attributes['data-before']=value;return el;});
   const after=['car','phone','unknown'].map(value=>{const el=new Control('after-'+value);el.attributes['data-after']=value;return el;});
@@ -23,27 +25,41 @@ const makeHarness=(overrides={})=>{
   const contexts=[],tracks=[],streams=[];
   class FakeTrack {constructor(){this.stopped=false;this.readyState='live';this.handlers=[];}
     stop(){this.stopped=true;this.readyState='ended';}
+    getSettings(){return overrides.trackSettings??{};}
     addEventListener(type,fn){if(type==='ended')this.handlers.push(fn);}
     end(){this.readyState='ended';for(const fn of this.handlers)fn();}}
   function makeStream(){const track=new FakeTrack();tracks.push(track);
     const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};streams.push(stream);return stream;}
   class AudioContext {
-    constructor(){this.closed=false;this.currentTime=0;this.sampleRate=48000;this.destination={};this.state=overrides.audioState??'running';this.resumeCount=0;this.oscillators=[];contexts.push(this);}
+    constructor(){this.closed=false;this.currentTime=0;this.sampleRate=48000;this.destination={};this.state=overrides.audioState??'running';this.resumeCount=0;this.oscillators=[];contexts.push(this);
+      if(overrides.contextSink)this.setSinkId=id=>{overrides.sinkCalls.push(id);return Promise.resolve();};}
     async resume(){this.resumeCount++;
       if(overrides.hangMicResume && contexts.indexOf(this)===1)return new Promise(()=>{});
       if(overrides.deferMicResume && contexts.indexOf(this)===1)await overrides.deferMicResume();
       if(overrides.rejectMicResume && contexts.indexOf(this)===1)throw Error('audio activation rejected');
       this.state='running';}
     close(){this.closed=true;return Promise.resolve();}
-    createOscillator(){const o={type:'',frequency:{value:0},onended:null,starts:0,stops:0,
-      connect(){},disconnect(){},start(){this.starts++;},stop(){this.stops++;setImmediate(()=>this.onended?.());}};
+    createOscillator(){const context=this;const o={type:'',frequency:{value:0},onended:null,starts:0,stops:0,
+      connect(){},disconnect(){},start(){this.starts++;},stop(){this.stops++;if(!overrides.holdDuplexTone||contexts.indexOf(context)!==1)setImmediate(()=>this.onended?.());}};
       this.oscillators.push(o);return o;}
     createGain(){return {gain:{setValueAtTime(){},linearRampToValueAtTime(){}},connect(){},disconnect(){}};}
     createMediaStreamSource(){return {connect(){}};}
-    createAnalyser(){return {fftSize:256,getByteTimeDomainData(value){value.fill(130);}};}
+    createMediaStreamDestination(){if(!overrides.elementSink)throw Error('unexpected media destination');return {stream:{getTracks:()=>[]}};}
+    createAnalyser(){return {fftSize:256,getByteTimeDomainData(value){
+      if(overrides.toneActive?.())for(let i=0;i<value.length;i++)value[i]=Math.round(128+20*Math.sin(2*Math.PI*660*i/48000));
+      else value.fill(130);
+    }};}
   }
   let micRequests=[];
-  const mediaDevices={getUserMedia(config){micRequests.push(config);return Promise.resolve(makeStream());}};
+  const mediaDevices={getUserMedia(config){micRequests.push(config);return Promise.resolve(makeStream());},
+    ...(overrides.devices?{enumerateDevices:()=>Promise.resolve(overrides.devices)}:{}),...overrides.mediaDevices};
+  const sinkCalls=overrides.sinkCalls??[];
+  const players=[];
+  doc.createElement=tag=>{
+    if(tag==='option')return {value:'',textContent:''};
+    const player={srcObject:null,paused:true,setSinkId(id){sinkCalls.push(id);return Promise.resolve();},
+      play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};players.push(player);return player;
+  };
   const timers={timeouts:new Map(),intervals:new Map(),next:0,
     setTimeout(fn,ms){const id=++this.next;this.timeouts.set(id,{fn,ms});return id;},
     clearTimeout(id){this.timeouts.delete(id);},
@@ -54,7 +70,7 @@ const makeHarness=(overrides={})=>{
   const opts={secure:true,location:{protocol:'https:',hostname:'example.local'},AudioContext,
     mediaDevices,timers,events:windowEvents,...overrides};
   const probe=makeProbe(doc,opts);
-  return {doc,controls,before,after,events:windowEvents,probe,timers,contexts,tracks,streams,micRequests,mediaDevices,
+  return {doc,controls,before,after,events:windowEvents,probe,timers,contexts,tracks,streams,micRequests,mediaDevices,sinkCalls,players,
     node:id=>doc.getElementById(id),park(){const n=doc.getElementById('parked');n.checked=true;n.change();},
     reportBefore:value=>before.find(x=>x.getAttribute('data-before')===value).click(),
     reportAfter:value=>after.find(x=>x.getAttribute('data-after')===value).click()};
@@ -327,15 +343,71 @@ test('a stream without any live microphone track fails closed and releases all o
 
 test('exact input constraint and reported track settings; session restored on stop',async()=>{
   const audioSession={type:'auto',state:'active'};
-  const h=makeHarness({audioSession});await baseline(h);
+  const h=makeHarness({audioSession,trackSettings:{deviceId:'iphone-mic',sampleRate:48000,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});await baseline(h);
   h.node('inputDevice').value='iphone-mic';
   h.node('sessionType').value='play-and-record';
   await h.probe.requestMic();
   assert.deepEqual(h.micRequests[0].audio.deviceId,{exact:'iphone-mic'});
+  assert.match(h.node('trackStatus').textContent,/rate 48000; EC false; NS false; AGC false/);
   assert.equal(audioSession.type,'play-and-record');
   h.probe.stop();
   assert.equal(audioSession.type,'auto');
 });
+
+test('device enumeration exposes selectable input/output choices without retaining IDs elsewhere',async()=>{
+  const h=makeHarness({devices:[
+    {kind:'audioinput',deviceId:'phone-mic',label:'Phone microphone'},
+    {kind:'audioinput',deviceId:'car-mic',label:'CarPlay input'},
+    {kind:'audiooutput',deviceId:'car-out',label:'CarPlay output'},
+  ]});
+  h.park();await flush();
+  assert.deepEqual(h.node('inputDevice').children.map(o=>o.value),['','phone-mic','car-mic']);
+  assert.deepEqual(h.node('outputDevice').children.map(o=>o.value),['','car-out']);
+  assert.match(h.node('deviceStatus').textContent,/2 input \/ 1 output choices/);
+  h.node('inputDevice').value='car-mic';h.node('refreshDevices').click();await flush();
+  assert.equal(h.node('inputDevice').value,'car-mic','refresh preserves a still-available choice');
+  assert.equal(h.node('deviceStatus').textContent.includes('CarPlay input'),false,'device IDs/labels are only shown in selection UI');
+});
+
+test('selected output uses AudioContext sink API and reports API selection, not physical routing',async()=>{
+  const sinkCalls=[];const h=makeHarness({contextSink:true,sinkCalls,
+    devices:[{kind:'audiooutput',deviceId:'car-out',label:'CarPlay output'}]});
+  h.park();await flush();h.node('outputDevice').value='car-out';
+  await h.probe.playBefore();
+  assert.deepEqual(sinkCalls,['car-out']);
+  assert.match(h.node('routeStatus').textContent,/AudioContext selected CarPlay output/);
+  assert.match(h.node('routeStatus').textContent,/verify by listening/);
+  assert.equal(h.contexts[0].closed,true);
+});
+
+test('selected output falls back to a media element sink and releases its stream',async()=>{
+  const sinkCalls=[];const h=makeHarness({elementSink:true,sinkCalls,
+    devices:[{kind:'audiooutput',deviceId:'car-out',label:'CarPlay output'}]});
+  h.park();await flush();h.node('outputDevice').value='car-out';
+  await h.probe.playBefore();
+  assert.deepEqual(sinkCalls,['car-out']);
+  assert.match(h.node('routeStatus').textContent,/Media element selected CarPlay output/);
+  assert.equal(h.players[0].paused,true);
+  assert.equal(h.players[0].srcObject,null);
+});
+
+test('duplex tone correlation reports matching windows while capture remains local and bounded',async()=>{
+  let toneActive=false;
+  const h=makeHarness({toneActive:()=>toneActive,holdDuplexTone:true});await baseline(h);
+  await h.probe.requestMic();h.timers.tickInterval();h.timers.tickInterval();
+  const pending=h.probe.playAfter();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(h.probe.getMode(),'playingAfter');
+  toneActive=true;
+  h.timers.tickInterval();h.timers.tickInterval();h.timers.tickInterval();
+  h.contexts[1].oscillators[0].onended();
+  await pending;
+  assert.match(h.node('toneDetection').textContent,/Matching tone detected \(3\/3 windows\); not latency/);
+  assert.equal(h.tracks[0].stopped,true);
+  assert.equal(h.timers.timeouts.size,0);
+  assert.equal(h.timers.intervals.size,0);
+});
+
 test('tone correlation distinguishes target from other frequencies and DC',()=>{
   const sine=f=>Uint8Array.from({length:2048},(_,i)=>Math.round(128+20*Math.sin(2*Math.PI*f*i/48000)));
   assert.ok(toneScore(sine(660),48000)>0.9);
