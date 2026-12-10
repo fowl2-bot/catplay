@@ -419,3 +419,112 @@ fn tx_pacer_wakeups_follow_media_and_udp_limits() {
     assert_eq!(udp_blocked.wake_at, Some(anchor + Duration::from_millis(1)));
     assert_eq!(pacer.inspect(anchor + Duration::from_millis(1), [p1], 16).permits, 1);
 }
+
+#[test]
+fn start_deadline_is_anchored_to_first_decode_and_capacity_is_not_residence() {
+    // Negotiated latency is `latency_ms`. Effective residence at the gate is the audio actually
+    // queued from the first decode, which is capped by the packets that arrived, not by capacity.
+    for latency_ms in [30u64, 250, 500] {
+        let vc = Arc::new(VirtualClock::new());
+        let (mut player, mut ring) = new_player(latency_ms, vc.clone());
+        let payload = vec![0u8; FRAME];
+        let first_decode_ms = 40u64;
+        let capacity = (48_000usize * (latency_ms as usize + 1000) / 1000).next_power_of_two();
+
+        // Packets every 10 ms starting at the first decode. Stop before the gate opens.
+        let frames = latency_ms / 10;
+        for n in 0..frames {
+            clock_at(&vc, Duration::from_millis(first_decode_ms + 10 * n));
+            player.push(&packet(n as u16, (FRAME as u64 * n) as u32, &payload));
+        }
+        let stats = player.stats();
+        assert_eq!(stats.first_decode_ms, Some(first_decode_ms));
+        assert_eq!(stats.start_deadline_ms, Some(first_decode_ms + latency_ms));
+
+        clock_at(&vc, Duration::from_millis(first_decode_ms + latency_ms));
+        let ring_stats = player.stats().ring.unwrap();
+        assert_eq!(ring_stats.capacity, capacity);
+        // Effective residence at the gate equals the queued audio, `latency_ms` in this trace.
+        assert_eq!(ring_stats.readable, frames as usize * FRAME);
+        assert_eq!(ring_stats.readable * 1000 / 48_000, latency_ms as usize);
+        assert!(ring_stats.readable < ring_stats.capacity);
+        read_report(&mut ring, FRAME);
+        assert_eq!(ring.stat().readable, (frames as usize - 1) * FRAME);
+        report(
+            "start_residence",
+            &format!(
+                "latency_ms={latency_ms} first_decode_ms={first_decode_ms} start_deadline_ms={} capacity_samples={} readable_at_gate_samples={}",
+                first_decode_ms + latency_ms,
+                ring_stats.capacity,
+                ring_stats.readable
+            ),
+        );
+    }
+}
+
+#[test]
+fn tx_pacer_max_batch_caps_permits_independently_of_media_and_udp_limits() {
+    let vc = VirtualClock::new();
+    let metas: Vec<RtpPacketMeta> = (0..5u64)
+        .map(|i| RtpPacketMeta { first_ts: i * 480, end_ts: (i + 1) * 480 })
+        .collect();
+    // Write-ahead of 150 ms covers all five 10 ms packets, and the UDP burst of 16 admits them all.
+    // Only `max_batch` should limit the permits.
+    let pacer = RtpTxPacer::new(
+        NonZeroU32::new(48_000).unwrap(),
+        Duration::from_millis(150),
+        Duration::from_millis(1),
+        NonZeroU32::new(16).unwrap(),
+    );
+    let now = vc.now();
+
+    assert_eq!(pacer.inspect(now, metas.iter().copied(), 16).permits, 5);
+    assert_eq!(pacer.inspect(now, metas.iter().copied(), 2).permits, 2);
+    assert_eq!(pacer.inspect(now, metas.iter().copied(), 1).permits, 1);
+    report("tx_batch_cap", "ready=5 max_batch=16 permits=5 max_batch=2 permits=2");
+}
+
+#[test]
+fn underrun_at_250ms_floor_needs_a_stall_longer_than_prefill_then_recovers() {
+    // Same trace shape as the 30 ms scenario, at the 250 ms receive floor. The gate opens at 250 ms.
+    // A stall shorter than the 250 ms prefill never underruns. A longer stall underruns, then the
+    // queue refills to the steady level after the burst.
+    for (stall_ms, expect_underflow) in [(100u64, false), (400u64, true)] {
+        let stall_start = 300u64;
+        let stall_end = stall_start + stall_ms;
+        let vc = Arc::new(VirtualClock::new());
+        let (mut player, mut ring) = new_player(250, vc.clone());
+        let payload = vec![0u8; FRAME];
+
+        let mut next = 0u64;
+        let mut underflow = 0usize;
+        let mut last_underflow_ms = None;
+        for ms in 0..=1200u64 {
+            clock_at(&vc, Duration::from_millis(ms));
+            let stalled = (stall_start..stall_end).contains(&ms);
+            while !stalled && next * 10 <= ms {
+                player.push(&packet(next as u16, (FRAME as u64 * next) as u32, &payload));
+                next += 1;
+            }
+            if ms >= 250 && ms % 10 == 0 {
+                let report_result = read_report(&mut ring, FRAME);
+                if report_result.underflow > 0 {
+                    underflow += report_result.underflow;
+                    last_underflow_ms = Some(ms);
+                }
+            }
+        }
+
+        let stats = player.stats();
+        let consumer = ring.stat();
+        assert_eq!(underflow > 0, expect_underflow, "stall_ms={stall_ms}");
+        assert_eq!((stats.lost_packets, stats.late_packets), (0, 0));
+        assert_eq!(consumer.written - consumer.consumed, consumer.readable);
+        // Recovery: no underflow in the last 300 ms of the trace, after the burst has caught up.
+        assert!(last_underflow_ms.is_none_or(|ms| ms < 900), "stall_ms={stall_ms} last_underflow_ms={last_underflow_ms:?}");
+        report(
+            "underrun_250ms",
+            &format!("stall_ms={stall_ms} underflow_samples={underflow} last_underflow_ms={last_underflow_ms:?} readable_end={}", consumer.readable),
+        );
+    }
+}
