@@ -179,25 +179,55 @@ mod tests {
         let mut r = InfoMessageResponse::default();
         AirPlayReceiver::setup_audio_defaults(&mut r);
 
+        let aac_lc = AudioFormat::AAC_LC_44100_STEREO | AudioFormat::AAC_LC_48000_STEREO;
+        let aac_eld = AudioFormat::AAC_ELD_44100_STEREO
+            | AudioFormat::AAC_ELD_48000_STEREO
+            | AudioFormat::AAC_ELD_44100_MONO
+            | AudioFormat::AAC_ELD_48000_MONO
+            | AudioFormat::AAC_ELD_16000_MONO
+            | AudioFormat::AAC_ELD_24000_MONO;
+        let alac = AudioFormat::ALAC_44100_16_STEREO
+            | AudioFormat::ALAC_44100_24_STEREO
+            | AudioFormat::ALAC_48000_16_STEREO
+            | AudioFormat::ALAC_48000_24_STEREO;
         let opus = AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO | AudioFormat::OPUS_48000_MONO;
         for f in &r.audio_formats {
             let in_mask = f.audio_input_formats.unwrap_or(AudioFormat::empty());
             let out_mask = f.audio_output_formats.unwrap_or(AudioFormat::empty());
-            assert!(
-                (in_mask & opus).is_empty(),
-                "input mask must not advertise Opus for {:?}/{:?}: {:?}",
-                f.stream_type,
-                f.audio_type,
-                in_mask
-            );
-            assert!(
-                (out_mask & opus).is_empty(),
-                "output mask must not advertise Opus for {:?}/{:?}: {:?}",
-                f.stream_type,
-                f.audio_type,
-                out_mask
-            );
+            for (label, mask) in [("AAC-ELD", aac_eld), ("ALAC", alac), ("Opus", opus)] {
+                assert!(
+                    (in_mask & mask).is_empty(),
+                    "input mask must not advertise {label} for {:?}/{:?}: {:?}",
+                    f.stream_type,
+                    f.audio_type,
+                    in_mask
+                );
+                assert!(
+                    (out_mask & mask).is_empty(),
+                    "output mask must not advertise {label} for {:?}/{:?}: {:?}",
+                    f.stream_type,
+                    f.audio_type,
+                    out_mask
+                );
+            }
+            if f.stream_type != StreamType::MainHighAudio {
+                assert!(
+                    ((in_mask | out_mask) & aac_lc).is_empty(),
+                    "AAC-LC must only be advertised on MainHighAudio for {:?}/{:?}",
+                    f.stream_type,
+                    f.audio_type
+                );
+            }
         }
+
+        // MainHighAudio/Media is the only compressed advertisement: exactly AAC-LC
+        // stereo at 44.1/48 kHz, output-only. This is the advertised mask, not proof
+        // that a phone selects it or that the car accepts compressed TX.
+        let main_high: Vec<_> = r.audio_formats.iter().filter(|f| f.stream_type == StreamType::MainHighAudio).collect();
+        assert_eq!(main_high.len(), 1);
+        assert_eq!(main_high[0].audio_type, Some(AudioType::Media));
+        assert_eq!(main_high[0].audio_input_formats, None);
+        assert_eq!(main_high[0].audio_output_formats, Some(aac_lc));
 
         // PCM defaults remain advertised for the primary media/default paths.
         let has_main_media_pcm = r.audio_formats.iter().any(|f| {
