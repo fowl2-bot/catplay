@@ -8,7 +8,7 @@ default-run = "catplay-windows-receiver"
 [workspace]
 
 [features]
-default = ["desktop"]
+default = ["desktop", "desktop-mic"]
 desktop = ["catplay_desktop/desktop"]
 desktop-mic = ["desktop", "catplay_desktop_receiver/cpal-capture"]
 
