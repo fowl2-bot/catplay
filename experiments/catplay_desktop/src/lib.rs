@@ -824,6 +824,9 @@ mod gpu_present;
 #[cfg(any(test, feature = "desktop"))]
 pub mod pacing_diagnostics;
 
+#[cfg(any(test, feature = "desktop"))]
+pub mod video_acceleration;
+
 #[cfg(test)]
 mod hevc_qualification;
 
