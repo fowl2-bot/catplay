@@ -80,7 +80,6 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     last_mac: Option<MacAddr6>,
     #[cfg(windows)]
     last_bound_snapshot: Option<BoundSnapshot>,
-    #[cfg(windows)]
     allowed_peer: Option<MacAddr6>,
     #[cfg(target_os = "linux")]
     just_works_repair_window: catplay_bt::JustWorksRepairWindow,
@@ -158,7 +157,6 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 last_mac: None,
                 #[cfg(windows)]
                 last_bound_snapshot: None,
-                #[cfg(windows)]
                 allowed_peer: None,
                 #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
@@ -404,7 +402,6 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     }
 
     /// Explicit peer pin for infrastructure credentials; set before reconcile.
-    #[cfg(windows)]
     pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
         self.allowed_peer = Some(peer);
         // Never load a hotspot peer from a previous session.
@@ -787,7 +784,6 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
                 // In pinned mode, observe even while proactive invitations
                 // are disabled. The inviter shares this watcher.
-                #[cfg(windows)]
                 if self.allowed_peer.is_some() {
                     server.start_phone_observation();
                 }
@@ -915,10 +911,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::Passive.into();
                 }
 
-                #[cfg(windows)]
                 server.start_inviting_to(self.allowed_peer);
-                #[cfg(not(windows))]
-                server.start_inviting();
                 LocalState::Inviting.into()
             }
             LocalState::Receiving | LocalState::Passive => {
