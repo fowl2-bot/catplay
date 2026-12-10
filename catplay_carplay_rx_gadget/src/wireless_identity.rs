@@ -385,6 +385,51 @@ mod tests {
     }
 
 
+    #[test]
+    fn independent_receiver_state_directories_do_not_share_credentials() {
+        let dir_a = temp_dir();
+        let dir_b = temp_dir();
+        let a = WirelessIdentityPaths::new(&dir_a);
+        let b = WirelessIdentityPaths::new(&dir_b);
+        assert_ne!(a.dir(), b.dir());
+        assert_ne!(a.homekit_db(), b.homekit_db());
+        assert_ne!(a.wifi_secret(), b.wifi_secret());
+        assert_ne!(a.bt_last_connect(), b.bt_last_connect());
+
+        // Writing one logical receiver's Wi-Fi secret must not create or
+        // change the other's. Use fixed values so the test is deterministic.
+        a.save_wifi_passphrase("aaaaaaaaaaaaaaaa").unwrap();
+        assert_eq!(a.load_wifi_passphrase().unwrap().as_deref(), Some("aaaaaaaaaaaaaaaa"));
+        assert!(!b.wifi_secret().exists());
+        assert_eq!(b.load_wifi_passphrase().unwrap(), None);
+        b.save_wifi_passphrase("bbbbbbbbbbbbbbbb").unwrap();
+        assert_eq!(b.load_wifi_passphrase().unwrap().as_deref(), Some("bbbbbbbbbbbbbbbb"));
+
+        a.save_selected_peer(0x123456789abc).unwrap();
+        b.save_selected_peer(0x223456789abc).unwrap();
+        assert_eq!(a.load_selected_peer().unwrap(), Some(0x123456789abc));
+        assert_eq!(b.load_selected_peer().unwrap(), Some(0x223456789abc));
+
+        // Separate HomeKit pairing stores, as required for unrelated phones.
+        write_private_file(&a.homekit_db(), b"pairing-a").unwrap();
+        write_private_file(&b.homekit_db(), b"pairing-b").unwrap();
+
+        // Forget/reset are scoped to one receiver and never leak across.
+        a.forget_selected_peer().unwrap();
+        assert_eq!(a.load_selected_peer().unwrap(), None);
+        assert_eq!(b.load_selected_peer().unwrap(), Some(0x223456789abc));
+        a.reset().unwrap();
+        assert!(!a.wifi_secret().exists());
+        assert!(!a.homekit_db().exists());
+        assert_eq!(a.load_selected_peer().unwrap(), None);
+        assert_eq!(read_private_file(&b.wifi_secret()).unwrap(), b"bbbbbbbbbbbbbbbb");
+        assert_eq!(read_private_file(&b.homekit_db()).unwrap(), b"pairing-b");
+        assert_eq!(b.load_selected_peer().unwrap(), Some(0x223456789abc));
+
+        fs::remove_dir_all(dir_a).unwrap();
+        fs::remove_dir_all(dir_b).unwrap();
+    }
+
     fn temp_dir() -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(

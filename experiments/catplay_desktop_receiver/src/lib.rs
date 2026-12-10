@@ -3240,6 +3240,58 @@ mod tests {
     }
 
     #[test]
+    fn microphone_leases_are_receiver_scoped_without_process_wide_arbitration() {
+        use catplay_carplay::audio::{AudioRecorderControl, AudioRecorderEvent, RingBuffer};
+        use catplay_desktop_mic::SyntheticMicrophoneSource;
+        use futures::executor::block_on;
+        let format = AudioStreamBasicDescription::fill_pcm(16000, 16, 16, 1, false);
+        let open = || {
+            let d = Desktop::with_microphone_source(MicrophonePermission::grant_user_consent(), || {
+                (MicrophoneConfig::default(), SyntheticMicrophoneSource::new())
+            });
+            {
+                let mut s = d.0.lock().unwrap();
+                s.session = Some(1);
+                s.main_audio_visible = true;
+            }
+            let mut receiver = Receiver { desktop: d.clone(), id: Some(1) };
+            let playback = block_on(receiver.open_audio(
+                Duration::ZERO,
+                StreamType::MainAudio,
+                AudioType::SpeechRecognition,
+                AudioFormat::PCM_16000_MONO,
+                format,
+                true,
+            ))
+            .unwrap();
+            let mic = block_on(receiver.open_microphone(
+                StreamType::MainAudio,
+                AudioType::SpeechRecognition,
+                format,
+            ))
+            .unwrap();
+            (d, receiver, playback, mic)
+        };
+        let (a, _receiver_a, _play_a, mut mic_a) = open();
+        let (_b, _receiver_b, _play_b, mut mic_b) = open();
+        let (ring_a, _) = RingBuffer::spsc(64);
+        let (ring_b, _) = RingBuffer::spsc(64);
+        let control_a = AudioRecorderControl::default();
+        let control_b = AudioRecorderControl::default();
+        mic_a.init(ring_a, format, control_a.clone()).unwrap();
+        mic_b.init(ring_b, format, control_b.clone()).unwrap();
+        mic_a.on_event(AudioRecorderEvent::Start);
+        mic_b.on_event(AudioRecorderEvent::Start);
+        assert!(control_a.is_running());
+        assert!(control_b.is_running());
+        // Mic ownership is per Desktop instance. Revoking one receiver must
+        // not terminate the other's lease, and no process-wide focus exists.
+        a.0.lock().unwrap().revoke_ownership();
+        assert!(!control_a.is_running());
+        assert!(control_b.is_running());
+    }
+
+    #[test]
     fn receiver_screen_traits_admit_idr_and_invalidate_on_config_change() {
         use bytes::BytesMut;
         use catplay_carplay::video::{AvccConfig, Pts};
