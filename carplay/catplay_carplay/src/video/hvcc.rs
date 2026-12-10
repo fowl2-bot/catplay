@@ -66,6 +66,8 @@ pub fn hvcc_config_serialize(avcc: &AvccConfig) -> Option<Vec<u8>> {
     if vps_ids.len() != vps_list.len() || sps_parsed.len() != sps_list.len() || pps_parsed.len() != pps_list.len() { return None; }
     if vps_list.iter().chain(&sps_list).chain(&pps_list).any(|n| n.len() > u16::MAX as usize) { return None; }
     if [vps_list.len(), sps_list.len(), pps_list.len()].iter().any(|&n| n > u16::MAX as usize) { return None; }
+    // hvcC bit_depth_{luma,chroma}_minus8 are 3-bit fields: only depths 8..=15 are representable.
+    if !(8..=15).contains(&sps.luma_bits) || !(8..=15).contains(&sps.chroma_bits) { return None; }
     let profile = ((sps.profile_space << 6) | (u32::from(sps.tier) << 5) | sps.profile) as u8;
     let compatibility = sps.compatibility.to_be_bytes();
     let constraints = sps.constraints.to_be_bytes();
@@ -275,12 +277,15 @@ mod tests {
         }
     }
     fn realistic_parameter_sets()->Vec<u8> {
+        realistic_parameter_sets_with_bit_depth(0, 0)
+    }
+    fn realistic_parameter_sets_with_bit_depth(luma_minus8:u32, chroma_minus8:u32)->Vec<u8> {
         let mut vps=Bits(Vec::new()); vps.put(0,4);
         let mut sps=Bits(Vec::new());
         sps.put(0,4); sps.put(0,3); sps.put(1,1); sps.put(0,2); sps.put(0,1); sps.put(1,5);
         sps.put(0x6000_0000,32); sps.put(0x9000_0000_0000,48); sps.put(120,8);
         sps.ue(0); sps.ue(1); sps.ue(64); sps.ue(64); sps.put(0,1);
-        sps.ue(0); sps.ue(0); sps.ue(0); sps.put(1,1); sps.ue(3); sps.ue(0); sps.ue(0); sps.ue(0); sps.ue(3);
+        sps.ue(luma_minus8); sps.ue(chroma_minus8); sps.ue(0); sps.put(1,1); sps.ue(3); sps.ue(0); sps.ue(0); sps.ue(0); sps.ue(3);
         let mut pps=Bits(Vec::new());
         pps.ue(0); pps.ue(0); pps.put(0,7); pps.ue(0); pps.ue(0); pps.ue(0); pps.put(0,2); pps.put(0,1);
         pps.ue(0); pps.ue(0); pps.put(0,4); pps.put(0,2);
@@ -381,5 +386,24 @@ mod tests {
         assert!(hvcc_config_serialize(&malformed).is_none());
         let mut unlinked=cfg; unlinked.sps_pps[6]|=0x80;
         assert!(hvcc_config_serialize(&unlinked).is_none());
+    }
+
+    #[test]
+    fn hvcc_bit_depth_is_range_checked_at_serialization() {
+        let cfg_with = |luma_minus8, chroma_minus8| AvccConfig { nal_size_len: 4, sps_pps: realistic_parameter_sets_with_bit_depth(luma_minus8, chroma_minus8) };
+
+        // Upper representable bound: 15-bit luma/chroma encodes bit_depth_minus8 = 7 (0xF8 | 7).
+        let hvcc = hvcc_config_serialize(&cfg_with(7, 7)).expect("15-bit SPS should serialize");
+        assert_eq!((hvcc[17], hvcc[18]), (0xFF, 0xFF));
+
+        // 16-bit luma or chroma is not representable in the 3-bit field and must fail closed
+        // instead of wrapping into the reserved bits (0xF8 | 8 would encode 8-bit).
+        assert!(hvcc_config_serialize(&cfg_with(8, 0)).is_none());
+        assert!(hvcc_config_serialize(&cfg_with(0, 8)).is_none());
+        assert!(hvcc_config_serialize(&cfg_with(8, 8)).is_none());
+
+        // Default 8-bit parity is unchanged.
+        let hvcc = hvcc_config_serialize(&cfg_with(0, 0)).expect("8-bit SPS should serialize");
+        assert_eq!((hvcc[17], hvcc[18]), (0xF8, 0xF8));
     }
 }
