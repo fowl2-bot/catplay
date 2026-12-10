@@ -1,4 +1,5 @@
 use catplay_carplay::{msg::ControllerFeature, msg::InfoMessageResponse};
+use log::warn;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -52,15 +53,16 @@ pub struct ResolvedHeadUnitVideoProfile {
 impl HeadUnitVideoProfiles {
     pub fn resolve(&self, info: &InfoMessageResponse) -> ResolvedHeadUnitVideoProfile {
         if let Some(selected) = self.selected.as_deref() {
-            return self
-                .profiles
-                .iter()
-                .find(|p| p.id == selected)
-                .map(resolved)
-                .unwrap_or(ResolvedHeadUnitVideoProfile {
-                    codec_limit: CodecLimit::AvcOnly,
-                    ..Default::default()
-                });
+            if let Some(profile) = self.profiles.iter().find(|p| p.id == selected) {
+                return resolved(profile);
+            }
+            warn!(
+                "head-unit video profile {selected:?} was explicitly selected but is not configured; restricting video to AVC"
+            );
+            return ResolvedHeadUnitVideoProfile {
+                id: None,
+                codec_limit: CodecLimit::AvcOnly,
+            };
         }
         if info.manufacturer.trim().is_empty() || info.model.trim().is_empty() {
             return ResolvedHeadUnitVideoProfile::default();
@@ -160,26 +162,65 @@ mod tests {
     }
 
     #[test]
-    fn missing_explicit_selection_fails_closed_but_no_selection_defaults_to_auto() {
+    fn unmatched_head_unit_without_selection_defaults_to_auto() {
         let profiles = HeadUnitVideoProfiles {
             profiles: vec![avc_profile()],
             ..Default::default()
         };
         assert_eq!(
-            profiles.resolve(&info()).codec_limit,
+            profiles
+                .resolve(&InfoMessageResponse::default())
+                .codec_limit,
             CodecLimit::Auto,
-            "automatic resolution remains the default when no profile was selected"
+            "without an explicit selection an unmatched head unit keeps the automatic default"
         );
-
-        let selected = HeadUnitVideoProfiles {
-            selected: Some("missing-profile".into()),
-            ..profiles
-        };
         assert_eq!(
-            selected.resolve(&info()).codec_limit,
+            profiles.resolve(&info()).codec_limit,
             CodecLimit::AvcOnly,
-            "a missing explicitly selected profile must disable HEVC"
+            "a unique automatic match still applies the profile"
         );
+    }
+
+    #[test]
+    fn missing_explicit_selection_fails_closed_to_avc() {
+        let profiles = HeadUnitVideoProfiles {
+            selected: Some("missing-profile".into()),
+            profiles: vec![avc_profile()],
+        };
+        let resolved = profiles.resolve(&info());
+        assert_eq!(
+            resolved,
+            ResolvedHeadUnitVideoProfile {
+                id: None,
+                codec_limit: CodecLimit::AvcOnly,
+            },
+            "a missing explicitly selected profile must disable HEVC instead of falling back to Auto"
+        );
+        let mut features = vec![ControllerFeature::AltScreen, ControllerFeature::Hevc];
+        resolved.restrict_features(&mut features);
+        assert_eq!(features, vec![ControllerFeature::AltScreen]);
+    }
+
+    #[test]
+    fn explicit_selection_preserves_the_selected_profile_limit() {
+        let auto = HeadUnitVideoProfile {
+            id: "acme-x-auto".into(),
+            codec_limit: CodecLimit::Auto,
+            ..avc_profile()
+        };
+        let avc = HeadUnitVideoProfile {
+            id: "acme-x-avc".into(),
+            codec_limit: CodecLimit::AvcOnly,
+            ..avc_profile()
+        };
+        let mut profiles = HeadUnitVideoProfiles {
+            profiles: vec![auto, avc],
+            ..Default::default()
+        };
+        profiles.selected = Some("acme-x-auto".into());
+        assert_eq!(profiles.resolve(&info()).codec_limit, CodecLimit::Auto);
+        profiles.selected = Some("acme-x-avc".into());
+        assert_eq!(profiles.resolve(&info()).codec_limit, CodecLimit::AvcOnly);
     }
 
     #[test]
