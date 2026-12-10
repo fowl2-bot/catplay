@@ -401,7 +401,18 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         None
     }
 
-    /// Explicit peer pin for infrastructure credentials; set before reconcile.
+    /// Routing hint that steers the wireless invitation to one pinned phone. It is not admission.
+    ///
+    /// Set before reconcile. A pin set after the gadget starts takes effect on the next
+    /// reconcile tick for the Wi-Fi invite. On Windows, a pin set after the Bluetooth manager
+    /// is created is not pushed into that running manager.
+    ///
+    /// Windows: the Bluetooth manager also filters connections to the pinned MAC.
+    /// Linux: Bluetooth has no peer filter and does not page the pinned phone. This setter
+    /// clears the cached paging targets (`last_bt_peer` and the last-connect cache file), but
+    /// the Bluetooth manager's last-connected peer is not pin-aware, so a Linux receiver may
+    /// still page a different phone. AirPlay admission is a boolean closure and is not
+    /// peer-aware on either platform, so the pin does not limit which phone may open a session.
     pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
         self.allowed_peer = Some(peer);
         // Never load a hotspot peer from a previous session.
