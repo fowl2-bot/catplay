@@ -1717,8 +1717,8 @@ mod native {
         }
     }
 
-    /// One character is about four horizontal dialog units; the base unit is
-    /// message-font derived, so this stays DPI/text aware without a device context.
+    /// Average character width of the system dialog font, in device pixels
+    /// (the low word of GetDialogBaseUnits). Used only when no font or DC is available.
     fn dialog_base_char_width_px() -> i32 {
         unsafe { ((win::GetDialogBaseUnits() & 0xffff) as i32).max(1) }
     }
@@ -1779,6 +1779,26 @@ mod native {
             // WM_GETMINMAXINFO can arrive before the controls exist; measure the
             // message font instead of assuming a fixed pixel width per character.
             Err(_) => fallback_chars.max(0) * avg_char_width_px(parent),
+        }
+    }
+
+    /// True when every listed control exists. Minimum-size math must only use
+    /// measured control text, so callers defer until this holds.
+    fn controls_present(h: HWND, ids: &[i32]) -> bool {
+        ids.iter().all(|&id| unsafe { win::GetDlgItem(h, id) }.is_ok())
+    }
+
+    /// Converts a client-area minimum into the window-rectangle minimum that
+    /// WM_GETMINMAXINFO expects, so the caption and resize frame are included.
+    fn window_min_size(h: HWND, client_w: i32, client_h: i32) -> (i32, i32) {
+        unsafe {
+            let style = win::GetWindowLongPtrW(h, win::GWL_STYLE) as u32;
+            let ex_style = win::GetWindowLongPtrW(h, win::GWL_EXSTYLE) as u32;
+            let mut rc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: client_w, bottom: client_h };
+            if win::AdjustWindowRectEx(&mut rc, win::WINDOW_STYLE(style), false, win::WINDOW_EX_STYLE(ex_style)).is_err() {
+                return (client_w, client_h);
+            }
+            (rc.right - rc.left, rc.bottom - rc.top)
         }
     }
 
@@ -1873,6 +1893,10 @@ mod native {
                 return 1;
             }
             win::WM_GETMINMAXINFO => {
+                // Controls are created after the window itself. Until they all
+                // exist there is no measured text to size against, so keep the
+                // system minimum and enforce the real one once they are present.
+                if !controls_present(h, &[LOG_COPY, LOG_CLEAR, LOG_FOLDER_ID, LOG_EXPORT_ID, CANCEL, LOG_SEARCH_LABEL, LOG_FILTER, LOG_COMPONENT_LABEL, LOG_PAUSE, LOG_REFRESH_ID]) { return 0; }
                 let mmi = unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
                 // Compute minimum width from measured button text so scaled DPI / longer labels don't clip.
                 let margin = 8;
@@ -1890,8 +1914,9 @@ mod native {
                 let pause_w = (control_text_width_px(h, LOG_PAUSE, 5) + btn_pad).max(56);
                 let refresh_w = (control_text_width_px(h, LOG_REFRESH_ID, 6) + btn_pad).max(56);
                 let top = margin + search_label_w + 2 + 90 + gap + filter_w + gap + component_label_w + 2 + 70 + gap + pause_w + gap + refresh_w + margin;
-                mmi.ptMinTrackSize.x = bottom.max(top).max(520);
-                mmi.ptMinTrackSize.y = 260;
+                let (min_w, min_h) = window_min_size(h, bottom.max(top).max(520), 260);
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
                 return 0;
             }
             win::WM_SIZE => { layout_log_view(h); return 0; }
@@ -2195,6 +2220,7 @@ mod native {
                 1
             }
             win::WM_GETMINMAXINFO => {
+                if !controls_present(h, &[START, CANCEL, PICKER_PROMPT]) { return 0; }
                 let mmi = unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
                 // Measure button/prompt text so high DPI or long localized labels don't clip.
                 let margin = 10;
@@ -2204,8 +2230,9 @@ mod native {
                 let cancel_w = (control_text_width_px(h, CANCEL, 6) + btn_pad).max(64);
                 let prompt_w = (control_text_width_px(h, PICKER_PROMPT, 24) + margin * 2).max(220);
                 let buttons_w = margin + ok_w + gap + cancel_w + margin;
-                mmi.ptMinTrackSize.x = prompt_w.max(buttons_w).max(320);
-                mmi.ptMinTrackSize.y = 220;
+                let (min_w, min_h) = window_min_size(h, prompt_w.max(buttons_w).max(320), 220);
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
                 return 0;
             }
             win::WM_SIZE => { layout_picker(h); return 0; }
