@@ -321,8 +321,14 @@ impl From<CaptureError> for RtspError {
 #[derive(Clone)]
 pub struct MicrophoneConfig {
     pub device: MicrophoneDevice,
-    /// Optional preallocated converter/resampler seam. When `None`, capture
-    /// requires the source to deliver the negotiated format directly.
+    /// Optional preallocated converter/resampler seam.
+    ///
+    /// When `Some`, the converter's destination format must match the
+    /// negotiated recorder format, and capture backends may validate and reset
+    /// it when a stream starts. When `None`, a backend may still convert:
+    /// `CpalMicrophoneSource` selects a device input format and installs its
+    /// native converter when that format differs from the negotiated one.
+    /// Sources that deliver the negotiated format directly need no converter.
     pub converter: Option<Arc<std::sync::Mutex<dyn PcmSampleConverter>>>,
 }
 
@@ -528,7 +534,10 @@ impl<S: MicrophoneSource> AudioRecorder for MicrophoneCapture<S> {
         if self.init.is_some() || self.started {
             return Err(RtspError::DisconnectNow);
         }
-        if format.channels_per_frame == 0 || format.sample_rate == 0 {
+        // The ring carries i16 PCM and the receiver already rejects other
+        // microphone formats before creating this recorder; restate the
+        // 16-bit precondition at the handoff boundary.
+        if format.channels_per_frame == 0 || format.sample_rate == 0 || format.bits_per_channel != 16 {
             return Err(RtspError::DisconnectNow);
         }
         let gate = CaptureGate::new(control.clone());
@@ -689,6 +698,11 @@ pub fn write_silence_to_ring(ring: &mut RingProducer<i16>, samples: usize, chann
 /// carry missing destination samples as debt and publish bounded gaps before
 /// accepting any later PCM. Debt survives pause (it represents missing active
 /// capture time, not stale audio). A new stream gets a new handoff.
+///
+/// Gap and PCM losses share one ordered queue: every [`Self::push`] and
+/// [`Self::record_gap`] first publishes as much pending gap as the ring has
+/// free frames, and PCM is written only when no gap debt remains. A full ring
+/// therefore delays both without dropping, reordering, or overwriting either.
 #[derive(Default)]
 pub(crate) struct CaptureHandoff {
     pending_gap: usize,
@@ -771,6 +785,94 @@ mod tests {
         let report = consumer.read(&mut out).unwrap_err();
         assert_eq!(report.gaps, 6);
         assert_eq!(out, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 7, 8]);
+    }
+
+    #[test]
+    fn full_ring_gap_debt_never_overwrites_unread_pcm() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(16);
+        let cap = producer.capacity();
+        let mut handoff = CaptureHandoff::default();
+
+        let pcm: Vec<i16> = (0..cap).map(|i| i as i16).collect();
+        assert_eq!(handoff.push(&mut producer, &pcm, 2), cap);
+
+        // No free space: the stall gap is deferred, not written over unread PCM.
+        assert_eq!(handoff.record_gap(&mut producer, 6, 2), 0);
+        assert_eq!(handoff.pending_gap, 6);
+        assert_eq!(producer.stat().written, cap);
+
+        // Unread PCM is intact; nothing was published into occupied slots.
+        let mut original = vec![0i16; cap];
+        consumer.read(&mut original).unwrap();
+        assert_eq!(original, pcm);
+
+        // The next PCM commit publishes the gap first.
+        assert_eq!(handoff.push(&mut producer, &[101, 102], 2), 2);
+        assert_eq!(handoff.pending_gap, 0);
+
+        let mut after = [0i16; 8];
+        let report = consumer.read(&mut after).unwrap_err();
+        assert_eq!(report.gaps, 6);
+        assert_eq!(after, [0, 0, 0, 0, 0, 0, 101, 102]);
+    }
+
+    #[test]
+    fn oversized_gap_debt_drains_before_pcm() {
+        let (mut producer, mut consumer) = RingBuffer::spsc(16);
+        let cap = producer.capacity();
+        let mut handoff = CaptureHandoff::default();
+        assert_eq!(handoff.push(&mut producer, &vec![9; cap], 2), cap);
+
+        // More gap than the ring can hold: record_gap publishes nothing and
+        // keeps the whole amount as debt.
+        let debt = cap + 4;
+        assert_eq!(handoff.record_gap(&mut producer, debt, 2), 0);
+        assert_eq!(handoff.pending_gap, debt);
+
+        let mut original = vec![0i16; cap];
+        consumer.read(&mut original).unwrap();
+        assert!(original.iter().all(|&s| s == 9));
+
+        // PCM offered while debt exceeds free space is not interleaved: it is
+        // dropped into the debt (represented as missing timeline) instead.
+        assert_eq!(handoff.push(&mut producer, &[7, 7], 2), 0);
+        assert_eq!(handoff.pending_gap, 6);
+
+        let mut gap_only = vec![0i16; cap];
+        let report = consumer.read(&mut gap_only).unwrap_err();
+        assert_eq!(report.gaps, cap);
+        assert!(gap_only.iter().all(|&s| s == 0));
+
+        // Once the remaining debt fits, it is published before the next PCM.
+        assert_eq!(handoff.push(&mut producer, &[8, 8], 2), 2);
+        let mut after = [0i16; 8];
+        let report = consumer.read(&mut after).unwrap_err();
+        assert_eq!(report.gaps, 6);
+        assert_eq!(after, [0, 0, 0, 0, 0, 0, 8, 8]);
+    }
+
+    #[test]
+    fn init_requires_16_bit_pcm_and_reject_does_not_bind_lease() {
+        let lease = Arc::new(MicrophoneLease::default());
+        let (producer, _consumer) = RingBuffer::spsc(64);
+        let mut rec = MicrophoneCapture::new(
+            MicrophonePermission::grant_user_consent(),
+            MicrophoneConfig::default(),
+            SyntheticMicrophoneSource::new(),
+        )
+        .with_lease(lease.clone());
+        let control = AudioRecorderControl::default();
+        let wide = AudioStreamBasicDescription::fill_pcm(48_000, 24, 32, 1, false);
+        assert!(rec.init(producer, wide, control.clone()).is_err());
+        assert_eq!(lease.capture_status(), "negotiated");
+        assert!(!control.is_running());
+
+        // A rejected init does not poison the recorder for a negotiated format.
+        let (producer, _consumer) = RingBuffer::spsc(64);
+        rec.init(producer, format(1, 48_000), control.clone()).unwrap();
+        rec.on_event(AudioRecorderEvent::Start);
+        assert!(control.is_running());
+        assert_eq!(lease.capture_status(), "running");
     }
 
     #[test]
