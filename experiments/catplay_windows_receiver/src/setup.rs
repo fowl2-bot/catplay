@@ -1240,7 +1240,12 @@ mod native {
                         set(h,PASSWORD,"");
                         if checked(h,HOTSPOT) {
                             set(h,IFACE,"auto");
-                            set(h,SSID,"CatPlay");
+                            let current=get(h,SSID).unwrap_or_default();
+                            match state_paths_from_field(h).and_then(|p| p.ssid_for_hotspot_selection(&current).map_err(|e| e.into())) {
+                                Ok(Some(ssid)) => set(h,SSID,&ssid),
+                                Ok(None) => {}
+                                Err(e) => alert(h,&format!("Could not prepare the hotspot network name: {e}")),
+                            }
                             check(h,CHOOSE,false); check(h,ALL,false);
                         } else {
                             set(h,IFACE,"WiFi");

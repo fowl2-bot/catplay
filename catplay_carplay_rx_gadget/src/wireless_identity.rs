@@ -30,6 +30,10 @@ impl WirelessIdentityPaths {
         self.dir.join("wifi_wpa2_psk")
     }
 
+    pub fn wifi_direct_ssid_file(&self) -> PathBuf {
+        self.dir.join("wifi_direct_ssid")
+    }
+
     pub fn bt_last_connect(&self) -> PathBuf {
         self.dir.join("bt_last_connect")
     }
@@ -123,11 +127,50 @@ impl WirelessIdentityPaths {
         write_private_file(&self.wifi_secret(), passphrase.as_bytes())
     }
 
-    /// Removes persisted state files but keeps the directory. This is explicit
+    /// Loads the persisted Managed Wi-Fi Direct hotspot SSID if present.
+    /// Never creates one.
+    pub fn load_wifi_direct_ssid(&self) -> io::Result<Option<String>> {
+        self.ensure_private_dir()?;
+        match read_private_file(&self.wifi_direct_ssid_file()) {
+            Ok(existing) => {
+                let ssid = String::from_utf8(existing)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hotspot SSID must be UTF-8"))?;
+                let ssid = ssid.trim_end_matches(['\n', '\r']).to_string();
+                validate_wifi_direct_ssid(&ssid)?;
+                Ok(Some(ssid))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Called only when the operator explicitly selects the Managed Wi-Fi
+    /// Direct hotspot mode. A non-blank SSID is a manual choice and is
+    /// returned as `None` with no state write. For a blank SSID, the
+    /// persisted generated name is reused, or a new one is generated and
+    /// stored. Startup, readiness and launch must not call this.
+    pub fn ssid_for_hotspot_selection(&self, current: &str) -> io::Result<Option<String>> {
+        if !current.trim().is_empty() {
+            return Ok(None);
+        }
+        if let Some(existing) = self.load_wifi_direct_ssid()? {
+            return Ok(Some(existing));
+        }
+        let ssid = wifi_direct_ssid_from_random(random_bytes::<4>()?);
+        validate_wifi_direct_ssid(&ssid)?;
+        write_private_file(&self.wifi_direct_ssid_file(), ssid.as_bytes())?;
+        Ok(Some(ssid))
+    }    /// Removes persisted state files but keeps the directory. This is explicit
     /// revocation/reset; it does not touch BlueZ adapter state.
     pub fn reset(&self) -> io::Result<()> {
         self.ensure_private_dir()?;
-        for path in [self.homekit_db(), self.wifi_secret(), self.bt_last_connect(), self.selected_peer()] {
+        for path in [
+            self.homekit_db(),
+            self.wifi_secret(),
+            self.wifi_direct_ssid_file(),
+            self.bt_last_connect(),
+            self.selected_peer(),
+        ] {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     fs::remove_file(&path)?;
@@ -173,20 +216,48 @@ pub fn validate_wpa_passphrase(passphrase: &str) -> io::Result<()> {
 }
 
 fn random_hex_passphrase() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
+    Ok(hex_lower(&random_bytes::<16>()?))
+}
+
+/// Managed Wi-Fi Direct hotspot SSID: `CatPlay-` plus 8 lowercase hex chars
+/// (4 random bytes). Always 16 bytes, within the 32-byte SSID limit.
+fn wifi_direct_ssid_from_random(bytes: [u8; 4]) -> String {
+    format!("CatPlay-{}", hex_lower(&bytes))
+}
+
+/// Hotspot SSIDs are 1-32 bytes of printable ASCII (space through `~`).
+pub fn validate_wifi_direct_ssid(ssid: &str) -> io::Result<()> {
+    if !(1..=32).contains(&ssid.len()) || !ssid.bytes().all(|b| (32..=126).contains(&b)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hotspot SSID must be 1-32 printable ASCII bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Fills `N` bytes from the OS random source (`getrandom` on Windows,
+/// `/dev/urandom` elsewhere).
+fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
     #[cfg(windows)]
-    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(format!("OS random generation failed: {e}")))?;
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| io::Error::other(format!("OS random generation failed: {e}")))?;
     #[cfg(not(windows))]
     {
         use std::io::Read;
         fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     }
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
+    Ok(bytes)
 }
 
 fn reject_symlink(path: &Path, kind: &str) -> io::Result<()> {
@@ -490,7 +561,78 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn hotspot_ssid_format_is_prefixed_hex_within_limit() {
+        let ssid = wifi_direct_ssid_from_random([0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(ssid, "CatPlay-deadbeef");
+        assert_eq!(ssid.len(), 16);
+        validate_wifi_direct_ssid(&ssid).unwrap();
+        assert!(ssid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    }
+
+    #[test]
+    fn hotspot_ssid_validation_bounds() {
+        validate_wifi_direct_ssid("a").unwrap();
+        validate_wifi_direct_ssid(&"x".repeat(32)).unwrap();
+        validate_wifi_direct_ssid("My Hotspot!").unwrap();
+        assert!(validate_wifi_direct_ssid("").is_err());
+        assert!(validate_wifi_direct_ssid(&"x".repeat(33)).is_err());
+        assert!(validate_wifi_direct_ssid("bad\nname").is_err());
+        assert!(validate_wifi_direct_ssid("caf\u{e9}").is_err());
+    }
+
+    #[test]
+    fn blank_hotspot_selection_generates_and_persists_ssid() {
+        let dir = temp_dir();
+        let paths = WirelessIdentityPaths::new(&dir);
+        assert!(paths.load_wifi_direct_ssid().unwrap().is_none());
+        let generated = paths.ssid_for_hotspot_selection("").unwrap().unwrap();
+        assert!(generated.starts_with("CatPlay-"));
+        assert_eq!(generated.len(), 16);
+        validate_wifi_direct_ssid(&generated).unwrap();
+        // Persisted, so a later load (restart) returns the same name.
+        assert_eq!(paths.load_wifi_direct_ssid().unwrap().as_deref(), Some(generated.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(paths.wifi_direct_ssid_file()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Reselecting a blank field reuses the persisted name, no rotation.
+        let again = paths.ssid_for_hotspot_selection("   ").unwrap().unwrap();
+        assert_eq!(again, generated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_hotspot_ssid_is_preserved_without_writing_state() {
+        let dir = temp_dir();
+        let paths = WirelessIdentityPaths::new(&dir);
+        assert_eq!(paths.ssid_for_hotspot_selection("MyLab").unwrap(), None);
+        assert!(!paths.wifi_direct_ssid_file().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_persisted_hotspot_ssid_is_rejected() {
+        let dir = temp_dir();
+        let paths = WirelessIdentityPaths::new(&dir);
+        write_private_file(&paths.wifi_direct_ssid_file(), b"bad\x01name").unwrap();
+        assert!(paths.load_wifi_direct_ssid().is_err());
+        assert!(paths.ssid_for_hotspot_selection("").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reset_removes_persisted_hotspot_ssid() {
+        let dir = temp_dir();
+        let paths = WirelessIdentityPaths::new(&dir);
+        paths.ssid_for_hotspot_selection("").unwrap();
+        assert!(paths.wifi_direct_ssid_file().exists());
+        paths.reset().unwrap();
+        assert!(!paths.wifi_direct_ssid_file().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_state_dir() {
         use std::os::unix::fs::symlink;
