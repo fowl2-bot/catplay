@@ -493,6 +493,14 @@ impl Backend for SplitBinding {
     fn cancel_input(&mut self) {
         SplitBinding::cancel_input(self);
     }
+    fn finish(&mut self) {
+        // Terminal capture cleanup precedes input cleanup and is synchronous,
+        // even if the caller retains this binding after the window closes.
+        // Revoke every focus grant and live lease, but keep receivers bound
+        // and leave persistent consent untouched.
+        let _ = self.grant_microphone(None);
+        SplitBinding::cancel_input(self);
+    }
     fn keyboard(&mut self, expected: Session, action: Action) {
         SplitBinding::keyboard(self, expected, action);
     }

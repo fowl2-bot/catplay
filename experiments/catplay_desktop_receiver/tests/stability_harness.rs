@@ -1074,7 +1074,7 @@ fn split_microphone_focus_fences_real_recorder_leases() {
         AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription,
         RingBuffer,
     };
-    use catplay_desktop::split::Pane;
+    use catplay_desktop::{split::Pane, split_window::Backend};
     use catplay_desktop_mic::{MicrophoneConfig, MicrophonePermission, SyntheticMicrophoneSource};
     use catplay_desktop_receiver::{Desktop, split_binding::SplitBinding};
 
@@ -1260,6 +1260,24 @@ fn split_microphone_focus_fences_real_recorder_leases() {
     let fresh = second.grant_microphone(Some(moved)).unwrap().unwrap();
     assert!(!second.microphone_grant_valid(gb2));
     assert!(second.microphone_grant_valid(fresh));
+    let mut latest = open(&mut b, format).unwrap();
+    let control = start(&mut latest, format);
+    // Transient input cancellation from focus, resize or layout changes is
+    // not a presenter exit and must not touch capture grants.
+    Backend::cancel_input(&mut second);
+    assert!(control.is_running());
+    assert!(second.microphone_grant_valid(fresh));
+    // Terminal presenter exit revokes the lease synchronously even though the
+    // caller retains the binding; receivers stay bound and consent persists.
+    Backend::finish(&mut second);
+    assert!(control.is_failed());
+    assert!(!second.microphone_grant_valid(fresh));
+    assert!(open(&mut b, format).is_err());
+    assert!(b.desktop.microphone_enabled());
+    assert_eq!(second.session(Pane::B), Some(moved));
+    // Reopening the presenter requires an explicit new grant.
+    let reopened = second.grant_microphone(Some(moved)).unwrap().unwrap();
+    assert_ne!(fresh, reopened);
     let mut latest = open(&mut b, format).unwrap();
     let control = start(&mut latest, format);
     drop(second);
