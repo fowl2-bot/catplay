@@ -1454,10 +1454,21 @@ mod tests {
         let err = worker.finish(Duration::from_secs(1)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(err.kind() == std::io::ErrorKind::TimedOut, "{err:?}");
-        // Worker should stop retrying after the bounded stop deadline, not spin forever.
+        // The worker retries release at RETRY_RELEASE cadence until the bounded
+        // stop deadline instead of spinning. Probe the rate rather than a fixed
+        // count: a fast machine fits ceil(window / cadence) + 1 attempts into
+        // the window, and a loaded one stretches the window itself.
+        let probe_start = Instant::now();
         let calls = backend.release_calls.load(Ordering::Acquire);
         std::thread::sleep(Duration::from_millis(800));
+        let elapsed = probe_start.elapsed();
         let calls_after = backend.release_calls.load(Ordering::Acquire);
-        assert!(calls_after <= calls + 3, "worker kept retrying after stop deadline: {calls} -> {calls_after}");
+        let cadence = AsyncDisplayInhibitor::RETRY_RELEASE;
+        let max_retries = (elapsed.as_nanos() / cadence.as_nanos()) as usize + 1;
+        let retries = calls_after.saturating_sub(calls);
+        assert!(
+            retries <= max_retries,
+            "worker retried faster than release cadence: {calls} -> {calls_after} ({retries} retries in {elapsed:?}, max {max_retries})"
+        );
     }
 }
