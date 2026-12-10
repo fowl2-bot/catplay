@@ -366,17 +366,17 @@ impl State {
         self.sequence
     }
     fn release_touch(&mut self) {
-        if let (Some(mut report), Some(handle)) = (self.last_touch.take(), self.handle.as_ref()) {
-            match &mut report {
-                LastTouch::Single(bytes) => {
-                    bytes[0] = 0;
-                    handle.send_hid_report(Instant::now(), &self.hid, bytes);
-                }
-                LastTouch::Multi(bytes) => {
-                    bytes[1] = 0;
-                    bytes[7] = 0;
-                    handle.send_hid_report(Instant::now(), &self.hid, bytes);
-                }
+        let Some(mut report) = self.last_touch.take() else { return; };
+        let Some(handle) = self.handle.as_ref() else { return; };
+        match &mut report {
+            LastTouch::Single(bytes) => {
+                bytes[0] = 0;
+                handle.send_hid_report(Instant::now(), &self.hid, bytes);
+            }
+            LastTouch::Multi(bytes) => {
+                bytes[1] = 0;
+                bytes[7] = 0;
+                handle.send_hid_report(Instant::now(), &self.hid, bytes);
             }
         }
     }
@@ -2423,6 +2423,36 @@ mod tests {
         let mut info = InfoMessageResponse::default();
         block_on(r.on_info(&mut info));
         assert!(info.hid_devices.iter().any(|d| d.uuid == HID_UUID));
+    }
+
+    #[test]
+    fn native_touch_capture_loss_releases_active_contacts_while_mode_stays_frozen() {
+        let d = Desktop::new();
+        let _id = setup_session(&d);
+        let generation = {
+            let mut s = d.0.lock().unwrap();
+            s.multi_advertised = true;
+            s.capture_ready = true;
+            s.configured = true;
+            s.screen = Some(1);
+            s.reset_video();
+            let generation = s.video_generation.unwrap();
+            s.last_touch = Some(LastTouch::Multi(TouchScreenMultiReport([
+                TouchContact { down: true, x: 10, y: 20 },
+                TouchContact { down: true, x: 30, y: 40 },
+            ]).to_bytes()));
+            generation
+        };
+        assert!(d.multitouch_active(generation));
+
+        d.native_touch_capture_ready(false);
+
+        let s = d.0.lock().unwrap();
+        assert!(!s.capture_ready, "capture readiness must be cleared");
+        assert!(s.multi_advertised, "session mode must remain frozen");
+        assert!(s.last_touch.is_none(), "active contacts must be released");
+        drop(s);
+        assert!(!d.multitouch_active(generation));
     }
 
     #[test]

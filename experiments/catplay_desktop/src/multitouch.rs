@@ -2,6 +2,11 @@
 use crate::{Viewport, win_pointer::{PointerEvent, PointerKind, PointerPhase}};
 use catplay_hid::{TouchContact, TouchScreenMultiReport};
 
+/// Mouse fallback for a multi-advertised session: 12-byte report with slot 0 only.
+pub fn mouse_fallback_multi(single: [u8; 5]) -> [u8; 12] {
+    [0, single[0], single[1], single[2], single[3], single[4], 1, 0, 0, 0, 0, 0]
+}
+
 #[derive(Default)]
 pub struct MultiTouch {
     ids: [Option<u32>; 2],
@@ -12,7 +17,7 @@ impl MultiTouch {
     pub fn active(&self) -> bool { self.ids.iter().any(Option::is_some) }
 
     pub fn event(&mut self, viewport: Viewport, event: PointerEvent) -> Option<[u8; 12]> {
-        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen | PointerKind::Mouse) { return None; }
+        if !matches!(event.kind, PointerKind::Touch | PointerKind::Pen) { return None; }
         let existing = self.ids.iter().position(|id| *id == Some(event.id));
         let index = match event.phase {
             PointerPhase::Down => {
@@ -86,5 +91,31 @@ mod tests {
         assert!(t.event(vp(), event(1, PointerPhase::Down, -1.)).is_none());
         assert!(t.event(vp(), event(1, PointerPhase::Update, 200.)).is_none());
         assert!(t.cancel().is_none());
+    }
+
+    #[test]
+    fn mouse_does_not_occupy_native_touch_slots() {
+        let mut t = MultiTouch::default();
+        let mouse = PointerEvent { id: u32::MAX, phase: PointerPhase::Down, x: 100., y: 200., kind: PointerKind::Mouse };
+        assert!(t.event(vp(), mouse).is_none());
+        assert!(!t.active());
+        let first = t.event(vp(), event(700, PointerPhase::Down, 200.)).unwrap();
+        assert_eq!(first[1], 1);
+        let second = t.event(vp(), event(45, PointerPhase::Down, 600.)).unwrap();
+        assert_eq!((second[1], second[7]), (1, 1));
+        assert!(t.event(vp(), PointerEvent { id: u32::MAX, phase: PointerPhase::Update, x: 150., y: 200., kind: PointerKind::Mouse }).is_none());
+        assert_eq!((second[1], second[7]), (1, 1));
+    }
+
+    #[test]
+    fn mouse_fallback_multi_report_is_12_byte_slot0_only() {
+        let single = catplay_hid::TouchScreenSingleReport::new(true, 100, 200).to_bytes();
+        let report = super::mouse_fallback_multi(single);
+        assert_eq!(report.len(), 12);
+        assert_eq!(&report[0..6], &[0, 1, 100, 0, 200, 0]);
+        assert_eq!(&report[6..12], &[1, 0, 0, 0, 0, 0]);
+        let released = super::mouse_fallback_multi(catplay_hid::TouchScreenSingleReport::new(false, 100, 200).to_bytes());
+        assert_eq!(released[1], 0);
+        assert_eq!(released[7], 0);
     }
 }

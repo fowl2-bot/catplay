@@ -1557,6 +1557,18 @@ fn run_source_combined(
                             source.send_multitouch(old, report);
                             pointer_handled = true;
                         }
+                        if let Some(old) = multi_generation {
+                            if let Some(report) = touch.cancel() {
+                                source.send_multitouch(old, crate::multitouch::mouse_fallback_multi(report));
+                                pointer_handled = true;
+                            }
+                        } else {
+                            if let (Some(f), Some(report)) = (shown.as_ref(), touch.cancel()) {
+                                source.send_touch(f.generation, report);
+                                pointer_handled = true;
+                            }
+                            win_active_touch = None;
+                        }
                         multi_touch = crate::multitouch::MultiTouch::default();
                         // Never replay queued physical contacts into another generation.
                         events.clear();
@@ -1565,20 +1577,43 @@ fn run_source_combined(
                     if let Some(g) = next_multi {
                         if reset {
                             if let Some(report) = multi_touch.cancel() { source.send_multitouch(g, report); }
+                            if let Some(report) = touch.cancel() { source.send_multitouch(g, crate::multitouch::mouse_fallback_multi(report)); }
                             pointer_handled = true;
                         }
                         for ev in events {
-                            if ev.phase == crate::win_pointer::PointerPhase::Down && !multi_touch.active() {
-                                // Release mouse fallback before a native contact takes over.
-                                if let Some(report) = touch.cancel() { source.send_touch(g, report); }
+                            match ev.kind {
+                                crate::win_pointer::PointerKind::Touch | crate::win_pointer::PointerKind::Pen => {
+                                    if ev.phase == crate::win_pointer::PointerPhase::Down && !multi_touch.active() {
+                                        // Release mouse fallback before a native contact takes over.
+                                        if let Some(report) = touch.cancel() { source.send_multitouch(g, crate::multitouch::mouse_fallback_multi(report)); }
+                                    }
+                                    if let Some(report) = multi_touch.event(viewport, ev) {
+                                        source.send_multitouch(g, report);
+                                    }
+                                    pointer_handled = true;
+                                }
+                                crate::win_pointer::PointerKind::Mouse => {
+                                    // Mouse cannot occupy native touch slots. Fallback only when no native contacts.
+                                    if multi_touch.active() { pointer_handled = true; continue; }
+                                    let is_down_or_update = matches!(ev.phase, crate::win_pointer::PointerPhase::Down | crate::win_pointer::PointerPhase::Update);
+                                    let report = if matches!(ev.phase, crate::win_pointer::PointerPhase::Cancel) {
+                                        touch.cancel()
+                                    } else {
+                                        touch.update(viewport, is_down_or_update, Some((ev.x, ev.y)), true)
+                                    };
+                                    if let Some(report) = report {
+                                        source.send_multitouch(g, crate::multitouch::mouse_fallback_multi(report));
+                                    }
+                                    if matches!(ev.phase, crate::win_pointer::PointerPhase::Up | crate::win_pointer::PointerPhase::Cancel) {
+                                        let _ = touch.cancel();
+                                    }
+                                    pointer_handled = true;
+                                }
+                                _ => {}
                             }
-                            if let Some(report) = multi_touch.event(viewport, ev) {
-                                source.send_multitouch(g, report);
-                            }
-                            pointer_handled = true;
                         }
                         pointer_handled |= multi_touch.active();
-                        if pointer_handled {
+                        if multi_touch.active() {
                             // Remember physical mouse state without initiating a new contact.
                             let _ = touch.update(viewport, window.get_mouse_down(MouseButton::Left), None, false);
                         }
