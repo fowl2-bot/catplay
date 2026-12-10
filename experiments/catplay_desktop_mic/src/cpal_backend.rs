@@ -4,6 +4,7 @@ use crate::microphone::{
     CaptureError, CaptureGate, CaptureHandoff, MicrophoneConfig, MicrophoneDevice, MicrophoneSource, PcmFormat,
     PcmSampleConverter,
 };
+use crate::stall::StallTracker;
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
 use catplay_carplay::audio::{AudioRecorderControl, AudioStreamBasicDescription, RingProducer};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,6 +15,14 @@ pub struct CpalMicrophoneSource {
     stream: Option<cpal::Stream>,
     gate: Option<CaptureGate>,
     active_converter: Converter,
+    /// Lifecycle epoch for the stall baseline, bumped by start/pause/resume/stop.
+    ///
+    /// `Relaxed` is the minimum sufficient ordering: the epoch publishes no
+    /// data, it only invalidates callback-local timing state. Every bump
+    /// happens while the capture gate excludes callbacks (`Starting`, `Paused`
+    /// or `Closed`), and the next `Running` transition is published under the
+    /// same phase mutex, so a callback that observes `Running` also observes
+    /// the bumped epoch.
     stall_epoch: Arc<AtomicU64>,
 }
 
@@ -293,8 +302,14 @@ fn sample_format_rank(f: cpal::SampleFormat) -> u8 {
 }
 
 /// Process one callback under the per-stream gate. No allocation or blocking
-/// converter lock in the audio callback. A converter failure/stall is terminal:
+/// converter lock in the audio callback. A converter failure is terminal:
 /// silently guessing missing output duration would corrupt phase and timestamps.
+///
+/// A late device callback is handled separately from converter failure: the
+/// missing wall-clock duration is recorded as a bounded timeline gap before
+/// this callback's PCM (see [`crate::stall`]). Gaps are capped at one second
+/// per callback and excess is intentionally truncated; gaps that do not fit in
+/// the ring are carried as debt and published before later PCM.
 #[allow(clippy::too_many_arguments)]
 fn build_stream<T: cpal::SizedSample>(
     device: &cpal::Device,
@@ -324,43 +339,16 @@ fn build_stream<T: cpal::SizedSample>(
     let mut input = vec![0i16; input_samples];
     let boundary_handle = gate.committed_boundary_handle();
     let mut handoff = CaptureHandoff::default();
-    let mut last_end: Option<std::time::Instant> = None;
-    let mut last_epoch = stall_epoch.load(Ordering::Relaxed);
-    let mut last_output_samples: usize = 0;
+    let mut stall = StallTracker::new(stall_epoch.load(Ordering::Relaxed), out_sample_rate, out_channels);
     device.build_input_stream(
         config,
         move |data: &[T], _| {
             let Some(guard) = gate.try_running() else { return; };
-            let epoch = stall_epoch.load(Ordering::Relaxed);
-            if epoch != last_epoch {
-                last_epoch = epoch;
-                last_end = None;
-                last_output_samples = 0;
-            }
-            let now = std::time::Instant::now();
-            if let Some(prev_end) = last_end {
-                let elapsed = now.saturating_duration_since(prev_end);
-                let prev_ns = (last_output_samples as u64)
-                    .saturating_mul(1_000_000_000)
-                    / (out_sample_rate.max(1) as u64 * out_channels.max(1) as u64);
-                let prev_dur = std::time::Duration::from_nanos(prev_ns);
-                let tolerance = std::time::Duration::from_millis(50).max(prev_dur / 2);
-                if elapsed > prev_dur + tolerance {
-                    let missing = elapsed.saturating_sub(prev_dur);
-                    let missing_samples = (missing.as_nanos() as u64)
-                        .saturating_mul(out_sample_rate.max(1) as u64)
-                        .saturating_mul(out_channels.max(1) as u64)
-                        / 1_000_000_000u64;
-                    let cap = (out_sample_rate.max(1) as u64)
-                        .saturating_mul(out_channels.max(1) as u64)
-                        .min(usize::MAX as u64) as usize; // cap at 1s
-                    let gap = (missing_samples.min(cap as u64) as usize) / out_channels.max(1) * out_channels.max(1);
-                    if gap != 0 {
-                        let published = handoff.record_gap(&mut ring, gap, out_channels);
-                        if published != 0 {
-                            control.added_data_to_ring();
-                        }
-                    }
+            let gap = stall.begin(stall_epoch.load(Ordering::Relaxed), std::time::Instant::now());
+            if gap != 0 {
+                let published = handoff.record_gap(&mut ring, gap, out_channels);
+                if published != 0 {
+                    control.added_data_to_ring();
                 }
             }
             let mut peak = 0;
@@ -410,8 +398,7 @@ fn build_stream<T: cpal::SizedSample>(
             } else {
                 guard.publish_peak(peak);
             }
-            last_end = Some(std::time::Instant::now());
-            last_output_samples = produced_samples;
+            stall.end(std::time::Instant::now(), produced_samples);
             drop(guard);
         },
         err_cb,

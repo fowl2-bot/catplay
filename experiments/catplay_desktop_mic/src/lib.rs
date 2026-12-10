@@ -5,6 +5,7 @@
 //! Capture backends are opt-in and must not start before negotiated stream start.
 
 mod microphone;
+mod stall;
 
 #[cfg(feature = "cpal-capture")]
 mod cpal_backend;
