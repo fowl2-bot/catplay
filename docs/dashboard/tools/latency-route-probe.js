@@ -56,16 +56,20 @@
         const list=await media.enumerateDevices();
         if(own!==refreshGeneration)return;
         labels.clear();
+        const counts={audioinput:0,audiooutput:0};
         for(const [node,kind] of [[nodes.inputDevice,'audioinput'],[nodes.outputDevice,'audiooutput']]){
           const previous=node.value;
           node.replaceChildren();
           const add=(id,label)=>{const o=doc.createElement('option');o.value=id;o.textContent=label;node.append(o);};
           add('','System default');
           const choices=list.filter(d=>d.kind===kind&&d.deviceId);
+          counts[kind]=choices.length;
           choices.forEach((d,i)=>{const label=d.label||kind+' '+(i+1);labels.set(d.deviceId,label);add(d.deviceId,label);});
           if(choices.some(d=>d.deviceId===previous))node.value=previous;
         }
-        nodes.deviceStatus.textContent='Device list refreshed; labels may require permission.';
+        nodes.deviceStatus.textContent=counts.audioinput||counts.audiooutput
+          ? 'Device list refreshed ('+counts.audioinput+' input / '+counts.audiooutput+' output choices); labels may require permission.'
+          : 'Device list refreshed; browser default only. Device labels may require permission.';
       } catch {nodes.deviceStatus.textContent='Device enumeration failed.';}
     }
     function applySession(){
@@ -282,6 +286,7 @@
         analyzer.fftSize = 2048;
         const track=tracks[0], settings=track.getSettings?.()||{};
         nodes.trackStatus.textContent='Input: '+(track.label||labels.get(settings.deviceId)||'unknown')+
+          (settings.deviceId ? ' (browser-reported device ID available)' : '')+
           '; rate '+(settings.sampleRate||'unknown')+'; EC '+(settings.echoCancellation??'unknown')+
           '; NS '+(settings.noiseSuppression??'unknown')+'; AGC '+(settings.autoGainControl??'unknown');
         baseline=0;baselineCount=0;hits=0;windows=0;
