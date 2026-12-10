@@ -1,7 +1,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-const KEYFRAME_CACHE_MAGIC: &[u8; 8] = b"CPKFC\x00\x01\x00";
+const KEYFRAME_CACHE_MAGIC: &[u8; 8] = b"CPKFC\x00\x02\x00";
 
 pub struct KeyframeCacheFile {
     path: PathBuf,
@@ -13,6 +13,8 @@ pub struct KeyframeCacheKey {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
+    /// Stable identity of the encoder implementation and effective settings.
+    pub encoder_config: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +147,11 @@ impl KeyframeCacheHeader {
         buf.extend_from_slice(&self.key.width.to_le_bytes());
         buf.extend_from_slice(&self.key.height.to_le_bytes());
         buf.extend_from_slice(&self.key.dpi.to_le_bytes());
+        let encoder_config = self.key.encoder_config.as_bytes();
+        let encoder_config_len =
+            u32::try_from(encoder_config.len()).map_err(|_| KeyframeCacheFileError::InvalidFormat("encoder config identity too large"))?;
+        buf.extend_from_slice(&encoder_config_len.to_le_bytes());
+        buf.extend_from_slice(encoder_config);
         buf.extend_from_slice(&self.sps_pps_len.to_le_bytes());
         Ok(buf)
     }
@@ -155,10 +162,18 @@ impl KeyframeCacheHeader {
         let width = cursor.read_u32()?;
         let height = cursor.read_u32()?;
         let dpi = cursor.read_u32()?;
+        let encoder_config_len = cursor.read_u32()? as usize;
+        let encoder_config = String::from_utf8(cursor.take(encoder_config_len)?.to_vec())?;
         let sps_pps_len = cursor.read_u32()?;
 
         Ok(Self {
-            key: KeyframeCacheKey { hash, width, height, dpi },
+            key: KeyframeCacheKey {
+                hash,
+                width,
+                height,
+                dpi,
+                encoder_config,
+            },
             sps_pps_len,
         })
     }
@@ -223,6 +238,7 @@ mod tests {
             width: 1920,
             height: 720,
             dpi: 160,
+            encoder_config: "x264-carplay-v1:fps=30".to_owned(),
         }
     }
 
@@ -257,6 +273,17 @@ mod tests {
         let err = cache.load(&expected).unwrap_err();
 
         assert!(matches!(err, KeyframeCacheFileError::OutOfDate));
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn returns_out_of_date_when_effective_encoder_changes() {
+        let cache = temp_cache_file("encoder-config");
+        let stored = key();
+        let mut expected = stored.clone();
+        expected.encoder_config = "x264-carplay-v2:fps=30".to_owned();
+        cache.store(&stored, &entry()).unwrap();
+        assert!(matches!(cache.load(&expected), Err(KeyframeCacheFileError::OutOfDate)));
         let _ = std::fs::remove_file(cache.path());
     }
 

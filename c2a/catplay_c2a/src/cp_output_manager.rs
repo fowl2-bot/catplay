@@ -69,6 +69,7 @@ impl CarPlayOutputManager {
             passphrase: config.wifi_network.password,
             bt_cache_file: bt_cache_file.to_str().expect("corrupted file path").into(),
             persist_dir,
+            headunit_video_profiles: config.headunit_video_profiles.clone(),
         };
         let g = ProdGadget::new_with_status(cfg, self.status.clone());
         info!("GadgetManager output configured");

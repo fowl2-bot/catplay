@@ -4,6 +4,8 @@ use serde::Deserialize;
 pub struct AppConfig {
     pub debug: bool,
     pub persist_dir: Option<String>,
+    #[serde(default)]
+    pub headunit_video_profiles: crate::headunit_video_profile::HeadUnitVideoProfiles,
 
     pub mfi: MfiConfig,
     pub bluetooth: BluetoothConfig,

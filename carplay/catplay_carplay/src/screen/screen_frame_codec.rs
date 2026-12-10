@@ -1208,7 +1208,7 @@ mod tests {
 
         let mut encoded = BytesMut::new();
         server
-            .encode(ScreenFrame::config(&config), &mut encoded)
+            .encode(ScreenFrame::config(&config).unwrap(), &mut encoded)
             .unwrap();
         let decoded_config_frame = client.decode(&mut encoded).unwrap().unwrap();
         assert_eq!(decoded_config_frame.header.opcode, ScreenOpCode::VideoConfig);

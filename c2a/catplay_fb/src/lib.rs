@@ -43,4 +43,9 @@ pub type H264FrameBuffer = OpenH264FrameBuffer;
 #[cfg(not(feature = "prefer_openh264"))]
 pub type H264FrameBuffer = X264FrameBuffer;
 
+#[cfg(feature = "prefer_openh264")]
+pub const H264_ENCODER_BACKEND: &str = "openh264";
+#[cfg(not(feature = "prefer_openh264"))]
+pub const H264_ENCODER_BACKEND: &str = "x264";
+
 // pub type H264FrameBuffer = OpenH264FrameBuffer;

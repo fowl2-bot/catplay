@@ -45,6 +45,7 @@ pub struct ProdGadgetConfig {
 
     pub bt_cache_file: String,
     pub persist_dir: Option<PathBuf>,
+    pub headunit_video_profiles: crate::headunit_video_profile::HeadUnitVideoProfiles,
 }
 
 pub struct ProdGadget {
@@ -352,6 +353,7 @@ impl Reconcilable for ProdGadget {
                 self.cfg.persist_dir.clone(),
                 self.cfg.hci.clone(),
                 self.status.clone(),
+                self.cfg.headunit_video_profiles.clone(),
             )
             .await
             {

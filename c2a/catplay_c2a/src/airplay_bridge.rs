@@ -193,10 +193,7 @@ impl AuthenticatedMirrorBridge {
                 let mut wire = Vec::new();
                 let codec = self.codec.as_mut().ok_or(Error::Epoch)?;
                 if !self.configured {
-                    let config_frame = ScreenFrame::config(config);
-                    if config_frame.data.is_empty() {
-                        return Err(Error::Configuration);
-                    }
+                    let config_frame = ScreenFrame::config(config).ok_or(Error::Configuration)?;
                     encode_bounded(codec, config_frame, &mut wire)?;
                 }
                 let picture = ScreenFrame::video_proxied(prepared.frame, 4, self.clock.as_ref()).map_err(|_| Error::Nal)?;

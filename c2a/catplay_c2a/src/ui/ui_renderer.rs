@@ -114,6 +114,8 @@ impl UiRenderer {
             width: self.width as u32,
             height: self.height as u32,
             dpi: self.dpi.round() as u32,
+            // Bump the policy version when effective encoder settings change.
+            encoder_config: format!("{}-carplay-v1:fps={}", catplay_fb::H264_ENCODER_BACKEND, self.fps),
         }
     }
 
