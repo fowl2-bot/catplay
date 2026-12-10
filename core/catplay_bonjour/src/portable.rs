@@ -1131,6 +1131,53 @@ mod imp {
             wait_for_daemon_shutdown(&daemon_handle);
         }
 
+        /// Deterministic repeated start/drop/reconnect sessions. Each cycle
+        /// starts a daemon, attaches owner state (a tracked registration and a
+        /// browse entry), then ends the session either by a fail-closed
+        /// `disable` followed by the last owner dropping, or by the last owner
+        /// dropping alone. Every cycle must shut its daemon down within the
+        /// bounded wait and leave no owner state reachable. Kernel socket
+        /// tables are not read here; the native socket-count gate is separate.
+        #[test]
+        fn repeated_start_drop_reconnect_cycles_shut_down_each_daemon() {
+            for cycle in 0..5 {
+                let Some(daemon) = test_daemon_with_port(0) else { return };
+                let daemon_handle = daemon.clone();
+                let (event_tx, _) = broadcast::channel(16);
+                let meta = lifecycle_meta(
+                    &format!("Cycle{cycle}._carplay-716._tcp.local."),
+                    "_carplay-716._tcp.local.",
+                );
+                let token = crate::backend::registration_token(RegistrationStatus::Active);
+                let registrations = HashMap::from([(
+                    meta.fullname.clone(),
+                    TrackedRegistration::new(meta.clone(), token.clone()),
+                )]);
+                let inner = lifecycle_inner(
+                    Some(daemon),
+                    registrations,
+                    HashMap::new(),
+                    HashSet::from(["_carplay-716._tcp.local.".to_string()]),
+                    event_tx,
+                );
+                let weak = Arc::downgrade(&inner);
+
+                if cycle % 2 == 0 {
+                    inner.disable();
+                    assert_eq!(
+                        crate::backend::status_of(&token),
+                        RegistrationStatus::Closed,
+                        "cycle {cycle}: disable must close the registration"
+                    );
+                    assert!(inner.daemon.lock().unwrap().is_none(), "cycle {cycle}: disable must release the daemon");
+                }
+                drop(inner);
+
+                assert!(weak.upgrade().is_none(), "cycle {cycle}: last owner must be gone");
+                wait_for_daemon_shutdown(&daemon_handle);
+            }
+        }
+
         #[cfg(target_os = "linux")]
         fn count_udp_port_sockets(port: u16) -> usize {
             let needle = format!(":{port:04X}");
@@ -1158,6 +1205,7 @@ mod imp {
         /// interface and never binds the production :5353 port.
         #[cfg(target_os = "linux")]
         #[test]
+        #[ignore = "native socket-count gate (#716): operator-run only; reads kernel UDP tables, not claimed"]
         fn repeated_last_owner_drops_return_native_socket_count_to_baseline() {
             const PORT: u16 = 55353;
             let baseline = count_udp_port_sockets(PORT);
