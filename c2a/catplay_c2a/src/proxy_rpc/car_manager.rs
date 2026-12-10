@@ -960,7 +960,7 @@ impl CarManager {
         }
     }
 
-    fn schedule_alt_screen_setup(&mut self, uuid: Option<String>) {
+    fn schedule_alt_screen_setup(&mut self, source: OutputLease, uuid: Option<String>) {
         info!("Scheduling alt screen SETUP for display {uuid:?}");
 
         let tx = self.car_state.clone();
@@ -969,6 +969,9 @@ impl CarManager {
 
         self.tx_queue.push_back(
             async move {
+                // A SETUP queued behind a phone disconnect must not reach the
+                // car on behalf of the retired phone.
+                if source.retired() { return Ok(()); }
                 warn!("Alt screen SETUP start");
                 match tx.setup_alt_screen(Duration::from_millis(25), uuid).await {
                     Ok(screen) => {
@@ -1090,7 +1093,7 @@ impl CarManager {
                 if let Some(screen) = self.alt_screen.set_iphone_screen(channel, uuid.clone()) {
                     self.schedule_alt_screen_teardown(screen);
                 }
-                self.schedule_alt_screen_setup(uuid);
+                self.schedule_alt_screen_setup(source, uuid);
             }
             TxAdapterAction::NegotiateFeatures { offered, enabled } => {
                 let _ = enabled.send(self.on_negotiate_features(&offered));
@@ -1298,10 +1301,20 @@ impl CarManager {
                     // Send command over USB; blocks with 10s timeout
                     let start = Instant::now();
 
-                    match car.send_command_noresp(&command, TIMEOUT)?.await {
+                    let outcome = match car.send_command_noresp(&command, TIMEOUT) {
+                        Ok(pending) => pending.await,
+                        Err(err) => Err(err),
+                    };
+                    match outcome {
                         Ok(resp) => {
                             info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
                             if !source.retired() { let _ = response.send(resp); }
+                            Ok(())
+                        }
+                        // A failure for a phone that was retired while in flight is
+                        // not a car fault. It must not fail the selected phone's session.
+                        Err(err) if source.retired() => {
+                            warn!("Retired iPhone command failed after disconnect: {err}");
                             Ok(())
                         }
                         Err(err) => {
