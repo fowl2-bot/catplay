@@ -57,7 +57,10 @@ impl HeadUnitVideoProfiles {
                 .iter()
                 .find(|p| p.id == selected)
                 .map(resolved)
-                .unwrap_or_default();
+                .unwrap_or(ResolvedHeadUnitVideoProfile {
+                    codec_limit: CodecLimit::AvcOnly,
+                    ..Default::default()
+                });
         }
         if info.manufacturer.trim().is_empty() || info.model.trim().is_empty() {
             return ResolvedHeadUnitVideoProfile::default();
@@ -153,6 +156,29 @@ mod tests {
                 .resolve(&InfoMessageResponse::default())
                 .codec_limit,
             CodecLimit::AvcOnly
+        );
+    }
+
+    #[test]
+    fn missing_explicit_selection_fails_closed_but_no_selection_defaults_to_auto() {
+        let profiles = HeadUnitVideoProfiles {
+            profiles: vec![avc_profile()],
+            ..Default::default()
+        };
+        assert_eq!(
+            profiles.resolve(&info()).codec_limit,
+            CodecLimit::Auto,
+            "automatic resolution remains the default when no profile was selected"
+        );
+
+        let selected = HeadUnitVideoProfiles {
+            selected: Some("missing-profile".into()),
+            ..profiles
+        };
+        assert_eq!(
+            selected.resolve(&info()).codec_limit,
+            CodecLimit::AvcOnly,
+            "a missing explicitly selected profile must disable HEVC"
         );
     }
 
