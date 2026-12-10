@@ -101,11 +101,18 @@ impl SplitBinding {
             // Claim under the same receiver lock used by recorder setup.
             // Reject another binding without touching its lease or our old slot.
             let mut state = source.0.lock().unwrap();
-            if matches!(state.split_mic_focus, crate::SplitMicFocus::Bound(_)) {
+            if matches!(state.split_mic_focus, crate::SplitMicFocus::Bound(_))
+                || matches!(state.split_audio_focus, crate::SplitAudioFocus::Bound(_))
+            {
                 return Err("receiver already claimed by a split binding".into());
             }
             state.revoke_microphone();
+            state.revoke_split_audio_focus();
             state.split_mic_focus = crate::SplitMicFocus::Bound(None);
+            state.split_audio_focus = crate::SplitAudioFocus::Bound(None);
+            // Bound(None) denies capture/output until an explicit grant, even
+            // when the previous focus was Unmanaged (which allowed both).
+            state.purge_speaker_output();
         }
         self.unbind(pane);
         self.reported_errors[i] = None;
@@ -120,8 +127,12 @@ impl SplitBinding {
     pub fn unbind(&mut self, pane: Pane) {
         self.retire(pane);
         if let Some(slot) = self.slots[index(pane)].take() {
-            // Do not re-enable unmanaged capture after releasing the claim.
-            slot.source.0.lock().unwrap().split_mic_focus = crate::SplitMicFocus::Detached;
+            // Do not re-enable unmanaged capture or speaker output after
+            // releasing the claim.
+            let mut s = slot.source.0.lock().unwrap();
+            s.revoke_split_audio_focus();
+            s.split_mic_focus = crate::SplitMicFocus::Detached;
+            s.split_audio_focus = crate::SplitAudioFocus::Detached;
         }
     }
     fn retire(&mut self, pane: Pane) {
@@ -130,7 +141,9 @@ impl SplitBinding {
             self.dispatch(release);
         }
         if let Some(slot) = &mut self.slots[index(pane)] {
-            slot.source.0.lock().unwrap().revoke_split_mic_focus();
+            let mut s = slot.source.0.lock().unwrap();
+            s.revoke_split_mic_focus();
+            s.revoke_split_audio_focus();
             slot.frame = None;
             slot.pending = None;
             slot.active = None;
@@ -283,6 +296,63 @@ impl SplitBinding {
     pub fn session(&mut self, pane: Pane) -> Option<Session> {
         self.prepare();
         self.router.surface(pane).map(|s| s.session)
+    }
+    /// Explicitly switch speaker output focus. Revocation of every old speaker
+    /// grant is synchronous and precedes any new authorization. This never
+    /// changes receiver protocol main/alt audio visibility, pairing, or
+    /// microphone focus. At most one speaker grant exists (exclusive default).
+    pub fn grant_speaker(&mut self, target: Option<Session>) -> Result<Option<Grant>, &'static str> {
+        self.prepare();
+        if target.is_some_and(|s| !self.router.current(s)) {
+            return Err("stale speaker focus target");
+        }
+        for slot in self.slots.iter().flatten() {
+            slot.source.0.lock().unwrap().revoke_split_audio_focus();
+        }
+        let grant = self.router.grant(Channel::Audio, target)?;
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        let accepted = self.slots[index(grant.session.pane)]
+            .as_ref()
+            .is_some_and(|slot| {
+                let Some(frame) = slot.frame.as_ref().filter(|f| f.session == grant.session) else {
+                    return false;
+                };
+                let mut s = slot.source.0.lock().unwrap();
+                if !s.visible
+                    || !s.configured
+                    || s.screen.is_none()
+                    || s.session.is_none()
+                    || s.video_generation != Some(frame.active.generation)
+                    || s.ownership_epoch != frame.active.epoch
+                {
+                    return false;
+                }
+                let bound = s.bind_split_audio_grant(grant);
+                if !bound {
+                    s.revoke_split_audio_focus();
+                }
+                bound
+            });
+        if !accepted {
+            let _ = self.router.grant(Channel::Audio, None);
+            return Err("speaker focus target unavailable");
+        }
+        Ok(Some(grant))
+    }
+
+    pub fn speaker_grant_valid(&mut self, grant: Grant) -> bool {
+        self.prepare();
+        grant.channel == Channel::Audio
+            && self.router.valid(grant)
+            && self.slots[index(grant.session.pane)]
+                .as_ref()
+                .is_some_and(|slot| {
+                    let s = slot.source.0.lock().unwrap();
+                    matches!(&s.split_audio_focus, crate::SplitAudioFocus::Bound(Some(current)) if *current == grant)
+                        && s.speaker_output_allowed()
+                })
     }
     /// Explicitly switch capture focus. Revocation of every old lease is
     /// synchronous and precedes any new authorization. Neither touch nor
@@ -498,6 +568,7 @@ impl Backend for SplitBinding {
         // even if the caller retains this binding after the window closes.
         // Revoke every focus grant and live lease, but keep receivers bound
         // and leave persistent consent untouched.
+        let _ = self.grant_speaker(None);
         let _ = self.grant_microphone(None);
         SplitBinding::cancel_input(self);
     }

@@ -179,6 +179,13 @@ pub trait PresentationSource: Send + Sync + 'static {
     fn audio_valid(&self, id: u64) -> bool {
         self.audio_format().is_some_and(|f| f.id == id)
     }
+    /// Whether this receiver holds explicit permission to emit speaker output.
+    ///
+    /// This is independent of receiver-local protocol audio ownership,
+    /// microphone capture, and global speaker output ownership held by another
+    /// receiver. The default preserves existing single-source callers; a
+    /// split-screen adapter can override it with its speaker grant.
+    fn speaker_output_owned(&self) -> bool { true }
     /// Atomic playback validity epoch, paired with [`read_pcm`].
     ///
     /// Sources MUST bump this on every ownership change: stream open/close,

@@ -141,6 +141,7 @@ impl SessionOutput {
         // recheck matching + immutable original session epoch before any read/pump
         if self.session_epoch != session_epoch
             || source.audio_format() != Some(fmt)
+            || !source.speaker_output_owned()
             || !source.audio_valid(fmt.id)
             || source.audio_epoch(fmt.id) != session_epoch
         {
@@ -736,7 +737,7 @@ fn pump_loop(
 
     while !failed.load(Ordering::Acquire) {
         // Re-check immutable session epoch BEFORE reading/output.
-        if source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
+        if !source.speaker_output_owned() || source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
             if let Some(conv) = converter.as_mut() { conv.reset(); }
             failed.store(true, Ordering::Release);
             return Err("audio ownership epoch changed; stop/flush pump".to_string());
@@ -744,7 +745,7 @@ fn pump_loop(
         out.fill(0);
         fill_output_i16(source.as_ref(), fmt, &mut converter, session_epoch, &mut out);
         // Re-check again BEFORE writing to helper (no stale queued PCM).
-        if failed.load(Ordering::Acquire) || source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
+        if failed.load(Ordering::Acquire) || !source.speaker_output_owned() || source.audio_epoch(fmt.id) != pump_epoch || !source.audio_valid(fmt.id) {
             if let Some(conv) = converter.as_mut() { conv.reset(); }
             failed.store(true, Ordering::Release);
             return Err("audio ownership epoch changed before output; stop/flush pump".to_string());
@@ -784,30 +785,48 @@ pub fn fill_output_i16(
     session_epoch: u64,
     out: &mut [i16],
 ) {
+    let _ = fill_output_i16_tracking(source, fmt, converter, session_epoch, out);
+}
+
+/// Tracked variant for device callbacks which must silence output produced in
+/// earlier chunks when any chunk's read was refused. Returns `read_refused`.
+pub(crate) fn fill_output_i16_tracking(
+    source: &dyn PresentationSource,
+    fmt: PcmFormat,
+    converter: &mut Option<AudioConverter>,
+    session_epoch: u64,
+    out: &mut [i16],
+) -> bool {
     let dst_channels = converter
         .as_ref()
         .map(|c| c.dst().channels as usize)
         .unwrap_or(fmt.channels as usize);
     if dst_channels == 0 || out.len() % dst_channels != 0 {
         out.fill(0);
-        return;
+        return false;
     }
     let id = fmt.id;
     // A device output belongs to exactly one ownership epoch. A revoked
     // callback must not adopt a later epoch, even if the format ID is unchanged.
     let epoch = session_epoch;
-    if source.audio_epoch(id) != epoch || !source.audio_valid(id)
+    if !source.speaker_output_owned() || source.audio_epoch(id) != epoch || !source.audio_valid(id)
         || source.audio_epoch(id) != epoch {
         invalidate_output(source, id, converter, out, epoch);
-        return;
+        return false;
     }
     let Some(conv) = converter.as_mut() else {
-        if !source.read_pcm_epoch(fmt.id, epoch, out) || source.audio_epoch(fmt.id) != epoch || !source.audio_valid(fmt.id) { out.fill(0); }
+        let read_refused = !source.read_pcm_epoch(fmt.id, epoch, out);
+        if read_refused
+            || !source.speaker_output_owned()
+            || source.audio_epoch(fmt.id) != epoch
+            || !source.audio_valid(fmt.id)
+        { out.fill(0); }
         else { apply_output_gain(out, source.playback_volume()); }
-        return;
+        return read_refused;
     };
     let dst_frames = out.len() / dst_channels;
     let mut produced = 0usize;
+    let mut read_refused = false;
     while produced < dst_frames {
         let remaining = dst_frames - produced;
         let out_off = produced * dst_channels;
@@ -848,11 +867,12 @@ pub fn fill_output_i16(
             // Refused epoch-tagged read: never convert stale/partial input.
             // Reset resampler carry only when ownership actually changed;
             // deliberate lock contention must not discard converter state.
-            // Remainder is silence; the final fence below zeroes the whole
-            // buffer if ownership changed during the callback.
-            if source.audio_epoch(id) != epoch || !source.audio_valid(id) {
+            // Output for this callback is silent; reset only when ownership
+            // changed during it, never on mere contention.
+            if !source.speaker_output_owned() || source.audio_epoch(id) != epoch || !source.audio_valid(id) {
                 conv.reset();
             }
+            read_refused = true;
             out[out_off..].fill(0);
             break;
         }
@@ -867,12 +887,17 @@ pub fn fill_output_i16(
             break;
         }
     }
-    // Recheck atomic epoch + validity immediately before emitting output.
-    if source.audio_epoch(id) != epoch || !source.audio_valid(id) {
+    // Recheck speaker permission + atomic epoch + validity before emitting.
+    if !source.speaker_output_owned() || source.audio_epoch(id) != epoch || !source.audio_valid(id) {
         invalidate_output(source, id, converter, out, epoch);
+    } else if read_refused {
+        // Contention/refused reads produce silence for this callback, without
+        // exposing partial or already-accepted output from earlier chunks.
+        out.fill(0);
     } else {
         apply_output_gain(out, source.playback_volume());
     }
+    read_refused
 }
 
 fn apply_output_gain(out: &mut [i16], volume: u8) {
@@ -1533,6 +1558,181 @@ mod tests {
             fill_output_i16(&src, fmt, &mut converter, 5, &mut out);
             assert!(src.reads.load(Ordering::SeqCst) > reads);
         }
+    }
+
+    struct ReadRefusedAfterOneSource {
+        reads: AtomicU64,
+    }
+
+    impl PresentationSource for ReadRefusedAfterOneSource {
+        fn pop_video(&self) -> Option<(std::time::Instant, crate::Frame)> { None }
+        fn is_current(&self, _: u64) -> bool { true }
+        fn decoder_failed(&self, _: u64) {}
+        fn send_touch(&self, _: u64, _: [u8; 5]) -> bool { false }
+        fn audio_format(&self) -> Option<PcmFormat> { Some(PcmFormat { id: 1, rate: 48000, channels: 1 }) }
+        fn read_pcm(&self, _id: u64, out: &mut [i16]) { out.fill(1000); }
+        fn read_pcm_epoch(&self, _id: u64, _epoch: u64, out: &mut [i16]) -> bool {
+            let call = self.reads.fetch_add(1, Ordering::SeqCst);
+            if call == 0 { out.fill(1000); true }
+            else { out.fill(0); false }
+        }
+        fn audio_valid(&self, _id: u64) -> bool { true }
+        fn audio_epoch(&self, _id: u64) -> u64 { 1 }
+        fn speaker_output_owned(&self) -> bool { true }
+        fn display_size(&self) -> (u16, u16) { (1, 1) }
+    }
+
+    #[test]
+    fn read_refused_after_accepted_chunk_silences_whole_callback_without_resetting_for_mere_contention() {
+        let src = ReadRefusedAfterOneSource { reads: AtomicU64::new(0) };
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let mut converter = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(48000, 1)).unwrap());
+        let mut out = vec![99i16; 8192];
+        assert!(fill_output_i16_tracking(&src, fmt, &mut converter, 1, &mut out));
+        assert!(out.iter().all(|&v| v == 0));
+        assert!(converter.is_some(), "mere read contention discarded converter");
+    }
+
+    #[test]
+    fn concurrent_speaker_revocation_during_read_silences_whole_callback() {
+        use std::sync::{Arc, Barrier, atomic::{AtomicBool, Ordering as AtomicOrdering}};
+
+        struct BlockingSource {
+            owned: Arc<AtomicBool>,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            fmt: PcmFormat,
+        }
+        impl PresentationSource for BlockingSource {
+            fn pop_video(&self) -> Option<(std::time::Instant, crate::Frame)> { None }
+            fn is_current(&self, _: u64) -> bool { true }
+            fn decoder_failed(&self, _: u64) {}
+            fn send_touch(&self, _: u64, _: [u8; 5]) -> bool { false }
+            fn audio_format(&self) -> Option<PcmFormat> { Some(self.fmt) }
+            fn read_pcm(&self, _id: u64, out: &mut [i16]) { out.fill(1234); }
+            fn read_pcm_epoch(&self, _id: u64, _epoch: u64, out: &mut [i16]) -> bool {
+                // Deterministic concurrency: the callback is provably inside
+                // the read when the revoker clears permission.
+                out.fill(1234);
+                self.entered.wait();
+                self.release.wait();
+                true
+            }
+            fn audio_valid(&self, _id: u64) -> bool { true }
+            fn audio_epoch(&self, _id: u64) -> u64 { 1 }
+            fn speaker_output_owned(&self) -> bool { self.owned.load(AtomicOrdering::SeqCst) }
+            fn display_size(&self) -> (u16, u16) { (1, 1) }
+        }
+
+        let owned = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let fmt = PcmFormat { id: 1, rate: 48000, channels: 1 };
+        let src = BlockingSource {
+            owned: owned.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+            fmt,
+        };
+        let revoker = std::thread::spawn(move || {
+            entered.wait();
+            owned.store(false, AtomicOrdering::SeqCst);
+            release.wait();
+        });
+        let mut converter = Some(AudioConverter::new(AudioSpec::new(48000, 1), AudioSpec::new(48000, 1)).unwrap());
+        let mut out = [99i16; 16];
+        fill_output_i16(&src, fmt, &mut converter, 1, &mut out);
+        revoker.join().unwrap();
+        assert!(out.iter().all(|&v| v == 0), "revocation during callback leaked output");
+        assert_eq!(converter.as_ref().unwrap().carry_frames(), 0, "revocation retained converter carry");
+    }
+
+    struct CrossInstanceSource {
+        marker: i16,
+        epoch: AtomicU64,
+        valid: AtomicU64,
+        speaker_output_owned: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    impl CrossInstanceSource {
+        fn new(marker: i16) -> Self {
+            Self {
+                marker,
+                epoch: AtomicU64::new(1),
+                valid: AtomicU64::new(1),
+                speaker_output_owned: AtomicU64::new(0),
+                reads: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl PresentationSource for CrossInstanceSource {
+        fn pop_video(&self) -> Option<(std::time::Instant, crate::Frame)> { None }
+        fn is_current(&self, _: u64) -> bool { true }
+        fn decoder_failed(&self, _: u64) {}
+        fn send_touch(&self, _: u64, _: [u8; 5]) -> bool { false }
+        fn audio_format(&self) -> Option<PcmFormat> { Some(PcmFormat { id: 9, rate: 48000, channels: 1 }) }
+        fn read_pcm(&self, _id: u64, out: &mut [i16]) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            out.fill(self.marker);
+        }
+        fn read_pcm_epoch(&self, id: u64, epoch: u64, out: &mut [i16]) -> bool {
+            if self.audio_epoch(id) != epoch || !self.audio_valid(id) { out.fill(0); return false; }
+            self.read_pcm(id, out);
+            true
+        }
+        fn audio_valid(&self, id: u64) -> bool { id == 9 && self.valid.load(Ordering::SeqCst) == 1 }
+        fn audio_epoch(&self, _id: u64) -> u64 { self.epoch.load(Ordering::SeqCst) }
+        fn speaker_output_owned(&self) -> bool { self.speaker_output_owned.load(Ordering::SeqCst) == 1 }
+        fn display_size(&self) -> (u16, u16) { (1, 1) }
+    }
+
+    #[test]
+    fn cross_instance_same_ids_epochs_and_stale_grants_stay_isolated() {
+        let a = CrossInstanceSource::new(1111);
+        let b = CrossInstanceSource::new(2222);
+        let fmt = PcmFormat { id: 9, rate: 48000, channels: 1 };
+        let mut converter = None;
+        let mut out = [0i16; 16];
+        // Both receivers intentionally expose overlapping numeric stream id,
+        // epoch and format. Speaker permission itself is independent per grant.
+        a.speaker_output_owned.store(1, Ordering::SeqCst);
+        fill_output_i16(&a, fmt, &mut converter, 1, &mut out);
+        assert!(out.iter().all(|&v| v == 1111));
+        assert_eq!(a.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(b.reads.load(Ordering::SeqCst), 0);
+
+        // Replacement receiver has identical numeric id + epoch. A loses its
+        // independent grant, B receives its own; old A callbacks cannot read B.
+        a.speaker_output_owned.store(0, Ordering::SeqCst);
+        b.speaker_output_owned.store(1, Ordering::SeqCst);
+        let a_reads = a.reads.load(Ordering::SeqCst);
+        out.fill(99);
+        fill_output_i16(&a, fmt, &mut converter, 1, &mut out); // stale A callback
+        assert!(out.iter().all(|&v| v == 0));
+        assert_eq!(a.reads.load(Ordering::SeqCst), a_reads);
+        assert_eq!(b.reads.load(Ordering::SeqCst), 0, "old callback read replacement");
+
+        // The actual B callback is separately tagged for B's own epoch and
+        // reads only B; B does not inherit A's pending output/converter.
+        let mut b_converter = None;
+        fill_output_i16(&b, fmt, &mut b_converter, 1, &mut out);
+        assert!(out.iter().all(|&v| v == 2222));
+        assert_eq!(b.reads.load(Ordering::SeqCst), 1);
+
+        // A/B/A: stale A grant cannot revive merely because numeric ids match.
+        let b_reads = b.reads.load(Ordering::SeqCst);
+        b.speaker_output_owned.store(0, Ordering::SeqCst);
+        a.speaker_output_owned.store(1, Ordering::SeqCst);
+        // In real replacement/regrant, receiver incarnation or local epoch
+        // advances. Model that fence rather than relying on numeric id equality.
+        a.epoch.fetch_add(1, Ordering::SeqCst);
+        out.fill(99);
+        fill_output_i16(&a, fmt, &mut converter, 1, &mut out); // old A callback
+        assert!(out.iter().all(|&v| v == 0));
+        assert_eq!(a.reads.load(Ordering::SeqCst), a_reads);
+        assert_eq!(b.reads.load(Ordering::SeqCst), b_reads);
     }
 
     #[test]

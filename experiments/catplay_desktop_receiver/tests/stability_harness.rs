@@ -1284,3 +1284,253 @@ fn split_microphone_focus_fences_real_recorder_leases() {
     assert!(control.is_failed());
     assert!(open(&mut b, format).is_err());
 }
+
+#[test]
+fn split_speaker_focus_fences_two_real_receivers_and_leaves_mic_and_protocol_intact() {
+    use catplay_carplay::audio::{
+        AudioPlayerEvent, AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent,
+        AudioStreamBasicDescription, RingBuffer,
+    };
+    use catplay_desktop::{split::Pane, split_window::Backend};
+    use catplay_desktop_mic::{MicrophoneConfig, MicrophonePermission, SyntheticMicrophoneSource};
+    use catplay_desktop_receiver::{Desktop, split_binding::SplitBinding};
+
+    fn source() -> Desktop {
+        Desktop::with_microphone_source(MicrophonePermission::grant_user_consent(), || {
+            (
+                MicrophoneConfig::default(),
+                SyntheticMicrophoneSource::new(),
+            )
+        })
+    }
+    fn keyframe() -> (Vec<u8>, Vec<u8>) {
+        let mut encoder = SyntheticEncoder::new().unwrap();
+        encoder.request_keyframe();
+        let packet = encoder.next_packet(1, 1).unwrap().unwrap();
+        let (cfg, slice, key) = split_annex_b_for_airplay(&packet.annex_b);
+        assert!(key && !cfg.is_empty() && !slice.is_empty());
+        (cfg, slice)
+    }
+    fn feed(screen: &mut dyn ScreenReceiverSink, slice: &[u8]) {
+        block_on(screen.process_frame(EncodedVideoFrame {
+            pts: Pts(Instant::now()),
+            width: SYNTH_WIDTH as u32,
+            height: SYNTH_HEIGHT as u32,
+            data: BytesMut::from(slice),
+            config: None,
+            nal_offsets: None,
+            is_keyframe: None,
+            header_buf: BytesMut::new(),
+            chacha_tag_buf: BytesMut::new(),
+        }))
+        .unwrap();
+    }
+    fn screen(h: &mut Harness) -> Box<dyn ScreenReceiverSink> {
+        let mut mode = AirPlayModeState::default();
+        mode.screen = ResourceState::ControllerHas;
+        mode.main_audio = ResourceState::ControllerHas;
+        block_on(h.receiver.on_modes(&mode));
+        h.advertise_info();
+        let (cfg, slice) = keyframe();
+        let mut screen = h.open_screen(SYNTH_WIDTH as u32, SYNTH_HEIGHT as u32, cfg);
+        feed(screen.as_mut(), &slice);
+        screen
+    }
+    fn settle(binding: &mut SplitBinding) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let now = Instant::now() + Duration::from_millis(500);
+        loop {
+            let [a, b] = binding.poll(now);
+            a.unwrap();
+            b.unwrap();
+            if !binding.decoding(Pane::A) && !binding.decoding(Pane::B) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    fn open_mic(
+        h: &mut Harness,
+        format: AudioStreamBasicDescription,
+    ) -> Result<AudioRecorderBox<i16>, RtspError> {
+        block_on(h.receiver.open_microphone(
+            StreamType::MainAudio,
+            AudioType::SpeechRecognition,
+            format,
+        ))
+    }
+    fn start_mic(
+        mic: &mut AudioRecorderBox<i16>,
+        format: AudioStreamBasicDescription,
+    ) -> AudioRecorderControl {
+        let (ring, _consumer) = RingBuffer::spsc(64);
+        let control = AudioRecorderControl::default();
+        mic.init(ring, format, control.clone()).unwrap();
+        mic.on_event(AudioRecorderEvent::Start);
+        assert!(control.is_running());
+        control
+    }
+    fn protocol(d: &Desktop) -> (bool, bool, Option<u64>, bool, bool) {
+        let o = PresentationSource::lab_observation(d).unwrap().session;
+        (
+            o.main_owned,
+            o.alt_owned,
+            o.generation,
+            o.connected,
+            o.reconnect_required,
+        )
+    }
+
+    let format = AudioStreamBasicDescription::fill_pcm(48000, 16, 16, 2, false);
+    let mic_format = AudioStreamBasicDescription::fill_pcm(16000, 16, 16, 1, false);
+    let mut a = Harness::attach(source());
+    let mut b = Harness::attach(source());
+    let mut binding = SplitBinding::default();
+    binding.bind(Pane::A, a.desktop.clone()).unwrap();
+    binding.bind(Pane::B, b.desktop.clone()).unwrap();
+    let mut screen_a = screen(&mut a);
+    let screen_b = screen(&mut b);
+    settle(&mut binding);
+    let sa = binding.session(Pane::A).unwrap();
+    let sb = binding.session(Pane::B).unwrap();
+
+    // Two live duplex main streams. Both receivers run the same local sequence,
+    // so their numeric output ids intentionally overlap.
+    let open_duplex = |h: &mut Harness| {
+        let mut player = block_on(h.receiver.open_audio(
+            Duration::ZERO,
+            StreamType::MainAudio,
+            AudioType::SpeechRecognition,
+            AudioFormat::PCM_48000_STEREO,
+            format,
+            true,
+        ))
+        .unwrap();
+        let (producer, consumer) = RingBuffer::<i16>::spsc(4096);
+        player.init(consumer, format).unwrap();
+        player.on_event(AudioPlayerEvent::Start);
+        (player, producer)
+    };
+    let (mut player_a, mut prod_a) = open_duplex(&mut a);
+    let (mut player_b, mut prod_b) = open_duplex(&mut b);
+    let (id_a, _) = a.desktop.audio_format().unwrap();
+    let (id_b, _) = b.desktop.audio_format().unwrap();
+    assert_eq!(id_a, id_b, "test requires overlapping numeric stream ids");
+    let mut out = [7i16; 8];
+
+    // No implicit speaker grant from protocol audio ownership.
+    prod_a.write(&[1000; 8]);
+    prod_b.write(&[2000; 8]);
+    let epoch_a = a.desktop.audio_epoch(id_a);
+    assert!(!PresentationSource::read_pcm_epoch(&a.desktop, id_a, epoch_a, &mut out));
+    assert_eq!(out, [0; 8]);
+
+    // Speaker focus is exclusive and never mutates protocol/pairing state.
+    let protocol_a = protocol(&a.desktop);
+    let ga = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+    assert!(binding.speaker_grant_valid(ga));
+    assert_eq!(protocol_a, protocol(&a.desktop), "speaker focus mutated protocol state");
+    assert!(PresentationSource::speaker_output_owned(&a.desktop));
+    assert!(!PresentationSource::speaker_output_owned(&b.desktop));
+    let epoch_a = a.desktop.audio_epoch(id_a);
+    prod_a.write(&[1000; 8]);
+    assert!(PresentationSource::read_pcm_epoch(&a.desktop, id_a, epoch_a, &mut out));
+    assert!(out.iter().any(|&v| v != 0));
+    let epoch_b = b.desktop.audio_epoch(id_b);
+    out = [7; 8];
+    assert!(!PresentationSource::read_pcm_epoch(&b.desktop, id_b, epoch_b, &mut out));
+    assert_eq!(out, [0; 8]);
+
+    // Move the exclusive grant. Queued A output is invalidated synchronously;
+    // an old A callback can never consume B's ring even with equal numeric ids.
+    prod_a.write(&[1500; 8]);
+    let stale_epoch_a = a.desktop.audio_epoch(id_a);
+    let gb = binding.grant_speaker(Some(sb)).unwrap().unwrap();
+    assert!(!binding.speaker_grant_valid(ga));
+    assert!(binding.speaker_grant_valid(gb));
+    out = [7; 8];
+    assert!(!PresentationSource::read_pcm_epoch(&a.desktop, id_a, stale_epoch_a, &mut out));
+    assert_eq!(out, [0; 8]);
+    prod_b.write(&[2000; 8]);
+    let epoch_b = b.desktop.audio_epoch(id_b);
+    assert!(PresentationSource::read_pcm_epoch(&b.desktop, id_b, epoch_b, &mut out));
+    assert!(out.iter().any(|&v| v != 0));
+
+    // A/B/A: the old A grant and callback stay dead after regranting A.
+    let ga2 = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+    assert_ne!(ga, ga2);
+    assert!(!binding.speaker_grant_valid(gb));
+    prod_a.write(&[3000; 8]);
+    let fresh_epoch_a = a.desktop.audio_epoch(id_a);
+    out = [7; 8];
+    assert!(!PresentationSource::read_pcm_epoch(&a.desktop, id_a, stale_epoch_a, &mut out));
+    assert_eq!(out, [0; 8]);
+    assert!(PresentationSource::read_pcm_epoch(&a.desktop, id_a, fresh_epoch_a, &mut out));
+    assert!(out.iter().any(|&v| v != 0));
+
+    // Speaker and microphone grants stay independent on the same receivers.
+    let gm = binding.grant_microphone(Some(sb)).unwrap().unwrap();
+    assert!(binding.speaker_grant_valid(ga2));
+    let mut mic_b = open_mic(&mut b, mic_format).unwrap();
+    let control_b = start_mic(&mut mic_b, mic_format);
+    let gb2 = binding.grant_speaker(Some(sb)).unwrap().unwrap();
+    assert!(!binding.speaker_grant_valid(ga2));
+    assert!(binding.speaker_grant_valid(gb2));
+    assert!(binding.microphone_grant_valid(gm));
+    assert!(control_b.is_running(), "speaker regrant revoked microphone");
+    let gm2 = binding.grant_microphone(Some(sa)).unwrap().unwrap();
+    assert!(control_b.is_failed(), "microphone switch did not revoke old lease");
+    assert!(binding.speaker_grant_valid(gb2), "microphone switch revoked speaker");
+    assert!(binding.microphone_grant_valid(gm2));
+
+    // A decoder failure fences both focus channels for that receiver before
+    // the next UI poll.
+    let ga3 = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+    let current_a = binding.session(Pane::A).unwrap();
+    a.desktop.decoder_failed(current_a.generation);
+    assert!(!binding.speaker_grant_valid(ga3));
+    assert!(!binding.microphone_grant_valid(gm2));
+    out = [7; 8];
+    assert!(!PresentationSource::read_pcm_epoch(
+        &a.desktop,
+        id_a,
+        a.desktop.audio_epoch(id_a),
+        &mut out
+    ));
+    assert_eq!(out, [0; 8]);
+
+    // Recover, then prove removal/replacement requires a fresh incarnation and
+    // an explicit new grant; old sessions and grants never become valid again.
+    let (_, slice) = keyframe();
+    feed(screen_a.as_mut(), &slice);
+    settle(&mut binding);
+    let sa2 = binding.session(Pane::A).unwrap();
+    assert_ne!(sa2.incarnation, current_a.incarnation);
+    assert!(binding.grant_speaker(Some(current_a)).is_err());
+    let ga4 = binding.grant_speaker(Some(sa2)).unwrap().unwrap();
+    binding.unbind(Pane::A);
+    assert!(!binding.speaker_grant_valid(ga4));
+    assert!(!PresentationSource::speaker_output_owned(&a.desktop));
+    binding.bind(Pane::A, a.desktop.clone()).unwrap();
+    let (_, slice) = keyframe();
+    feed(screen_a.as_mut(), &slice);
+    settle(&mut binding);
+    let sa3 = binding.session(Pane::A).unwrap();
+    assert_ne!(sa3.incarnation, sa2.incarnation);
+    assert!(binding.grant_speaker(Some(sa2)).is_err());
+    let ga5 = binding.grant_speaker(Some(sa3)).unwrap().unwrap();
+    assert!(binding.speaker_grant_valid(ga5));
+
+    // Terminal presenter exit revokes synchronously while receivers stay
+    // bound and persistent microphone consent is untouched.
+    Backend::finish(&mut binding);
+    assert!(!binding.speaker_grant_valid(ga5));
+    assert!(!PresentationSource::speaker_output_owned(&a.desktop));
+    assert!(a.desktop.microphone_enabled());
+    assert!(open_mic(&mut a, mic_format).is_err());
+
+    player_a.on_event(AudioPlayerEvent::Stop);
+    player_b.on_event(AudioPlayerEvent::Stop);
+    let _ = (screen_b, prod_b);
+}

@@ -104,6 +104,7 @@ impl PresentationSource for VolumeSource {
     fn audio_validity_epoch(&self, id: u64) -> Option<u64> { self.inner.audio_validity_epoch(id) }
     fn audio_epoch(&self, id: u64) -> u64 { self.inner.audio_epoch(id) }
     fn audio_valid(&self, id: u64) -> bool { self.inner.audio_valid(id) }
+    fn speaker_output_owned(&self) -> bool { self.inner.speaker_output_owned() }
     fn display_size(&self) -> (u16, u16) { self.inner.display_size() }
     fn active_view_rect(&self) -> Option<ViewRect> { self.inner.active_view_rect() }
     fn active_display(&self) -> Option<(u16, u16, u32)> { self.inner.active_display() }
@@ -132,7 +133,7 @@ impl Output {
         match self {
             Self::Cpal { stream, session_epoch: prepared_epoch, .. } => {
                 if *prepared_epoch != session_epoch || source.audio_epoch(fmt.id) != session_epoch
-                    || source.audio_format() != Some(fmt) || !source.audio_valid(fmt.id) {
+                    || source.audio_format() != Some(fmt) || !source.speaker_output_owned() || !source.audio_valid(fmt.id) {
                     return Err("audio ownership changed before CPAL activation".into());
                 }
                 // dormant CPAL built earlier; no reads until now
@@ -270,8 +271,8 @@ fn select_output_config(device: &cpal::Device, src: AudioSpec) -> Result<Selecte
 
 const CALLBACK_SCRATCH_FRAMES: usize = 4096;
 
-fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, session_epoch: u64, out: &mut [i16]) {
-    crate::audio_session::fill_output_i16(source, fmt, converter, session_epoch, out)
+fn fill_i16_output(source: &dyn PresentationSource, fmt: PcmFormat, converter: &mut Option<AudioConverter>, session_epoch: u64, out: &mut [i16]) -> bool {
+    crate::audio_session::fill_output_i16_tracking(source, fmt, converter, session_epoch, out)
 }
 
 fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session_epoch: u64, device_name: Option<&str>) -> Result<Output, Box<dyn Error>> {
@@ -325,7 +326,16 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
                     if diag_latency {
                         callback_count_i16.fetch_add(1, Ordering::Relaxed);
                     }
-                    fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, out);
+                    let read_refused = fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, out);
+                    // Whole-buffer final fence: revocation during this callback
+                    // silences earlier samples as well as the current chunk.
+                    let output_revoked = !source.speaker_output_owned() || source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id);
+                    if read_refused || output_revoked {
+                        out.fill(0);
+                        if output_revoked {
+                            if let Some(c) = converter.as_mut() { c.reset(); }
+                        }
+                    }
                 },
                 err,
                 None,
@@ -339,19 +349,22 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
                     if diag_latency {
                         callback_count_f32.fetch_add(1, Ordering::Relaxed);
                     }
+                    let mut read_refused = false;
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
+                        read_refused |= fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = f32::from(*s) / 32768.0;
                         }
                     }
-                    // Whole-buffer final fence (review263): a revocation that
-                    // lands mid-callback must silence EARLIER chunks too, not
-                    // only the chunk being filled.
-                    if source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id) {
+                    // Whole-buffer final fence (review263): a revocation or
+                    // refused read anywhere must silence EARLIER chunks too.
+                    let output_revoked = !source.speaker_output_owned() || source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id);
+                    if read_refused || output_revoked {
                         out.fill(0.0);
-                        if let Some(c) = converter.as_mut() { c.reset(); }
+                        if output_revoked {
+                            if let Some(c) = converter.as_mut() { c.reset(); }
+                        }
                     }
                 },
                 err,
@@ -366,18 +379,22 @@ fn open_cpal_output(source: Arc<dyn PresentationSource>, fmt: PcmFormat, session
                     if diag_latency {
                         callback_count_u16.fetch_add(1, Ordering::Relaxed);
                     }
+                    let mut read_refused = false;
                     for part in out.chunks_mut(i16_scratch.len()) {
                         let buf = &mut i16_scratch[..part.len()];
-                        fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
+                        read_refused |= fill_i16_output(source.as_ref(), fmt, &mut converter, session_epoch, buf);
                         for (o, s) in part.iter_mut().zip(buf.iter()) {
                             *o = (i32::from(*s) + 32768) as u16;
                         }
                     }
                     // Whole-buffer final fence (review263): silence is 32768
-                    // for unsigned samples; revoked mid-callback zeroes all.
-                    if source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id) {
+                    // for unsigned samples; revocation or read refusal clears all.
+                    let output_revoked = !source.speaker_output_owned() || source.audio_epoch(fmt.id) != session_epoch || !source.audio_valid(fmt.id);
+                    if read_refused || output_revoked {
                         out.fill(32768);
-                        if let Some(c) = converter.as_mut() { c.reset(); }
+                        if output_revoked {
+                            if let Some(c) = converter.as_mut() { c.reset(); }
+                        }
                     }
                 },
                 err,
@@ -523,6 +540,9 @@ struct PendingAudio {
     tag_fmt: PcmFormat,
     tag_epoch: u64,
     cancelling: bool,
+    /// Exact receiver instance which opened this output; numeric stream ids and
+    /// epochs are only unique within a receiver incarnation.
+    source: Arc<dyn PresentationSource>,
 }
 
 struct AudioController {
@@ -535,6 +555,8 @@ struct AudioController {
     next_retry_at: Option<Instant>,
     epoch_seen: u64,
     revoked: bool,
+    /// Exact source instance currently associated with output/startup.
+    source_seen: Option<Arc<dyn PresentationSource>>,
     /// Off-UI opener. Production uses `open_audio_cancellable`; tests inject an
     /// offline fake so no audio device is opened.
     open: AudioOpener,
@@ -554,6 +576,7 @@ impl AudioController {
             next_retry_at: None,
             epoch_seen: 0,
             revoked: false,
+            source_seen: None,
             open: open_audio_cancellable,
         }
     }
@@ -618,10 +641,17 @@ impl AudioController {
             self.cancel_pending();
             self.stop_flush_output();
             self.audio_format = None;
+            self.source_seen = None;
             return;
         }
-        // Format change cancels in-flight startup + flushes output.
-        if fmt_key != self.audio_format {
+        // Source replacement or format change cancels in-flight startup and
+        // flushes output. Numeric ids/epochs are scoped to an exact source
+        // instance; matching ids never transfer old output.
+        let source_changed = match self.source_seen.as_ref() {
+            Some(old) => !Arc::ptr_eq(old, source),
+            None => self.output.is_some() || self.pending.is_some(),
+        };
+        if source_changed || fmt_key != self.audio_format {
             self.cancel_pending();
             self.stop_flush_output();
             self.audio_format = fmt_key;
@@ -633,9 +663,12 @@ impl AudioController {
         let Some(fmt) = fmt_key else {
             self.cancel_pending();
             self.stop_flush_output();
+            self.source_seen = None;
             return;
         };
-        let valid = source.audio_valid(fmt.id);
+        self.source_seen = Some(source.clone());
+        let speaker_output_owned = source.speaker_output_owned();
+        let valid = speaker_output_owned && source.audio_valid(fmt.id);
         let epoch = source.audio_epoch(fmt.id);
         if !valid {
             self.invalidate();
@@ -662,15 +695,17 @@ impl AudioController {
                     let p = self.pending.take().unwrap();
                     if crate::diagnostics::audio() { eprintln!("[catplay-audio] open ready: fmt={:?} tag_epoch={} epoch_seen={}", p.tag_fmt, p.tag_epoch, self.epoch_seen); }
                     // No pump until the controller accepts the matching format and epoch.
-                    let still_matches = pending_matches(
-                        &p,
-                        fmt,
-                        self.audio_format,
-                        source.audio_format(),
-                        source.audio_valid(p.tag_fmt.id),
-                        source.audio_epoch(p.tag_fmt.id),
-                        self.epoch_seen,
-                    );
+                    let still_matches = Arc::ptr_eq(&p.source, source)
+                        && pending_matches(
+                            &p,
+                            fmt,
+                            self.audio_format,
+                            source.audio_format(),
+                            source.audio_valid(p.tag_fmt.id),
+                            source.audio_epoch(p.tag_fmt.id),
+                            self.epoch_seen,
+                        )
+                        && source.speaker_output_owned();
                     if still_matches {
                         // Activate only after matching acceptance; activation rechecks the epoch.
                         let mut o = o;
@@ -757,7 +792,7 @@ impl AudioController {
             });
         match spawned {
             Ok(_) => {
-                self.pending = Some(PendingAudio { rx, cancel, tag_fmt, tag_epoch, cancelling: false });
+                self.pending = Some(PendingAudio { rx, cancel, tag_fmt, tag_epoch, cancelling: false, source: source.clone() });
             }
             Err(e) => {
                 self.schedule_retry(std::time::Instant::now(), &format!("spawn worker: {e}"));
@@ -2470,8 +2505,17 @@ mod audio_controller_tests {
     fn fmt(id: u64) -> PcmFormat { PcmFormat { id, rate: 48000, channels: 2 } }
 
     fn pending(tag_fmt: PcmFormat, tag_epoch: u64) -> (PendingAudio, std::sync::mpsc::Sender<AudioOpenMsg>) {
+        let source: Arc<dyn PresentationSource> = Arc::new(Src {
+            epoch: AtomicU64::new(tag_epoch),
+            valid: true,
+            fmt: Some(tag_fmt),
+        });
+        pending_for_source(source, tag_fmt, tag_epoch)
+    }
+
+    fn pending_for_source(source: Arc<dyn PresentationSource>, tag_fmt: PcmFormat, tag_epoch: u64) -> (PendingAudio, std::sync::mpsc::Sender<AudioOpenMsg>) {
         let (tx, rx) = std::sync::mpsc::channel::<AudioOpenMsg>();
-        let p = PendingAudio { rx, cancel: Arc::new(AtomicBool::new(false)), tag_fmt, tag_epoch, cancelling: false };
+        let p = PendingAudio { rx, cancel: Arc::new(AtomicBool::new(false)), tag_fmt, tag_epoch, cancelling: false, source };
         (p, tx)
     }
 
@@ -2563,5 +2607,79 @@ mod audio_controller_tests {
         // no reset on epoch-unchanged polls; max retries enforced
         c.poll(&src, Some(f), true, Instant::now());
         assert!(c.retry_count >= AUDIO_MAX_RETRIES);
+    }
+
+    #[test]
+    fn source_replacement_same_format_id_epoch_cancels_and_rebinds_pending() {
+        let f = fmt(1);
+        let a: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(1), valid: true, fmt: Some(f) });
+        let b: Arc<dyn PresentationSource> = Arc::new(Src { epoch: AtomicU64::new(1), valid: true, fmt: Some(f) });
+        let (p, old_tx) = pending_for_source(a.clone(), f, 1);
+        let original_cancel = p.cancel.clone();
+        let mut c = AudioController::new();
+        c.open = offline_fake_open;
+        c.source_seen = Some(a.clone());
+        c.audio_format = Some(f);
+        c.epoch_seen = 1;
+        c.pending = Some(p);
+        // OLD worker acknowledges cancellation; its result can never satisfy B.
+        old_tx.send(AudioOpenMsg::Cancelled).unwrap();
+        c.poll(&b, Some(f), true, Instant::now());
+        assert!(original_cancel.load(Ordering::Acquire), "old source output was not invalidated");
+        if let Some(replacement) = c.pending.as_ref() {
+            // A replacement may start only after cancelled old work drains; any
+            // result now started must belong to B, not matching numeric id/epoch on A.
+            assert!(Arc::ptr_eq(&replacement.source, &b), "replacement output bound to old source");
+            assert!(!Arc::ptr_eq(&replacement.source, &a));
+            assert_eq!(replacement.tag_fmt, f);
+            assert_eq!(replacement.tag_epoch, 1);
+        }
+        assert!(c.source_seen.as_ref().is_some_and(|s| Arc::ptr_eq(s, &b)));
+        assert!(c.source_seen.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &a)));
+        c.shutdown();
+    }
+
+    #[test]
+    fn independently_explicit_speaker_loss_invalidates_without_audio_valid_or_epoch_change() {
+        struct SpeakerSource {
+            speaker_output_owned: AtomicBool,
+            fmt: PcmFormat,
+        }
+        impl PresentationSource for SpeakerSource {
+            fn pop_video(&self) -> Option<(Instant, crate::Frame)> { None }
+            fn is_current(&self, _: u64) -> bool { true }
+            fn decoder_failed(&self, _: u64) {}
+            fn send_touch(&self, _: u64, _: [u8; 5]) -> bool { false }
+            fn audio_format(&self) -> Option<PcmFormat> { Some(self.fmt) }
+            fn read_pcm(&self, _: u64, out: &mut [i16]) { out.fill(0); }
+            fn audio_valid(&self, _: u64) -> bool { true } // independent permission, constant epoch
+            fn audio_epoch(&self, _: u64) -> u64 { 1 }
+            fn speaker_output_owned(&self) -> bool { self.speaker_output_owned.load(Ordering::SeqCst) }
+            fn display_size(&self) -> (u16, u16) { (1, 1) }
+        }
+
+        let source: Arc<SpeakerSource> = Arc::new(SpeakerSource { speaker_output_owned: AtomicBool::new(true), fmt: fmt(1) });
+        let source_dyn: Arc<dyn PresentationSource> = source.clone();
+        let f = fmt(1);
+        let (p, old_tx) = pending_for_source(source_dyn.clone(), f, 1);
+        let original_cancel = p.cancel.clone();
+        let mut c = AudioController::new();
+        c.open = offline_fake_open;
+        c.source_seen = Some(source_dyn.clone());
+        c.audio_format = Some(f);
+        c.epoch_seen = 1;
+        c.pending = Some(p);
+        source.speaker_output_owned.store(false, Ordering::SeqCst);
+        c.poll(&source_dyn, Some(f), true, Instant::now());
+        assert!(original_cancel.load(Ordering::Acquire));
+        assert!(c.revoked, "speaker loss did not invalidate independently of audio_valid/epoch");
+        assert!(c.output.is_none());
+        // Flush output was requested before restart; pending old work must drain.
+        assert!(c.pending.as_ref().is_some_and(|p| p.cancelling));
+        source.speaker_output_owned.store(true, Ordering::SeqCst);
+        old_tx.send(AudioOpenMsg::Cancelled).unwrap();
+        c.poll(&source_dyn, Some(f), true, Instant::now());
+        assert!(c.pending.as_ref().is_some_and(|p| !p.cancelling) || c.retry_count > 0 || c.output.is_some());
+        c.shutdown();
     }
 }
