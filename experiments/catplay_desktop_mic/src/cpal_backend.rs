@@ -7,13 +7,14 @@ use crate::microphone::{
 use catplay_desktop::audio::{AudioConverter, AudioSpec};
 use catplay_carplay::audio::{AudioRecorderControl, AudioStreamBasicDescription, RingProducer};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 
 pub struct CpalMicrophoneSource {
     config: MicrophoneConfig,
     stream: Option<cpal::Stream>,
     gate: Option<CaptureGate>,
     active_converter: Converter,
+    stall_epoch: Arc<AtomicU64>,
 }
 
 impl CpalMicrophoneSource {
@@ -23,6 +24,7 @@ impl CpalMicrophoneSource {
             stream: None,
             gate: None,
             active_converter: None,
+            stall_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -111,19 +113,22 @@ impl MicrophoneSource for CpalMicrophoneSource {
         let err_cb = move |_err: cpal::StreamError| err_gate.fail_from_callback();
         let in_channels = actual_source.channels as usize;
         let out_channels = negotiated.channels as usize;
+        let out_sample_rate = negotiated.sample_rate;
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
+        let stall_epoch = self.stall_epoch.clone();
         let stream = match supported.sample_format() {
             cpal::SampleFormat::I16 => build_stream(
                 &device, &stream_config, ring, control, gate.clone(), in_channels,
-                out_channels, converter, err_cb, |s: i16| s,
+                out_channels, out_sample_rate, stall_epoch, converter, err_cb, |s: i16| s,
             )?,
             cpal::SampleFormat::F32 => build_stream(
                 &device, &stream_config, ring, control, gate.clone(), in_channels,
-                out_channels, converter, err_cb,
+                out_channels, out_sample_rate, stall_epoch, converter, err_cb,
                 |s: f32| (s * 32768.0).clamp(-32768.0, 32767.0) as i16,
             )?,
             cpal::SampleFormat::U16 => build_stream(
                 &device, &stream_config, ring, control, gate.clone(), in_channels,
-                out_channels, converter, err_cb, |s: u16| (i32::from(s) - 32768) as i16,
+                out_channels, out_sample_rate, stall_epoch, converter, err_cb, |s: u16| (i32::from(s) - 32768) as i16,
             )?,
             _ => return Err(CaptureError::FormatUnsupported("sample format".into())),
         };
@@ -145,6 +150,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
     fn pause(&mut self) {
         // Caller closes the capture gate before pause, so reset cannot race
         // a committing callback. No pre-pause FIR history may survive.
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
         if let Some(converter) = &self.active_converter {
             match converter.lock() {
                 Ok(mut converter) => converter.reset(),
@@ -162,6 +168,8 @@ impl MicrophoneSource for CpalMicrophoneSource {
         if self.gate.as_ref().is_some_and(|gate| gate.is_closed() || gate.failed()) {
             return;
         }
+        // Discard pre-pause timing so a pause interval is not counted as a device stall.
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
         if let Some(stream) = self.stream.as_ref() {
             if stream.play().is_err() {
                 if let Some(gate) = &self.gate { gate.fail(); }
@@ -172,6 +180,7 @@ impl MicrophoneSource for CpalMicrophoneSource {
     }
 
     fn stop(&mut self) {
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
         self.stream = None;
         self.gate = None;
         self.active_converter = None;
@@ -295,6 +304,8 @@ fn build_stream<T: cpal::SizedSample>(
     gate: CaptureGate,
     in_channels: usize,
     out_channels: usize,
+    out_sample_rate: u32,
+    stall_epoch: Arc<AtomicU64>,
     converter: Converter,
     err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
     convert_sample: impl Fn(T) -> i16 + Send + 'static,
@@ -313,11 +324,47 @@ fn build_stream<T: cpal::SizedSample>(
     let mut input = vec![0i16; input_samples];
     let boundary_handle = gate.committed_boundary_handle();
     let mut handoff = CaptureHandoff::default();
+    let mut last_end: Option<std::time::Instant> = None;
+    let mut last_epoch = stall_epoch.load(Ordering::Relaxed);
+    let mut last_output_samples: usize = 0;
     device.build_input_stream(
         config,
         move |data: &[T], _| {
             let Some(guard) = gate.try_running() else { return; };
+            let epoch = stall_epoch.load(Ordering::Relaxed);
+            if epoch != last_epoch {
+                last_epoch = epoch;
+                last_end = None;
+                last_output_samples = 0;
+            }
+            let now = std::time::Instant::now();
+            if let Some(prev_end) = last_end {
+                let elapsed = now.saturating_duration_since(prev_end);
+                let prev_ns = (last_output_samples as u64)
+                    .saturating_mul(1_000_000_000)
+                    / (out_sample_rate.max(1) as u64 * out_channels.max(1) as u64);
+                let prev_dur = std::time::Duration::from_nanos(prev_ns);
+                let tolerance = std::time::Duration::from_millis(50).max(prev_dur / 2);
+                if elapsed > prev_dur + tolerance {
+                    let missing = elapsed.saturating_sub(prev_dur);
+                    let missing_samples = (missing.as_nanos() as u64)
+                        .saturating_mul(out_sample_rate.max(1) as u64)
+                        .saturating_mul(out_channels.max(1) as u64)
+                        / 1_000_000_000u64;
+                    let cap = (out_sample_rate.max(1) as u64)
+                        .saturating_mul(out_channels.max(1) as u64)
+                        .min(usize::MAX as u64) as usize; // cap at 1s
+                    let gap = (missing_samples.min(cap as u64) as usize) / out_channels.max(1) * out_channels.max(1);
+                    if gap != 0 {
+                        let published = handoff.record_gap(&mut ring, gap, out_channels);
+                        if published != 0 {
+                            control.added_data_to_ring();
+                        }
+                    }
+                }
+            }
             let mut peak = 0;
+            let mut produced_samples = 0usize;
             let result = (|| -> Result<(), ()> {
                 for chunk in data.chunks(input.len()) {
                     let chunk = &chunk[..chunk.len() / in_channels * in_channels];
@@ -345,6 +392,7 @@ fn build_stream<T: cpal::SizedSample>(
                         remaining = &remaining[consumed..];
                         let before = ring.stat().written;
                         handoff.push(&mut ring, &scratch[..produced], out_channels);
+                        produced_samples = produced_samples.saturating_add(produced);
                         if ring.stat().written != before {
                             control.added_data_to_ring();
                         }
@@ -362,6 +410,8 @@ fn build_stream<T: cpal::SizedSample>(
             } else {
                 guard.publish_peak(peak);
             }
+            last_end = Some(std::time::Instant::now());
+            last_output_samples = produced_samples;
             drop(guard);
         },
         err_cb,
