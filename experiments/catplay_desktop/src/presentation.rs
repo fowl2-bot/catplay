@@ -1736,12 +1736,12 @@ fn run_source_combined(
             let mut submitted = false;
             let mut submitted_fresh = false;
             let submit_started = Instant::now();
-            #[cfg(windows)]
             let dashboard_data = if idle {
                 crate::dashboard::DashboardData::from_session(source.lab_observation().as_ref().map(|o| &o.session), source.is_projection_active())
             } else {
                 crate::dashboard::DashboardData::from_session(None, source.is_projection_active())
             };
+            #[cfg(windows)]
             if let Some(presenter) = gpu_presenter.as_mut() {
                 use crate::gpu_present::Content;
                 let size = window.get_size();

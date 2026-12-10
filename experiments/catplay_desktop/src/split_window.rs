@@ -25,6 +25,11 @@ pub trait Backend {
     fn begin(&mut self, expected: Session, rects: [Rect; 2], x: f64, y: f64);
     fn update(&mut self, rects: [Rect; 2], pos: Option<(f64, f64)>, down: bool);
     fn cancel_input(&mut self);
+    /// Terminal presenter cleanup, including window-creation failure.
+    /// Unlike transient input cancellation, this may revoke capture grants.
+    fn finish(&mut self) {
+        self.cancel_input();
+    }
     fn keyboard(&mut self, expected: Session, action: Action);
     /// Optional backend-specific keys (e.g. synthetic fault injection).
     /// True means the displayed geometry/session may have changed.
@@ -98,20 +103,27 @@ fn erase(rect: Rect, size: Size, pixels: &mut [u32]) {
 /// Must run on the native UI thread. No audio, capture, transport or settings.
 /// If smoke=true, require both panes to have been submitted in one frame.
 pub fn run(backend: &mut impl Backend, title: &str, smoke: bool) -> Result<()> {
-    let mut window = Window::new(
-        title,
-        960,
-        540,
-        WindowOptions {
-            resize: true,
-            scale_mode: ScaleMode::Stretch,
-            ..Default::default()
-        },
-    )?;
-    window.set_target_fps(60);
-    let result = run_loop(backend, &mut window, smoke);
-    // Also release on failed submit, local action error, or window close.
-    backend.cancel_input();
+    with_finish(backend, |backend| {
+        let mut window = Window::new(
+            title,
+            960,
+            540,
+            WindowOptions {
+                resize: true,
+                scale_mode: ScaleMode::Stretch,
+                ..Default::default()
+            },
+        )?;
+        window.set_target_fps(60);
+        run_loop(backend, &mut window, smoke)
+    })
+}
+
+/// Every return path is terminal: release input and any backend capture
+/// grants even when window creation failed or the caller retains the backend.
+fn with_finish<B: Backend>(backend: &mut B, operation: impl FnOnce(&mut B) -> Result<()>) -> Result<()> {
+    let result = operation(backend);
+    backend.finish();
     result
 }
 fn run_loop(backend: &mut impl Backend, window: &mut Window, smoke: bool) -> Result<()> {
@@ -206,6 +218,47 @@ fn run_loop(backend: &mut impl Backend, window: &mut Window, smoke: bool) -> Res
 mod tests {
     use super::*;
     use crate::split::Pane;
+    #[derive(Default)]
+    struct FinishProbe {
+        cancels: usize,
+        finishes: usize,
+    }
+    impl Backend for FinishProbe {
+        fn poll(&mut self) {}
+        fn compose(&mut self, _: Layout, _: Size, _: &mut [u32]) -> Sessions {
+            [None; 2]
+        }
+        fn current(&mut self, _: Session) -> bool {
+            false
+        }
+        fn focus(&mut self) -> Option<Session> {
+            None
+        }
+        fn begin(&mut self, _: Session, _: [Rect; 2], _: f64, _: f64) {}
+        fn update(&mut self, _: [Rect; 2], _: Option<(f64, f64)>, _: bool) {}
+        fn cancel_input(&mut self) {
+            self.cancels += 1;
+        }
+        fn finish(&mut self) {
+            self.finishes += 1;
+            self.cancel_input();
+        }
+        fn keyboard(&mut self, _: Session, _: Action) {}
+    }
+    #[test]
+    fn terminal_cleanup_runs_once_for_success_and_early_error() {
+        let mut probe = FinishProbe::default();
+        with_finish(&mut probe, |backend| {
+            backend.cancel_input();
+            assert_eq!(backend.finishes, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((probe.finishes, probe.cancels), (1, 2));
+        let error = with_finish(&mut probe, |_| Err("window creation failed".into())).unwrap_err();
+        assert_eq!(error.to_string(), "window creation failed");
+        assert_eq!((probe.finishes, probe.cancels), (2, 3));
+    }
     #[test]
     fn focus_resize_layout_and_held_edges() {
         let mut e = Edges::default();
