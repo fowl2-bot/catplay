@@ -3,7 +3,7 @@
 Native build, from the repository root in an x64 MSVC developer shell:
 
 ```powershell
-cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features catplay_carplay/vendored-native
 ```
 
 ## Dev iteration profile
@@ -12,7 +12,7 @@ The dev profile builds the vendored native codec sources (FDK-AAC, OpenH264,
 Opus) at opt-level 3, so iteration stays on a single profile:
 
 ```powershell
-cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features catplay_carplay/vendored-native
 .\target\x86_64-pc-windows-msvc\debug\catplay-windows-receiver.exe
 ```
 
@@ -36,7 +36,7 @@ with Bluetooth and Wi-Fi for live reception.
 
 ```powershell
 $env:LIBOPUS_STATIC = '1'
-cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features desktop-mic,catplay_carplay/vendored-native
+cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path experiments/catplay_windows_receiver/Cargo.toml --features catplay_carplay/vendored-native
 py -3 experiments/catplay_windows_receiver/package-portable.py --exe experiments/catplay_windows_receiver/target/x86_64-pc-windows-msvc/release/catplay-windows-receiver.exe --output CatPlay-Windows-x64.zip
 ```
 
