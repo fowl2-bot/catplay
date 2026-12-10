@@ -567,8 +567,16 @@ impl Lab {
         self.view_area_editor.as_mut()
     }
     pub fn ensure_view_area_editor(&mut self, width: u16, height: u16) -> bool {
-        if self.view_area_editor.is_none() {
-            self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(width, height);
+        // Keep staged areas but revalidate them against the advertised display.
+        // An unusable display size drops the editor, matching a fresh `new`.
+        match self.view_area_editor.as_mut() {
+            Some(editor) if editor.display_size() != (width, height) => {
+                if !editor.set_display_size(width, height) {
+                    self.view_area_editor = None;
+                }
+            }
+            Some(_) => {}
+            None => self.view_area_editor = crate::view_area_editor::ViewAreaEditor::new(width, height),
         }
         self.view_area_editor.is_some()
     }
