@@ -566,4 +566,7 @@ for any live activity; #281 remains a distinct exclusive-audio clock issue.
 See [LATENCY-LAB-E2E-CHARACTERISATION-2026-12-01.md](LATENCY-LAB-E2E-CHARACTERISATION-2026-12-01.md)
 for the detailed stage-by-stage source audit, low-perturbation profiling,
 USB/RF/HU/codec/buffer optimisation hypotheses, interaction/A-V extensions
-and controlled experiment design. This is still research only.
+and controlled experiment design. See also
+[LATENCY-LAB-EVIDENCE-ADDENDUM-2026-12-11.md](LATENCY-LAB-EVIDENCE-ADDENDUM-2026-12-11.md)
+for the review-response clock register, frame-state accounting, source
+pinning and proposal labels. This is still research only.
