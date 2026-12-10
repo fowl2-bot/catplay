@@ -1025,7 +1025,7 @@ impl SettingsPanel {
 
 /// Desktop adaptation of the dongle's native pages and card geometry.
 /// Only report receiver state actually known on the disconnected surface.
-pub(crate) fn render_dashboard(pixels: &mut [u32], (width,height):(usize,usize), disconnected:bool, has_settings:bool, page:crate::dashboard::menu::Page, focus:usize) {
+pub(crate) fn render_dashboard(pixels: &mut [u32], (width,height):(usize,usize), disconnected:bool, has_settings:bool, page:crate::dashboard::menu::Page, focus:usize, data:crate::dashboard::DashboardData) {
     use crate::dashboard::{layout::{Geometry,ROWS,BACK,Rect},menu::Page};
     pixels.fill(0xff101820);
     let Ok(w) = u32::try_from(width) else { return; };
@@ -1043,10 +1043,10 @@ pub(crate) fn render_dashboard(pixels: &mut [u32], (width,height):(usize,usize),
     text(&mut canvas,width*6/100,height*5/100,title,0xffedf3fa);
     text(&mut canvas,width*6/100,height*14/100,subtitle,0xff9eb5ce);
     let rows = match page {
-        Page::Home => [("Connections","Projection idle"),("Diagnostics","Receiver status"),("About","CatPlay desktop")],
-        Page::Connections => [("Projection","Not active"),("Phone link","Unknown"),("Wi-Fi / Bluetooth","Unknown")],
-        Page::Diagnostics => [("Screen ownership","Idle"),("Phone transport","Unavailable"),("Receiver Lab","F2")],
-        Page::About => [("Receiver","CatPlay desktop"),("Version",env!("CARGO_PKG_VERSION")),("UI","Native dashboard")],
+        Page::Home => [("Connections","Projection idle".to_owned()),("Diagnostics","Receiver status".to_owned()),("About","CatPlay desktop".to_owned())],
+        Page::Connections => [("Projection",data.projection.to_owned()),("Phone link",data.phone_link.to_owned()),("Screen / generation",format!("{} / {}",data.screen_ownership,data.generation_label()))],
+        Page::Diagnostics => [("Microphone",data.microphone.to_owned()),("Generation",data.generation_label()),("Screen ownership",data.screen_ownership.to_owned())],
+        Page::About => [("Receiver","CatPlay desktop".to_owned()),("Version",env!("CARGO_PKG_VERSION").to_owned()),("UI","Native dashboard".to_owned())],
     };
     for (i, (label,value)) in rows.into_iter().enumerate() {
         let rect = if page==Page::Home { ROWS[i] } else { Rect { x:60,y:220+i as u16*170,w:880,h:150 } };
@@ -1055,7 +1055,7 @@ pub(crate) fn render_dashboard(pixels: &mut [u32], (width,height):(usize,usize),
             canvas.fill_rect(x,y,w,h,0xff203342);
             if page==Page::Home && i==focus {canvas.fill_rect(x,y,4.min(w),h,0xff4ac9bb);}
             text(&mut canvas,x+8*scale,y+h/4,label,0xffedf3fa);
-            text(&mut canvas,x+8*scale,y+h/2,value,0xff9eb5ce);
+            text(&mut canvas,x+8*scale,y+h/2,&value,0xff9eb5ce);
         }
     }
     if page!=Page::Home {
@@ -1241,16 +1241,17 @@ mod tests {
         let size = (320, 180);
         let mut waiting = vec![0; size.0 * size.1];
         let mut disconnected = waiting.clone();
-        super::render_dashboard(&mut waiting, size, false, true, crate::dashboard::menu::Page::Home, 0);
-        super::render_dashboard(&mut disconnected, size, true, true, crate::dashboard::menu::Page::Home, 0);
+        let data = crate::dashboard::DashboardData::from_session(None, false);
+        super::render_dashboard(&mut waiting, size, false, true, crate::dashboard::menu::Page::Home, 0, data);
+        super::render_dashboard(&mut disconnected, size, true, true, crate::dashboard::menu::Page::Home, 0, data);
         assert_ne!(waiting, disconnected);
         assert!(waiting.iter().all(|pixel| pixel >> 24 == 0xff));
         assert!(disconnected.iter().all(|pixel| pixel >> 24 == 0xff));
         let mut focused = waiting.clone();
-        super::render_dashboard(&mut focused, size, false, true, crate::dashboard::menu::Page::Home, 1);
+        super::render_dashboard(&mut focused, size, false, true, crate::dashboard::menu::Page::Home, 1, data);
         assert_ne!(waiting, focused);
         let mut detail = waiting.clone();
-        super::render_dashboard(&mut detail, size, false, true, crate::dashboard::menu::Page::Connections, 1);
+        super::render_dashboard(&mut detail, size, false, true, crate::dashboard::menu::Page::Connections, 1, data);
         assert_ne!(waiting, detail);
 
     }

@@ -143,3 +143,63 @@ mod tests {
         assert_eq!(d.view().0,Page::Connections);
     }
 }
+
+/// Live values used only by the idle dashboard. Missing Lab observations stay unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DashboardData {
+    pub phone_link: &'static str,
+    pub screen_ownership: &'static str,
+    pub projection: &'static str,
+    pub generation: Option<u64>,
+    pub microphone: &'static str,
+}
+
+impl DashboardData {
+    pub(crate) fn from_session(session: Option<&crate::lab::Session>, projection_active: bool) -> Self {
+        let (phone_link, screen_ownership, generation, microphone) = match session {
+            Some(session) => (
+                if session.connected { "Connected" } else { "Disconnected" },
+                if session.screen_owned { "Owned" } else { "Not owned" },
+                session.generation,
+                match (session.microphone_negotiated, session.microphone_enabled) {
+                    (true, true) => "Enabled",
+                    (true, false) => "Disabled",
+                    (false, _) => "Not negotiated",
+                },
+            ),
+            None => ("Unknown", "Unknown", None, "Unknown"),
+        };
+        Self { phone_link, screen_ownership, projection: if projection_active { "Active" } else { "Idle" }, generation, microphone }
+    }
+
+    pub(crate) fn generation_label(self) -> String {
+        self.generation.map(|n| n.to_string()).unwrap_or_else(|| "Unknown".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod dashboard_data_tests {
+    use super::DashboardData;
+    use crate::lab::Session;
+
+    #[test]
+    fn missing_session_renders_unknown_values() {
+        let data = DashboardData::from_session(None, false);
+        assert_eq!(data.phone_link, "Unknown");
+        assert_eq!(data.screen_ownership, "Unknown");
+        assert_eq!(data.projection, "Idle");
+        assert_eq!(data.generation_label(), "Unknown");
+        assert_eq!(data.microphone, "Unknown");
+    }
+
+    #[test]
+    fn session_values_feed_idle_dashboard() {
+        let session = Session { connected: true, screen_owned: true, generation: Some(42), microphone_negotiated: true, microphone_enabled: true, ..Session::default() };
+        let data = DashboardData::from_session(Some(&session), true);
+        assert_eq!(data.phone_link, "Connected");
+        assert_eq!(data.screen_ownership, "Owned");
+        assert_eq!(data.projection, "Active");
+        assert_eq!(data.generation_label(), "42");
+        assert_eq!(data.microphone, "Enabled");
+    }
+}
