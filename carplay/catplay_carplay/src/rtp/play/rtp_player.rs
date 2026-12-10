@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroUsize,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -9,6 +9,54 @@ use log::{debug, trace, warn};
 
 use crate::audio::{RingBuffer, RingConsumer, RingProducer, RingStats, codec::AudioDecoder};
 use crate::rtp::AsRtpPacket;
+
+/// Time source for RX playback timing (start gate and decode timestamps).
+pub(crate) trait PlaybackClock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// Production clock backed by the system monotonic clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SystemClock;
+
+impl PlaybackClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Test clock that only moves when advanced. The base `Instant` is captured once.
+#[cfg(test)]
+pub(crate) struct VirtualClock {
+    base: Instant,
+    offset: std::sync::Mutex<Duration>,
+}
+
+#[cfg(test)]
+impl VirtualClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset: std::sync::Mutex::new(Duration::ZERO),
+        }
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+
+    /// Elapsed virtual time since construction.
+    pub(crate) fn elapsed(&self) -> Duration {
+        *self.offset.lock().unwrap()
+    }
+}
+
+#[cfg(test)]
+impl PlaybackClock for VirtualClock {
+    fn now(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+}
 
 fn audio_latency_diagnostics_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
@@ -43,6 +91,7 @@ pub struct RtpPlayerStats {
 pub struct RtpPlayer<T: AudioDecoder> {
     ring: RingProducer<T::Sample>,
     decoder: T,
+    clock: Arc<dyn PlaybackClock>,
 
     frame_size_in_samples: NonZeroUsize,
     last_decoded_ts: Option<ModSeq<u32>>,
@@ -69,10 +118,20 @@ pub struct RtpPlayer<T: AudioDecoder> {
 impl<T: AudioDecoder> RtpPlayer<T> {
     pub fn new(
         decoder: T,
-        _sample_rate: NonZeroUsize,
+        sample_rate: NonZeroUsize,
         frame_size_in_samples: NonZeroUsize,
         latency_ms: Duration,
         _start: Instant,
+    ) -> (Self, RingConsumer<T::Sample>) {
+        Self::new_with_clock(decoder, sample_rate, frame_size_in_samples, latency_ms, Arc::new(SystemClock))
+    }
+
+    pub(crate) fn new_with_clock(
+        decoder: T,
+        _sample_rate: NonZeroUsize,
+        frame_size_in_samples: NonZeroUsize,
+        latency_ms: Duration,
+        clock: Arc<dyn PlaybackClock>,
     ) -> (Self, RingConsumer<T::Sample>) {
         let output_type = decoder.output_type(); // PCM i16 with a customized sample_rate
 
@@ -82,10 +141,12 @@ impl<T: AudioDecoder> RtpPlayer<T> {
 
         let ring_size = output_type.ms_to_samples(ring_size_ms) as usize * frame_size_in_samples.get();
         let ring = RingBuffer::spsc(ring_size);
+        let created_at = clock.now();
 
         let me = Self {
             ring: ring.0,
             decoder,
+            clock,
             frame_size_in_samples,
             last_decoded_ts: None,
             last_decoded_seq: None,
@@ -93,7 +154,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
             buffer_ms: latency_ms,
             _play: None,
             start: None,
-            created_at: Instant::now(),
+            created_at,
             diag: audio_latency_diagnostics_enabled(),
             first_decode_at: None,
             first_ring_write_at: None,
@@ -113,7 +174,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
     fn _write_latency_frames(&mut self) {
         let latency_samples = self.decoder.output_type().ms_to_samples(self.buffer_ms) * self.frame_size_in_samples.get() as u32;
         self.ring.write_default(latency_samples as _);
-        self._play.replace(Instant::now());
+        self._play.replace(self.clock.now());
     }
 
     pub fn start_deadline(&self) -> Option<Instant> {
@@ -165,7 +226,7 @@ impl<T: AudioDecoder> RtpPlayer<T> {
     }
 
     fn push_decode(&mut self, packet: &dyn AsRtpPacket) {
-        let decode_start = Instant::now(); // assumed to be a timestamp where packet was received
+        let decode_start = self.clock.now(); // assumed to be a timestamp where packet was received
 
         let ts = ModSeq(packet.header().timestamp);
         let seq = ModSeq(packet.header().sequence_number);
