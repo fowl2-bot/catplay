@@ -80,7 +80,6 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     last_mac: Option<MacAddr6>,
     #[cfg(windows)]
     last_bound_snapshot: Option<BoundSnapshot>,
-    #[cfg(windows)]
     allowed_peer: Option<MacAddr6>,
     #[cfg(target_os = "linux")]
     just_works_repair_window: catplay_bt::JustWorksRepairWindow,
@@ -158,7 +157,6 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 last_mac: None,
                 #[cfg(windows)]
                 last_bound_snapshot: None,
-                #[cfg(windows)]
                 allowed_peer: None,
                 #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
@@ -403,8 +401,18 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         None
     }
 
-    /// Explicit peer pin for infrastructure credentials; set before reconcile.
-    #[cfg(windows)]
+    /// Routing hint that steers the wireless invitation to one pinned phone. It is not admission.
+    ///
+    /// Set before reconcile. A pin set after the gadget starts takes effect on the next
+    /// reconcile tick for the Wi-Fi invite. On Windows, a pin set after the Bluetooth manager
+    /// is created is not pushed into that running manager.
+    ///
+    /// Windows: the Bluetooth manager also filters connections to the pinned MAC.
+    /// Linux: Bluetooth has no peer filter and does not page the pinned phone. This setter
+    /// clears the cached paging targets (`last_bt_peer` and the last-connect cache file), but
+    /// the Bluetooth manager's last-connected peer is not pin-aware, so a Linux receiver may
+    /// still page a different phone. AirPlay admission is a boolean closure and is not
+    /// peer-aware on either platform, so the pin does not limit which phone may open a session.
     pub fn set_allowed_peer(&mut self, peer: MacAddr6) {
         self.allowed_peer = Some(peer);
         // Never load a hotspot peer from a previous session.
@@ -787,7 +795,6 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
                 // In pinned mode, observe even while proactive invitations
                 // are disabled. The inviter shares this watcher.
-                #[cfg(windows)]
                 if self.allowed_peer.is_some() {
                     server.start_phone_observation();
                 }
@@ -915,10 +922,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::Passive.into();
                 }
 
-                #[cfg(windows)]
                 server.start_inviting_to(self.allowed_peer);
-                #[cfg(not(windows))]
-                server.start_inviting();
                 LocalState::Inviting.into()
             }
             LocalState::Receiving | LocalState::Passive => {
