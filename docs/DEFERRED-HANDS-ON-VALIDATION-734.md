@@ -2,7 +2,9 @@
 
 This document records which CatPlay behavior is **merged to main but hardware-unverified**, the exact revisions and evidence behind that claim, and the manual procedures that remain. It is a documentation-only pass: no build, install, device, radio, audio capture, firmware, production, or hardware action was performed, and no case below is marked validated.
 
-Main snapshot used for this pass: `f60909f8c1a8f27cb78cf7622fd8110497e3e8c3` (base of Orch workspace `ws-1462-r5wngw`, checkout `chk-1450-w8haf6`, branch `orch/ws-1462-r5wngw`). Case IDs `WB/WT/WA/WM/WV/WR` below refer to [WINDOWS-RECEIVER-BENCH-CHECKLIST.md](WINDOWS-RECEIVER-BENCH-CHECKLIST.md), which defines the evidence format and pass rule.
+Main snapshot used for the original pass: `f60909f8c1a8f27cb78cf7622fd8110497e3e8c3` (base of Orch workspace `ws-1462-r5wngw`, checkout `chk-1450-w8haf6`, branch `orch/ws-1462-r5wngw`).
+
+Follow-up pass (this update, issue #951 follow-up to #734): main snapshot `b3398f954935b648eedd2ace9638408662e2bdfc` (Orch workspace `ws-1893-03wses`, checkout `chk-1880-9mnym2`, `git log --oneline -1` on main). Newly merged PRs were identified from `git log --oneline --merges f60909f8..b3398f95` on main and verified against Orch PR records (`orch pr view`). Case IDs `WB/WT/WA/WM/WV/WR` below refer to [WINDOWS-RECEIVER-BENCH-CHECKLIST.md](WINDOWS-RECEIVER-BENCH-CHECKLIST.md), which defines the evidence format and pass rule.
 
 ## Evidence rules
 
@@ -25,6 +27,21 @@ Main snapshot used for this pass: `f60909f8c1a8f27cb78cf7622fd8110497e3e8c3` (ba
 | DV-05 | Screen proxy detachable across selected-output epochs (issue #888) | PR #489 rev/2 `refs/orch/prs/489/rev/2` | `b5a95c79ebeccbfff5e23d6222bc221080483fc9` / `42bf5f8398a10ce4b44f3e5df122daa103748b7c` | `42bf5f83` | unverified |
 | DV-06 | Startup fallback only after actual paging failure and confirmed receiver shutdown (issue #872) | PR #497 rev/1 `refs/orch/prs/497/rev/1` | `0926bb378d376919c237a8572ccd521cc4579974` / same | `f60909f8` (current main tip) | unverified |
 | DV-07 | Allocation-free NV12 composition benchmark with verified fixtures (issue #877) | PR #472 rev/1 `refs/orch/prs/472/rev/1` | `99132c2b3c29d56da43d20234fd5ac691f14cf58` / `e2d4450fe8ad22fc5a5245ab5aff91c7bdbfaa99` | `e2d4450f` | host-only evidence |
+| DV-08 | Synthetic GNSS fixture and RX subscription guards (#574) | PR #528 rev/1 `refs/orch/prs/528/rev/1` | `d24968c61e16519b0c9d367eff7b495aec501f6c` / `883b84f15f288ac076e7c8c8e4fb7ddb0dbb132e` | `883b84f1` | unverified (no live GNSS) |
+| DV-09 | RX GNSS feed gated to requested supported sentences (#574) | PR #544 rev/1 `refs/orch/prs/544/rev/1` | `2cd77ed6f1b81c06bbea6d33e7f8061198fc76d9` / `1267daa80075fc07bfda1c3a283773e471b87a57` | `1267daa8` | unverified (no live GNSS) |
+| DV-10 | Runtime in-session view-area transitions with confirmed in-band crop (#629) | PR #498 rev/2 `refs/orch/prs/498/rev/2` | `76260440d7f621e13d9fb79c2e4d1a29dfccffff` / `a159e93a9cd5ef12ff94804880e7b0c22843ca48` | `a159e93a` | unverified |
+| DV-11 | One-shot retry for iAP2 IdentificationRejected (#644) | PR #546 rev/3 `refs/orch/prs/546/rev/3` | `efecd6db8145d643babbe97571900a8eed25aa50` / `63f8e7e8e067a2dbcce6bd7a4b9588d4d6b4b2cb` | `63f8e7e8` | unverified |
+| DV-12 | Staged view-area editor integrated into Settings/Lab (offline, #728) | PR #548 rev/6 `refs/orch/prs/548/rev/6` | `5129c08bddc978d908211395e41d800f3a3dca8e` / `2dc56ebb030d0644c9d8c5aee5a3b2207c42eea2` | `2dc56ebb` | unverified (UI/hardware) |
+| DV-13 | Live data on idle dashboard (#733) | PR #552 rev/1 `refs/orch/prs/552/rev/1` | `30511729b48ae213baaddd332310ccc513469607` / `8b61c44dfa74a0398882bd8319069d36dcb5c089` | `8b61c44d` | unverified (UI) |
+| DV-14 | Fence split capture grants on native presenter exit (#885) | PR #564 rev/1 `refs/orch/prs/564/rev/1` | `ac03de275acf4392bfe1d136d95078cdf19ae36b` / `cb8dbf972e389f137fee54246a3fb4c9275f01d8` | `cb8dbf97` | unverified |
+| DV-15 | Windows receiver logs/picker DPI/text layout reflow (#627) | PR #515 rev/4 `refs/orch/prs/515/rev/4` | `915d5a9114f28aebec1c723a5f2362ceaf2db414` / `85a4afc65e4001b3b2ab3576c22274e72f34ee11` | `85a4afc6` | unverified (Windows visual) |
+| DV-16 | Mocked audio output device recovery seam (#471) | PR #560 rev/1 `refs/orch/prs/560/rev/1` | `29477a8216f20c4938660c12aed55bfc910b7d54` / `b8dff2e5208a073c49d7a791813667264da29337` | `b8dff2e5` | offline seam only |
+| DV-17 | Fail-closed video acceleration capability seams (#472) | PR #559 rev/1 `refs/orch/prs/559/rev/1` | `2ec5f9cf96737108b0c310941549e743ee36d5ee` / `3d8f821643ee653ba3f7ce26947e4190f726e2f3` | `3d8f8216` | offline seam only |
+| DV-18 | Compressed audio passthrough feasibility gate/matrix (#781) | PR #584 rev/2 `refs/orch/prs/584/rev/2` | `9d20bbbf636bd41aa359f22f3997d3469dfa8417` / `146ddeeb3743b3b1c967a540c26657343138443b` | `146ddeeb` | offline gate only |
+| DV-19 | RX RTP clock seam and synthetic baseline (#782) | PR #586 rev/1 `refs/orch/prs/586/rev/1` | `c28336af69d3f6bf2e50d6751945849c22f3f60d` / `516dd88d8abe8654d9109441806a001b3024bdde` | `516dd88d` | offline synthetic only |
+| DV-20 | HEVC transmit configuration metadata / fail-closed config (#820) | PR #409 rev/4 `refs/orch/prs/409/rev/4` | `f4a0c73cfc69f5246a9dc661b06521467ca5af38` / `b3398f954935b648eedd2ace9638408662e2bdfc` | `b3398f95` | unverified (HEVC hardware) |
+| DV-21 | Offline audio backend evaluation slice (#720) | PR #542 rev/1 `refs/orch/prs/542/rev/1` | `6becdfc6c79265952b996c4a38380ae7ad2b3e8c` / `724566bc3653d28f0873c2ed759ddf0f0e8cdd15` | `724566bc` | offline evaluation only |
+| DV-22 | Selectable duplex route probe test/mocks (#717) | PR #594 rev/1 `refs/orch/prs/594/rev/1` | `335a5719702726aa57292838770344a97caada7a` / `8a251f002788b62cdc8d0be735a2f10336d2bfdf` | `8a251f00` | offline mock only |
 
 Note on identifiers: PR #475 (issue #833, replacement admission) is a different record from issue #475 / PR #97 (flicker). Earlier issue comments that called "PR #97 / issue #475" unmerged refer to the flicker work, not to merged PR #475.
 
@@ -78,24 +95,121 @@ Checks actually reported: op-6892-yfdrct succeeded with `verified=true` for pack
 
 Outstanding: if target-hardware throughput or visual quality is needed, it must be measured on the bench with the exact main artifact; do not substitute these host numbers.
 
+
+### DV-08 — synthetic GNSS fixture and RX subscription guards
+
+Checks actually reported (PR #528 description/review): `cargo check ... --lib --tests --offline` PASS and standalone fixture/validator tests PASS (5/5); the full crate test binary could not link due to missing native dbus/system libraries. The independent Orch review (rev/1, approve) verified scope/read-only diff and did not independently rerun checks; no hardware/device/radio/firmware actions.
+
+Outstanding hands-on: no live GNSS source/sensor/API was added. If GNSS is wired to a real source later, validate on bench hardware with explicit opt-in and record that no precise-location payloads are logged; until then there is no live-location behavior to validate.
+
+### DV-09 — RX GNSS feed gated to requested supported sentences
+
+Checks actually reported (PR #544 description): PR description states mixed-NMEA per-sentence filtering and Start/Stop packet-handling tests were added and resolves request_changes review #874 on PR #530. The last recorded Orch review in the PR record is `request_changes` (rev/1, reviewer: `t3:thread:delegated-task:...:4b8030fd-47cf-4e9d-91a1-83f1870512cb`) noting two new tests assert `Ok(None)` for an empty but open `UnboundedReceiver` channel where `try_next()` returns `Err(TryRecvError::Empty)`; no independent approval review is recorded in the Orch PR record. PR #547 (merged, `fca17901e5a949432e02152ddcb00b186138b4f0` / `770ab23ad4faac8f1a7c116975c6f5d841dd8caf`, rev/2, approve) subsequently corrected those two empty-channel assertions to `try_next().is_err()`; PR #547 reported `cargo test -p catplay_carplay_rx_gadget iap2_session --lib` compilation blocked by missing system `dbus-1`/`dbus-1.pc`.
+
+Outstanding hands-on: no real GNSS/location source or device/radio action. On a supported bench with real iPhone CarPlay session and an authorized location source, confirm only requested/supported sentences are forwarded, unrequested/invalid sentences are dropped, and Stop clears subscription; record logs without raw coordinate payloads.
+
+### DV-10 — runtime in-session view-area transitions
+
+Checks actually reported (PR #498 description, rev/2): `cargo test -p catplay_carplay --lib` 203 passed; `scripts/test-desktop-receiver.sh --no-run` compile; `scripts/test-desktop-receiver.sh --lib` 48 passed (author-reported). Independent rev/2 approval (diff-first) did not rerun suites. Feature is default off behind `CATPLAY_VIEW_AREAS_EXPERIMENTAL` + explicit opt-in.
+
+Outstanding hands-on: on a supported Windows bench with exact main artifact and experimental opt-in explicitly enabled, exercise real in-session `requestViewArea` transitions; confirm only declared/adjacent indices are accepted, invalid indices are refused, drag/scroll defers apply, and active area commits only when in-band `VideoConfig` crop matches the declared rectangle. Record video/crop logs and device/OS/iOS details. No hardware/radio/firmware action was performed.
+
+### DV-11 — one-shot retry for iAP2 IdentificationRejected
+
+Checks actually reported: Orch rev/3 approval verified the rejection-strip/retry/one-shot/fatal-second-rejection behavior by diff-first review in a fresh detached checkout; no test/build rerun recorded in the review. (PR description body was empty in Orch record; evidence is the rev/3 review body.)
+
+Outstanding hands-on: on bench with a real iPhone/carplay session that can produce `IdentificationRejected`, confirm one-shot retry omits rejected parameters/IDs and that a second rejection fails cleanly without loops; record iAP2 logs. No device/radio/firmware action was performed.
+
+### DV-12 — staged view-area editor integrated into Settings/Lab
+
+Checks actually reported (PR #548 description): `cargo test --manifest-path experiments/catplay_desktop/Cargo.toml` (215 passed) reported at head 679ae95b; rev/6 approval notes author-reported default-feature `cargo test` (223 passed) and `git diff --check` not rerun by reviewer. Reviewer noted desktop feature was not compiled in that environment (ALSA missing) and key mapping was checked against minifb 0.29.0 source but not built there. Offline/staged only; no protocol advertisement, live switching, persistence, or hardware.
+
+Outstanding hands-on: on supported Windows desktop build, exercise Settings/Lab staged view-area editor keys/modes (rename/resize/safe-inset), confirm layout at 800x480/1024x600/1920x1080 and no status-band overlap, and confirm no live protocol/view-area switching occurs. Record build/OS/display-scale details.
+
+### DV-13 — live data on idle dashboard
+
+Checks actually reported (PR #552 description): `cargo test --manifest-path experiments/catplay_desktop/Cargo.toml` (214 passed), author-reported. Rev/1 approval was diff-first from fresh detached checkout; tests not rerun.
+
+Outstanding hands-on: on supported Windows bench with exact main artifact, confirm idle dashboard shows phone link/projection/screen ownership/generation/microphone status from live observations, missing observations render as unknown, and dashboard ownership/fullscreen GPU/video path behavior is unchanged. Record screenshots/logs.
+
+### DV-14 — split capture grants fenced on native presenter exit
+
+Checks actually reported (PR #564): deterministic synthetic recorder coverage through the same `Backend` lifecycle seam described in PR (cancel keeps recorder running/grant valid; finish fails recorder, invalidates grant, keeps receiver bound and consent enabled). Rev/1 approval was exact-head diff-first; test suites not rerun. Reviewer noted non-blocking follow-ups: panic in run_loop/Window::new skips finish (no drop guard); no test drives `run()` through finish with a real `SplitBinding`.
+
+Outstanding hands-on: on supported Windows/native presenter bench, confirm transient focus loss/resize/layout change does not revoke capture, while terminal presenter exit revokes split microphone focus grants and live recorder lease before cleanup; reopening requires explicit new grant. Record mic/capture logs and device/audio backend.
+
+### DV-15 — Windows receiver logs/picker DPI/text layout reflow
+
+Checks actually reported (PR #515): Windows cross-compilation was reported blocked by missing MinGW/MSVC tools; no native visual/hardware test. Rev/4 approval was independent diff-first (no tests/builds rerun); PR remained draft but was merged.
+
+Outstanding hands-on (native Windows required): at 100/125/150/200% DPI and with long localized labels, confirm log-viewer search/filter/component row and bottom action buttons do not clip/overlap, minimum window sizing prevents crush, and saved-phone/profile picker is resizable/readable. Confirm native Win32 controls/tab order/accessibility/high-contrast/system theme behavior unchanged. Record Windows build/DPI/display settings/screenshots.
+
+### DV-16 — mocked audio output device recovery seam
+
+Checks actually reported (PR #560): deterministic unit tests reported in PR covering stale-event ignore, default-device change, device-lost/error handling, generation discard, reopen clearing, mock event draining. Rev/1 approval was diff-first; no test reruns, no hardware/WASAPI/device validation. Offline seam only; no live capture/playback wiring changed.
+
+Outstanding hands-on: on native Windows with real audio endpoints, validate default-device change, device loss, and stream-error recovery/end-to-end reinit behavior. This seam alone does not establish hardware recovery.
+
+### DV-17 — fail-closed video acceleration capability seams
+
+Checks actually reported (PR #559 description): `cargo test --locked --features software-video` reported as 237 software-video library tests passing (author-reported); desktop ALSA and Windows/GPU compile limitations disclosed. Rev/1 approval diff-first; no rerun. No Windows GPU/D3D11/Media Foundation runtime validation.
+
+Outstanding hands-on: on supported Windows GPU bench, validate explicit unsupported MF/D3D11 requests fail closed, Auto fallback behavior, and actual hardware decode/presentation only where supported. No acceleration performance/visual claim is valid without hardware evidence.
+
+### DV-18 — compressed audio passthrough feasibility gate/matrix
+
+Checks actually reported (PR #584 description/review): `cargo test -p catplay_carplay --lib backend_eval -- --nocapture` (13 passed, 0 failed; 207 filtered out) author-reported at rev/1; rev/2 approval notes author reported 14 passed. Rev/2 was diff-first, no rerun. Offline-only gate/doc; no runtime fast path, no live device/radio tests; PCM default preserved.
+
+Outstanding hands-on: none for the gate itself (offline). Any future compressed passthrough runtime path requires separate implementation and live device/radio/protocol evidence; this entry does not validate passthrough.
+
+### DV-19 — RX RTP clock seam and synthetic baseline
+
+Checks actually reported (PR #586 description): `cargo test --locked --offline -p catplay_carplay rtp:: --lib` -> 42 passed (35 existing, 7 new). Rev/1 approval diff-first, no rerun. Offline synthetic baseline only; production signatures/output unchanged.
+
+Outstanding hands-on: RX-side synthetic only; does not establish real head-unit/carplay RTP behavior. Real-session timing/latency/jitter/drift/stall recovery still requires bench evidence with exact main artifact.
+
+### DV-20 — HEVC transmit configuration metadata / fail-closed config
+
+Checks actually reported (PR #409 description): `cargo test -p catplay_carplay --lib` — 171 passed; `cargo test -p catplay_c2a headunit_video_profile --lib` — reported in PR description (full command shown in PR body). Rev/4 approval diff-first, no tests run. Reviewer confirmed unknown/missing explicit profile fails closed to AVC-only and ambiguous auto-match does not expand capabilities.
+
+Outstanding hands-on: on supported Windows bench with a real HEVC-capable iPhone/session and exact main artifact, confirm hvcC/SPS/PPS/VPS metadata is accepted by the receiver, invalid/missing config fails closed (no empty config frame), keyframe/random-access behavior is correct, and Auto/AvcOnly head-unit profile selection behaves as configured. Record receiver/decoder logs and device/iOS/GPU details.
+
+### DV-21 — offline audio backend evaluation slice
+
+Checks actually reported (PR #542 description/review): `cargo test -p catplay_carplay backend_eval` (7 passed) author-reported at head `6becdfc6c79265952b996c4a38380ae7ad2b3e8c`. Rev/1 approval diff-first. Offline evaluation only; no negotiation/masks/hardware decode enabled.
+
+Outstanding hands-on: none for this offline evaluation. Any enabled compressed backend requires hardware/protocol validation on bench.
+
+### DV-22 — selectable duplex route probe test/mocks
+
+Checks actually reported (PR #594 description/review): `git diff --check` and `node --test docs/dashboard/latency-route-probe.test.cjs` (25 passing) author-reported. Rev/1 approval diff-first. Offline source/mock tests only.
+
+Outstanding hands-on: none claimed. Real iPhone/Safari/browser/device/hardware routing and CarPlay latency remain untested.
 ## Evidence gaps (do not infer results)
 
-- No Windows main build/install artifact path or hash was produced or recorded in this pass; no builds were run. Every hands-on case must first record the exact main commit and artifact identity.
-- No hardware, device, radio, audio-capture, firmware, production, or live CarPlay action was performed here. All cases are `not-run`.
+- No Windows main build/install artifact path or hash was produced or recorded in either pass; no builds were run. Every hands-on case must first record the exact main commit and artifact identity.
+- No hardware, device, radio, audio-capture, firmware, production, or live CarPlay action was performed here. All cases remain `not-run` / unverified unless explicitly labeled host/offline-only evidence.
 - Flicker (DV-02) and desktop mic capture (DV-04a) reached main by batch commits, not through a merged Orch PR revision; PR #97 and PR #92 remain closed/unmerged. Their exact main commits are recorded above instead of a merged `rev`/SHA.
 - DV-01 full `cargo test` is blocked by missing `dbus-1` and ALSA/X11 development libraries; DV-02a targeted receiver test is blocked by missing `alsa.pc`. Both need an environment with those headers before their automated gates can be treated as complete.
 - PR #97 rev/5 approval left live flicker/latency and full feature-enabled display integration unverified; issue #475's earlier live-flicker evidence predates the current main composition.
 - DV-04 has no native focus-selection or speaker-integration evidence; DV-04a has no independent approval on its PR record and no Windows/native mic runtime evidence.
-- DV-03, DV-05, DV-06 and DV-07 are offline/synthetic or check-only; none establishes physical-phone, real-teardown, native-runtime, or target-hardware behavior.
-- No single CI/build receipt covers the whole exact main commit as a bundle; the evidence above is per-PR and per-operation only.
+- DV-03, DV-05, DV-06 and DV-07 are offline/synthetic, check-only, or host-only; none establishes physical-phone, real-teardown, native-runtime, or target-hardware behavior.
+- DV-09 (PR #544) is merged but the last recorded Orch review on rev/1 is `request_changes` (empty-channel assertion issue); PR #547 corrected the two affected assertions but reported its own dbus-1 compile block. No live GNSS/hardware evidence exists.
+- DV-15 (PR #515) was merged as a draft PR; Windows cross-compilation was reported blocked by missing MinGW/MSVC tools and no native visual/DPI smoke was recorded.
+- DV-10/11/12/13/14/20 add runtime/UI behavior but have no supported-Windows or real-device validation recorded. DV-16/17/18/19/21/22 are offline seams/gates/tests/evaluations only and must not be treated as hardware/runtime validation.
+- No single CI/build receipt covers the whole exact main commit as a bundle; evidence is per-PR/per-review/per-reported-check only. This follow-up pass did not rerun builds or tests.
 
 ## Remaining manual procedures
 
 Do not execute until a supported Windows bench and the exact main artifact are available and authorized. For every case use the evidence format in `docs/WINDOWS-RECEIVER-BENCH-CHECKLIST.md` (`case`, `result`, `commit`, `build`, `env`, `steps`, `expected`, `observed`, `evidence`, `notes`) and never record Wi-Fi passphrases, pairing secrets, MFi material, or private keys.
 
-1. **Artifact baseline (all entries):** record exact main SHA `f60909f8…` or the validated follow-up SHA, clean-tree/patch state, build command and artifact path/hash, Windows version/build, GPU/driver, audio endpoints, microphone device, iPhone model/iOS version, network mode, and signer/state profile (no secrets). Without this, no result is attributable.
-2. **Receiver/video (DV-02, DV-02a, DV-03, DV-05):** build/install the exact main commit; connect a real CarPlay session (WV-01/WV-02); force decoder resync and screen-ownership change; confirm no black-frame flicker, correct same-epoch frame retention and immediate clear on revocation; sample categorical telemetry; run the two-phone real TEARDOWN-acknowledgement sequence; exercise selected-output epoch switches; save video/event logs with timestamps and device/OS/backend details.
-3. **Microphone/audio (DV-01, DV-04, DV-04a):** enable explicit opt-in; verify negotiated Start, pause/resume, ownership loss, capture stop and call uplink quality; verify mic-denied/unavailable handling; verify output endpoint behavior and silence after stop (WA/WM cases); record audio backend, device and RTP/capture logs.
-4. **Setup/log viewer (DV-01):** verify fresh defaults, explicit saved-false persistence, fail-closed unsupported builds, log search/filter behavior and viewer filter persistence across restart (WB-02, relevant WR cases).
-5. **Startup fallback (DV-06):** verify real paging failure, confirmed receiver shutdown, fallback handoff, manual override cancellation and saved-identity revalidation; record supervisor logs/exit codes.
-6. **Pass/fail:** a case is `pass` only with observed evidence on real hardware against the exact recorded build/commit. `not-run`, blocked, or offline-only evidence is not a pass. File defects as separate issues with commit SHA, logs and reproduction steps, and update this document only with the recorded result.
+1. **Artifact baseline (all entries):** record exact main SHA (`f60909f8…` for original-pass entries or `b3398f95…` / the validated follow-up SHA for follow-up entries), clean-tree/patch state, build command and artifact path/hash, Windows version/build, GPU/driver, audio endpoints, microphone device, iPhone model/iOS version, network mode, and signer/state profile (no secrets). Without this, no result is attributable.
+2. **Native Windows build/visual gate (DV-01, DV-12, DV-13, DV-15):** build the exact main commit on supported Windows (not cross-compile-only). Verify setup/log-viewer defaults/persistence (DV-01), staged view-area editor layout/keys at normal and scaled DPI (DV-12), idle-dashboard live status rendering/unknown handling (DV-13), and logs/picker DPI/text reflow at 100/125/150/200% with long labels/high-contrast (DV-15). No native Windows visual evidence exists.
+3. **Live receiver/video gate (DV-02, DV-02a, DV-03, DV-05, DV-10, DV-20):** connect a real CarPlay session (WV-01/WV-02); force decoder resync and screen-ownership change; confirm no black-frame flicker, correct same-epoch frame retention and immediate clear on revocation; sample categorical telemetry; run the two-phone real TEARDOWN-acknowledgement sequence; exercise selected-output epoch switches; exercise runtime view-area transitions (experimental opt-in only) and confirm crop/adjacency/commit rules on real video; validate HEVC config/metadata/profile selection on a real HEVC-capable session. Record video/event logs with timestamps and device/OS/GPU/backend details. No live receiver evidence exists.
+4. **Microphone/call gate (DV-01, DV-04, DV-04a, DV-14):** enable explicit opt-in; verify negotiated Start, pause/resume, ownership loss, capture stop and call uplink quality; verify mic-denied/unavailable handling; verify output endpoint behavior and silence after stop (WA/WM cases); confirm native presenter exit fences split capture grants/recorder lease while transient focus/layout changes do not. Record audio backend, device and RTP/capture logs. No microphone/call runtime evidence exists.
+5. **Radio/wireless gate (DV-03, DV-10, DV-20 and any CarPlay session case):** perform only when authorized bench hardware/radio environment is available; record transport/radio mode, adapter/phone identity, and connection logs. No radio/wireless validation was performed in these passes.
+6. **Hardware acceleration / device-specific gate (DV-17, DV-20):** validate D3D11/MF/HEVC behavior only on supported Windows GPU hardware with exact artifact; unsupported explicit requests must fail closed. No GPU/codec hardware evidence exists.
+7. **Location/GNSS gate (DV-08, DV-09):** no live GNSS source is wired. If/when enabled, validate with authorized bench/location setup that only requested supported sentences are forwarded, Start/Stop subscription gating works, and no raw coordinate payloads are logged. No live GNSS evidence exists.
+8. **Startup fallback (DV-06):** verify real paging failure, confirmed receiver shutdown, fallback handoff, manual override cancellation and saved-identity revalidation; record supervisor logs/exit codes.
+9. **Offline-only entries (DV-07, DV-16, DV-17, DV-18, DV-19, DV-21, DV-22):** no hands-on runtime claim is made. Use these only as recorded offline evidence; any real behavior they inform requires separate bench validation.
+10. **Pass/fail:** a case is `pass` only with observed evidence on real hardware against the exact recorded build/commit. `not-run`, blocked, offline-only, or synthetic evidence is not a pass. File defects as separate issues with commit SHA, logs and reproduction steps, and update this document only with the recorded result.
