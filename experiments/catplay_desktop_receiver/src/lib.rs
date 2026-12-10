@@ -98,7 +98,9 @@ fn drain_ring(ring: Option<&mut RingConsumer<i16>>) {
     let Some(ring) = ring else { return; };
     // The state lock serializes consumer access. Advance only over the
     // observed timeline, including overwritten samples; never drain future
-    // producer writes or spend callback time copying discarded PCM.
+    // producer writes or spend callback time copying discarded PCM. Ring
+    // producers write complete PCM frames, so this observed timeline is frame
+    // aligned before it is committed.
     let readable = ring.stat().readable;
     ring.read_commit(readable);
 }
@@ -148,6 +150,8 @@ struct Audio {
     ring: Option<RingConsumer<i16>>,
     playing: bool,
     converter: AudioConverter,
+    #[cfg(test)]
+    overflow_converter_resets: u64,
     /// Consecutive output chunks where this stream produced no real ring data.
     /// Used for prompt activity hold/release (review 175 P2).
     silent_run_chunks: u32,
@@ -182,6 +186,10 @@ impl Audio {
         if skipped != 0 {
             ring.read_commit(skipped);
             self.converter.reset();
+            #[cfg(test)]
+            {
+                self.overflow_converter_resets += 1;
+            }
         }
         skipped
     }
@@ -1767,6 +1775,8 @@ impl AirPlayReceiverSink for Receiver {
             ring: None,
             playing: false,
             converter,
+            #[cfg(test)]
+            overflow_converter_resets: 0,
             silent_run_chunks: 0,
             duplex_stream: duplex.then_some(stream),
         });
@@ -2581,6 +2591,10 @@ mod tests {
             let before = d.0.lock().unwrap().telemetry_snapshot();
             assert_eq!(before.main_recovery_skipped_samples, 0);
             assert_eq!(before.alt_recovery_skipped_samples, 0);
+            {
+                let s = d.0.lock().unwrap();
+                assert_eq!(s.audio_slot(role).as_ref().unwrap().overflow_converter_resets, 0);
+            }
 
             // Large timestamp gap followed by intact current audio. A normal
             // read would spend callbacks emitting silence on the old timeline.
@@ -2595,6 +2609,10 @@ mod tests {
             };
             assert!(skipped >= (capacity * 3) as u64);
             assert_eq!(skipped % u64::from(channels), 0);
+            {
+                let s = d.0.lock().unwrap();
+                assert_eq!(s.audio_slot(role).as_ref().unwrap().overflow_converter_resets, 1);
+            }
             let readable = match role {
                 AudioRole::Main => after.main_ring_readable_samples,
                 AudioRole::Alt => after.alt_ring_readable_samples,
@@ -2605,6 +2623,57 @@ mod tests {
             assert_eq!(final_snapshot.main_recovery_skipped_samples, after.main_recovery_skipped_samples);
             assert_eq!(final_snapshot.alt_recovery_skipped_samples, after.alt_recovery_skipped_samples);
         }
+    }
+
+    #[test]
+    fn healthy_reads_preserve_timeline_and_do_not_recover_or_reset() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, out_id, mut player, mut producer) =
+            open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 4096);
+        player.on_event(AudioPlayerEvent::Start);
+        let frames = (0..1024).flat_map(|n| [n as i16, -(n as i16)]).collect::<Vec<_>>();
+        producer.write(&frames);
+        let timeline_before = producer.stat();
+        let mut out = [0i16; 128];
+        for _ in 0..4 {
+            d.read_pcm(out_id, &mut out);
+            assert!(out.iter().any(|&sample| sample != 0));
+        }
+        let timeline_after = producer.stat();
+        let s = d.0.lock().unwrap();
+        let snapshot = s.telemetry_snapshot();
+        assert_eq!(snapshot.main_recovery_skipped_samples, 0);
+        assert_eq!(snapshot.alt_recovery_skipped_samples, 0);
+        assert_eq!(s.main_audio.as_ref().unwrap().overflow_converter_resets, 0);
+        assert_eq!(timeline_after.overflow, timeline_before.overflow);
+        assert_eq!(timeline_after.readable, timeline_before.readable - 4 * out.len());
+    }
+
+    #[test]
+    fn negotiated_latency_binds_overflow_retention_target() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, out_id, mut player, mut producer) = open_player(
+            &d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 96_000,
+        );
+        player.on_event(AudioPlayerEvent::Start);
+        let latency = Duration::from_millis(32);
+        d.0.lock().unwrap().main_audio.as_mut().unwrap().latency = latency;
+        let capacity = producer.capacity();
+        producer.advance_timeline(capacity * 3);
+        producer.write(&vec![2300; capacity]);
+        let mut out = [0i16; 4];
+        d.read_pcm(out_id, &mut out);
+        let s = d.0.lock().unwrap();
+        let snapshot = s.telemetry_snapshot();
+        let latency_target_frames = (48_000u128 * latency.as_millis().clamp(32, 2000))
+            .div_ceil(1000) as usize;
+        assert!(latency_target_frames < capacity / 2 / 2, "fixture must make latency the binding limit");
+        let skipped = snapshot.main_recovery_skipped_samples as usize;
+        assert_eq!(skipped, capacity - latency_target_frames * 2);
+        assert_eq!(skipped % 2, 0);
+        assert_eq!(s.main_audio.as_ref().unwrap().overflow_converter_resets, 1);
     }
 
     #[test]
