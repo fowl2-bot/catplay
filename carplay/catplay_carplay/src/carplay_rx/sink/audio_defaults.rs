@@ -171,9 +171,11 @@ mod tests {
     #[test]
     fn advertised_audio_formats_match_demonstrated_receiver_support() {
         // Issue #956: Opus masks were advertised but not evidenced as permitted by
-        // the CarPlay setup path CatPlay implements (backend_eval::protocol_permitted
-        // rejects Opus). Masks describe demonstrated receiver support, not inferred
-        // passthrough eligibility. Keep PCM defaults; do not advertise Opus.
+        // the CarPlay setup path CatPlay implements (backend_eval::evidenced_setup_path_permitted
+        // rejects Opus). That table is offline setup/advertisement evidence only; it is
+        // not the runtime SETUP acceptance gate and not the passthrough gate. Masks
+        // describe demonstrated receiver support, not inferred passthrough eligibility.
+        // Keep PCM defaults; do not advertise Opus.
         let mut r = InfoMessageResponse::default();
         AirPlayReceiver::setup_audio_defaults(&mut r);
 

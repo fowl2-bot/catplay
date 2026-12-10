@@ -2,8 +2,13 @@
 //!
 //! This module is pure computation: no device, radio, firmware, live audio, or
 //! network I/O. It quantifies the bandwidth and codec-frame cost of the audio
-//! formats that CatPlay can describe, and records which of them are actually
-//! permitted by the CarPlay setup path CatPlay implements.
+//! formats that CatPlay can describe, and records which (format, stream type)
+//! pairs are evidenced by CatPlay's implemented setup/advertisement path.
+//!
+//! The evidence table here is not the runtime SETUP acceptance gate
+//! (`RtpReceiver::init_codec` accepts formats the compiled decoder supports)
+//! and not the compressed passthrough gate (`evaluate_passthrough` owns that
+//! decision). Decode-to-PCM remains the explicit runtime/default path.
 
 use crate::audio::AudioStreamBasicDescription;
 use crate::msg::{AudioFormat, StreamType};
@@ -71,7 +76,9 @@ pub struct BackendEvaluation {
     pub illustrative_compressed_bitrate_bps: Option<u64>,
     pub payload_reduction_vs_pcm: Option<f64>,
     pub codec_frame_ms: f64,
-    pub protocol_permitted: bool,
+    /// Offline setup/advertisement evidence only; not runtime SETUP acceptance
+    /// and not the passthrough gate.
+    pub evidenced_setup_path_permitted: bool,
     pub default_selection: bool,
     pub fallback: AudioFormat,
     pub hardware_decode_available: bool,
@@ -102,7 +109,7 @@ pub fn evaluate(format: AudioFormat) -> Option<BackendEvaluation> {
         _ => StreamType::MainAudio,
     };
 
-    let permitted = protocol_permitted(format, stream_type);
+    let permitted = evidenced_setup_path_permitted(format, stream_type);
 
     let compressed = illustrative_compressed_bitrate_bps(format);
     let reduction = compressed.map(|c| 1.0 - (c as f64 / pcm_bitrate as f64));
@@ -149,7 +156,7 @@ pub fn evaluate(format: AudioFormat) -> Option<BackendEvaluation> {
         illustrative_compressed_bitrate_bps: compressed,
         payload_reduction_vs_pcm: reduction,
         codec_frame_ms: codec_frame_ms(format, sample_rate),
-        protocol_permitted: permitted,
+        evidenced_setup_path_permitted: permitted,
         default_selection,
         fallback: AudioFormat::PCM_44100_STEREO,
         hardware_decode_available: false,
@@ -157,7 +164,15 @@ pub fn evaluate(format: AudioFormat) -> Option<BackendEvaluation> {
     })
 }
 
-pub fn protocol_permitted(format: AudioFormat, stream_type: StreamType) -> bool {
+/// Offline evidence table for formats CatPlay's implemented setup/advertisement
+/// path has evidence to permit.
+///
+/// This is NOT the runtime SETUP acceptance gate (`RtpReceiver::init_codec`
+/// accepts formats supported by the compiled decoder) and NOT the compressed
+/// passthrough gate (`evaluate_passthrough` decides that separately). It records
+/// which (format, stream_type) pairs are evidenced for advertisement/protocol
+/// evaluation so unlisted formats stay out of masks and passthrough candidates.
+pub fn evidenced_setup_path_permitted(format: AudioFormat, stream_type: StreamType) -> bool {
     match stream_type {
         StreamType::MainAudio => matches!(
             format,
@@ -372,7 +387,7 @@ mod tests {
         let e = evaluate(AudioFormat::AAC_LC_44100_STEREO).unwrap();
         assert!((e.codec_frame_ms - 23.21995).abs() < 0.001);
         assert_eq!(e.stream_type, StreamType::MainHighAudio);
-        assert!(e.protocol_permitted);
+        assert!(e.evidenced_setup_path_permitted);
     }
 
     #[test]
@@ -381,7 +396,7 @@ mod tests {
         let e = evaluate(AudioFormat::AAC_LC_48000_STEREO).unwrap();
         assert!((e.codec_frame_ms - 21.3333).abs() < 0.001);
         assert_eq!(e.stream_type, StreamType::MainHighAudio);
-        assert!(e.protocol_permitted);
+        assert!(e.evidenced_setup_path_permitted);
     }
 
     #[test]
@@ -392,23 +407,87 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_formats_are_not_protocol_permitted() {
+    fn unsupported_formats_are_not_evidenced_for_setup_path() {
         for f in [
             AudioFormat::AAC_ELD_44100_STEREO,
             AudioFormat::ALAC_44100_16_STEREO,
             AudioFormat::OPUS_48000_MONO,
         ] {
             let e = evaluate(f).unwrap();
-            assert!(!e.protocol_permitted, "{f:?} must not be advertised");
+            assert!(!e.evidenced_setup_path_permitted, "{f:?} must not be advertised");
         }
     }
 
     #[test]
-    fn pcm_is_permitted_for_main_audio_and_aac_lc_for_main_high_audio() {
-        assert!(protocol_permitted(AudioFormat::PCM_44100_STEREO, StreamType::MainAudio));
-        assert!(protocol_permitted(AudioFormat::AAC_LC_44100_STEREO, StreamType::MainHighAudio));
-        assert!(!protocol_permitted(AudioFormat::AAC_LC_44100_STEREO, StreamType::MainAudio));
-        assert!(!protocol_permitted(AudioFormat::PCM_44100_STEREO, StreamType::MainHighAudio));
+    fn setup_path_evidence_is_scoped_not_runtime_decode_acceptance() {
+        // Evidenced setup/advertisement policy (offline table).
+        assert!(evidenced_setup_path_permitted(AudioFormat::PCM_44100_STEREO, StreamType::MainAudio));
+        assert!(evidenced_setup_path_permitted(AudioFormat::AAC_LC_44100_STEREO, StreamType::MainHighAudio));
+        assert!(!evidenced_setup_path_permitted(AudioFormat::AAC_LC_44100_STEREO, StreamType::MainAudio));
+        assert!(!evidenced_setup_path_permitted(AudioFormat::PCM_44100_STEREO, StreamType::MainHighAudio));
+
+        // Unlisted compressed formats are not evidenced for setup/advertisement...
+        for f in [
+            AudioFormat::AAC_ELD_44100_STEREO,
+            AudioFormat::ALAC_44100_16_STEREO,
+            AudioFormat::OPUS_48000_MONO,
+        ] {
+            assert!(
+                !evidenced_setup_path_permitted(f, StreamType::MainHighAudio),
+                "{f:?} must not be evidenced as setup-path permitted"
+            );
+        }
+        // ...but this table is not the runtime decoder gate. Runtime SETUP accepts
+        // formats the compiled decoder supports (RtpReceiver::init_codec /
+        // AudioDecoderDispatch::new); that decode-to-PCM path remains explicit and
+        // separate from this evidence table.
+    }
+
+    #[test]
+    fn unlisted_compressed_format_cannot_activate_passthrough_even_when_validated() {
+        // This guards the #957 ambiguity: the setup-path evidence table is not a
+        // passthrough gate, and passthrough still fails closed for unlisted formats.
+        for (fmt, rate) in [
+            (AudioFormat::AAC_ELD_44100_STEREO, 44_100u32),
+            (AudioFormat::ALAC_44100_16_STEREO, 44_100u32),
+            (AudioFormat::OPUS_48000_MONO, 48_000u32),
+        ] {
+            assert!(
+                !evidenced_setup_path_permitted(fmt, StreamType::MainHighAudio),
+                "{fmt:?} must not be setup-path evidenced"
+            );
+            let obs = PassthroughObservation {
+                opt_in: true,
+                rx_stream_type: StreamType::MainHighAudio,
+                tx_stream_type: StreamType::MainAudio,
+                rx_format: fmt,
+                tx_format: fmt,
+                duplex: false,
+                needs_conversion: false,
+                car_accepts_compressed_tx: true,
+                packetization_validated: true,
+                timing_mapping_validated: true,
+                crypto_rewrap_validated: true,
+                lifecycle_validated: true,
+            };
+            assert_eq!(
+                evaluate_passthrough(obs),
+                PassthroughDecision::PcmFallback(PcmFallbackReason::FormatMismatch),
+                "{fmt:?} must not activate passthrough"
+            );
+        }
+
+        // PCM remains the explicit default/fallback.
+        let advertised = PassthroughObservation::pcm_default(
+            StreamType::MainHighAudio,
+            StreamType::MainAudio,
+            AudioFormat::AAC_ELD_44100_STEREO,
+            AudioFormat::PCM_44100_STEREO,
+        );
+        assert_eq!(
+            evaluate_passthrough(advertised),
+            PassthroughDecision::PcmFallback(PcmFallbackReason::OptInDisabled)
+        );
     }
 
     #[test]
