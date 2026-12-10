@@ -232,6 +232,26 @@ impl Default for WindowMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelMode {
+    #[default]
+    Fullscreen,
+    Right,
+    Bottom,
+}
+
+impl PanelMode {
+    pub const ALL: [Self; 3] = [Self::Fullscreen, Self::Right, Self::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "fullscreen",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopSettings {
     pub display_width: u16,
@@ -244,6 +264,9 @@ pub struct DesktopSettings {
     pub initial_night_mode: Option<bool>,
     /// Maximum buffered encoded video frames before keyframe-resync reset.
     pub video_queue_frames: u8,
+    pub panel_mode: PanelMode,
+    /// Share of the window width (Right) or height (Bottom).
+    pub panel_size_percent: u8,
     pub window_mode: WindowMode,
     pub window_width: u32,
     pub window_height: u32,
@@ -272,6 +295,8 @@ impl Default for DesktopSettings {
             right_hand_drive: false,
             initial_night_mode: None,
             video_queue_frames: DEFAULT_VIDEO_QUEUE_FRAMES,
+            panel_mode: PanelMode::default(),
+            panel_size_percent: 30,
             window_mode: WindowMode::Windowed,
             window_width: 1280,
             window_height: 720,
@@ -384,6 +409,9 @@ impl DesktopSettings {
                 self.video_queue_frames, MIN_VIDEO_QUEUE_FRAMES, MAX_VIDEO_QUEUE_FRAMES
             )));
         }
+        if !(1..=100).contains(&self.panel_size_percent) {
+            return Err(SettingsError::Invalid("panel_size_percent out of range 1..=100".into()));
+        }
         if !(1..=8192).contains(&self.window_width) || !(1..=8192).contains(&self.window_height) {
             return Err(SettingsError::Invalid("window dimensions must be within 1..=8192".into()));
         }
@@ -424,6 +452,7 @@ impl DesktopSettings {
         self.fps = self.fps.clamp(1, 120);
         self.video_queue_frames = self.video_queue_frames.clamp(MIN_VIDEO_QUEUE_FRAMES, MAX_VIDEO_QUEUE_FRAMES);
         self.volume_percent = self.volume_percent.min(100);
+        self.panel_size_percent = self.panel_size_percent.clamp(1, 100);
         self.window_width = self.window_width.clamp(1, 8192);
         self.window_height = self.window_height.clamp(1, 8192);
         self.audio_device = self.audio_device.and_then(|d| {
@@ -525,6 +554,8 @@ impl DesktopSettings {
             "right_hand_drive": self.right_hand_drive,
             "initial_night_mode": self.initial_night_mode,
             "video_queue_frames": self.video_queue_frames,
+            "panel_mode": self.panel_mode.label(),
+            "panel_size_percent": self.panel_size_percent,
             "window_mode": self.window_mode.label(),
             "window_width": self.window_width,
             "window_height": self.window_height,
@@ -560,6 +591,15 @@ impl DesktopSettings {
         }
         if let Some(x) = obj.get("video_queue_frames") {
             s.video_queue_frames = json_u8(x, "video_queue_frames")?;
+        }
+        if let Some(x) = obj.get("panel_mode") {
+            let raw = x.as_str()
+                .ok_or_else(|| SettingsError::Invalid("panel_mode must be string".into()))?;
+            s.panel_mode = PanelMode::ALL.into_iter().find(|mode| mode.label() == raw)
+                .ok_or_else(|| SettingsError::Invalid(format!("unknown panel_mode: {raw}")))?;
+        }
+        if let Some(x) = obj.get("panel_size_percent") {
+            s.panel_size_percent = json_u8(x, "panel_size_percent")?;
         }
         if let Some(x) = obj.get("window_mode") {
             let raw = x.as_str().ok_or_else(|| SettingsError::Invalid("window_mode must be string".into()))?;
@@ -1128,6 +1168,39 @@ mod tests {
         assert_eq!(after.negotiated_display(),before.negotiated_display());
         assert_eq!(DesktopSettings::from_json_value(&after.to_json_value()).unwrap(),after);
         assert!(DesktopSettings::from_json_value(&serde_json::json!({"window_position":[1,2,3]})).is_err());
+    }
+
+    #[test]
+    fn panel_preferences_json_round_trip_and_legacy_defaults() {
+        let legacy_json = serde_json::json!({"window_mode": "windowed"});
+        let legacy = DesktopSettings::from_json_value(&legacy_json).unwrap();
+        assert_eq!(legacy.panel_mode, PanelMode::Fullscreen);
+        assert_eq!(legacy.panel_size_percent, 30);
+        assert_eq!(DesktopSettings::default().panel_mode, PanelMode::Fullscreen);
+
+        for (mode, label) in [
+            (PanelMode::Fullscreen, "fullscreen"),
+            (PanelMode::Right, "right"),
+            (PanelMode::Bottom, "bottom"),
+        ] {
+            let settings = DesktopSettings {
+                panel_mode: mode,
+                panel_size_percent: 45,
+                ..legacy.clone()
+            };
+            let json = settings.to_json_value();
+            assert_eq!(json["panel_mode"], label);
+            assert_eq!(json["panel_size_percent"], 45);
+            assert_eq!(DesktopSettings::from_json_value(&json).unwrap(), settings);
+            assert!(!settings.reconnect_required_for(&legacy));
+        }
+        for invalid in [
+            serde_json::json!({"panel_mode": "left"}),
+            serde_json::json!({"panel_size_percent": 0}),
+            serde_json::json!({"panel_size_percent": 101}),
+        ] {
+            assert!(DesktopSettings::from_json_value(&invalid).is_err());
+        }
     }
 
     #[test]

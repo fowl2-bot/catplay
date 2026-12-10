@@ -5,7 +5,7 @@
 //! Accessibility note: minifb provides no native screen-reader integration;
 //! settings are also persisted to a JSON config file for external editing.
 
-use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, PerformancePreset, WindowMode, SETTINGS_FILE_NAME};
+use crate::settings::{AspectRatio, AudioBackend, DesktopSettings, PanelMode, PerformancePreset, WindowMode, SETTINGS_FILE_NAME};
 
 /// Platform-independent settings input; the native window maps its keys here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,8 @@ enum Field {
     PerformancePreset,
     WindowMode,
     WindowSize,
+    PanelMode,
+    PanelSize,
     Monitor,
     AudioBackend,
     AudioDevice,
@@ -93,7 +95,7 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 23] = [
+    const ALL: [Field; 25] = [
         Field::Resolution,
         Field::MatchWindow,
         Field::Fps,
@@ -103,6 +105,8 @@ impl Field {
         Field::PerformancePreset,
         Field::WindowMode,
         Field::WindowSize,
+        Field::PanelMode,
+        Field::PanelSize,
         Field::Monitor,
         Field::AudioBackend,
         Field::AudioDevice,
@@ -130,6 +134,8 @@ impl Field {
             Field::PerformancePreset => "Preset *",
             Field::WindowMode => "Window mode",
             Field::WindowSize => "Window size",
+            Field::PanelMode => "Dashboard panel mode",
+            Field::PanelSize => "Dashboard panel size",
             Field::Monitor => "Physical display",
             Field::AudioBackend => "Audio backend",
             Field::AudioDevice => "Output device",
@@ -697,6 +703,16 @@ impl SettingsPanel {
                 let next = (idx + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize;
                 (self.settings.window_width, self.settings.window_height) = WINDOW_SIZES[next];
             }
+            Field::PanelMode => {
+                let modes = PanelMode::ALL;
+                let index = modes.iter().position(|mode| *mode == self.settings.panel_mode).unwrap();
+                let next = (index as i32 + dir).rem_euclid(modes.len() as i32) as usize;
+                self.settings.panel_mode = modes[next];
+            }
+            Field::PanelSize => {
+                let size = i32::from(self.settings.panel_size_percent) + dir * 5;
+                self.settings.panel_size_percent = size.clamp(1, 100) as u8;
+            }
             Field::Monitor => {
                 if self.monitors.is_empty(){self.status="Physical monitor selection unavailable".into();return UiAction::None;}
                 let index=self.settings.monitor.as_ref().and_then(|id|self.monitors.iter().position(|m|&m.id==id)).map(|n|n+1).unwrap_or(0);
@@ -981,6 +997,8 @@ impl SettingsPanel {
                 None => format!("Custom (q={})", self.settings.video_queue_frames),
             },
             Field::WindowMode => self.settings.window_mode.label().into(),
+            Field::PanelMode => self.settings.panel_mode.label().into(),
+            Field::PanelSize => format!("{}%", self.settings.panel_size_percent),
             Field::WindowSize => format!("{}x{}", self.settings.window_width, self.settings.window_height),
             Field::Monitor => match &self.settings.monitor {
                 None=> "Automatic / nearest".into(),

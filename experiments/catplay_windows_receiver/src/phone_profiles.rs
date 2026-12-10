@@ -925,7 +925,7 @@ pub fn switch_impact(
 mod tests {
     use super::*;
     use crate::lan::PeerOptions;
-    use catplay_desktop::settings::{AudioBackend, SETTINGS_FILE_NAME};
+    use catplay_desktop::settings::{AudioBackend, PanelMode, SETTINGS_FILE_NAME};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1077,6 +1077,8 @@ mod tests {
         a_settings.display_width = 1600;
         a_settings.display_height = 900;
         a_settings.fps = 60;
+        a_settings.panel_mode = PanelMode::Right;
+        a_settings.panel_size_percent = 40;
         a_settings.audio_backend = AudioBackend::SystemDefault;
         a_settings.audio_device = Some("Studio Monitors".into());
         a_settings.microphone_device = Some("Headset Mic".into());
@@ -1103,6 +1105,8 @@ mod tests {
         b_settings.display_width = 1024;
         b_settings.display_height = 600;
         b_settings.volume_percent = 55;
+        b_settings.panel_mode = PanelMode::Bottom;
+        b_settings.panel_size_percent = 25;
         settings::save_settings(phone_b.settings_path.as_ref().unwrap(), &b_settings).unwrap();
 
         // Switch back to Phone A by name: verifies isolation both ways.
