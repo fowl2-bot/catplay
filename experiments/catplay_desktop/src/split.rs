@@ -282,6 +282,20 @@ mod tests {
         assert!(r.update(2, rects, Some((400., 240.)), true).is_none());
     }
     #[test]
+    fn speaker_and_microphone_grants_are_independent() {
+        let (mut r, a, _b) = setup();
+        let speaker = r.grant(Channel::Audio, Some(a.session)).unwrap().unwrap();
+        assert!(r.valid(speaker));
+        let mic = r.grant(Channel::Mic, Some(a.session)).unwrap().unwrap();
+        assert!(r.valid(speaker) && r.valid(mic));
+        r.grant(Channel::Mic, None).unwrap();
+        assert!(r.valid(speaker) && !r.valid(mic), "revoking mic revoked speaker");
+        let mic = r.grant(Channel::Mic, Some(a.session)).unwrap().unwrap();
+        r.grant(Channel::Audio, None).unwrap();
+        assert!(!r.valid(speaker) && r.valid(mic), "revoking speaker revoked mic");
+    }
+
+    #[test]
     fn focus_switch_and_reconnect_fail_closed() {
         let (mut r, a, b) = setup();
         let rects = Layout::SideBySide.rects(1600, 480);

@@ -285,6 +285,16 @@ enum SplitMicFocus {
     Bound(Option<catplay_desktop::split::Grant>),
 }
 
+/// Speaker focus is independent of microphone focus and of receiver-local
+/// protocol audio ownership. `Unmanaged` preserves the single-source path.
+#[derive(Default)]
+enum SplitAudioFocus {
+    #[default]
+    Unmanaged,
+    Detached,
+    Bound(Option<catplay_desktop::split::Grant>),
+}
+
 struct State {
     sequence: u64,
     ownership_epoch: u64,
@@ -324,6 +334,10 @@ struct State {
     visible: bool,
     configured: bool,
     main_audio_visible: bool,
+    /// Receiver-local mirror of an external speaker grant; NOT a protocol change.
+    /// Defaults to `true` for existing single-source output; split-screen
+    /// adapters can explicitly revoke/regrant output without touching pairing.
+    speaker_output_owned: bool,
     alt_audio_visible: bool,
     origin: Instant,
     queue: VideoQueue,
@@ -336,6 +350,7 @@ struct State {
     telemetry: DesktopTelemetry,
     microphone_factory: Option<MicrophoneFactory>,
     split_mic_focus: SplitMicFocus,
+    split_audio_focus: SplitAudioFocus,
     microphone_device: Option<String>,
     microphone_reconnect_required: bool,
     microphone: Weak<MicrophoneLease>,
@@ -382,6 +397,7 @@ impl State {
     }
     fn bump_epoch(&mut self) {
         self.revoke_split_mic_focus();
+        self.revoke_split_audio_focus();
         self.ownership_epoch = self
             .ownership_epoch
             .checked_add(1)
@@ -393,6 +409,7 @@ impl State {
     }
     fn reset_video(&mut self) {
         self.revoke_split_mic_focus();
+        self.revoke_split_audio_focus();
         self.release_touch();
         let generation = self.next();
         self.video_generation = Some(generation);
@@ -474,6 +491,60 @@ impl State {
                     && self.video_generation == Some(g.session.generation)
             }),
         }
+    }
+
+    /// Speaker focus is an additional explicit grant, never inferred from
+    /// touch, keyboard, microphone focus, or protocol audio ownership.
+    fn speaker_focus_allows_output(&self) -> bool {
+        match &self.split_audio_focus {
+            SplitAudioFocus::Unmanaged => true,
+            SplitAudioFocus::Detached => false,
+            SplitAudioFocus::Bound(grant) => grant.is_some_and(|g| {
+                g.channel == catplay_desktop::split::Channel::Audio
+                    && self.visible && self.configured && self.screen.is_some()
+                    && self.session.is_some()
+                    && self.video_generation == Some(g.session.generation)
+            }),
+        }
+    }
+
+    fn speaker_output_allowed(&self) -> bool {
+        self.speaker_output_owned && self.speaker_focus_allows_output()
+    }
+
+    /// Drop queued output and converter carry for both receiver-local streams.
+    /// The epoch bump fences callbacks which already started with older tags.
+    fn purge_speaker_output(&mut self) {
+        self.bump_audio_epoch();
+        if let Some(a) = self.main_audio.as_mut() {
+            a.converter.reset();
+            drain_ring(a.ring.as_mut());
+        }
+        if let Some(a) = self.alt_audio.as_mut() {
+            a.converter.reset();
+            drain_ring(a.ring.as_mut());
+        }
+    }
+
+    fn revoke_split_audio_focus(&mut self) {
+        if let SplitAudioFocus::Bound(grant) = &mut self.split_audio_focus {
+            if grant.take().is_some() {
+                self.purge_speaker_output();
+            }
+        }
+    }
+
+    /// Install one explicit speaker grant. The caller has already revoked every
+    /// old grant. Returns whether output is allowed with the new grant.
+    fn bind_split_audio_grant(&mut self, grant: catplay_desktop::split::Grant) -> bool {
+        if !matches!(self.split_audio_focus, SplitAudioFocus::Bound(_)) {
+            return false;
+        }
+        self.split_audio_focus = SplitAudioFocus::Bound(Some(grant));
+        // Every grant transition starts from an empty ring/converter so an
+        // earlier owner's pending output can never be replayed.
+        self.purge_speaker_output();
+        self.speaker_output_allowed()
     }
 
     fn revoke_microphone(&mut self) {
@@ -612,6 +683,7 @@ impl Desktop {
             visible: false,
             configured: false,
             main_audio_visible: false,
+            speaker_output_owned: true,
             alt_audio_visible: false,
             origin: Instant::now(),
             queue: VideoQueue::new(MAX_FRAMES, MAX_BYTES),
@@ -621,6 +693,7 @@ impl Desktop {
             telemetry: DesktopTelemetry::default(),
             microphone_factory: None,
             split_mic_focus: SplitMicFocus::default(),
+            split_audio_focus: SplitAudioFocus::default(),
             microphone_device: None,
             microphone_reconnect_required: false,
             microphone: Weak::new(),
@@ -649,6 +722,21 @@ impl Desktop {
             desktop.set_microphone_enabled(true)?;
         }
         Ok(desktop)
+    }
+
+    /// Set independent externally-owned speaker output permission.
+    ///
+    /// Receiver protocol `main_audio_visible`, `alt_audio_visible`, output id,
+    /// pairing/session state, and microphone ownership are unchanged. Stream
+    /// eligibility itself is preserved; revocation/regrant bumps audio epochs,
+    /// resets main + alt converters, discards queued main + alt output, and
+    /// lets `AudioController` cancel stale output + flush it on its next poll.
+    /// Output produces silence whenever permission is absent.
+    pub fn set_speaker_output_owned(&self, owned: bool) {
+        let mut s = self.0.lock().unwrap();
+        if s.speaker_output_owned == owned { return; }
+        s.speaker_output_owned = owned;
+        s.purge_speaker_output();
     }
 
     /// Explicit experimental opt-in. Mode is frozen on the first /info response
@@ -1017,7 +1105,10 @@ impl Desktop {
             self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         };
-        if s.output_audio_id != id || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        if s.output_audio_id != id
+            || !s.speaker_output_allowed()
+            || s.audio_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch
+        {
             return false;
         }
         let dc = OUTPUT_CHANNELS as usize;
@@ -1467,9 +1558,17 @@ impl PresentationSource for Desktop {
             Err(std::sync::TryLockError::WouldBlock) => return true,
             Err(std::sync::TryLockError::Poisoned(_)) => return false,
         };
-        s.output_audio_id == id &&
+        s.output_audio_id == id && s.speaker_output_allowed() &&
             ((s.main_audio_visible && s.main_audio.as_ref().is_some_and(Audio::is_ready)) ||
              (s.alt_audio_visible && s.alt_audio.as_ref().is_some_and(Audio::is_ready)))
+    }
+    fn speaker_output_owned(&self) -> bool {
+        // Contention remains silent at read/output fences, not revocation.
+        match self.0.try_lock() {
+            Ok(s) => s.speaker_output_allowed(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
     }
     fn audio_epoch(&self, _id: u64) -> u64 {
         // Atomic playback validity epoch; lock-free. Paired with read_pcm and
@@ -2258,6 +2357,8 @@ mod tests {
             ring: None,
             playing: false,
             converter,
+            #[cfg(test)]
+            overflow_converter_resets: 0,
             silent_run_chunks: 0,
             duplex_stream: None,
         });
@@ -3123,11 +3224,25 @@ mod tests {
     #[test]
     fn audio_valid_contention_is_not_revocation() {
         let d = Desktop::new();
-        let lock = d.0.lock().unwrap();
-        let id = lock.output_audio_id;
-        assert!(PresentationSource::audio_valid(&d,id));
-        drop(lock);
-        assert!(!PresentationSource::audio_valid(&d,id));
+        setup_session(&d);
+        let (_, id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 1024);
+        player.on_event(AudioPlayerEvent::Start);
+        producer.write(&[1, 2, 3, 4]);
+        assert!(PresentationSource::audio_valid(&d, id));
+        let readable = || d.0.lock().unwrap().main_audio.as_mut().unwrap().ring.as_mut().unwrap().stat().readable;
+        let before = readable();
+        let guard = d.0.lock().unwrap();
+        assert!(PresentationSource::audio_valid(&d, id), "lock contention looked like revocation");
+        let mut out = [9i16; 4];
+        let epoch = d.audio_epoch(id);
+        assert!(!PresentationSource::read_pcm_epoch(&d, id, epoch, &mut out));
+        assert_eq!(out, [0; 4]);
+        drop(guard);
+        assert_eq!(readable(), before, "contention consumed queued PCM");
+        assert!(PresentationSource::audio_valid(&d, id));
+        // Contention is not revocation; actual independent permission loss is.
+        d.set_speaker_output_owned(false);
+        assert!(!PresentationSource::audio_valid(&d, id));
     }
 
     #[test]
@@ -3630,6 +3745,61 @@ mod tests {
         recovery.pts.0 = Instant::now();
         block_on(screen.process_frame(recovery)).unwrap();
         assert!(d.pop_video().unwrap().1.keyframe);
+    }
+
+    #[test]
+    fn speaker_output_ownership_is_independent_and_revocation_flushes_output() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, id, mut player, mut producer) = open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 1024);
+        let (_, _alt_id, mut alt_player, mut alt_producer) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, pcm(48000, 2), 1024);
+        player.on_event(AudioPlayerEvent::Start);
+        alt_player.on_event(AudioPlayerEvent::Start);
+        producer.write(&[1234; 16]);
+        alt_producer.write(&[1234; 16]);
+        assert!(PresentationSource::audio_valid(&d, id));
+        assert!(PresentationSource::speaker_output_owned(&d));
+
+        let lease = Arc::new(MicrophoneLease::default());
+        let protocol_before = {
+            let mut s = d.0.lock().unwrap();
+            s.microphone = Arc::downgrade(&lease);
+            (s.main_audio_visible, s.alt_audio_visible, s.session, s.output_audio_id, s.handle.is_some())
+        };
+        let mic_before = lease.capture_status();
+        d.set_speaker_output_owned(false);
+        assert!(!PresentationSource::audio_valid(&d, id));
+        assert!(!PresentationSource::speaker_output_owned(&d));
+        let mut silent = [9i16; 4];
+        let epoch = d.audio_epoch(id);
+        assert!(!PresentationSource::read_pcm_epoch(&d, id, epoch, &mut silent));
+        assert_eq!(silent, [0; 4]);
+        {
+            let mut s = d.0.lock().unwrap();
+            let a = s.main_audio.as_mut().unwrap();
+            assert_eq!(a.converter.carry_frames(), 0, "revocation retained converter carry");
+            assert_eq!(a.ring.as_mut().map(|r| r.stat().readable), Some(0), "revocation retained queued output");
+            let alt = s.alt_audio.as_mut().unwrap();
+            assert_eq!(alt.converter.carry_frames(), 0, "revocation retained alt converter carry");
+            assert_eq!(alt.ring.as_mut().map(|r| r.stat().readable), Some(0), "revocation retained queued alt output");
+        }
+        assert_eq!(mic_before, lease.capture_status(), "speaker grant revoked microphone");
+        assert_ne!(lease.capture_status(), "revoked");
+        {
+            let s = d.0.lock().unwrap();
+            assert_eq!(protocol_before, (s.main_audio_visible, s.alt_audio_visible, s.session, s.output_audio_id, s.handle.is_some()));
+        }
+
+        d.set_speaker_output_owned(true);
+        assert!(PresentationSource::audio_valid(&d, id));
+        assert_eq!(mic_before, lease.capture_status());
+        let protocol_after = {
+            let s = d.0.lock().unwrap();
+            (s.main_audio_visible, s.alt_audio_visible, s.session, s.output_audio_id, s.handle.is_some())
+        };
+        assert_eq!(protocol_before, protocol_after, "speaker output changed protocol/pairing state");
+        player.on_event(AudioPlayerEvent::Stop);
+        alt_player.on_event(AudioPlayerEvent::Stop);
     }
 
     #[test]
