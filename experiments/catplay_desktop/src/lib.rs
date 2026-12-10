@@ -42,6 +42,7 @@ pub struct PcmFormat {
 }
 
 pub mod audio;
+pub mod audio_device_watch;
 pub mod dashboard;
 pub mod media;
 #[cfg(target_os = "linux")]
