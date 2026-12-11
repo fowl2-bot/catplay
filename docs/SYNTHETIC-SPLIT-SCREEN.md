@@ -128,3 +128,25 @@ revocation before output. Microphone fan-out is deliberately excluded:
 separate explicit per-destination capture consent/grants, echo reference
 and mix-minus isolation must precede any shared capture experiment.
 No playback signal should be injected into phone capture by default.
+
+### Split-output adapter integration (#962)
+
+`SplitBinding::read_audio` now consumes the policy with real receiver
+activity. `read_pcm_epoch_activity` samples activity under the same lock that
+consumes the PCM, so the plan describes exactly the interval returned.
+Exclusive speaker grants stay the default, and exclusive mode reads only the
+primary receiver. Purpose-aware mixing requires both an explicit
+`set_mix_mode(PurposeAware)` opt-in and a distinct, independently revocable
+`grant_speaker_shared` consent. A primary grant change, `grant_speaker_shared(None)`
+or returning to exclusive mode revokes the share synchronously and resets its
+queued output. Unknown, refused or revoked activity falls back to the
+exclusive primary: it never ducks or routes speculatively. Grants are
+revalidated after the read and before the mixed block is returned, so a
+revoked interval is silence. Overlapping receiver-local numeric ids never
+cross-consume because every read is validated against its own receiver state.
+
+Microphone sharing is not enabled by this adapter. Capture remains one
+explicit destination, revoked synchronously when focus moves, and the playback
+mixer has no path into capture. Multi-destination capture still requires
+independent per-destination consent, echo reference and mix-minus isolation,
+plus the existing negotiation, ownership and platform permission gates.

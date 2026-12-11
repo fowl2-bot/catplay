@@ -91,6 +91,10 @@ pub struct Router {
     contacts: [Option<Contact>; 2],
     keyboard: Option<Session>,
     audio: Option<Grant>,
+    /// Opt-in second audio destination for purpose-aware mixing. Never implied
+    /// by protocol ownership or the primary grant; cleared by any primary
+    /// change so exclusive selection remains the safe default.
+    shared_audio: Option<Grant>,
     mic: Option<Grant>,
     revision: u64,
 }
@@ -112,6 +116,9 @@ impl Router {
         }
         if self.audio.is_some_and(|g| g.session.pane == pane) {
             self.audio = None;
+        }
+        if self.shared_audio.is_some_and(|g| g.session.pane == pane) {
+            self.shared_audio = None;
         }
         if self.mic.is_some_and(|g| g.session.pane == pane) {
             self.mic = None;
@@ -215,15 +222,44 @@ impl Router {
             revision,
         });
         match channel {
-            Channel::Audio => self.audio = grant,
+            Channel::Audio => {
+                // A primary change revokes the opt-in share as well.
+                self.audio = grant;
+                self.shared_audio = None;
+            }
             Channel::Mic => self.mic = grant,
         }
         Ok(grant)
     }
+    /// Opt-in second audio destination, used only by purpose-aware mixing. The
+    /// caller must have an explicit primary grant and must have collected
+    /// independent consent for this destination. Returns a distinct grant.
+    pub fn grant_shared_audio(&mut self, session: Option<Session>) -> Result<Option<Grant>, &'static str> {
+        if session.is_some_and(|s| !self.current(s)) {
+            return Err("stale shared focus target");
+        }
+        if session.is_some_and(|s| self.audio.is_some_and(|g| g.session == s)) {
+            return Err("shared focus duplicates primary");
+        }
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or("focus revision exhausted")?;
+        self.revision = revision;
+        self.shared_audio = session.map(|session| Grant {
+            session,
+            channel: Channel::Audio,
+            revision,
+        });
+        Ok(self.shared_audio)
+    }
+    pub fn shared_audio(&self) -> Option<Grant> {
+        self.shared_audio
+    }
     pub fn valid(&self, grant: Grant) -> bool {
         self.current(grant.session)
             && match grant.channel {
-                Channel::Audio => self.audio == Some(grant),
+                Channel::Audio => self.audio == Some(grant) || self.shared_audio == Some(grant),
                 Channel::Mic => self.mic == Some(grant),
             }
     }
@@ -293,6 +329,36 @@ mod tests {
         let mic = r.grant(Channel::Mic, Some(a.session)).unwrap().unwrap();
         r.grant(Channel::Audio, None).unwrap();
         assert!(!r.valid(speaker) && r.valid(mic), "revoking speaker revoked mic");
+    }
+
+    #[test]
+    fn shared_audio_is_opt_in_distinct_and_revoked_with_primary() {
+        let (mut r, a, b) = setup();
+        let primary = r.grant(Channel::Audio, Some(a.session)).unwrap().unwrap();
+        let shared = r.grant_shared_audio(Some(b.session)).unwrap().unwrap();
+        assert_ne!(primary, shared);
+        assert!(r.valid(primary) && r.valid(shared) && r.shared_audio() == Some(shared));
+        // The same destination cannot be both primary and shared.
+        assert!(r.grant_shared_audio(Some(a.session)).is_err());
+        // A primary change revokes the share; it is never implied.
+        let moved = r.grant(Channel::Audio, Some(b.session)).unwrap().unwrap();
+        assert!(!r.valid(primary) && !r.valid(shared) && r.valid(moved));
+        assert_eq!(r.shared_audio(), None);
+        let shared = r.grant_shared_audio(Some(a.session)).unwrap().unwrap();
+        // Removing either pane clears every grant on that pane.
+        r.remove(Pane::A);
+        assert!(!r.valid(shared) && r.valid(moved));
+        assert_eq!(r.shared_audio(), None);
+        // Mic grants stay independent of audio shares.
+        let mic = r.grant(Channel::Mic, Some(b.session)).unwrap().unwrap();
+        let shared = r.grant_shared_audio(Some(a.session));
+        assert!(shared.is_err(), "stale shared target after remove");
+        r.install(surface(Pane::A, 2, (800, 480))).unwrap();
+        let a2 = r.surface(Pane::A).unwrap().session;
+        let shared = r.grant_shared_audio(Some(a2)).unwrap().unwrap();
+        assert!(r.valid(mic) && r.valid(shared));
+        r.grant(Channel::Mic, None).unwrap();
+        assert!(r.valid(shared) && !r.valid(mic));
     }
 
     #[test]

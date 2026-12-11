@@ -7,8 +7,10 @@ use crate::{
     split_decode::{CpuRaster, Job, Lane},
 };
 use catplay_desktop::{
+    PresentationSource,
     input::Action,
     split::{Channel, Contact, Grant, Layout, Pane, Raster, Rect, Router, Session, Surface},
+    split_audio::{Activity, MixMode, plan},
     split_window::{self, Backend},
 };
 use catplay_hid::TouchScreenSingleReport;
@@ -23,6 +25,9 @@ use std::{
 // Session tags may outlive a presenter, so never restart incarnation IDs
 // at one when a receiver is moved to another binding.
 static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded stereo scratch per source. Matches one receiver callback chunk.
+const MIX_SAMPLES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Active {
@@ -49,6 +54,18 @@ fn index(pane: Pane) -> usize {
     }
 }
 
+/// Epoch-bound receiver read. Activity describes exactly this PCM interval.
+/// No stream means nothing to consume and Idle evidence; a stale epoch or
+/// denied output refuses the read without consuming.
+fn read_pane(source: &Desktop, out: &mut [i16]) -> Option<Activity> {
+    let Some((id, _)) = source.audio_format() else {
+        out.fill(0);
+        return Some(Activity::Idle);
+    };
+    let epoch = source.audio_epoch(id);
+    source.read_pcm_epoch_activity(id, epoch, out)
+}
+
 struct BoundFrame {
     session: Session,
     active: Active,
@@ -68,6 +85,22 @@ pub struct SplitBinding {
     incarnation: [u64; 2],
     router: Router,
     reported_errors: [Option<String>; 2],
+    /// Primary exclusive speaker destination. `None` means no speaker output.
+    speaker: Option<Grant>,
+    /// Explicit second speaker destination, only used in purpose-aware mode.
+    shared: Option<Grant>,
+    mix_mode: MixMode,
+}
+
+/// Evidence and effective gains for the PCM returned by one `read_audio`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioMix {
+    pub primary: Grant,
+    pub shared: Option<Grant>,
+    /// Receiver-local effective activity sampled with the PCM.
+    pub activity: [Activity; 2],
+    /// Nonnegative Q15 gains actually applied to each pane.
+    pub gains: [i32; 2],
 }
 impl SplitBinding {
     /// The caller must be the sole video-queue consumer of each bound receiver.
@@ -134,6 +167,7 @@ impl SplitBinding {
             s.split_mic_focus = crate::SplitMicFocus::Detached;
             s.split_audio_focus = crate::SplitAudioFocus::Detached;
         }
+        self.forget_grants(pane);
     }
     fn retire(&mut self, pane: Pane) {
         // Release against the old bound receiver, never the new source.
@@ -147,6 +181,19 @@ impl SplitBinding {
             slot.frame = None;
             slot.pending = None;
             slot.active = None;
+        }
+        self.forget_grants(pane);
+    }
+    /// Drop adapter bookkeeping for grants owned by a retired pane. The router
+    /// already cleared them; keeping a stale copy could authorize a later read.
+    fn forget_grants(&mut self, pane: Pane) {
+        if self.speaker.is_some_and(|g| g.session.pane == pane) {
+            self.speaker = None;
+            // A purpose-aware share is meaningful only alongside its primary.
+            self.revoke_shared_speaker();
+        }
+        if self.shared.is_some_and(|g| g.session.pane == pane) {
+            self.shared = None;
         }
     }
     fn refresh(&mut self, pane: Pane) {
@@ -300,7 +347,8 @@ impl SplitBinding {
     /// Explicitly switch speaker output focus. Revocation of every old speaker
     /// grant is synchronous and precedes any new authorization. This never
     /// changes receiver protocol main/alt audio visibility, pairing, or
-    /// microphone focus. At most one speaker grant exists (exclusive default).
+    /// microphone focus. At most one primary speaker grant exists (exclusive
+    /// default); any purpose-aware share is revoked with it.
     pub fn grant_speaker(&mut self, target: Option<Session>) -> Result<Option<Grant>, &'static str> {
         self.prepare();
         if target.is_some_and(|s| !self.router.current(s)) {
@@ -310,6 +358,8 @@ impl SplitBinding {
             slot.source.0.lock().unwrap().revoke_split_audio_focus();
         }
         let grant = self.router.grant(Channel::Audio, target)?;
+        self.speaker = grant;
+        self.shared = None;
         let Some(grant) = grant else {
             return Ok(None);
         };
@@ -337,9 +387,169 @@ impl SplitBinding {
             });
         if !accepted {
             let _ = self.router.grant(Channel::Audio, None);
+            self.speaker = None;
             return Err("speaker focus target unavailable");
         }
         Ok(Some(grant))
+    }
+
+    /// Current speaker mix mode. Exclusive is the safe default.
+    pub fn mix_mode(&self) -> MixMode {
+        self.mix_mode
+    }
+
+    /// Explicitly opt in to purpose-aware mixing. Leaving purpose-aware mode
+    /// synchronously revokes the shared destination; returning to exclusive
+    /// never reuses the old share.
+    pub fn set_mix_mode(&mut self, mode: MixMode) {
+        if self.mix_mode == mode {
+            return;
+        }
+        self.mix_mode = mode;
+        if mode == MixMode::Exclusive {
+            self.revoke_shared_speaker();
+        }
+    }
+
+    fn revoke_shared_speaker(&mut self) {
+        if let Some(grant) = self.shared.take() {
+            if let Some(slot) = self.slots[index(grant.session.pane)].as_ref() {
+                slot.source.0.lock().unwrap().revoke_split_audio_focus();
+            }
+        }
+        let _ = self.router.grant_shared_audio(None);
+    }
+
+    /// Explicitly consent a second speaker destination. Requires opt-in
+    /// purpose-aware mode plus an existing primary grant; each destination is
+    /// independently revocable. Never implied by protocol ownership.
+    pub fn grant_speaker_shared(&mut self, target: Option<Session>) -> Result<Option<Grant>, &'static str> {
+        self.prepare();
+        if self.mix_mode != MixMode::PurposeAware {
+            return Err("shared speaker requires purpose-aware mode");
+        }
+        if self.speaker.is_none() {
+            return Err("shared speaker requires a primary grant");
+        }
+        if target.is_some_and(|s| !self.router.current(s)) {
+            return Err("stale shared speaker target");
+        }
+        self.revoke_shared_speaker();
+        let grant = self.router.grant_shared_audio(target)?;
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        let accepted = self.slots[index(grant.session.pane)]
+            .as_ref()
+            .is_some_and(|slot| {
+                let Some(frame) = slot.frame.as_ref().filter(|f| f.session == grant.session) else {
+                    return false;
+                };
+                let mut s = slot.source.0.lock().unwrap();
+                if !s.visible
+                    || !s.configured
+                    || s.screen.is_none()
+                    || s.session.is_none()
+                    || s.video_generation != Some(frame.active.generation)
+                    || s.ownership_epoch != frame.active.epoch
+                {
+                    return false;
+                }
+                let bound = s.bind_split_audio_grant(grant);
+                if !bound {
+                    s.revoke_split_audio_focus();
+                }
+                bound
+            });
+        if !accepted {
+            let _ = self.router.grant_shared_audio(None);
+            return Err("shared speaker target unavailable");
+        }
+        self.shared = Some(grant);
+        Ok(Some(grant))
+    }
+
+    /// Read one bounded stereo interval from the granted source(s). Exclusive
+    /// mode reads only the primary receiver; purpose-aware mode reads the
+    /// shared receiver too. Activity is sampled by the same epoch-bound read
+    /// that consumes the PCM, and grants are revalidated before output.
+    /// Returns `None` and silence when no valid primary grant exists or a
+    /// revocation invalidates the interval; never routes an ungranted source.
+    pub fn read_audio(&mut self, out: &mut [i16]) -> Option<AudioMix> {
+        out.fill(0);
+        if out.len() % 2 != 0 {
+            return None;
+        }
+        self.prepare();
+        let Some(primary) = self.speaker else {
+            return None;
+        };
+        if !self.speaker_grant_valid(primary) {
+            return None;
+        }
+        let mut last = AudioMix {
+            primary,
+            shared: None,
+            activity: [Activity::Unknown; 2],
+            gains: [0, 0],
+        };
+        let mut offset = 0;
+        while offset < out.len() {
+            let end = (offset + MIX_SAMPLES).min(out.len());
+            let len = end - offset;
+            // Pane-indexed PCM: the policy's gains are indexed by pane, so a
+            // primary on B must never be mixed with A's gain.
+            let mut pcm = [[0i16; MIX_SAMPLES]; 2];
+            let mut activity = [Activity::Unknown; 2];
+            let Some(source) = self.slots[index(primary.session.pane)].as_ref().map(|s| s.source.clone()) else {
+                out.fill(0);
+                return None;
+            };
+            let Some(a_activity) = read_pane(&source, &mut pcm[index(primary.session.pane)][..len]) else {
+                out.fill(0);
+                return None;
+            };
+            activity[index(primary.session.pane)] = a_activity;
+            let mut shared = None;
+            if self.mix_mode == MixMode::PurposeAware {
+                let candidate = self.shared;
+                if let Some(grant) = candidate.filter(|g| self.speaker_grant_valid(*g)) {
+                    if let Some(source) = self.slots[index(grant.session.pane)].as_ref().map(|s| s.source.clone()) {
+                        if let Some(b_activity) = read_pane(&source, &mut pcm[index(grant.session.pane)][..len]) {
+                            activity[index(grant.session.pane)] = b_activity;
+                            shared = Some(grant);
+                        }
+                        // A refused shared read stays Unknown: the policy
+                        // falls back to the exclusive primary, never routes.
+                    }
+                }
+            }
+            // Revalidate after the read; a revocation must not leak samples.
+            if !self.speaker_grant_valid(primary) {
+                out.fill(0);
+                return None;
+            }
+            if let Some(grant) = shared {
+                if !self.speaker_grant_valid(grant) {
+                    pcm[index(grant.session.pane)].fill(0);
+                    activity[index(grant.session.pane)] = Activity::Unknown;
+                    shared = None;
+                }
+            }
+            let mix = plan(self.mix_mode, Some(primary.session.pane), activity);
+            if !mix.mix_into(&pcm[0][..len], &pcm[1][..len], &mut out[offset..end]) {
+                out.fill(0);
+                return None;
+            }
+            last = AudioMix {
+                primary,
+                shared,
+                activity,
+                gains: mix.gains_q15(),
+            };
+            offset = end;
+        }
+        Some(last)
     }
 
     pub fn speaker_grant_valid(&mut self, grant: Grant) -> bool {
@@ -357,7 +567,10 @@ impl SplitBinding {
     /// Explicitly switch capture focus. Revocation of every old lease is
     /// synchronous and precedes any new authorization. Neither touch nor
     /// keyboard input can grant microphone access. The phone must open a
-    /// fresh recorder under its existing duplex negotiation.
+    /// fresh recorder under its existing duplex negotiation. Capture stays a
+    /// single explicit destination: sharing one capture across destinations
+    /// needs independent per-destination consent, echo reference and
+    /// mix-minus isolation first, and playback is never fed into it.
     pub fn grant_microphone(&mut self, target: Option<Session>) -> Result<Option<Grant>, &'static str> {
         self.prepare();
         if target.is_some_and(|s| !self.router.current(s)) {
@@ -588,5 +801,358 @@ impl Drop for SplitBinding {
     fn drop(&mut self) {
         self.unbind(Pane::A);
         self.unbind(Pane::B);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ALT_PROMPT_HOLD_CHUNKS, Audio, AudioRole, Desktop, OUTPUT_CHANNELS, OUTPUT_RATE, Player};
+    use catplay_carplay::{
+        audio::{AudioPlayer, AudioPlayerEvent, AudioStreamBasicDescription, RingBuffer, RingProducer},
+        msg::{AudioType, StreamType},
+    };
+    use catplay_desktop::audio::{AudioConverter, AudioSpec};
+    use catplay_desktop_mic::{MicrophoneConfig, MicrophonePermission};
+    use std::time::Duration;
+
+    const UNITY: i32 = 32768;
+
+    fn pcm() -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription::fill_pcm(OUTPUT_RATE, 16, 16, OUTPUT_CHANNELS as u8, false)
+    }
+
+    struct Source {
+        desktop: Desktop,
+        // Kept alive: dropping the player closes its audio slot.
+        _player: Player,
+        producer: RingProducer<i16>,
+    }
+
+    fn source_with(desktop: Desktop) -> Source {
+        {
+            let mut s = desktop.0.lock().unwrap();
+            s.visible = true;
+            s.configured = true;
+            s.main_audio_visible = true;
+            s.alt_audio_visible = true;
+            s.session = Some(s.next());
+            s.screen = Some(s.next());
+            s.reset_video();
+        }
+        let format = pcm();
+        let (producer, ring) = RingBuffer::<i16>::spsc(4096);
+        let mut s = desktop.0.lock().unwrap();
+        let id = s.next();
+        let converter = AudioConverter::new(
+            AudioSpec::new(format.sample_rate, format.channels_per_frame as u16),
+            AudioSpec::new(OUTPUT_RATE, OUTPUT_CHANNELS),
+        )
+        .unwrap();
+        *s.audio_slot_mut(AudioRole::Main) = Some(Audio {
+            id,
+            _role: AudioRole::Main,
+            _stream_type: StreamType::MainAudio,
+            audio_type: AudioType::Default,
+            format,
+            latency: Duration::from_millis(250),
+            ring: None,
+            playing: false,
+            converter,
+            overflow_converter_resets: 0,
+            silent_run_chunks: ALT_PROMPT_HOLD_CHUNKS,
+            duplex_stream: None,
+        });
+        drop(s);
+        let mut player = Player { desktop: desktop.clone(), id };
+        player.init(ring, format).unwrap();
+        player.on_event(AudioPlayerEvent::Start);
+        Source { desktop, _player: player, producer }
+    }
+
+    fn source() -> Source {
+        source_with(Desktop::new())
+    }
+
+    fn mic_source() -> Source {
+        source_with(Desktop::with_microphone_source(
+            MicrophonePermission::grant_user_consent(),
+            || (MicrophoneConfig::default(), catplay_desktop_mic::SyntheticMicrophoneSource::new()),
+        ))
+    }
+
+    fn set_type(source: &Source, audio_type: AudioType) {
+        source.desktop.0.lock().unwrap().main_audio.as_mut().unwrap().audio_type = audio_type;
+    }
+
+    fn readable(source: &Source) -> usize {
+        let mut s = source.desktop.0.lock().unwrap();
+        s.main_audio.as_mut().unwrap().ring.as_mut().unwrap().stat().readable
+    }
+
+    /// Bind a receiver and install one synthetic current frame so grants do not
+    /// depend on the decode lane. Incarnations are explicit and never reused.
+    fn bind_frame(binding: &mut SplitBinding, pane: Pane, source: &Source, incarnation: u64) -> Session {
+        binding.bind(pane, source.desktop.clone()).unwrap();
+        let active = active(&source.desktop).unwrap();
+        let session = Session {
+            pane,
+            incarnation,
+            generation: active.generation,
+        };
+        let slot = binding.slots[index(pane)].as_mut().unwrap();
+        slot.active = Some(active);
+        slot.frame = Some(BoundFrame {
+            session,
+            active,
+            decoded: CpuRaster {
+                width: 1,
+                height: 1,
+                pixels: vec![0],
+            },
+        });
+        binding.session(pane).unwrap()
+    }
+
+    #[test]
+    fn exclusive_grant_routes_only_its_own_receiver() {
+        let mut binding = SplitBinding::default();
+        let mut a = source();
+        let mut b = source();
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        assert_eq!(binding.mix_mode(), MixMode::Exclusive);
+        // No grant: no read and no consumption.
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mut out = [7i16; 4];
+        assert_eq!(binding.read_audio(&mut out), None);
+        assert_eq!(out, [0; 4]);
+        assert_eq!((readable(&a), readable(&b)), (4, 4));
+        // Grant A: only A is read; B keeps its queue. The grant transition
+        // starts from an empty queue, so write after it.
+        let ga = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+        a.producer.write(&[1000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.primary, ga);
+        assert_eq!(mix.gains, [UNITY, 0]);
+        assert_eq!(out, [1000; 4]);
+        assert_eq!(readable(&a), 0);
+        assert_eq!(readable(&b), 4);
+        // Moving the grant drains the old queue, never the peer.
+        a.producer.write(&[3000; 4]);
+        let gb = binding.grant_speaker(Some(sb)).unwrap().unwrap();
+        assert!(!binding.speaker_grant_valid(ga));
+        assert_eq!(readable(&a), 0);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.primary, gb);
+        assert_eq!(out, [2000; 4]);
+    }
+
+    #[test]
+    fn purpose_aware_is_opt_in_and_plans_from_activity() {
+        let mut binding = SplitBinding::default();
+        let mut a = source();
+        let mut b = source();
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        let ga = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+        // The share is rejected until explicit opt-in.
+        assert!(binding.grant_speaker_shared(Some(sb)).is_err());
+        binding.set_mix_mode(MixMode::PurposeAware);
+        // It requires a primary grant and a distinct destination.
+        assert!(binding.grant_speaker_shared(Some(sa)).is_err());
+        let gb = binding.grant_speaker_shared(Some(sb)).unwrap().unwrap();
+        assert!(binding.speaker_grant_valid(ga) && binding.speaker_grant_valid(gb));
+        let mut out = [0i16; 4];
+
+        // Media + media: half gain each.
+        set_type(&a, AudioType::Media);
+        set_type(&b, AudioType::Media);
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.shared, Some(gb));
+        assert_eq!(mix.activity, [Activity::Media, Activity::Media]);
+        assert_eq!(mix.gains, [UNITY / 2; 2]);
+        assert_eq!(out, [1500; 4]);
+
+        // Prompt wins three quarters over media.
+        set_type(&a, AudioType::Alert);
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.activity, [Activity::Prompt, Activity::Media]);
+        assert_eq!(mix.gains, [UNITY * 3 / 4, UNITY / 4]);
+        assert_eq!(out, [1250; 4]);
+
+        // A call/recognition source keeps the foreground.
+        set_type(&a, AudioType::Telephony);
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.activity, [Activity::Interactive, Activity::Media]);
+        assert_eq!(mix.gains, [UNITY, 0]);
+        assert_eq!(out, [1000; 4]);
+
+        // Unknown purpose neither ducks the primary nor routes the peer.
+        set_type(&a, AudioType::Default);
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.activity, [Activity::Unknown, Activity::Media]);
+        assert_eq!(mix.gains, [UNITY, 0], "unknown purpose ducked or routed");
+        assert_eq!(out, [1000; 4]);
+
+        // Leaving opt-in mode revokes the share synchronously.
+        binding.set_mix_mode(MixMode::Exclusive);
+        assert!(!binding.speaker_grant_valid(gb));
+        assert!(binding.speaker_grant_valid(ga));
+        a.producer.write(&[1000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.shared, None);
+        assert_eq!(mix.gains, [UNITY, 0]);
+        assert_eq!(out, [1000; 4]);
+    }
+
+    #[test]
+    fn idle_source_never_ducks_or_blocks_the_active_peer() {
+        let mut binding = SplitBinding::default();
+        let a = source();
+        let mut b = source();
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        binding.grant_speaker(Some(sa)).unwrap();
+        binding.set_mix_mode(MixMode::PurposeAware);
+        binding.grant_speaker_shared(Some(sb)).unwrap();
+        set_type(&a, AudioType::Media);
+        set_type(&b, AudioType::Media);
+        // A is negotiated media but produces nothing: Idle must not duck B.
+        b.producer.write(&[2000; 4]);
+        let mut out = [0i16; 4];
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.activity, [Activity::Idle, Activity::Media]);
+        assert_eq!(mix.gains, [0, UNITY]);
+        assert_eq!(out, [2000; 4]);
+    }
+
+    #[test]
+    fn revocation_fences_reads_and_stale_grants() {
+        let mut binding = SplitBinding::default();
+        let mut a = source();
+        let mut b = source();
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        let ga = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+        a.producer.write(&[1000; 4]);
+        let mut out = [0i16; 4];
+        assert!(binding.read_audio(&mut out).is_some());
+        // External output permission loss refuses the interval.
+        a.desktop.set_speaker_output_owned(false);
+        assert!(!binding.speaker_grant_valid(ga));
+        a.producer.write(&[1000; 4]);
+        out = [7; 4];
+        assert_eq!(binding.read_audio(&mut out), None);
+        assert_eq!(out, [0; 4]);
+        a.desktop.set_speaker_output_owned(true);
+        // Explicit revocation drains queued output and invalidates the grant.
+        a.producer.write(&[1111; 4]);
+        assert!(binding.grant_speaker(None).unwrap().is_none());
+        assert!(!binding.speaker_grant_valid(ga));
+        assert_eq!(readable(&a), 0, "revocation did not drain queued output");
+        out = [7; 4];
+        assert_eq!(binding.read_audio(&mut out), None);
+        assert_eq!(out, [0; 4]);
+        // A/B/A never revives an old grant.
+        let ga2 = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+        assert_ne!(ga, ga2);
+        a.producer.write(&[2222; 4]);
+        assert_eq!(binding.read_audio(&mut out).unwrap().primary, ga2);
+        assert_eq!(out, [2222; 4]);
+
+        // Revoking only the share leaves the primary untouched.
+        binding.set_mix_mode(MixMode::PurposeAware);
+        set_type(&a, AudioType::Media);
+        set_type(&b, AudioType::Media);
+        let shared = binding.grant_speaker_shared(Some(sb)).unwrap().unwrap();
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        assert_eq!(binding.read_audio(&mut out).unwrap().gains, [UNITY / 2; 2]);
+        assert!(binding.grant_speaker_shared(None).unwrap().is_none());
+        assert!(!binding.speaker_grant_valid(shared));
+        assert!(binding.speaker_grant_valid(ga2));
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mix = binding.read_audio(&mut out).unwrap();
+        assert_eq!(mix.gains, [UNITY, 0]);
+        assert_eq!(out, [1000; 4]);
+        assert_eq!(readable(&b), 4, "exclusive read consumed the revoked share");
+    }
+
+    #[test]
+    fn overlapping_numeric_ids_stay_receiver_isolated() {
+        let mut binding = SplitBinding::default();
+        let mut a = source();
+        let mut b = source();
+        assert_eq!(
+            a.desktop.audio_format().unwrap().0,
+            b.desktop.audio_format().unwrap().0,
+            "test requires overlapping numeric ids"
+        );
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        let ga = binding.grant_speaker(Some(sa)).unwrap().unwrap();
+        a.producer.write(&[1111; 4]);
+        b.producer.write(&[2222; 4]);
+        let mut out = [0i16; 4];
+        assert_eq!(binding.read_audio(&mut out).unwrap().primary, ga);
+        assert_eq!(out, [1111; 4]);
+        assert_eq!(readable(&b), 4, "A consumed B through an equal numeric id");
+        let gb = binding.grant_speaker(Some(sb)).unwrap().unwrap();
+        b.producer.write(&[2222; 4]);
+        assert_eq!(binding.read_audio(&mut out).unwrap().primary, gb);
+        assert_eq!(out, [2222; 4]);
+        assert_ne!(ga, gb);
+    }
+
+    #[test]
+    fn capture_consent_stays_per_receiver_and_never_follows_playback() {
+        let mut binding = SplitBinding::default();
+        let mut a = mic_source();
+        let mut b = mic_source();
+        let sa = bind_frame(&mut binding, Pane::A, &a, 1);
+        let sb = bind_frame(&mut binding, Pane::B, &b, 1);
+        // Speaker consent grants no capture anywhere.
+        binding.grant_speaker(Some(sa)).unwrap();
+        assert!(!a.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        assert!(!b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        // Explicit capture consent is exclusive and synchronously revocable.
+        let mic_a = binding.grant_microphone(Some(sa)).unwrap().unwrap();
+        assert!(binding.microphone_grant_valid(mic_a));
+        assert!(a.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        assert!(!b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        // Playback mixing never grants capture nor routes playback into it.
+        binding.set_mix_mode(MixMode::PurposeAware);
+        binding.grant_speaker_shared(Some(sb)).unwrap();
+        set_type(&a, AudioType::Media);
+        set_type(&b, AudioType::Media);
+        a.producer.write(&[1000; 4]);
+        b.producer.write(&[2000; 4]);
+        let mut out = [0i16; 4];
+        assert!(binding.read_audio(&mut out).is_some());
+        assert!(binding.microphone_grant_valid(mic_a));
+        assert!(!b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        // Moving capture revokes the old lease; it never follows playback.
+        let mic_b = binding.grant_microphone(Some(sb)).unwrap().unwrap();
+        assert!(!binding.microphone_grant_valid(mic_a));
+        assert!(binding.microphone_grant_valid(mic_b));
+        assert!(!a.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        assert!(b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        // Unbinding drops the claim without restoring implicit capture.
+        binding.unbind(Pane::B);
+        assert!(!binding.microphone_grant_valid(mic_b));
+        assert!(!b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
+        assert!(b.desktop.microphone_enabled(), "persistent consent was destroyed");
     }
 }
