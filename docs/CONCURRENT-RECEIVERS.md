@@ -138,7 +138,10 @@ The receiver and session model supports independent logical receiver
 instances in one process: session locks, pairing stores, endpoints, routes and
 `Desktop` state are per instance, and offline tests already cover overlapping
 numeric IDs, independent screens/audio rings, scoped revocation, routed
-Bluetooth peers and startup rollback.
+Bluetooth peers and startup rollback. `concurrent_desktops_isolate_video_queue_session_clock_and_input`
+adds per-instance video queues and session clock origins. Touch and control
+routing still lacks offline coverage because those paths need an attached
+AirPlay handle, which the desktop unit tests do not construct.
 
 Two real phones on one adapter are **not** enabled by that alone. They still
 require one shared Bluetooth registration with per-peer dispatch, distinct
