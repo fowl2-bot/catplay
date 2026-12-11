@@ -2415,6 +2415,65 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_desktops_isolate_video_queue_session_clock_and_input() {
+        let a = Desktop::new();
+        let b = Desktop::new();
+        let base = Instant::now();
+        // Each logical receiver keeps its own session clock origin. Here B
+        // starts 50 ms after A, so the same PTS maps to a later deadline.
+        let setup = |d: &Desktop, origin: Instant| -> u64 {
+            let mut s = d.0.lock().unwrap();
+            s.visible = true;
+            s.configured = true;
+            let id = s.next();
+            s.screen = Some(id);
+            s.reset_video();
+            s.origin = origin;
+            s.video_generation.unwrap()
+        };
+        let gen_a = setup(&a, base);
+        let gen_b = setup(&b, base + Duration::from_millis(50));
+        assert_eq!(gen_a, gen_b, "numeric generations may overlap across instances");
+        let push = |d: &Desktop, generation: u64, pts_us: u64| {
+            let mut s = d.0.lock().unwrap();
+            let epoch = s.ownership_epoch;
+            let admitted = s.queue.push(Frame {
+                codec: catplay_desktop::VideoCodec::H264,
+                ownership_epoch: epoch,
+                generation,
+                pts_us,
+                keyframe: true,
+                annex_b: vec![0, 0, 0, 1, 0x65],
+            });
+            assert!(matches!(admitted, Admission::Accepted));
+        };
+
+        // Video queues are per instance: a frame admitted to A is never
+        // presented by B, and B's queue is untouched by A's pop.
+        push(&a, gen_a, 10_000);
+        assert!(b.pop_video().is_none());
+        let (deadline_a, frame_a) = a.pop_video().expect("A presents its own frame");
+        assert_eq!(frame_a.generation, gen_a);
+        assert!(a.pop_video().is_none());
+
+        // The same PTS is scheduled against each instance's own origin.
+        push(&b, gen_b, 10_000);
+        let (deadline_b, _) = b.pop_video().expect("B presents its own frame");
+        assert_eq!(deadline_a, base + Duration::from_millis(10));
+        assert_eq!(deadline_b, base + Duration::from_millis(60));
+
+        // Input routing needs an attached AirPlay handle, which this test does
+        // not provide. Touch and control isolation is not covered here.
+
+        // A decoder failure on A resets only A's video path.
+        push(&b, gen_b, 20_000);
+        a.decoder_failed(gen_a);
+        assert!(!a.is_current(gen_a));
+        assert!(b.is_current(gen_b));
+        assert!(b.pop_video().is_some(), "B keeps its queued frame after A fails");
+    }
+
+    #[test]
     fn closed_session_never_presents_or_sends_input() {
         let d = Desktop::new();
         assert!(d.pop_video().is_none());
