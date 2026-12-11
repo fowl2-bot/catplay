@@ -106,6 +106,17 @@ impl Source {
         })?;
         Ok(Self { worker: Some(worker) })
     }
+    /// True once the producer body has exited. Before `finish()` requests
+    /// shutdown the body loop can only exit by returning an error (or a
+    /// panic captured by the supervisor), so this names a failed pane
+    /// immediately instead of letting the smoke time out generically.
+    /// The peer producer is unaffected. The outcome detail is still
+    /// reported by `finish` joining the worker.
+    fn exited(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| w.shutdown_requested())
+    }
     fn finish(&mut self) -> Result<(), String> {
         if let Some(worker) = self.worker.take() {
             worker.request_shutdown();
@@ -122,10 +133,18 @@ impl Drop for Source {
         }
     }
 }
-fn headless(binding: &mut SplitBinding) -> Result<(), Box<dyn Error>> {
+fn headless(binding: &mut SplitBinding, sources: [&Source; 2]) -> Result<(), Box<dyn Error>> {
     let mut out = vec![0; 400 * 240];
     let until = Instant::now() + Duration::from_secs(10);
     loop {
+        for (pane, source) in [Pane::A, Pane::B].into_iter().zip(sources.iter()) {
+            if source.exited() {
+                return Err(format!(
+                    "{pane:?} offline producer exited before both panes presented"
+                )
+                .into());
+            }
+        }
         Backend::poll(binding);
         let sessions = Backend::compose(binding, Layout::SideBySide, (400, 240), &mut out);
         if sessions.iter().all(Option::is_some)
@@ -146,7 +165,12 @@ fn headless(binding: &mut SplitBinding) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err("actual receiver split smoke timed out".into());
+            return Err(format!(
+                "actual receiver split smoke timed out (pane errors: A={:?}, B={:?})",
+                binding.pane_error(Pane::A),
+                binding.pane_error(Pane::B)
+            )
+            .into());
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -171,7 +195,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut a_source = Source::start(Pane::A, a)?;
     let mut b_source = Source::start(Pane::B, b)?;
     let result = if args.first().is_some_and(|s| s == "--headless") {
-        headless(&mut binding)
+        headless(&mut binding, [&a_source, &b_source])
     } else {
         run_native(&mut binding, args.first().is_some_and(|s| s == "--smoke"))
     };

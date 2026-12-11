@@ -215,6 +215,13 @@ impl SplitBinding {
     pub fn decoding(&self, pane: Pane) -> bool {
         self.lanes[index(pane)].as_ref().is_some_and(Lane::busy)
     }
+    /// Last decode-lane failure reported for `pane` through `Backend::poll`,
+    /// or `None` when the pane has presented a frame since (or was rebound).
+    /// A failure retires only its own pane; the peer keeps presenting. The
+    /// inherent `poll` returns the error directly and does not record here.
+    pub fn pane_error(&self, pane: Pane) -> Option<&str> {
+        self.reported_errors[index(pane)].as_deref()
+    }
     /// Nonblocking with respect to decode work: one outstanding job per pane,
     /// no shared codec, and one pending future raster per pane. Receiver state
     /// snapshots and queue pops still use the existing short receiver lock.
@@ -1154,5 +1161,66 @@ mod tests {
         assert!(!binding.microphone_grant_valid(mic_b));
         assert!(!b.desktop.0.lock().unwrap().microphone_focus_allows_capture());
         assert!(b.desktop.microphone_enabled(), "persistent consent was destroyed");
+    }
+
+    #[test]
+    fn split_binding_backend_poll_exposes_per_pane_failure_and_peer_continues() {
+        use crate::split_decode::Lane;
+        use catplay_desktop::{Frame, VideoCodec, split_window::Backend};
+
+        fn push_frame(desktop: &Desktop) {
+            let current = active(desktop).unwrap();
+            desktop.0.lock().unwrap().queue.push(Frame {
+                codec: VideoCodec::H264,
+                ownership_epoch: current.epoch,
+                generation: current.generation,
+                pts_us: 0,
+                keyframe: true,
+                annex_b: vec![1],
+            });
+        }
+        fn poll_until(binding: &mut SplitBinding, mut done: impl FnMut(&mut SplitBinding) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(binding) {
+                Backend::poll(binding);
+                assert!(Instant::now() < deadline, "poll did not reach expected state");
+                std::thread::yield_now();
+            }
+        }
+
+        let mut binding = SplitBinding::default();
+        let a = source();
+        let b = source();
+        binding.bind(Pane::A, a.desktop.clone()).unwrap();
+        let sb = bind_frame(&mut binding, Pane::B, &b, 7);
+        // Deterministically failing decode lane for pane A only; the peer
+        // lane is untouched. The real lane is dropped and disconnects.
+        binding.lanes[0] =
+            Some(Lane::spawn_with(|_| Err("injected decode failure".to_string())).unwrap());
+        push_frame(&a.desktop);
+        poll_until(&mut binding, |b| b.pane_error(Pane::A).is_some());
+        assert_eq!(binding.pane_error(Pane::A), Some("injected decode failure"));
+        assert_eq!(binding.pane_error(Pane::B), None);
+        // The failure retired only pane A; B still presents its session.
+        assert_eq!(binding.session(Pane::A), None);
+        assert_eq!(binding.session(Pane::B), Some(sb));
+
+        // A later successful decode on the same binding clears the report
+        // once the pane presents again, still without disturbing B.
+        binding.lanes[0] = Some(
+            Lane::spawn_with(|_| {
+                Ok(Some(CpuRaster {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0],
+                }))
+            })
+            .unwrap(),
+        );
+        push_frame(&a.desktop);
+        poll_until(&mut binding, |b| b.session(Pane::A).is_some());
+        assert_eq!(binding.pane_error(Pane::A), None);
+        assert_eq!(binding.pane_error(Pane::B), None);
+        assert_eq!(binding.session(Pane::B), Some(sb));
     }
 }

@@ -111,8 +111,9 @@ Late results carry their original incarnation and are discarded, and workers
 never own a receiver or an input handle. Dropping a lane disconnects its
 channels; a stuck codec thread cannot be forcibly terminated by Rust.
 This is not yet a production native compositor: native multi-pointer
-capture, final-submit revalidation, HEVC/GPU rendering and audio/mic
-arbitration are separate integration work. No radio or devices
+capture, HEVC/GPU rendering and audio/mic arbitration are separate
+integration work; final-submit revalidation is provided by the shared
+native window driver (#845, below). No radio or devices
 are opened by the adapter or its integration test. Existing single-phone
 startup is untouched.
 
@@ -130,7 +131,9 @@ The opt-in `split_binding::run_native` uses the same native window driver as
 the synthetic preview but binds two actual Desktop instances. It returns
 exact displayed session tags and validates them at both UI and HID
 boundaries. Focus/layout/resize cancellation sends neutral reports to the
-old owner before accepting fresh edges. Single-receiver startup is unchanged.
+old owner before accepting fresh edges. Per-pane decode failures are
+retained and exposed via `SplitBinding::pane_error` without shutting down
+the peer pane. Single-receiver startup is unchanged.
 
 For a local offline example (no devices, radio, speaker or microphone):
 

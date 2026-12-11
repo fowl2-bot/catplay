@@ -67,7 +67,7 @@ impl Lane {
         })
     }
 
-    fn spawn_with<F>(mut decode: F) -> Result<Self, String>
+    pub(super) fn spawn_with<F>(mut decode: F) -> Result<Self, String>
     where
         F: FnMut(&Job) -> Result<Option<CpuRaster>, String> + Send + 'static,
     {
