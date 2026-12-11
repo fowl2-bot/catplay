@@ -177,10 +177,46 @@ fn row_matches(record: &crate::log_server::Record, level: catplay_desktop::diagn
         catplay_desktop::diagnostics::Level::Trace => true,
     };
     if !level_ok { return false; }
-    if !component.is_empty() && record.component != component { return false; }
+    if !component_matches(&record.component, component) { return false; }
     if search.is_empty() { return true; }
     let needle = search.to_ascii_lowercase();
     record.component.to_ascii_lowercase().contains(&needle) || record.message.to_ascii_lowercase().contains(&needle)
+}
+
+/// Component filter predicate. Empty means all components. A full name selects
+/// exactly that category; a typed prefix narrows the family (for example
+/// `wifi_direct` keeps phase/peer/error/cleanup) so the editable filter is
+/// useful before the operator finishes typing.
+fn component_matches(record_component: &str, filter: &str) -> bool {
+    let filter = normalize_component_filter(filter);
+    if filter.is_empty() { return true; }
+    record_component.to_ascii_lowercase().starts_with(&filter.to_ascii_lowercase())
+}
+
+/// Normalize an editable component field. The `(all components)` entry is the
+/// visible "no filter" choice; surrounding whitespace never becomes a filter.
+fn normalize_component_filter(text: &str) -> String {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("(all components)") { String::new() } else { text.to_owned() }
+}
+
+/// Which viewer filter an edit-control notification applies. `EN_CHANGE`
+/// (0x0300) and `CBN_EDITCHANGE` (0x0005) fire while the operator types, so
+/// results refresh on every keystroke and never wait for blur or refocus;
+/// `EN_SETFOCUS` (0x0100) is deliberately not a filter trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerEdit {
+    Search,
+    Component,
+    Ignore,
+}
+
+fn viewer_edit_action(notification: u32) -> ViewerEdit {
+    match notification {
+        0x0300 /*EN_CHANGE*/ => ViewerEdit::Search,
+        0x0005 /*CBN_EDITCHANGE*/ | 0x0001 /*CBN_SELCHANGE*/ => ViewerEdit::Component,
+        _ => ViewerEdit::Ignore,
+    }
 }
 
 /// Sorted, unique component names observed in a ring snapshot. The combo box
@@ -1483,7 +1519,7 @@ mod native {
         control(&mut words, LOG_FILTER, BUTTON_CLASS, BUTTON, [148, 6, 72, 14], "Level: Normal");
         control(&mut words, LOG_COMPONENT_LABEL, STATIC, CHILD, [216, 8, 52, 10], "Component:");
         control_named(&mut words, LOG_COMPONENT, "COMBOBOX",
-            CHILD | TAB | 0x0003 /*CBS_DROPDOWNLIST*/ | 0x00200000 /*WS_VSCROLL*/,
+            CHILD | TAB | 0x0002 /*CBS_DROPDOWN*/ | 0x0040 /*CBS_AUTOHSCROLL*/ | 0x00200000 /*WS_VSCROLL*/,
             [270, 6, 108, 120], "");
         control(&mut words, LOG_PAUSE, BUTTON_CLASS, BUTTON, [382, 6, 50, 14], "Pause");
         control(&mut words, LOG_REFRESH_ID, BUTTON_CLASS, BUTTON, [436, 6, 56, 14], "Refresh");
@@ -1534,6 +1570,12 @@ mod native {
         unsafe { win::SendMessageW(list, 0x1000 + 47 /*LVM_SETITEMCOUNT*/, WPARAM(count), LPARAM(0)); }
     }
 
+    fn lv_redraw_all(list: HWND) {
+        let count = unsafe { win::SendMessageW(list, 0x1000 + 4 /*LVM_GETITEMCOUNT*/, WPARAM(0), LPARAM(0)).0 as isize };
+        if count <= 0 { return; }
+        unsafe { win::SendMessageW(list, 0x1000 + 21 /*LVM_REDRAWITEMS*/, WPARAM(0), LPARAM(count - 1)); }
+    }
+
     fn lv_clear_selection(list: HWND) {
         // -1 (all items) with state mask LVIS_SELECTED=0x0002 cleared.
         unsafe {
@@ -1564,27 +1606,22 @@ mod native {
             win::SendMessageW(combo, 0x014B /*CB_RESETCONTENT*/, WPARAM(0), LPARAM(0));
             let all = wide("(all components)");
             win::SendMessageW(combo, 0x0143 /*CB_ADDSTRING*/, WPARAM(0), LPARAM(all.as_ptr() as isize));
-            let mut selection = 0usize;
-            for (index, name) in options.iter().enumerate() {
+            for name in &options {
                 let text = wide(name);
                 win::SendMessageW(combo, 0x0143 /*CB_ADDSTRING*/, WPARAM(0), LPARAM(text.as_ptr() as isize));
-                if *name == selected { selection = index + 1; }
             }
-            win::SendMessageW(combo, 0x014E /*CB_SETCURSEL*/, WPARAM(selection), LPARAM(0));
+            // The combo is editable: keep the edit field showing the active
+            // filter (empty means all) instead of the list placeholder.
+            win::SendMessageW(combo, 0x014E /*CB_SETCURSEL*/, WPARAM(usize::MAX), LPARAM(0));
+            let current = wide(&selected);
+            let _ = win::SetWindowTextW(combo, PCWSTR(current.as_ptr()));
         }
     }
 
     fn selected_component(h: HWND) -> String {
-        // 0 is the "(all components)" entry.
-        let Ok(combo) = (unsafe { win::GetDlgItem(h, LOG_COMPONENT) }) else { return String::new(); };
-        let index = unsafe { win::SendMessageW(combo, 0x0147 /*CB_GETCURSEL*/, WPARAM(0), LPARAM(0)).0 };
-        if index <= 0 { return String::new(); }
-        let len = unsafe { win::SendMessageW(combo, 0x0149 /*CB_GETLBTEXTLEN*/, WPARAM(index as usize), LPARAM(0)).0 };
-        if len <= 0 || len > 256 { return String::new(); }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = unsafe { win::SendMessageW(combo, 0x0148 /*CB_GETLBTEXT*/, WPARAM(index as usize), LPARAM(buf.as_mut_ptr() as isize)).0 };
-        if copied <= 0 { return String::new(); }
-        String::from_utf16_lossy(&buf[..(copied as usize).min(len as usize)])
+        // A list choice and typed text are the same filter field, so both
+        // paths go through the editable combo's window text.
+        super::normalize_component_filter(&get(h, LOG_COMPONENT).unwrap_or_default())
     }
 
 
@@ -1626,8 +1663,10 @@ mod native {
 
         if clear_sel { lv_clear_selection(list); }
         lv_set_count(list, count);
-        // Owner-data rows are cached on screen; force a paint even when the
-        // filtered row count is unchanged (e.g. typing in the search box).
+        // Owner-data rows are cached on screen; after a filter rebuild refresh
+        // every visible row even when the filtered count is unchanged (for
+        // example while typing in the search box).
+        if clear_sel { lv_redraw_all(list); }
         unsafe { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true); }
         if follow {
             let count = unsafe { win::SendMessageW(list, 0x1000 + 4 /*LVM_GETITEMCOUNT*/, WPARAM(0), LPARAM(0)).0 as isize };
@@ -1977,18 +2016,22 @@ mod native {
             win::WM_COMMAND => {
                 let code = (w.0 >> 16) as u32;
                 let id = (w.0 & 0xffff) as i32;
-                // EN_CHANGE (0x0300), not EN_SETFOCUS (0x0100): apply on every edit.
-                if code == 0x0300 /*EN_CHANGE*/ && id == LOG_SEARCH {
-                    let filter = get(h, LOG_SEARCH).unwrap_or_default();
-                    LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.filter = filter; });
-                    sync_log_view(h, true);
-                    return 1;
-                }
-                if code == 1 /*CBN_SELCHANGE*/ && id == LOG_COMPONENT {
-                    let component = selected_component(h);
-                    LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.component = component; });
-                    sync_log_view(h, true);
-                    return 1;
+                // Edit notifications (EN_CHANGE, CBN_EDITCHANGE) refresh on
+                // every keystroke, so typing never waits for blur or refocus.
+                match (super::viewer_edit_action(code), id) {
+                    (super::ViewerEdit::Search, LOG_SEARCH) => {
+                        let filter = get(h, LOG_SEARCH).unwrap_or_default();
+                        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.filter = filter; });
+                        sync_log_view(h, true);
+                        return 1;
+                    }
+                    (super::ViewerEdit::Component, LOG_COMPONENT) => {
+                        let component = selected_component(h);
+                        LOG_VIEWER.with(|cell| if let Some(v)=cell.borrow_mut().as_mut() { v.component = component; });
+                        sync_log_view(h, true);
+                        return 1;
+                    }
+                    _ => {}
                 }
                 match id {
                     LOG_FILTER => {
@@ -2482,12 +2525,49 @@ mod tests {
         assert!(row_matches(&diagnostic,ViewerLevel::Diagnostic,"",""));
         assert!(!row_matches(&trace,ViewerLevel::Diagnostic,"",""));
         assert!(row_matches(&trace,ViewerLevel::Trace,"",""));
-        // Component filter is exact and independent from text search.
+        // Component filter is prefix-based and independent from text search.
         assert!(row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.error",""));
         assert!(!row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.phase",""));
+        assert!(row_matches(&wifi,ViewerLevel::Normal,"wifi_direct",""));
         assert!(row_matches(&wifi,ViewerLevel::Normal,"","association"));
         assert!(row_matches(&wifi,ViewerLevel::Normal,"","wifi_direct"));
         assert!(!row_matches(&wifi,ViewerLevel::Normal,"wifi_direct.error","no-match"));
+    }
+
+    #[test]
+    fn viewer_edit_notifications_apply_on_every_keystroke_without_focus_change() {
+        // Search and the editable component field must rebuild on each edit;
+        // focus notifications must never be required to see fresh results.
+        assert_eq!(viewer_edit_action(0x0300 /*EN_CHANGE*/),ViewerEdit::Search);
+        assert_eq!(viewer_edit_action(0x0005 /*CBN_EDITCHANGE*/),ViewerEdit::Component);
+        assert_eq!(viewer_edit_action(0x0001 /*CBN_SELCHANGE*/),ViewerEdit::Component);
+        for focus in [0x0100 /*EN_SETFOCUS*/,0x0101 /*EN_KILLFOCUS*/,0x0200 /*EN_UPDATE*/,0 /*BN_CLICKED*/] {
+            assert_eq!(viewer_edit_action(focus),ViewerEdit::Ignore,"{focus:#x}");
+        }
+    }
+
+    #[test]
+    fn viewer_component_filter_accepts_typed_prefixes_and_exact_names() {
+        assert!(component_matches("wifi_direct.phase",""));
+        assert!(component_matches("wifi_direct.phase","  wifi_direct  "));
+        assert!(component_matches("wifi_direct.phase","wifi_direct.p"));
+        assert!(component_matches("wifi_direct.ERROR","wifi_direct.error"));
+        assert!(!component_matches("wifi_direct.phase","wifi_direct.error"));
+        assert!(!component_matches("receiver","wifi_direct"));
+        // The editable field's list placeholder is the no-filter choice.
+        assert_eq!(normalize_component_filter("(all components)"),"");
+        assert_eq!(normalize_component_filter("  receiver "),"receiver");
+        // Structured Wi-Fi supervision lines reach stable, filterable categories.
+        for (line,component) in [
+            ("WIFI_DIRECT_PHASE=starting","wifi_direct.phase"),
+            ("WIFI_DIRECT_PEER=endpoint_correlated","wifi_direct.peer"),
+            ("WIFI_DIRECT_ERROR stage=association","wifi_direct.error"),
+        ] {
+            let record=crate::log_server::parse_emitted_line(line,0,crate::log_server::Stream::Stderr);
+            assert_eq!(record.component,component,"{line}");
+            assert!(row_matches(&record,catplay_desktop::diagnostics::Level::Normal,component,""),"{line}");
+            assert!(!row_matches(&record,catplay_desktop::diagnostics::Level::Normal,"wifi_direct.cleanup",""),"{line}");
+        }
     }
 
     #[test]
