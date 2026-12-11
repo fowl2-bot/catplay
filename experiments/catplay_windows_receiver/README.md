@@ -292,7 +292,10 @@ personal metadata or authentication/network material.
 The receiver **Logs** window is a single modeless viewer with its own
 lifecycle, so setup and receiver controls stay usable while it is open. Its
 level and component filters are display-only: they never change the producer
-preset above. Viewer filters persist across close/reopen and app restart in
+preset above. The search box and the editable component field re-filter the
+retained ring on every keystroke (no blur or refocus needed); a component
+value matches the exact category or a typed prefix such as `wifi_direct`.
+Viewer filters persist across close/reopen and app restart in
 `windows-log-viewer.json` next to `windows-setup.json`, while the receiver
 preset remains in the per-phone/projection settings (or `CATPLAY_LOG_LEVEL`).
 
