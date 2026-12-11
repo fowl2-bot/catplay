@@ -99,10 +99,13 @@ fn saturating_mix_i16(dst: &mut [i16], src: &[i16], gain_q15: i32) {
 /// `AirPlayModeState` update and cleared on ownership revocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AudioModeEvidence {
-    /// The phone_call app state is Controller-owned.
+    /// The phone_call app state is Controller-owned. Applies to either role.
     call: bool,
-    /// Speech is Controller-owned and in the RecognizingSpeech mode.
+    /// Speech is Controller-owned and in the RecognizingSpeech mode. Applies to either role.
     recognition: bool,
+    /// Turn-by-turn is Controller-owned, or speech is Controller-owned in the
+    /// Speaking mode. Alt output under this evidence is a prompt.
+    prompt: bool,
 }
 
 /// One stream's facts for one PCM interval. Sampled under the receiver lock.
@@ -124,8 +127,9 @@ fn classify_stream(s: StreamSample) -> Activity {
         return Activity::Idle;
     }
     let interactive = matches!(s.audio_type, AudioType::Telephony | AudioType::SpeechRecognition)
-        || (s.role == AudioRole::Main && (s.evidence.call || s.evidence.recognition));
-    // Calls and recognition stay interactive even during silent gaps.
+        || s.evidence.call
+        || s.evidence.recognition;
+    // Calls and recognition stay interactive even during silent gaps, on either role.
     if interactive {
         return Activity::Interactive;
     }
@@ -134,8 +138,9 @@ fn classify_stream(s: StreamSample) -> Activity {
     }
     match (s.role, s.audio_type) {
         (_, AudioType::Alert) => Activity::Prompt,
-        // Alt is only visible while turn-by-turn or speech is Controller-owned.
-        (AudioRole::Alt, _) => Activity::Prompt,
+        // Alt is visible only under turn-by-turn or speech ownership. Without
+        // that prompt evidence, its output is not inferred to be navigation.
+        (AudioRole::Alt, _) if s.evidence.prompt => Activity::Prompt,
         (AudioRole::Main, AudioType::Media) => Activity::Media,
         _ => Activity::Unknown,
     }
@@ -1268,6 +1273,10 @@ impl Desktop {
                                     *v = 0;
                                 }
                             }
+                            // Converter carry can emit non-silent PCM with no ring read.
+                            if conv_out.iter().any(|&v| v != 0) {
+                                alt_output = true;
+                            }
                             saturating_mix_i16(out_chunk, &conv_out[..chunk_frames * dc], FULL_GAIN_Q15);
                         }
                     }
@@ -1329,6 +1338,10 @@ impl Desktop {
                                 for v in &mut conv_out[produced * dc..chunk_frames * dc] {
                                     *v = 0;
                                 }
+                            }
+                            // Converter carry can emit non-silent PCM with no ring read.
+                            if conv_out.iter().any(|&v| v != 0) {
+                                main_output = true;
                             }
                             saturating_mix_i16(out_chunk, &conv_out[..chunk_frames * dc], main_gain);
                         }
@@ -1852,6 +1865,9 @@ impl AirPlayReceiverSink for Receiver {
             call: modes.phone_call == EntityEnum::Controller,
             recognition: modes.speech.entity == EntityEnum::Controller
                 && modes.speech.mode == SpeechMode::RecognizingSpeech,
+            prompt: modes.turn_by_turn == EntityEnum::Controller
+                || (modes.speech.entity == EntityEnum::Controller
+                    && modes.speech.mode == SpeechMode::Speaking),
         };
 
         if visible != s.visible || main_audio_visible != s.main_audio_visible || alt_audio_visible != s.alt_audio_visible {
@@ -3395,6 +3411,11 @@ mod tests {
     }
 
     fn activity_fixture(modes: &AirPlayModeState) -> ActivityFixture {
+        activity_fixture_at_rate(modes, 48000)
+    }
+
+    /// Like `activity_fixture`, with both streams at `rate` (resampled when not 48 kHz).
+    fn activity_fixture_at_rate(modes: &AirPlayModeState, rate: u32) -> ActivityFixture {
         use futures::executor::block_on;
         let d = Desktop::new();
         let id = setup_session(&d);
@@ -3406,7 +3427,7 @@ mod tests {
             s.screen = Some(screen);
             s.reset_video();
         }
-        let format = pcm(48000, 2);
+        let format = pcm(rate, 2);
         let (_, out_id, mut main, main_prod) = open_player(&d, AudioRole::Main, StreamType::MainAudio, format, 4096);
         let (_, _, mut alt, alt_prod) = open_player(&d, AudioRole::Alt, StreamType::AltAudio, format, 4096);
         main.on_event(AudioPlayerEvent::Start);
@@ -3442,21 +3463,28 @@ mod tests {
             output: false,
             evidence: AudioModeEvidence::default(),
         };
-        let call = AudioModeEvidence { call: true, recognition: false };
-        let recognition = AudioModeEvidence { call: false, recognition: true };
+        let call = AudioModeEvidence { call: true, recognition: false, prompt: false };
+        let recognition = AudioModeEvidence { call: false, recognition: true, prompt: false };
+        let prompt = AudioModeEvidence { call: false, recognition: false, prompt: true };
         let cases = [
             (StreamSample { ready: false, audio_type: AudioType::Telephony, ..base }, Activity::Idle),
             (StreamSample { audio_type: AudioType::Telephony, ..base }, Activity::Interactive),
             (StreamSample { audio_type: AudioType::SpeechRecognition, output: true, ..base }, Activity::Interactive),
             (StreamSample { evidence: call, ..base }, Activity::Interactive),
             (StreamSample { evidence: recognition, ..base }, Activity::Interactive),
-            (StreamSample { role: AudioRole::Alt, evidence: call, ..base }, Activity::Idle),
+            (StreamSample { role: AudioRole::Alt, evidence: call, ..base }, Activity::Interactive),
+            (StreamSample { role: AudioRole::Alt, evidence: recognition, ..base }, Activity::Interactive),
+            (StreamSample { role: AudioRole::Alt, output: true, evidence: call, ..base }, Activity::Interactive),
+            (StreamSample { role: AudioRole::Alt, output: true, evidence: recognition, ..base }, Activity::Interactive),
+            (StreamSample { ready: false, role: AudioRole::Alt, evidence: recognition, ..base }, Activity::Idle),
             (StreamSample { output: false, ..base }, Activity::Idle),
             (StreamSample { output: true, ..base }, Activity::Unknown),
             (StreamSample { output: true, audio_type: AudioType::Media, ..base }, Activity::Media),
             (StreamSample { output: true, audio_type: AudioType::Alert, ..base }, Activity::Prompt),
-            (StreamSample { role: AudioRole::Alt, output: true, ..base }, Activity::Prompt),
-            (StreamSample { role: AudioRole::Alt, output: true, audio_type: AudioType::Media, ..base }, Activity::Prompt),
+            (StreamSample { role: AudioRole::Alt, output: true, evidence: prompt, ..base }, Activity::Prompt),
+            (StreamSample { role: AudioRole::Alt, output: true, audio_type: AudioType::Media, evidence: prompt, ..base }, Activity::Prompt),
+            (StreamSample { role: AudioRole::Alt, output: true, ..base }, Activity::Unknown),
+            (StreamSample { role: AudioRole::Alt, output: true, audio_type: AudioType::Media, ..base }, Activity::Unknown),
         ];
         for (sample, expected) in cases {
             assert_eq!(classify_stream(sample), expected, "{sample:?}");
@@ -3530,6 +3558,87 @@ mod tests {
         set_main_audio_type(&f, AudioType::Media);
         f.main_prod.write(&samples);
         assert_eq!(read_activity(&f, &mut out), Some(Activity::Media), "explicit media output");
+    }
+
+    /// Alt-only ownership: main audio belongs to the accessory, so only the
+    /// alt stream can be visible. `f` adds the prompt or mode facts under test.
+    fn alt_only(f: impl FnOnce(&mut AirPlayModeState)) -> AirPlayModeState {
+        use catplay_carplay::modes::ResourceState;
+        let mut modes = AirPlayModeState::default();
+        modes.screen = ResourceState::ControllerHas;
+        modes.main_audio = ResourceState::AccessoryHas;
+        f(&mut modes);
+        modes
+    }
+
+    #[test]
+    fn alt_only_recognition_is_interactive_silent_or_not() {
+        use catplay_carplay::modes::SpeechState;
+        let modes = alt_only(|m| {
+            m.speech = SpeechState { entity: EntityEnum::Controller, mode: SpeechMode::RecognizingSpeech };
+        });
+        let mut f = activity_fixture(&modes);
+        let mut out = [5i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive), "quiet recognition");
+        assert_eq!(out, [0; 8]);
+
+        f.alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive), "recognition with alt output");
+        assert_eq!(out[0], 200);
+    }
+
+    #[test]
+    fn alt_only_call_is_interactive_for_default_alt_audio() {
+        let modes = alt_only(|m| {
+            m.phone_call = EntityEnum::Controller;
+            m.turn_by_turn = EntityEnum::Controller;
+        });
+        let mut f = activity_fixture(&modes);
+        let mut out = [5i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive), "quiet call");
+        assert_eq!(out, [0; 8]);
+
+        f.alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Interactive), "call with alt output");
+        assert_eq!(out[0], 200);
+    }
+
+    #[test]
+    fn alt_only_speaking_prompt_is_idle_when_silent_and_prompt_with_output() {
+        use catplay_carplay::modes::SpeechState;
+        let modes = alt_only(|m| {
+            m.speech = SpeechState { entity: EntityEnum::Controller, mode: SpeechMode::Speaking };
+        });
+        let mut f = activity_fixture(&modes);
+        let mut out = [5i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Idle), "silent speaking prompt");
+        assert_eq!(out, [0; 8]);
+
+        f.alt_prod.write(&[200, -200, 200, -200, 200, -200, 200, -200]);
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Prompt), "speaking prompt output");
+        assert_eq!(out[0], 200);
+    }
+
+    #[test]
+    fn resampled_converter_carry_output_is_never_reported_idle() {
+        let mut modes = main_controlled();
+        modes.turn_by_turn = EntityEnum::Controller;
+        // 44.1 kHz streams resample to the 48 kHz output, so the converter keeps
+        // carry and history between reads. Every read that returns non-silent
+        // PCM must report prompt output, including reads with no new ring samples.
+        let mut f = activity_fixture_at_rate(&modes, 44100);
+        let tone: Vec<i16> = (0..882 * 2).map(|i| if i % 2 == 0 { 3000 } else { -3000 }).collect();
+        f.alt_prod.write(&tone);
+        let mut out = [0i16; 960];
+        let mut nonsilent_reads = 0;
+        for _ in 0..16 {
+            let activity = read_activity(&f, &mut out).expect("read accepted");
+            if out.iter().any(|&v| v != 0) {
+                nonsilent_reads += 1;
+                assert_eq!(activity, Activity::Prompt, "non-silent PCM reported {activity:?}");
+            }
+        }
+        assert!(nonsilent_reads > 0, "fixture produced no non-silent PCM");
     }
 
     #[test]
