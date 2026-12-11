@@ -115,7 +115,8 @@ struct StreamSample {
     audio_type: AudioType,
     /// Playing, with a ring and valid format, and its role is visible.
     ready: bool,
-    /// The ring supplied real samples during this interval.
+    /// The stream produced real output during this interval: ring samples or
+    /// non-silent converter carry.
     output: bool,
     evidence: AudioModeEvidence,
 }
@@ -220,7 +221,9 @@ struct Audio {
     #[cfg(test)]
     overflow_converter_resets: u64,
     /// Consecutive output chunks where this stream produced no real ring data.
-    /// Used for prompt activity hold/release (review 175 P2).
+    /// Used for prompt activity hold/release (review 175 P2). Starts at the
+    /// hold limit: the hold is armed only by observed output, so a ready stream
+    /// that has never produced data is not treated as a prompt.
     silent_run_chunks: u32,
     duplex_stream: Option<StreamType>,
 }
@@ -2006,7 +2009,7 @@ impl AirPlayReceiverSink for Receiver {
             converter,
             #[cfg(test)]
             overflow_converter_resets: 0,
-            silent_run_chunks: 0,
+            silent_run_chunks: ALT_PROMPT_HOLD_CHUNKS,
             duplex_stream: duplex.then_some(stream),
         });
         if catplay_desktop::diagnostics::diagnostic() { eprintln!("AUDIO_ACCEPT session={:?} stream={stream:?} id={id} output_id={output_audio_id}", self.id); }
@@ -2486,7 +2489,7 @@ mod tests {
             converter,
             #[cfg(test)]
             overflow_converter_resets: 0,
-            silent_run_chunks: 0,
+            silent_run_chunks: ALT_PROMPT_HOLD_CHUNKS,
             duplex_stream: None,
         });
         drop(s);
@@ -3560,7 +3563,13 @@ mod tests {
         let mut modes = main_controlled();
         modes.turn_by_turn = EntityEnum::Controller;
         let mut f = activity_fixture(&modes);
-        // Alt is visible and playing with no data: idle, not a prompt.
+        // Alt is visible and playing with no data: idle, not a prompt. The
+        // prompt hold starts expired because no output has been observed, so
+        // even the first read must not duck main.
+        f.main_prod.write(&[1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000]);
+        let mut out = [0i16; 8];
+        assert_eq!(read_activity(&f, &mut out), Some(Activity::Unknown));
+        assert_eq!(out[0], 1000, "idle alt stream ducked main on the first read");
         for _ in 0..40 {
             let mut out = [7i16; 8];
             assert_eq!(read_activity(&f, &mut out), Some(Activity::Idle));

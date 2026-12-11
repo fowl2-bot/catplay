@@ -26,6 +26,10 @@ CatPlay's protocol dependency graph is still being ported.
   Output reads are ownership-epoch tagged and validated under the same
   state lock that consumes the rings (`read_pcm_epoch`), so a stale
   callback cannot drain a revoked/reacquired stream with the same id.
+  `Desktop::read_pcm_epoch_activity` adds the receiver activity of the same
+  interval: it returns `Some(activity)` only for an accepted read and `None`
+  for a refused one, with the activity computed under the same lock as the
+  returned PCM.
 - Per-role mode gating: main follows `AirPlayModeState.main_audio`; alt/nav
   follows turn_by_turn/speech mode policy, independent of main ownership.
 - Saturating i16 mix with explicit headroom/ducking policy: when
