@@ -49,10 +49,14 @@ impl ToolWindow {
             && (self.window.is_key_down(Key::LeftShift) || self.window.is_key_down(Key::RightShift))
         { crate::ui::UiKey::BackTab } else { key.into() }
     }
-    fn repeats(&self, edges: &[Key]) -> Vec<Key> {
+    fn repeats(&self, edges: &[Key]) -> Vec<crate::ui::UiKey> {
         if !self.focused() { return Vec::new(); }
-        self.window.get_keys_pressed(KeyRepeat::Yes).into_iter()
-            .filter(|k| !edges.contains(k) && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right)).collect()
+        // Map through key_with_modifiers so held Shift+Tab repeats as
+        // BackTab, matching the edge path. The pure filter is the portable
+        // ui::repeat_keys seam (arrows + Tab/BackTab, minus same-frame edges).
+        let pressed: Vec<crate::ui::UiKey> = self.window.get_keys_pressed(KeyRepeat::Yes).iter().map(|k| self.key_with_modifiers(*k)).collect();
+        let edges: Vec<crate::ui::UiKey> = edges.iter().map(|k| self.key_with_modifiers(*k)).collect();
+        crate::ui::repeat_keys(true, &pressed, &edges)
     }
     fn point(&self) -> Option<(usize, usize)> {
         let (x,y) = self.window.get_unscaled_mouse_pos(MouseMode::Discard)?;
@@ -1100,7 +1104,7 @@ fn run_source_combined(
                 if let Some(panel) = ui.as_deref_mut() { panel.toggle(); }
             }
             if lab.visible && !toggle_lab {
-                for key in lab_keys.iter().chain(&lab_repeats) {
+                for key in &lab_keys {
                     match key {
                         Key::Escape => lab.toggle(),
                         Key::Left => lab.navigate(-1),
@@ -1115,6 +1119,17 @@ fn run_source_combined(
                         Key::Enter if !lab_keys.iter().any(|k| matches!(k, Key::F3|Key::F4|Key::F5|Key::F7|Key::F9)) => lab.confirm_command(start.elapsed().as_millis() as u64, &*source),
                         Key::F6 => lab.keyframe(start.elapsed().as_millis() as u64, &*source),
                         Key::F8 => lab.export(config_path.and_then(|p| p.parent())),
+                        _ => {}
+                    }
+                }
+                // Held repeats reach only navigation/scroll; F-key arming and
+                // Enter confirmation above stay edge-only (one-shot).
+                for key in &lab_repeats {
+                    match key {
+                        crate::ui::UiKey::Left => lab.navigate(-1),
+                        crate::ui::UiKey::Right => lab.navigate(1),
+                        crate::ui::UiKey::Up => lab.scroll(-1),
+                        crate::ui::UiKey::Down => lab.scroll(1),
                         _ => {}
                     }
                 }
@@ -1137,7 +1152,7 @@ fn run_source_combined(
                     action
                 } else { crate::ui::UiAction::None };
                 for input in std::iter::once(None).chain(setting_keys.iter().filter(|k| **k != Key::F1 && **k != Key::F2).map(|k| Some((settings_window.as_ref().map_or_else(|| crate::ui::UiKey::from(*k), |tool| tool.key_with_modifiers(*k)), false))))
-                    .chain(setting_repeats.iter().map(|k| Some((crate::ui::UiKey::from(*k), true)))) {
+                    .chain(setting_repeats.iter().map(|k| Some((*k, true)))) {
                     let action=match input {
                         None => mouse_action,
                         Some((key,true)) => panel.handle_key_repeat(key),

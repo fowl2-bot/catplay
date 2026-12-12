@@ -247,6 +247,20 @@ pub struct SettingsPanel {
     view_area_rename_buf: String,
 }
 
+/// Portable seam for the native window's held-key repeats
+/// (`ToolWindow::repeats` in presentation.rs): given the keys the OS reports
+/// as repeated in this frame, keep only local navigation/adjustment keys and
+/// drop any key already delivered as a fresh edge in the same frame.
+/// Tab/BackTab are navigation (allowed by `handle_key_repeat`); Enter, Space,
+/// Escape, F1 and command keys are excluded so activation, toggles, saves and
+/// Lab arm/confirm stay one-shot. Unfocused windows never repeat.
+pub fn repeat_keys(focused: bool, pressed: &[UiKey], edges: &[UiKey]) -> Vec<UiKey> {
+    if !focused { return Vec::new(); }
+    pressed.iter().copied()
+        .filter(|k| !edges.contains(k) && matches!(k, UiKey::Up | UiKey::Down | UiKey::Left | UiKey::Right | UiKey::Tab | UiKey::BackTab))
+        .collect()
+}
+
 impl SettingsPanel {
     pub fn new(settings: DesktopSettings) -> Self {
         Self {
@@ -1316,6 +1330,83 @@ mod tests {
         assert_eq!(p.handle_key(Key::Escape), UiAction::None);
         assert_eq!(p.handle_key_repeat(Key::Tab), UiAction::None);
         assert_eq!(p.selected, Field::ALL.len() - 1, "closed panel ignores navigation");
+    }
+
+    #[test]
+    fn window_repeat_filter_keeps_only_navigation_and_drops_edges() {
+        // Direct portable test of the filter ToolWindow::repeats delegates to:
+        // unfocused windows repeat nothing, same-frame edges are not repeated,
+        // and one-shot keys (Enter/Space/Escape/F1/chars) never reach repeat.
+        let pressed = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::BackTab,
+            Key::Enter, Key::Space, Key::Escape, Key::F1, Key::Char('x'), Key::Other];
+        assert_eq!(repeat_keys(false, &pressed, &[]), Vec::<UiKey>::new());
+        assert_eq!(repeat_keys(true, &pressed, &[Key::Down, Key::Tab]),
+            vec![Key::Up, Key::Left, Key::Right, Key::BackTab]);
+        assert_eq!(repeat_keys(true, &pressed, &[]),
+            vec![Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::BackTab]);
+    }
+
+    #[test]
+    fn tab_repeat_advances_and_wraps_while_visible() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        p.selected = Field::ALL.len() - 1;
+        assert_eq!(p.handle_key_repeat(Key::Tab), UiAction::None);
+        assert_eq!(p.selected, 0, "held Tab repeats forward and wraps");
+        assert_eq!(p.handle_key_repeat(Key::BackTab), UiAction::None);
+        assert_eq!(p.selected, Field::ALL.len() - 1, "held Shift+Tab (BackTab) repeats backward and wraps");
+    }
+
+    #[test]
+    fn allowlisted_settings_fields_repeat_left_right() {
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        for field in [Field::Resolution, Field::Fps, Field::Aspect] {
+            p.selected = Field::ALL.iter().position(|f| *f == field).unwrap();
+            let before = p.settings.clone();
+            assert_eq!(p.handle_key_repeat(Key::Right), UiAction::SettingsChanged, "{field:?}");
+            assert_ne!(p.settings, before, "{field:?} Right repeat must adjust");
+            assert_eq!(p.handle_key_repeat(Key::Left), UiAction::SettingsChanged, "{field:?}");
+            assert_eq!(p.settings, before, "{field:?} Left repeat must adjust back");
+        }
+        p.selected = Field::ALL.iter().position(|f| *f == Field::Volume).unwrap();
+        p.settings.volume_percent = 50;
+        assert_eq!(p.handle_key_repeat(Key::Left), UiAction::SettingsChanged);
+        assert_eq!(p.settings.volume_percent, 45);
+        assert_eq!(p.handle_key_repeat(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings.volume_percent, 50);
+    }
+
+    #[test]
+    fn fields_outside_repeat_allowlist_adjust_on_edge_but_not_repeat() {
+        // Characterizes the current narrower-than-adjust() repeat allowlist:
+        // these multi-value fields still adjust on a fresh Left/Right edge,
+        // but held repeats are deliberately not delivered (only
+        // Resolution/Fps/Aspect/Volume and the view-area editor repeat).
+        // Expanding the allowlist is a separate decision; this test must be
+        // updated deliberately alongside any such change.
+        let mut p = SettingsPanel::new(DesktopSettings::default());
+        p.toggle();
+        p.selected = Field::ALL.iter().position(|f| *f == Field::WindowSize).unwrap();
+        p.settings.window_width = WINDOW_SIZES[0].0;
+        p.settings.window_height = WINDOW_SIZES[0].1;
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!((p.settings.window_width, p.settings.window_height), WINDOW_SIZES[1]);
+        let before = p.settings.clone();
+        for key in [Key::Right, Key::Left] {
+            assert_eq!(p.handle_key_repeat(key), UiAction::None);
+        }
+        assert_eq!(p.settings, before);
+
+        p.selected = Field::ALL.iter().position(|f| *f == Field::PanelSize).unwrap();
+        p.settings.panel_size_percent = 50;
+        assert_eq!(p.handle_key(Key::Right), UiAction::SettingsChanged);
+        assert_eq!(p.settings.panel_size_percent, 55);
+        let before = p.settings.clone();
+        for key in [Key::Right, Key::Left] {
+            assert_eq!(p.handle_key_repeat(key), UiAction::None);
+        }
+        assert_eq!(p.settings, before);
     }
 
     #[test]
