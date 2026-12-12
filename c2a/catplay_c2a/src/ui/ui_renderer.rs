@@ -6,8 +6,8 @@ use std::{
 use bytes::BytesMut;
 use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts};
 use catplay_fb::{
-    Canvas, H264FrameBuffer, H264FrameBufferError, KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey,
-    RenderError, Renderer,
+    Canvas, DashboardH264Encoder, H264Encoder, H264EncoderBackend, H264FrameBufferError, KeyframeCacheEntry, KeyframeCacheFile,
+    KeyframeCacheFileError, KeyframeCacheKey, RenderError, Renderer,
 };
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
@@ -20,7 +20,8 @@ pub struct UiRenderer {
     fps: u32,
     dpi: f32,
     fb: Renderer,
-    h264: Option<H264FrameBuffer>,
+    h264: Option<DashboardH264Encoder>,
+    encoder_backend: H264EncoderBackend,
     headers: BytesMut,
     last_state: UiState,
     persist_dir: Option<PathBuf>,
@@ -42,6 +43,12 @@ impl UiRenderer {
     const RELEASE_ENCODER_MEMORY: bool = true;
 
     pub fn new(width: i32, height: i32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> UiResult<Self> {
+        // Pre-resolve the effective backend so keyframe-cache lookups made
+        // before the first encode use the same backend name that a
+        // successful `Auto` encode will report.
+        let encoder_backend =
+            catplay_fb::resolve_h264_encoder_backend(H264EncoderBackend::Auto, catplay_fb::available_h264_encoder_backends())
+                .unwrap_or_else(H264EncoderBackend::preferred_backend);
         Ok(Self {
             width,
             height,
@@ -49,6 +56,7 @@ impl UiRenderer {
             dpi,
             fb: Renderer::new(width, height, dpi),
             h264: None,
+            encoder_backend,
             last_state: UiState::Hidden,
             headers: BytesMut::new(),
             persist_dir,
@@ -89,10 +97,13 @@ impl UiRenderer {
 
     fn encode(&mut self) -> UiResult<BytesMut> {
         let mut out = BytesMut::new();
-        // Lazy-init encoder
+        // Lazy-init encoder through the selection interface (`Auto` resolves
+        // to the preferred CPU backend, preserving the x264 fallback).
         if self.h264.is_none() {
-            self.h264
-                .replace(H264FrameBuffer::new(self.width, self.height, self.fps as _)?);
+            let (encoder, effective_backend) =
+                catplay_fb::create_dashboard_h264_encoder(self.width, self.height, self.fps as _, H264EncoderBackend::Auto)?;
+            self.encoder_backend = effective_backend;
+            self.h264.replace(encoder);
         }
         let h264 = self.h264.as_mut().unwrap();
         h264.update_rgba(Canvas::as_rgba(self.fb.framebuffer()), &mut out)?;
@@ -115,7 +126,7 @@ impl UiRenderer {
             height: self.height as u32,
             dpi: self.dpi.round() as u32,
             // Bump the policy version when effective encoder settings change.
-            encoder_config: format!("{}-carplay-v1:fps={}", catplay_fb::H264_ENCODER_BACKEND, self.fps),
+            encoder_config: format!("{}-carplay-v1:fps={}", self.encoder_backend.as_str(), self.fps),
         }
     }
 
