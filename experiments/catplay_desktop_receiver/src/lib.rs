@@ -2994,7 +2994,11 @@ mod tests {
             .div_ceil(1000) as usize;
         assert!(latency_target_frames < capacity / 2 / 2, "fixture must make latency the binding limit");
         let skipped = snapshot.main_recovery_skipped_samples as usize;
-        assert_eq!(skipped, capacity - latency_target_frames * 2);
+        // Timeline backlog is advance(3 * capacity) + write(capacity): the
+        // ring's `readable` is written-consumed timeline length (4 * capacity
+        // here), not physical capacity. Recovery skips all but the latency
+        // target of that backlog.
+        assert_eq!(skipped, capacity * 4 - latency_target_frames * 2);
         assert_eq!(skipped % 2, 0);
         assert_eq!(s.main_audio.as_ref().unwrap().overflow_converter_resets, 1);
     }
