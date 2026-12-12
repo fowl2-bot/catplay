@@ -28,6 +28,7 @@ pub struct CarPlayServerSession {
     start: Instant,
 
     id: IdentificationInformation,
+    identification_retried: bool,
     wifi: Option<AccessoryWiFiConfigurationInformation>,
 
     now_playing: Option<NowPlayingUpdate>,
@@ -281,6 +282,7 @@ impl CarPlayServerSession {
                 mfi,
                 start: Instant::now(),
                 id: Self::id(&identity),
+                identification_retried: false,
                 wifi: Self::wifi(&identity),
                 identity,
                 now_playing: None,
@@ -300,12 +302,12 @@ impl CarPlayServerSession {
 
     pub fn id(identity: &CarPlaySessionIdentity) -> IdentificationInformation {
         let mut id = IdentificationInformation {
-            name: identity.name.clone(),
-            model_identifier: identity.model_identifier.clone(),
-            manufacturer: identity.manufacturer.clone(),
-            serial_number: identity.serial_number.clone(),
-            firmware_version: identity.firmware_version.clone(),
-            hardware_version: identity.hardware_version.clone(),
+            name: Some(identity.name.clone()),
+            model_identifier: Some(identity.model_identifier.clone()),
+            manufacturer: Some(identity.manufacturer.clone()),
+            serial_number: Some(identity.serial_number.clone()),
+            firmware_version: Some(identity.firmware_version.clone()),
+            hardware_version: Some(identity.hardware_version.clone()),
             ..IdentificationInformation::default()
         };
 
@@ -388,10 +390,10 @@ impl CarPlayServerSession {
 
         id.messages_sent_by_accessory = IdentificationInformation::pack_ids(&flatten_wants(&wants_tx));
         id.messages_received_from_device = IdentificationInformation::pack_ids(&flatten_wants(&wants_rx));
-        id.power_providing_capability = PowerProvidingCapability::Advanced;
-        id.maximum_current_drawn_from_device = 0u16;
+        id.power_providing_capability = Some(PowerProvidingCapability::Advanced);
+        id.maximum_current_drawn_from_device = Some(0u16);
         id.supported_language = vec!["en".into()];
-        id.current_language = "en".into();
+        id.current_language = Some("en".into());
         id.vehicle_information_component = Some(VehicleInformationComponent {
             identifier: 1,
             name: "VEH_INFO_USE".into(),
@@ -550,7 +552,13 @@ impl CsmSession for CarPlayServerSession {
         let mut accepted = false;
         let mut responded_to_wifi = false;
 
-        if ClientSessionHelper::handle_id(&packet, _handle.clone(), &mut accepted, &self.id).await? {
+        if ClientSessionHelper::handle_id(
+            &packet,
+            _handle.clone(),
+            &mut accepted,
+            &mut self.id,
+            &mut self.identification_retried,
+        ).await? {
             debug!("Handled id");
             if accepted { handshake_trace("identification_accepted"); }
             return Ok(());
@@ -701,6 +709,35 @@ mod tests {
             assert_ne!(id.messages_sent_by_accessory, with_source.messages_sent_by_accessory);
             assert_ne!(id.messages_received_from_device, with_source.messages_received_from_device);
         }
+    }
+
+    #[test]
+    fn identification_retries_once_per_start_and_preserves_unrejected_fields() {
+        let (mut session, _tx, _rx) = test_session(false);
+        let handle = FakeHandle::new();
+        let reject_name = || IdentificationRejected {
+            name: CsmFlag::Yes,
+            ..Default::default()
+        };
+        let original = session.identity.clone();
+        assert_eq!(session.id.name.as_ref(), Some(&original.name));
+        assert_eq!(session.id.maximum_current_drawn_from_device, Some(0));
+        assert_eq!(session.id.current_language.as_deref(), Some("en"));
+
+        respond(&mut session, StartIdentification::default(), handle.clone());
+        respond(&mut session, reject_name(), handle.clone());
+        assert!(session.id.name.is_none());
+        assert_eq!(session.id.model_identifier.as_ref(), Some(&original.model_identifier));
+        assert_eq!(handle.sent().len(), 2);
+
+        let repeated = futures::executor::block_on(session.respond(reject_name().into(), handle.clone()));
+        assert!(repeated.is_err());
+        assert_eq!(handle.sent().len(), 2);
+
+        respond(&mut session, StartIdentification::default(), handle.clone());
+        respond(&mut session, reject_name(), handle.clone());
+        assert_eq!(handle.sent().len(), 4);
+        assert_eq!(CarPlayServerSession::id(&original).name, Some(original.name));
     }
 
     #[test]
