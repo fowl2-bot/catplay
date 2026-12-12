@@ -2994,7 +2994,11 @@ mod tests {
             .div_ceil(1000) as usize;
         assert!(latency_target_frames < capacity / 2 / 2, "fixture must make latency the binding limit");
         let skipped = snapshot.main_recovery_skipped_samples as usize;
-        assert_eq!(skipped, capacity - latency_target_frames * 2);
+        // Timeline backlog is advance(3 * capacity) + write(capacity): the
+        // ring's `readable` is written-consumed timeline length (4 * capacity
+        // here), not physical capacity. Recovery skips all but the latency
+        // target of that backlog.
+        assert_eq!(skipped, capacity * 4 - latency_target_frames * 2);
         assert_eq!(skipped % 2, 0);
         assert_eq!(s.main_audio.as_ref().unwrap().overflow_converter_resets, 1);
     }
@@ -3013,6 +3017,60 @@ mod tests {
         let mut out = [0; 2];
         assert!(ring.read(&mut out).is_ok());
         assert_eq!(out, [4, 5]);
+    }
+
+    #[test]
+    fn speaker_focus_loss_and_regain_discard_overflowed_backlog_without_stale_audio() {
+        let d = Desktop::new();
+        setup_session(&d);
+        let (_, out_id, mut player, mut producer) =
+            open_player(&d, AudioRole::Main, StreamType::MainAudio, pcm(48000, 2), 256);
+        player.on_event(AudioPlayerEvent::Start);
+        let capacity = producer.capacity();
+        let stat = |d: &Desktop| {
+            d.0.lock().unwrap().main_audio.as_mut().unwrap().ring.as_mut().unwrap().stat()
+        };
+        // Backlog larger than one ring capacity: a large timeline gap, then a
+        // full ring of stale PCM. Only `capacity` samples are physically
+        // readable; the overwritten remainder is the overflow timeline.
+        producer.advance_timeline(capacity * 3);
+        producer.write(&vec![1111; capacity]);
+        let st = stat(&d);
+        assert!(st.overflow > 0);
+        assert!(
+            st.overflow + st.readable > capacity,
+            "backlog must exceed one ring capacity: {st:?}"
+        );
+
+        // Focus/ownership loss discards the whole overflowed backlog, not
+        // just one capacity of readable samples.
+        d.set_speaker_output_owned(false);
+        assert_eq!(stat(&d).readable, 0);
+        assert_eq!(stat(&d).overflow, 0);
+        let mut out = [9i16; 4];
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [0; 4]);
+
+        // The producer keeps writing while focus is lost, again overflowing
+        // the ring. Regain must not replay any of that stale audio either.
+        producer.advance_timeline(capacity * 2);
+        producer.write(&vec![2222; capacity]);
+        assert!(stat(&d).overflow > 0);
+        d.set_speaker_output_owned(true);
+        assert_eq!(stat(&d).readable, 0);
+        assert_eq!(stat(&d).overflow, 0);
+
+        // The first post-regain audio is exactly the fresh, frame-aligned
+        // PCM: distinct L/R values prove no stale samples and no shift.
+        producer.write(&[4000, -4000, 4001, -4001]);
+        d.read_pcm(out_id, &mut out);
+        assert_eq!(out, [4000, -4000, 4001, -4001]);
+        // The purge path is not overflow recovery: nothing was skipped by it.
+        assert_eq!(
+            d.0.lock().unwrap().telemetry_snapshot().main_recovery_skipped_samples,
+            0
+        );
+        player.on_event(AudioPlayerEvent::Stop);
     }
 
     #[test]
