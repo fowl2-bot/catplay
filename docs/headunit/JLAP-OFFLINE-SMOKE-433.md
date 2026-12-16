@@ -3,7 +3,7 @@
 Date: 2026-12-16
 Executor: `t3:orch-dispatch-120d30e59c504e294c743bc6c546c95c4ab03d5dcbae9fd26b0a6cc5946a0a7c-thread`
 Orch workspace: `ws-2337-erygqb`, checkout `chk-2314-57v7cm`, branch `orch/ws-2337-erygqb`
-Host reservation: `host:jlap-build` manual lease `L-3154-c7xhb5` (acquired for this run; released at handback)
+Host reservation: `host:jlap-build` manual lease `L-3154-c7xhb5` (acquired for this run, released after it); the checkout lease `L-3153-c3yq6t` was held by the same operations and is released when the workspace is dropped
 
 This is an offline validation pass. No radio, Bluetooth, WLAN, USB, dongle, MFi,
 or network configuration was changed, no global package was installed, and no
@@ -16,7 +16,8 @@ behind the separate gate in [WIRELESS-LAB.md](WIRELESS-LAB.md).
   ("Merge PR #676: fix(desktop): wire held Tab repeat and test the repeat filter (#470)").
 - Transferred as `git archive` with sha256
   `fcee028f023c590924b597fd9cbb25006b7c4b8075565e8e5fa377ad0b981738`;
-  the checksum was re-verified on jLap before extraction.
+  the checksum was compared on jLap before extraction. It is reproducible from the
+  source commit with `git archive 665627d7 | sha256sum`.
 - Isolated copy on jLap: `/home/fowl/orch-433/source` (no `.git`, no existing checkout reused).
 
 ## Hosts and toolchains
@@ -29,10 +30,8 @@ behind the separate gate in [WIRELESS-LAB.md](WIRELESS-LAB.md).
 | C compiler | sysroot wrapper (clang 19.1.7) via `native-host-env.sh` | `cc` (Ubuntu 15.2.0) |
 | OpenSSL | 3.0.22 (private native sysroot) | 3.5.5 (system `pkg-config`) |
 
-Host facts were read with read-only probes (`uname -a`, `lsb_release -ds`, `nproc`,
-`free -h`, `cargo --version`, `rustc --version`, `pkg-config --modversion openssl`,
-`rustup toolchain list`, `ip -br link`). The local desktop tests used
-`/data/workspace/v851se-runtime-tooling/native-host-env.sh`.
+Host facts below are reproduced by the read-only environment probe in the appendix.
+The local desktop tests used `/data/workspace/v851se-runtime-tooling/native-host-env.sh`.
 On jLap, the system 1.93.1 toolchain is below the workspace MSRV, so all jLap builds
 after the first probe used the preinstalled, read-only rustup toolchain
 `1.100.0-x86_64-unknown-linux-gnu` via an explicit `PATH` entry. Its absolute cargo path
@@ -40,10 +39,14 @@ was `/home/fowl/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/cargo`.
 
 ### Isolation
 
-- `CARGO_HOME=/home/fowl/orch-433/cargo-home` (fresh, populated by `cargo fetch --locked`).
+- `CARGO_HOME=/home/fowl/orch-433/cargo-home` (fresh; `cargo fetch --locked` downloaded all
+  registry and git dependencies into it).
 - `CARGO_TARGET_DIR=/home/fowl/orch-433/target` and `/home/fowl/orch-433/target-desktop`.
-- jLap's `~/.cargo` registry cache and `~/.rustup` toolchains were used read-only; nothing
-  was installed into either, and no host package was changed.
+- jLap's `~/.rustup` toolchains were used read-only (only their binaries were executed);
+  its `~/.cargo` registry was not used. Nothing was installed into either, and no host
+  package was changed.
+- Dependency fetch used the network (crates.io and the GitHub `libc` git patch); no
+  network configuration was changed.
 - Build logs: `/home/fowl/orch-433/logs/` on jLap, mirrored by the durable Orch operation
   receipts below.
 
@@ -105,3 +108,44 @@ toolchain removes the blocker without any installation.
 - Any live radio, Bluetooth, WLAN AP, USB gadget, dongle, or MFi authentication path.
 - iPhone/CarPlay interoperability and real audio/video/input on jLap.
 - The full workspace link (blocked by the two missing system libraries above).
+
+## Appendix: read-only environment probe
+
+Run on 2026-12-16 without configuration changes (trimmed to the relevant lines).
+
+jLap via `ssh jlap-build` (`hostname; uname -a; lsb_release -ds; nproc; free -h;
+pkg-config --modversion openssl; ~/.cargo/bin/rustup toolchain list; /usr/bin/cargo --version;
+/usr/bin/rustc --version; <toolchain>/bin/cargo --version; <toolchain>/bin/rustc --version;
+ip -br link; df -h /home/fowl`):
+
+```text
+hostname: jLap
+uname: Linux jLap 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux
+lsb_release: Ubuntu 26.04.1 LTS
+nproc: 4
+memory: 7.6Gi total
+openssl (pkg-config): 3.5.5
+rustup toolchains:
+  1.94.0-x86_64-unknown-linux-gnu (active, default)
+  1.100.0-x86_64-unknown-linux-gnu
+system /usr/bin: cargo 1.93.1 / rustc 1.93.1
+1.100.0: cargo 1.100.0 / rustc 1.100.0
+1.94.0: cargo 1.94.0 / rustc 1.94.0
+interfaces: lo, eno1 UP, wlp2s0 DOWN, tailscale0, enx0256851e0001 UP (USB Ethernet)
+disk: /dev/sda2 238G, 29G available
+```
+
+Local dev shell (`hostname; uname -a; nproc; free -h; cargo --version; rustc --version;
+source native-host-env.sh; pkg-config --modversion openssl; $CC --version | head -1`):
+
+```text
+hostname: local-dev-shell-mcp
+uname: Linux local-dev-shell-mcp 6.18.58-haos #1 SMP PREEMPT_DYNAMIC Tue Oct 27 13:21:12 UTC 2026 x86_64 GNU/Linux
+nproc: 4
+memory: 7.6Gi total
+cargo: 1.100.1
+rustc: 1.100.1
+openssl (native sysroot): 3.0.22
+cc wrapper: clang 19.1.7 (zig bootstrap)
+```
+
