@@ -3,7 +3,7 @@
 Date: 2026-12-16
 Executor: `t3:orch-dispatch-120d30e59c504e294c743bc6c546c95c4ab03d5dcbae9fd26b0a6cc5946a0a7c-thread`
 Orch workspace: `ws-2337-erygqb`, checkout `chk-2314-57v7cm`, branch `orch/ws-2337-erygqb`
-Host reservation: `host:jlap-build` manual lease `L-3154-c7xhb5` (acquired for this run, released after)
+Host reservation: `host:jlap-build` manual lease `L-3154-c7xhb5` (acquired for this run; released at handback)
 
 This is an offline validation pass. No radio, Bluetooth, WLAN, USB, dongle, MFi,
 or network configuration was changed, no global package was installed, and no
@@ -29,7 +29,10 @@ behind the separate gate in [WIRELESS-LAB.md](WIRELESS-LAB.md).
 | C compiler | sysroot wrapper (clang 19.1.7) via `native-host-env.sh` | `cc` (Ubuntu 15.2.0) |
 | OpenSSL | 3.0.22 (private native sysroot) | 3.5.5 (system `pkg-config`) |
 
-The local desktop tests used `/data/workspace/v851se-runtime-tooling/native-host-env.sh`.
+Host facts were read with read-only probes (`uname -a`, `lsb_release -ds`, `nproc`,
+`free -h`, `cargo --version`, `rustc --version`, `pkg-config --modversion openssl`,
+`rustup toolchain list`, `ip -br link`). The local desktop tests used
+`/data/workspace/v851se-runtime-tooling/native-host-env.sh`.
 On jLap, the system 1.93.1 toolchain is below the workspace MSRV, so all jLap builds
 after the first probe used the preinstalled, read-only rustup toolchain
 `1.100.0-x86_64-unknown-linux-gnu` via an explicit `PATH` entry. Its absolute cargo path
@@ -56,7 +59,7 @@ Durable jLap operation receipts (readable with `orch op inspect <id>`):
 |---|---|---|
 | `cargo test -p catplay_bonjour -p catplay_udp -p catplay_netif` | bonjour 29 passed, 1 failed, 1 ignored; udp 13 passed; netif 8 passed | identical: bonjour 29/1/1; udp 13; netif 8 |
 | `scripts/test-desktop-receiver.sh` (`experiments/catplay_desktop_receiver`) | 75 library tests passed; 8/8 stability harness passed | 75 passed; 8/8 passed |
-| `cargo check --workspace --locked --keep-going` | not run locally | 27 workspace crates checked; 2 build-script failures (below) |
+| `cargo check --workspace --locked --keep-going` | not run locally | 27 catplay crates reached `Checking` (4 more compiled); 2 build-script failures (below) |
 | `cargo check -p catplay_carplay_rx_gadget --example wireless_headunit` | not run locally | exit 0 |
 | `cargo test -p catplay_carplay_rx_gadget --example wireless_headunit` | not run locally | 5/5 loopback signer policy tests passed |
 | `cargo build -p catplay_carplay_rx_gadget --example wireless_headunit` | not run locally | exit 0, 215,887,896-byte x86-64 ELF |
@@ -71,8 +74,8 @@ regression; it is a candidate follow-up (skip or select an existing wireless int
 
 ### Workspace check failures
 
-`catplay_fb` (via `catplay_c2a`) requires system development packages that are not
-installed on jLap:
+`catplay_fb` (via `catplay_c2a`, which enables its default features) requires system
+development packages that are not installed on jLap:
 
 - `turbojpeg-sys v1.1.1`: `libturbojpeg >= 3.0` not found by `pkg-config`.
 - `x264-sys v0.2.3`: `x264 >= 0.147` not found by `pkg-config`.
