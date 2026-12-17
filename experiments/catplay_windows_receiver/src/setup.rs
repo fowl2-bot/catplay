@@ -603,7 +603,9 @@ mod native {
     // records. Vec<u32> ensures the required base alignment.
     fn template() -> Vec<u32> {
         let mut v = Vec::new();
-        dword(&mut v, 0x80c800c0 | 0x0800); // popup, caption, sysmenu, modal frame, set font, center
+        // Popup dialog with caption/sysmenu/minimize box. Minimize keeps the
+        // receiver in the taskbar (no hidden process); close quits cleanly.
+        dword(&mut v, 0x80ca00c0 | 0x0800); // popup, caption, sysmenu, minimize box, modal frame, set font, center
         dword(&mut v, 0);
         v.extend([0, 0, 0, 365, 358]); // item count filled below
         v.extend([0, 0]); v.extend(wide("CatPlay - Receiver control"));
@@ -663,7 +665,7 @@ mod native {
         item(LOGS,BUTTON_CLASS,BUTTON,[254,321,49,14],"Logs");
         item(CANCEL,BUTTON_CLASS,BUTTON,[307,321,48,14],"Quit");
         item(READINESS,BUTTON_CLASS,BUTTON,[10,338,100,14],"Check readiness");
-        item(HIDE,BUTTON_CLASS,BUTTON,[115,338,85,14],"Hide to tray");
+        item(HIDE,BUTTON_CLASS,BUTTON,[115,338,85,14],"Minimize");
         item(LOGIN,BUTTON_CLASS,CHECK,[205,338,150,14],"Open CatPlay at Windows login");
         drop(item);
         v[4] = count;
@@ -1229,7 +1231,8 @@ mod native {
 
     fn install_tray(h: HWND) {
         let installed = tray::install(h);
-        enable(h, HIDE, installed);
+        // Minimize works regardless of tray; the tray is an optional status/menu surface.
+        enable(h, HIDE, true);
         if installed {
             let status = CURRENT.with(|cell| cell.borrow().as_ref().and_then(|d| d.tray_status));
             if let Some(status) = status { tray::status(h, status); }
@@ -1293,7 +1296,7 @@ mod native {
                 }
                 START => {start(h);1}
                 READINESS => {begin_preflight(h, Preflight::Check);1}
-                HIDE => { unsafe { let _ = win::ShowWindow(h, win::SW_HIDE); } 1 }
+                HIDE => { unsafe { let _ = win::ShowWindow(h, win::SW_MINIMIZE); } 1 }
                 LOGIN => {
                     let enabled = checked(h, LOGIN);
                     if let Err(e) = tray::set_login_enabled(enabled) {
