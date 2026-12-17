@@ -185,6 +185,11 @@ Outstanding hands-on: none for this offline evaluation. Any enabled compressed b
 Checks actually reported (PR #594 description/review): `git diff --check` and `node --test docs/dashboard/latency-route-probe.test.cjs` (25 passing) author-reported. Rev/1 approval diff-first. Offline source/mock tests only.
 
 Outstanding hands-on: none claimed. Real iPhone/Safari/browser/device/hardware routing and CarPlay latency remain untested.
+
+## Offline verification addendum (issue #735, main `4cbaf952`)
+
+Issue #735 comment 4301 reports an offline Linux synthetic verification pass at exact main HEAD `4cbaf95228248e4f541ca4d7a11ea427fbfafd2c` (workspace `ws-2370-1s1ech` / checkout `chk-2343-h21fwb`, clean tree before and after, zero code edits). This addendum records that reported receipt; it did not rerun the tests. Reported results: receiver `--lib` 7 passed (including `speaker_focus_loss_and_regain_discard_overflowed_backlog_without_stale_audio`), `catplay_desktop_mic --features cpal-capture` 10 passed, and receiver `--features cpal-capture` microphone/transport 3 passed — 20 passed, 0 failed, 0 ignored. Conditional presentation tests (`experiments/catplay_desktop --features desktop --lib presentation::tests::`, 15 tests) were not run because X11 development files (`x11.pc`, `/usr/include/X11`) are absent in the offline environment. This supersedes the earlier missing-ALSA blocker for the targeted receiver/mic tests, but Windows WASAPI/MSVC verification (#464) and live hardware/audio/flicker acceptance (#734, DV-02/DV-04a) remain unproven; the 20/20 result is offline synthetic evidence only and not a hardware pass.
+
 ## Evidence gaps (do not infer results)
 
 - No Windows main build/install artifact path or hash was produced or recorded in either pass; no builds were run. Every hands-on case must first record the exact main commit and artifact identity.
