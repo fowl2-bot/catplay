@@ -18,8 +18,8 @@ not a production installer. No changes to the car-facing dongle.
   Help/version and USBMUXD_DEFAULT_DEVICE_MODE verified. Not started.
 - Candidate CatPlay probe at ~/catplay-821-bench/wired_host_probe-4d7f8316
   from PR #392 (43 library tests + 1 example test; checksum verified;
-  --help runs). That binary only supports the default mux socket. The
-  custom socket option requires rebuilding from this follow-up.
+  --help runs). That binary predates #821 and only supports the default
+  mux socket. Rebuild from current main before the bench (below).
 - libimobiledevice-utils 1.4.0 and libtatsu0 installed; idevicepair help
   and libusbmuxd USBMUXD_SOCKET_ADDRESS support verified. No pairing
   records were read or copied. No /var/lib/lockdown directory at inspection.
@@ -27,6 +27,26 @@ not a production installer. No changes to the car-facing dongle.
   not a guarantee that the active configuration will be 6. Its configuration
   selection can detach kernel drivers if switching configuration. Do not
   treat a custom socket as isolation of the underlying USB bus.
+
+## Offline consolidation on jLap (no hardware)
+
+Current main includes #821's explicit --mux-socket support; the example's
+argument tests reject relative, TCP, parent-directory and root paths.
+Rebuild the candidate from the merged main SHA before the bench, using the
+repository's pinned offline environment:
+
+```sh
+cargo build --locked --offline -p catplay_carplay_rx_gadget \
+  --features usb-host-system-mux --example wired_host_probe
+sha256sum target/debug/examples/wired_host_probe
+target/debug/examples/wired_host_probe --help
+cargo test --locked --offline -p catplay_carplay_rx_gadget \
+  --features usb-host-system-mux --example wired_host_probe
+```
+
+Record the main SHA, binary SHA256 and --help output in the bench log.
+This step starts no daemon, changes no service or USB state and attaches
+no phone.
 
 ## Before live test
 
