@@ -25,6 +25,15 @@
 //! driver-reported `bytesperline`/`sizeimage` with the required RGBA (64-byte)
 //! and NV12 (16-byte) row alignments. A contract the driver cannot satisfy
 //! fails closed, so selection stays on the CPU chain.
+//!
+//! The device life cycle is owned by [`CedrusV4l2Stream`]: driver polls are
+//! bounded by [`CedrusV4l2PollBudget`], and teardown releases the stream
+//! exactly once (STREAMOFF on both queues, munmap every buffer, close) from
+//! `shutdown` or `Drop`. [`FencedH264Encoder`] wraps a selected encoder and,
+//! when the hardware backend fails, drops it, builds the CPU encoder, starts a
+//! new stream generation and publishes the CPU effective backend before
+//! retrying the frame, so the caller can refresh its keyframe cache key before
+//! the next lookup.
 
 use bytes::BytesMut;
 use log::warn;
@@ -157,7 +166,8 @@ pub fn available_h264_encoder_backends() -> &'static [H264EncoderBackend] {
     AVAILABLE
 }
 
-/// Failure reported by the [`CedrusV4l2Probe`] device boundary.
+/// Failure reported by the [`CedrusV4l2Probe`] device boundary and the
+/// [`CedrusV4l2Stream`] lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CedrusV4l2Error {
     #[error("cedrus v4l2 device probe failed: {0}")]
@@ -168,6 +178,12 @@ pub enum CedrusV4l2Error {
     UnsupportedContract(&'static str),
     #[error("cedrus v4l2 driver-reported format invalid: {0}")]
     InvalidFormat(&'static str),
+    #[error("cedrus v4l2 device error: {0}")]
+    Device(&'static str),
+    #[error("cedrus v4l2 buffer error: {0}")]
+    Buffer(&'static str),
+    #[error("cedrus v4l2 poll timed out after {attempts} attempts ({timeout_ms} ms budget)")]
+    PollTimeout { attempts: u32, timeout_ms: u64 },
 }
 
 /// Raw-frame pixel format of the Cedrus V4L2 output queue.
@@ -425,6 +441,242 @@ pub fn negotiate_cedrus_v4l2_contract(width: i32, height: i32, caps: &CedrusV4l2
     })
 }
 
+/// One queue of the Cedrus V4L2 memory-to-memory encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CedrusV4l2Queue {
+    /// Raw RGBA/NV12 frames queued by the encoder.
+    Output,
+    /// Encoded H.264 bitstream dequeued by the encoder.
+    Capture,
+}
+
+impl CedrusV4l2Queue {
+    /// Both queues in teardown order (output first, then capture).
+    pub const ALL: [Self; 2] = [Self::Output, Self::Capture];
+
+    /// Stable queue name for diagnostics and the driver log.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Output => "output",
+            Self::Capture => "capture",
+        }
+    }
+}
+
+/// A driver buffer mapped into the encoder's address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CedrusV4l2Buffer {
+    pub queue: CedrusV4l2Queue,
+    pub index: u32,
+}
+
+impl CedrusV4l2Buffer {
+    pub const fn new(queue: CedrusV4l2Queue, index: u32) -> Self {
+        Self { queue, index }
+    }
+}
+
+/// Result of one non-blocking driver poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CedrusV4l2PollEvent {
+    /// A buffer is ready on the polled queue.
+    Ready,
+    /// Nothing ready yet; poll again while the budget allows.
+    Pending,
+}
+
+/// Bounded poll budget: a wall-clock timeout and a hard attempt cap.
+///
+/// Both bounds matter: the timeout stops a poll loop once the clock advances,
+/// and `max_attempts` guarantees termination even if the clock never does (for
+/// example a stalled monotonic source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CedrusV4l2PollBudget {
+    /// Total time budget for one poll operation, in milliseconds.
+    pub timeout_ms: u64,
+    /// Maximum number of driver polls before giving up.
+    pub max_attempts: u32,
+}
+
+impl CedrusV4l2PollBudget {
+    pub const fn new(timeout_ms: u64, max_attempts: u32) -> Self {
+        Self { timeout_ms, max_attempts }
+    }
+}
+
+impl Default for CedrusV4l2PollBudget {
+    fn default() -> Self {
+        Self::new(250, 50)
+    }
+}
+
+/// Poll until the driver reports [`CedrusV4l2PollEvent::Ready`], bounded by
+/// `budget`.
+///
+/// `now_ms` is an injected monotonic clock in milliseconds, so host tests are
+/// deterministic. Returns [`CedrusV4l2Error::PollTimeout`] when `timeout_ms`
+/// elapses or `max_attempts` polls are spent, and propagates driver errors
+/// immediately without retrying.
+pub fn poll_bounded_with_clock(
+    budget: CedrusV4l2PollBudget,
+    mut poll: impl FnMut() -> Result<CedrusV4l2PollEvent, CedrusV4l2Error>,
+    mut now_ms: impl FnMut() -> u64,
+) -> Result<(), CedrusV4l2Error> {
+    let started_ms = now_ms();
+    for attempt in 1..=budget.max_attempts {
+        match poll()? {
+            CedrusV4l2PollEvent::Ready => return Ok(()),
+            CedrusV4l2PollEvent::Pending => {
+                let elapsed_ms = now_ms().saturating_sub(started_ms);
+                if elapsed_ms >= budget.timeout_ms {
+                    return Err(CedrusV4l2Error::PollTimeout {
+                        attempts: attempt,
+                        timeout_ms: budget.timeout_ms,
+                    });
+                }
+            }
+        }
+    }
+    Err(CedrusV4l2Error::PollTimeout {
+        attempts: budget.max_attempts,
+        timeout_ms: budget.timeout_ms,
+    })
+}
+
+/// Host-testable lifecycle boundary for one opened Cedrus V4L2 M2M encoder.
+///
+/// This crate ships no device implementation: a production implementation
+/// would own the output/capture fds and issue the real V4L2 ioctls, while host
+/// tests inject fakes. Implementations must treat STREAMOFF on a queue that is
+/// not streaming as success (the driver reports `EINVAL`), because teardown
+/// always stops both queues.
+pub trait CedrusV4l2Device {
+    /// Start streaming on `queue`.
+    fn stream_on(&mut self, queue: CedrusV4l2Queue) -> Result<(), CedrusV4l2Error>;
+    /// Stop streaming on `queue`.
+    fn stream_off(&mut self, queue: CedrusV4l2Queue) -> Result<(), CedrusV4l2Error>;
+    /// Map the driver buffer into the encoder's address space.
+    fn mmap(&mut self, buffer: CedrusV4l2Buffer) -> Result<(), CedrusV4l2Error>;
+    /// Unmap a previously mapped buffer.
+    fn munmap(&mut self, buffer: CedrusV4l2Buffer) -> Result<(), CedrusV4l2Error>;
+    /// Non-blocking poll of `queue`.
+    fn poll(&mut self, queue: CedrusV4l2Queue) -> Result<CedrusV4l2PollEvent, CedrusV4l2Error>;
+    /// Close the device fds. Called exactly once by the owning stream.
+    fn close(&mut self) -> Result<(), CedrusV4l2Error>;
+}
+
+/// Owns the streamed-on queues and mapped buffers of one Cedrus V4L2 encoder
+/// session and releases them exactly once.
+///
+/// Teardown (explicit [`shutdown`](Self::shutdown) or `Drop`) always issues
+/// STREAMOFF for both queues in the fixed order output then capture, munmaps
+/// every mapped buffer in reverse mapping order, and closes the device once.
+/// Every step runs even when an earlier one fails: `shutdown` returns the first
+/// error and `Drop` logs it. This is the only owner of the device handle, so
+/// teardown never races another owner.
+///
+/// # Send
+///
+/// This type is `Send` because every field is `Send`: the device handle is
+/// `Box<dyn CedrusV4l2Device + Send>` and the bookkeeping is plain data. The
+/// V4L2 fds live inside the device handle, are not thread-affine, and all
+/// access goes through `&mut self`, so moving the whole session to another
+/// thread is sound. It is deliberately neither `Sync` nor `Clone`: one owner,
+/// one teardown.
+pub struct CedrusV4l2Stream {
+    device: Box<dyn CedrusV4l2Device + Send>,
+    mapped: Vec<CedrusV4l2Buffer>,
+    closed: bool,
+}
+
+impl CedrusV4l2Stream {
+    pub fn new(device: Box<dyn CedrusV4l2Device + Send>) -> Self {
+        Self {
+            device,
+            mapped: Vec::new(),
+            closed: false,
+        }
+    }
+
+    /// Start streaming on `queue`.
+    pub fn stream_on(&mut self, queue: CedrusV4l2Queue) -> Result<(), CedrusV4l2Error> {
+        self.device.stream_on(queue)
+    }
+
+    /// Map `buffer` and remember it for teardown.
+    pub fn map(&mut self, buffer: CedrusV4l2Buffer) -> Result<(), CedrusV4l2Error> {
+        self.device.mmap(buffer)?;
+        self.mapped.push(buffer);
+        Ok(())
+    }
+
+    /// Poll `queue` with the default budget against the process clock.
+    pub fn poll(&mut self, queue: CedrusV4l2Queue, budget: CedrusV4l2PollBudget) -> Result<(), CedrusV4l2Error> {
+        let started = std::time::Instant::now();
+        self.poll_with_clock(queue, budget, || started.elapsed().as_millis() as u64)
+    }
+
+    /// Poll `queue` with the default budget against an injected clock.
+    pub fn poll_with_clock(
+        &mut self,
+        queue: CedrusV4l2Queue,
+        budget: CedrusV4l2PollBudget,
+        now_ms: impl FnMut() -> u64,
+    ) -> Result<(), CedrusV4l2Error> {
+        poll_bounded_with_clock(budget, || self.device.poll(queue), now_ms)
+    }
+
+    /// Whether teardown has completed.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Stop both queues, unmap every mapped buffer and close the device.
+    ///
+    /// Idempotent: after the first call (successful or not) `Drop` does not
+    /// touch the device again, so a failed close is never retried into a
+    /// double close. Returns the first error while still attempting every step.
+    pub fn shutdown(&mut self) -> Result<(), CedrusV4l2Error> {
+        if self.closed {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for queue in CedrusV4l2Queue::ALL {
+            if let Err(err) = self.device.stream_off(queue) {
+                warn!("Cedrus V4L2 STREAMOFF {} failed ({err}); continuing teardown", queue.as_str());
+                first_error.get_or_insert(err);
+            }
+        }
+        while let Some(buffer) = self.mapped.pop() {
+            if let Err(err) = self.device.munmap(buffer) {
+                warn!(
+                    "Cedrus V4L2 munmap {}:{} failed ({err}); continuing teardown",
+                    buffer.queue.as_str(),
+                    buffer.index
+                );
+                first_error.get_or_insert(err);
+            }
+        }
+        if let Err(err) = self.device.close() {
+            warn!("Cedrus V4L2 device close failed ({err})");
+            first_error.get_or_insert(err);
+        }
+        self.closed = true;
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for CedrusV4l2Stream {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown() {
+            warn!("Cedrus V4L2 teardown reported an error ({err})");
+        }
+    }
+}
+
 /// Probe-aware backend availability: the compiled CPU backends plus
 /// `cedrus-v4l2` when `cedrus_probe` reports a usable device.
 ///
@@ -565,6 +817,143 @@ pub fn create_default_dashboard_h264_encoder(
     fps: i32,
 ) -> Result<(DashboardH264Encoder, H264EncoderBackend), H264FrameBufferError> {
     create_dashboard_h264_encoder(width, height, fps, H264EncoderBackend::Auto)
+}
+
+/// A dashboard encoder that fences a hardware backend behind CPU fallback.
+///
+/// The wrapped encoder starts as whatever the selection factory constructed.
+/// When the effective backend is `cedrus-v4l2` and a frame operation fails with
+/// a [`CedrusV4l2Error`], the hardware encoder is dropped first (its teardown
+/// issues STREAMOFF for both queues, unmaps its buffers and closes the device),
+/// a CPU encoder is built, the stream generation is bumped and the effective
+/// backend is updated *before* the operation is retried. Callers read
+/// [`effective_backend`](Self::effective_backend) to refresh their keyframe
+/// cache key before the next cache lookup and
+/// [`stream_generation`](Self::stream_generation) to tell the new stream from
+/// the failed one.
+///
+/// Partial output from the failed hardware attempt is truncated before the CPU
+/// retry, so a returned packet never mixes the two streams.
+pub struct FencedH264Encoder {
+    width: i32,
+    height: i32,
+    fps: i32,
+    encoder: Option<DashboardH264Encoder>,
+    effective_backend: H264EncoderBackend,
+    stream_generation: u64,
+}
+
+impl FencedH264Encoder {
+    /// Wrap the encoder selection for `requested` (no device probe).
+    pub fn new(width: i32, height: i32, fps: i32, requested: H264EncoderBackend) -> Result<Self, H264FrameBufferError> {
+        let (encoder, effective_backend) = create_dashboard_h264_encoder(width, height, fps, requested)?;
+        Ok(Self {
+            width,
+            height,
+            fps,
+            encoder: Some(encoder),
+            effective_backend,
+            stream_generation: 0,
+        })
+    }
+
+    /// Wrap the probe-aware encoder selection for `requested`.
+    pub fn with_probe(
+        width: i32,
+        height: i32,
+        fps: i32,
+        requested: H264EncoderBackend,
+        cedrus_probe: Option<&mut dyn CedrusV4l2Probe>,
+    ) -> Result<Self, H264FrameBufferError> {
+        let (encoder, effective_backend) = create_dashboard_h264_encoder_with_probe(width, height, fps, requested, cedrus_probe)?;
+        Ok(Self {
+            width,
+            height,
+            fps,
+            encoder: Some(encoder),
+            effective_backend,
+            stream_generation: 0,
+        })
+    }
+
+    /// Backend currently producing frames. It changes to the CPU backend as
+    /// soon as a hardware failure is fenced off.
+    pub const fn effective_backend(&self) -> H264EncoderBackend {
+        self.effective_backend
+    }
+
+    /// Monotonic stream generation, bumped whenever the hardware stream is
+    /// dropped and rebuilt on the CPU.
+    pub const fn stream_generation(&self) -> u64 {
+        self.stream_generation
+    }
+
+    fn is_hardware_failure(&self, err: &H264FrameBufferError) -> bool {
+        self.effective_backend == H264EncoderBackend::CedrusV4l2 && matches!(err, H264FrameBufferError::CedrusV4l2(_))
+    }
+
+    /// Drop the hardware encoder (running its teardown), build the CPU encoder
+    /// and publish the new effective backend and stream generation.
+    fn fail_over_to_cpu(&mut self) -> Result<(), H264FrameBufferError> {
+        // Teardown first: the old stream is fully stopped (STREAMOFF both
+        // queues, munmap, close) before a new CPU stream exists.
+        drop(self.encoder.take());
+        let (encoder, effective_backend) = create_dashboard_h264_encoder(self.width, self.height, self.fps, H264EncoderBackend::Auto)?;
+        debug_assert_ne!(
+            effective_backend,
+            H264EncoderBackend::CedrusV4l2,
+            "a fenced-off hardware backend must not be rebuilt"
+        );
+        self.encoder = Some(encoder);
+        self.effective_backend = effective_backend;
+        self.stream_generation = self.stream_generation.saturating_add(1);
+        Ok(())
+    }
+
+    fn run_fenced(
+        &mut self,
+        out: &mut BytesMut,
+        mut op: impl FnMut(&mut DashboardH264Encoder, &mut BytesMut) -> Result<(), H264FrameBufferError>,
+    ) -> Result<(), H264FrameBufferError> {
+        let start = out.len();
+        if self.encoder.is_none() {
+            // An earlier failover could not build the CPU encoder; retry it
+            // before the next operation instead of using a missing encoder.
+            out.truncate(start);
+            self.fail_over_to_cpu()?;
+        }
+        let result = op(
+            self.encoder
+                .as_mut()
+                .expect("encoder present after failover check"),
+            out,
+        );
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if self.is_hardware_failure(&err) => {
+                warn!("Cedrus V4L2 H264 encoder failed ({err}); dropping hardware and switching to CPU");
+                out.truncate(start);
+                self.fail_over_to_cpu()?;
+                op(
+                    self.encoder
+                        .as_mut()
+                        .expect("CPU encoder built by failover"),
+                    out,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl H264Encoder for FencedH264Encoder {
+    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        self.run_fenced(out, |encoder, out| encoder.update_rgba(rgba, out))
+    }
+
+    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        self.run_fenced(out, |encoder, out| encoder.get_headers(out))
+    }
 }
 
 /// Deterministic offline fixture encoder implementing the dashboard
@@ -713,6 +1102,10 @@ mod tests {
         caps_calls: usize,
         create_calls: usize,
         contract: Option<CedrusV4l2Contract>,
+        /// When set, `create_encoder` returns a device-backed encoder that owns
+        /// a real [`CedrusV4l2Stream`] over this fake device and fails its
+        /// first operation.
+        device_fixture: Option<FakeCedrusDevice>,
     }
 
     impl FakeCedrusProbe {
@@ -725,6 +1118,7 @@ mod tests {
                 caps_calls: 0,
                 create_calls: 0,
                 contract: None,
+                device_fixture: None,
             }
         }
 
@@ -796,13 +1190,151 @@ mod tests {
                 Some(err) => Err(err.clone()),
                 None => {
                     self.contract = Some(contract.clone());
-                    Ok(Box::new(MockH264Encoder::new(
-                        contract.output_format.width as i32,
-                        contract.output_format.height as i32,
-                        fps,
-                    )))
+                    match &self.device_fixture {
+                        Some(device) => Ok(Box::new(FailingCedrusEncoder::new(device.clone()))),
+                        None => Ok(Box::new(MockH264Encoder::new(
+                            contract.output_format.width as i32,
+                            contract.output_format.height as i32,
+                            fps,
+                        ))),
+                    }
                 }
             }
+        }
+    }
+
+    /// Scripted driver state shared between the fake device and the test, so a
+    /// test can inspect the teardown log after the owning stream is dropped.
+    /// `Arc<Mutex<_>>` (not `Rc<RefCell<_>>`) keeps the fake `Send`, matching
+    /// the real device-handle requirement.
+    #[derive(Debug, Default)]
+    struct FakeDeviceState {
+        log: Vec<String>,
+        stream_off_failures: Vec<CedrusV4l2Queue>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeCedrusDevice {
+        state: std::sync::Arc<std::sync::Mutex<FakeDeviceState>>,
+    }
+
+    impl FakeCedrusDevice {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.state.lock().unwrap().log.clone()
+        }
+
+        fn fail_stream_off(&self, queue: CedrusV4l2Queue) {
+            self.state.lock().unwrap().stream_off_failures.push(queue);
+        }
+    }
+
+    impl CedrusV4l2Device for FakeCedrusDevice {
+        fn stream_on(&mut self, queue: CedrusV4l2Queue) -> Result<(), CedrusV4l2Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .log
+                .push(format!("stream_on:{}", queue.as_str()));
+            Ok(())
+        }
+
+        fn stream_off(&mut self, queue: CedrusV4l2Queue) -> Result<(), CedrusV4l2Error> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("stream_off:{}", queue.as_str()));
+            if state.stream_off_failures.contains(&queue) {
+                Err(CedrusV4l2Error::Device("STREAMOFF failed (fixture)"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn mmap(&mut self, buffer: CedrusV4l2Buffer) -> Result<(), CedrusV4l2Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .log
+                .push(format!("mmap:{}:{}", buffer.queue.as_str(), buffer.index));
+            Ok(())
+        }
+
+        fn munmap(&mut self, buffer: CedrusV4l2Buffer) -> Result<(), CedrusV4l2Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .log
+                .push(format!("munmap:{}:{}", buffer.queue.as_str(), buffer.index));
+            Ok(())
+        }
+
+        fn poll(&mut self, queue: CedrusV4l2Queue) -> Result<CedrusV4l2PollEvent, CedrusV4l2Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .log
+                .push(format!("poll:{}", queue.as_str()));
+            Ok(CedrusV4l2PollEvent::Pending)
+        }
+
+        fn close(&mut self) -> Result<(), CedrusV4l2Error> {
+            self.state.lock().unwrap().log.push("close".to_string());
+            Ok(())
+        }
+    }
+
+    /// Device-backed encoder fixture that owns a real [`CedrusV4l2Stream`] and
+    /// fails its first operation after appending partial bytes, like a driver
+    /// error mid-packet. Dropping it runs the stream teardown.
+    struct FailingCedrusEncoder {
+        _stream: CedrusV4l2Stream,
+        fail_update: bool,
+        fail_headers: bool,
+    }
+
+    impl FailingCedrusEncoder {
+        /// Marker the test asserts is absent from the fenced output.
+        const PARTIAL: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+
+        fn new(device: FakeCedrusDevice) -> Self {
+            let mut stream = CedrusV4l2Stream::new(Box::new(device));
+            stream.stream_on(CedrusV4l2Queue::Output).unwrap();
+            stream.stream_on(CedrusV4l2Queue::Capture).unwrap();
+            stream
+                .map(CedrusV4l2Buffer::new(CedrusV4l2Queue::Output, 0))
+                .unwrap();
+            stream
+                .map(CedrusV4l2Buffer::new(CedrusV4l2Queue::Capture, 1))
+                .unwrap();
+            Self {
+                _stream: stream,
+                fail_update: true,
+                fail_headers: true,
+            }
+        }
+    }
+
+    impl H264Encoder for FailingCedrusEncoder {
+        fn update_rgba(&mut self, _rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+            out.extend_from_slice(&Self::PARTIAL);
+            if self.fail_update {
+                return Err(H264FrameBufferError::CedrusV4l2(CedrusV4l2Error::Device("DQBUF failed (fixture)")));
+            }
+            Ok(())
+        }
+
+        fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+            out.extend_from_slice(&[0, 0, 0, 1, 0x67]);
+            out.extend_from_slice(&Self::PARTIAL);
+            if self.fail_headers {
+                return Err(H264FrameBufferError::CedrusV4l2(CedrusV4l2Error::PollTimeout {
+                    attempts: 3,
+                    timeout_ms: 10,
+                }));
+            }
+            Ok(())
         }
     }
 
@@ -1303,5 +1835,282 @@ mod tests {
             annexb_nal_types(&frame).contains(&5),
             "dashboard frames must be independently decodable IDRs"
         );
+    }
+
+    #[test]
+    fn stream_teardown_stops_both_queues_unmaps_buffers_and_closes_once() {
+        let device = FakeCedrusDevice::new();
+        let mut stream = CedrusV4l2Stream::new(Box::new(device.clone()));
+        stream.stream_on(CedrusV4l2Queue::Output).unwrap();
+        stream.stream_on(CedrusV4l2Queue::Capture).unwrap();
+        stream
+            .map(CedrusV4l2Buffer::new(CedrusV4l2Queue::Output, 0))
+            .unwrap();
+        stream
+            .map(CedrusV4l2Buffer::new(CedrusV4l2Queue::Capture, 1))
+            .unwrap();
+
+        drop(stream);
+
+        assert_eq!(
+            device.log(),
+            vec![
+                "stream_on:output",
+                "stream_on:capture",
+                "mmap:output:0",
+                "mmap:capture:1",
+                // STREAMOFF both queues, output first...
+                "stream_off:output",
+                "stream_off:capture",
+                // ...then buffers in reverse mapping order, then one close.
+                "munmap:capture:1",
+                "munmap:output:0",
+                "close",
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_teardown_continues_after_errors_and_is_idempotent() {
+        let device = FakeCedrusDevice::new();
+        device.fail_stream_off(CedrusV4l2Queue::Output);
+        let mut stream = CedrusV4l2Stream::new(Box::new(device.clone()));
+        stream
+            .map(CedrusV4l2Buffer::new(CedrusV4l2Queue::Capture, 0))
+            .unwrap();
+
+        let err = stream.shutdown().unwrap_err();
+        assert!(matches!(err, CedrusV4l2Error::Device(_)));
+        assert!(stream.is_closed());
+        assert!(stream.shutdown().is_ok(), "a closed stream is a no-op");
+
+        let log = device.log();
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "stream_off:output")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "stream_off:capture")
+                .count(),
+            1,
+            "a failed output STREAMOFF must not skip the capture queue"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "munmap:capture:0")
+                .count(),
+            1
+        );
+        assert_eq!(log.iter().filter(|entry| entry.as_str() == "close").count(), 1);
+
+        drop(stream);
+        assert_eq!(device.log(), log, "Drop must not retry a completed teardown");
+    }
+
+    #[test]
+    fn bounded_poll_times_out_by_clock() {
+        let mut now = 0u64;
+        let mut polls = 0;
+        let err = poll_bounded_with_clock(
+            CedrusV4l2PollBudget::new(10, 100),
+            || {
+                polls += 1;
+                Ok(CedrusV4l2PollEvent::Pending)
+            },
+            || {
+                now += 4;
+                now
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CedrusV4l2Error::PollTimeout {
+                attempts: 3,
+                timeout_ms: 10
+            }
+        );
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn bounded_poll_respects_attempt_cap_without_clock_progress() {
+        let mut polls = 0;
+        let err = poll_bounded_with_clock(
+            CedrusV4l2PollBudget::new(1_000, 3),
+            || {
+                polls += 1;
+                Ok(CedrusV4l2PollEvent::Pending)
+            },
+            || 0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CedrusV4l2Error::PollTimeout {
+                attempts: 3,
+                timeout_ms: 1_000
+            }
+        );
+        assert_eq!(polls, 3, "the attempt cap bounds a poll loop even with a stalled clock");
+    }
+
+    #[test]
+    fn bounded_poll_returns_ready_and_propagates_device_errors() {
+        let mut events = vec![Ok(CedrusV4l2PollEvent::Pending), Ok(CedrusV4l2PollEvent::Ready)].into_iter();
+        let mut now = 0;
+        poll_bounded_with_clock(
+            CedrusV4l2PollBudget::new(100, 10),
+            || events.next().unwrap(),
+            || {
+                now += 1;
+                now
+            },
+        )
+        .unwrap();
+
+        let mut calls = 0;
+        let err = poll_bounded_with_clock(
+            CedrusV4l2PollBudget::new(100, 10),
+            || {
+                calls += 1;
+                Err(CedrusV4l2Error::Device("POLLERR (fixture)"))
+            },
+            || 0,
+        )
+        .unwrap_err();
+        assert_eq!(err, CedrusV4l2Error::Device("POLLERR (fixture)"));
+        assert_eq!(calls, 1, "device errors are not retried");
+    }
+
+    #[test]
+    fn stream_poll_is_bounded_by_the_budget() {
+        let device = FakeCedrusDevice::new();
+        let mut stream = CedrusV4l2Stream::new(Box::new(device.clone()));
+        let mut now = 0u64;
+        let err = stream
+            .poll_with_clock(CedrusV4l2Queue::Capture, CedrusV4l2PollBudget::new(6, 10), || {
+                now += 2;
+                now
+            })
+            .unwrap_err();
+        assert!(matches!(err, CedrusV4l2Error::PollTimeout { .. }));
+        assert_eq!(device.log(), vec!["poll:capture", "poll:capture", "poll:capture"]);
+    }
+
+    #[test]
+    fn lifecycle_owners_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<CedrusV4l2Stream>();
+        assert_send::<FencedH264Encoder>();
+    }
+
+    #[test]
+    #[cfg(any(feature = "x264", feature = "openh264"))]
+    fn hardware_failure_fails_over_to_cpu_and_tears_down_before_next_lookup() {
+        let device = FakeCedrusDevice::new();
+        let mut probe = FakeCedrusProbe::available();
+        probe.device_fixture = Some(device.clone());
+
+        let mut fenced = FencedH264Encoder::with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+        assert_eq!(fenced.effective_backend(), H264EncoderBackend::CedrusV4l2);
+        assert_eq!(fenced.stream_generation(), 0);
+
+        let mut out = BytesMut::new();
+        fenced
+            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut out)
+            .unwrap();
+
+        assert!(
+            matches!(fenced.effective_backend(), H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            "a hardware failure must publish the CPU backend before the caller's next cache lookup"
+        );
+        assert_eq!(fenced.stream_generation(), 1, "the CPU stream is a new generation");
+        assert!(!out.is_empty());
+        assert!(
+            !out.windows(4)
+                .any(|window| window == FailingCedrusEncoder::PARTIAL),
+            "partial hardware output must be truncated before the CPU retry"
+        );
+
+        let log = device.log();
+        assert!(log.contains(&"stream_off:output".to_string()));
+        assert!(log.contains(&"stream_off:capture".to_string()));
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "munmap:output:0")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "munmap:capture:1")
+                .count(),
+            1
+        );
+        assert_eq!(log.iter().filter(|entry| entry.as_str() == "close").count(), 1);
+
+        // The CPU encoder keeps working and the hardware is never retried.
+        let mut second = BytesMut::new();
+        fenced
+            .update_rgba(&vec![0x24; 320 * 240 * 4], &mut second)
+            .unwrap();
+        assert_eq!(fenced.stream_generation(), 1);
+        assert_eq!(
+            device
+                .log()
+                .iter()
+                .filter(|entry| entry.as_str() == "close")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(any(feature = "x264", feature = "openh264"))]
+    fn header_failure_also_fences_to_cpu() {
+        let device = FakeCedrusDevice::new();
+        let mut probe = FakeCedrusProbe::available();
+        probe.device_fixture = Some(device.clone());
+        let mut fenced = FencedH264Encoder::with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+
+        let mut headers = BytesMut::new();
+        fenced.get_headers(&mut headers).unwrap();
+        assert_eq!(annexb_nal_types(&headers), vec![7, 8], "only CPU SPS/PPS are returned");
+        assert!(matches!(
+            fenced.effective_backend(),
+            H264EncoderBackend::X264 | H264EncoderBackend::OpenH264
+        ));
+        assert_eq!(fenced.stream_generation(), 1);
+        assert_eq!(
+            device
+                .log()
+                .iter()
+                .filter(|entry| entry.as_str() == "close")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cpu_encoder_failure_is_not_fenced() {
+        let mut fenced = FencedH264Encoder {
+            width: 320,
+            height: 240,
+            fps: 30,
+            encoder: Some(Box::new(MockH264Encoder::failing(320, 240, 30))),
+            effective_backend: H264EncoderBackend::X264,
+            stream_generation: 7,
+        };
+        let mut out = BytesMut::new();
+        assert!(matches!(
+            fenced.update_rgba(&vec![0u8; 320 * 240 * 4], &mut out),
+            Err(H264FrameBufferError::MockEncoder(_))
+        ));
+        assert_eq!(fenced.effective_backend(), H264EncoderBackend::X264);
+        assert_eq!(fenced.stream_generation(), 7, "a CPU failure must not bump the stream generation");
     }
 }
