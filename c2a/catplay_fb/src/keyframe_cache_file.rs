@@ -222,6 +222,7 @@ impl<'a> KeyframeCacheCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{H264EncoderBackend, keyframe_cache_encoder_config};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_cache_file(name: &str) -> KeyframeCacheFile {
@@ -284,6 +285,25 @@ mod tests {
         expected.encoder_config = "x264-carplay-v2:fps=30".to_owned();
         cache.store(&stored, &entry()).unwrap();
         assert!(matches!(cache.load(&expected), Err(KeyframeCacheFileError::OutOfDate)));
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn returns_out_of_date_when_effective_backend_changes() {
+        let cache = temp_cache_file("effective-backend");
+        let mut cpu_key = key();
+        cpu_key.encoder_config = keyframe_cache_encoder_config(H264EncoderBackend::X264, 30).unwrap();
+        let mut hardware_key = cpu_key.clone();
+        hardware_key.encoder_config = keyframe_cache_encoder_config(H264EncoderBackend::CedrusV4l2, 30).unwrap();
+        assert_ne!(cpu_key, hardware_key);
+
+        // A cache written by the CPU encoder must never be served to the
+        // hardware encoder, and vice versa.
+        cache.store(&cpu_key, &entry()).unwrap();
+        assert!(matches!(cache.load(&hardware_key), Err(KeyframeCacheFileError::OutOfDate)));
+
+        cache.store(&hardware_key, &entry()).unwrap();
+        assert!(matches!(cache.load(&cpu_key), Err(KeyframeCacheFileError::OutOfDate)));
         let _ = std::fs::remove_file(cache.path());
     }
 
