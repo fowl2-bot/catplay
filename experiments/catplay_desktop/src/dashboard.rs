@@ -144,6 +144,16 @@ mod tests {
     }
 }
 
+/// Complete identity of the idle surface. The GPU presenter skips identical
+/// content, so live values and navigation must participate, not just the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleSurface {
+    pub disconnected: bool,
+    pub page: Page,
+    pub focus: usize,
+    pub data: DashboardData,
+}
+
 /// Live values used only by the idle dashboard. Missing Lab observations stay unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DashboardData {
@@ -179,7 +189,8 @@ impl DashboardData {
 
 #[cfg(test)]
 mod dashboard_data_tests {
-    use super::DashboardData;
+    use super::menu::Page;
+    use super::{DashboardData, IdleSurface};
     use crate::lab::Session;
 
     #[test]
@@ -201,5 +212,18 @@ mod dashboard_data_tests {
         assert_eq!(data.projection, "Active");
         assert_eq!(data.generation_label(), "42");
         assert_eq!(data.microphone, "Enabled");
+    }
+
+    #[test]
+    fn idle_surface_identity_includes_live_data_and_navigation() {
+        let data = DashboardData::from_session(None, false);
+        let base = IdleSurface { disconnected: false, page: Page::Connections, focus: 0, data };
+        let mut changed = data;
+        changed.microphone = "Enabled";
+        assert_ne!(base, IdleSurface { data: changed, ..base });
+        assert_ne!(base, IdleSurface { disconnected: true, ..base });
+        assert_ne!(base, IdleSurface { page: Page::Diagnostics, ..base });
+        assert_ne!(base, IdleSurface { focus: 1, ..base });
+        assert_eq!(base, IdleSurface { ..base });
     }
 }

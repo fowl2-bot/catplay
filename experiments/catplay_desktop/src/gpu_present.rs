@@ -125,7 +125,7 @@ pub(crate) struct Presenter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Content {
     Black,
-    Idle { disconnected: bool, page: u8, focus: usize },
+    Idle(crate::dashboard::IdleSurface),
     Video { generation: u64, serial: u64 },
     Settings,
     Lab { revision: u64 },
@@ -216,7 +216,7 @@ impl Presenter {
                     self.device.CreateRenderTargetView(&back,None,Some(&mut view))?;
                     self.context.ClearRenderTargetView(&view.ok_or("missing swap-chain render view")?,&[0.,0.,0.,1.]);
                 }
-                Content::Idle { .. } | Content::Settings | Content::Lab { .. } => {
+                Content::Idle(_) | Content::Settings | Content::Lab { .. } => {
                     if let Some(frame) = frame {
                         self.blit(&back,frame)?;
                     } else {
