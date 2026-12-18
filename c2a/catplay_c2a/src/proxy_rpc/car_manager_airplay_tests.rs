@@ -1140,3 +1140,74 @@ async fn relay_replacement_waits_for_actual_alt_screen_teardown_ack() {
     assert!(a.retired());
     assert!(!b.retired());
 }
+
+// -- audiov2::audio_proxy pending_mic -------------------------------------
+// AudioProxyUtil::open_audio needs a live AirPlayTransmitterProxy, so this
+// synthetic head unit is the offline fixture; a second RTSP mock would
+// duplicate it. The assertions are on the car SETUP and the returned mic.
+
+async fn respond_audio_setup(f: &mut Fixture, expected_duplex: bool) -> (UdpSocket, UdpSocket) {
+    let request = f.requests.recv().await.expect("car setup request");
+    assert_eq!(request.method, RtspMethod::Setup);
+    let setup = request.setup.unwrap();
+    let [StreamDescription::Audio(audio)] = setup.streams.as_slice() else {
+        panic!("expected audio setup");
+    };
+    assert_eq!(audio.input, expected_duplex, "input flag must track the duplex handoff");
+    let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    request
+        .reply
+        .send(Some(SetupResponse {
+            streams: vec![StreamDescriptionResponse::new_audio(
+                audio.stream_type,
+                audio.stream_connection_id,
+                data.local_addr().unwrap().port(),
+                control.local_addr().unwrap().port(),
+                false,
+                false,
+            )],
+        }))
+        .unwrap();
+    (data, control)
+}
+
+async fn proxy_audio_returns_microphone(f: &mut Fixture, duplex: bool) -> bool {
+    let car: AirPlayTransmitterProxyRef = f.manager.car_state.as_ref().clone();
+    let source = PhoneSession::default();
+    let lease = source.claim_output().unwrap();
+    let opening = crate::audiov2::AudioProxyUtil::open_audio(
+        car,
+        Duration::from_millis(250),
+        StreamType::MainAudio,
+        AudioType::Telephony,
+        AudioFormat::PCM_48000_STEREO,
+        AudioFormat::PCM_48000_STEREO.as_asbd().unwrap(),
+        duplex,
+        None,
+        &lease,
+    );
+    let (result, _car_streams) = tokio::join!(opening, respond_audio_setup(f, duplex));
+    let (_player, microphone) = result.unwrap();
+    microphone.is_some()
+}
+
+#[tokio::test]
+async fn audio_proxy_duplex_hands_back_a_pending_microphone() {
+    let mut f = fixture().await;
+
+    assert!(
+        proxy_audio_returns_microphone(&mut f, true).await,
+        "duplex open_audio must pre-initialize the microphone for open_microphone"
+    );
+}
+
+#[tokio::test]
+async fn audio_proxy_simplex_has_no_pending_microphone() {
+    let mut f = fixture().await;
+
+    assert!(
+        !proxy_audio_returns_microphone(&mut f, false).await,
+        "simplex open_audio must not allocate a microphone"
+    );
+}
