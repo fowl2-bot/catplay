@@ -12,6 +12,7 @@ mod yuv_shadow_buffer;
 pub mod libyuv;
 pub mod nv12_composition;
 
+pub use annexb::*;
 pub use asset_cache::*;
 pub use canvas::*;
 pub use dirty_rect::*;
@@ -24,6 +25,7 @@ pub use renderer::*;
 pub use surface::*;
 pub use yuv_shadow_buffer::*;
 
+mod annexb;
 mod h264;
 
 #[cfg(feature = "x264")]
