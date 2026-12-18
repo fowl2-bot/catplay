@@ -133,7 +133,8 @@ impl UiRenderer {
     }
 
     fn frame_from_keyframe_entry(&self, entry: KeyframeCacheEntry, latency: Duration) -> Option<EncodedVideoFrame> {
-        let nal_offsets = match annexb_nal_chunks(&entry.keyframe) {
+        let mut data = BytesMut::from(entry.keyframe.as_slice());
+        let nal_offsets = match annexb_nal_chunks(&mut data) {
             Ok(chunks) => chunks,
             Err(err) => {
                 warn!("Ignoring keyframe cache entry with malformed Annex-B data: {err}");
@@ -144,7 +145,7 @@ impl UiRenderer {
             pts: Pts(Instant::now() + latency),
             width: self.width as _,
             height: self.height as _,
-            data: BytesMut::from(entry.keyframe.as_slice()),
+            data,
             config: Some(AvccConfigExtended {
                 hevc: false,
                 avcc: AvccConfig {
@@ -223,11 +224,11 @@ impl UiRenderer {
         }
 
         self.render_framebuffer(state.clone(), reset)?;
-        let frame = self.encode()?;
+        let mut frame = self.encode()?;
         let config = self.avcc_config()?;
         // Describe the NALs actually present in the packet instead of
         // assuming one four-byte-prefixed IDR.
-        let nal_offsets = annexb_nal_chunks(&frame)?;
+        let nal_offsets = annexb_nal_chunks(&mut frame)?;
 
         if state.cache_file_name().is_some() {
             info!("Generated {state} keyframe live");
@@ -278,33 +279,60 @@ impl UiRenderer {
 
 /// Derive the transmitter's NAL chunk table from an Annex-B packet.
 ///
-/// Each chunk records where the start code begins, its actual length (three
-/// or four bytes, mixed forms allowed) and the NAL payload size that follows,
-/// so multi-NAL packets are described exactly. [`split_annexb_nals`] is the
-/// same parser the dashboard demux uses.
+/// The only consumer is `ScreenFrame::video_proxied` -> `AnnexBConverter` ->
+/// `AnnexBIter::Cached` with `AnnexBCacheVerifyKind::AnnexB`, which accepts
+/// only four-byte prefixes and rewrites them in place assuming the first
+/// prefix starts at offset zero. This helper therefore hands back the packet
+/// in that canonical shape: every start code is four bytes and leading zero
+/// padding is dropped. Three-byte and mixed start codes are valid H.264
+/// Annex-B, so they are rebuilt with four-byte prefixes instead of rejected;
+/// the NAL payloads are unchanged. [`split_annexb_nals`] is the same parser
+/// the dashboard demux uses.
 ///
 /// Malformed Annex-B is an error instead of a guessed chunk: callers must
 /// never hand the transmitter offsets that disagree with the payload. The
 /// keyframe-cache caller treats that like any other unusable cache entry
 /// (warn and regenerate), while a freshly encoded frame propagates it.
-fn annexb_nal_chunks(data: &[u8]) -> Result<Vec<NalChunk>, AnnexBError> {
+fn annexb_nal_chunks(data: &mut BytesMut) -> Result<Vec<NalChunk>, AnnexBError> {
     let nals = split_annexb_nals(data)?;
-    // The NALs are contiguous subslices covering the end of `data`, so the
-    // first start code sits after any leading zero padding and each following
-    // chunk starts where the previous prefix plus payload ends.
-    let mut prefix_start = data.len() - nals.iter().map(|nal| nal.as_annexb().len()).sum::<usize>();
-    Ok(nals
-        .into_iter()
-        .map(|nal| {
-            let chunk = NalChunk {
-                prefix_start,
-                prefix_len: nal.start_code_len(),
-                data_size: nal.payload().len(),
-            };
-            prefix_start += chunk.prefix_len + chunk.data_size;
-            chunk
-        })
-        .collect())
+    // The NALs are contiguous subslices covering the end of `data`, so this is
+    // the leading zero padding that `split_annexb_nals` allows but the
+    // transmitter's fast path would leave in front of the first length prefix.
+    let leading_padding = data.len() - nals.iter().map(|nal| nal.as_annexb().len()).sum::<usize>();
+
+    if leading_padding == 0 && nals.iter().all(|nal| nal.start_code_len() == 4) {
+        // Common case: already canonical, describe it in place.
+        let mut prefix_start = 0;
+        return Ok(nals
+            .into_iter()
+            .map(|nal| {
+                let chunk = NalChunk {
+                    prefix_start,
+                    prefix_len: 4,
+                    data_size: nal.payload().len(),
+                };
+                prefix_start += chunk.prefix_len + chunk.data_size;
+                chunk
+            })
+            .collect());
+    }
+
+    // Rebuild with canonical four-byte start codes, dropping leading padding.
+    let nal_count = nals.len();
+    let mut normalized = BytesMut::with_capacity(data.len() + nal_count);
+    let mut chunks = Vec::with_capacity(nal_count);
+    for nal in nals {
+        let prefix_start = normalized.len();
+        normalized.extend_from_slice(&[0, 0, 0, 1]);
+        normalized.extend_from_slice(nal.payload());
+        chunks.push(NalChunk {
+            prefix_start,
+            prefix_len: 4,
+            data_size: nal.payload().len(),
+        });
+    }
+    *data = normalized;
+    Ok(chunks)
 }
 
 #[test]
@@ -511,11 +539,19 @@ fn native_dashboard_simulated_handoff_rejects_encoded_stale_frame() {
     assert!(!policy.can_present(old.ticket));
 }
 
+fn annexb_chunks(packet: &[u8]) -> Result<(Vec<u8>, Vec<NalChunk>), AnnexBError> {
+    let mut data = BytesMut::from(packet);
+    let chunks = annexb_nal_chunks(&mut data)?;
+    Ok((data.to_vec(), chunks))
+}
+
 #[test]
 fn annexb_nal_chunks_describes_four_byte_start_code() {
     let packet = [&[0, 0, 0, 1, 0x65][..], &[0x11; 6]].concat();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
+    assert_eq!(data, packet);
     assert_eq!(
-        annexb_nal_chunks(&packet).unwrap(),
+        chunks,
         vec![NalChunk {
             prefix_start: 0,
             prefix_len: 4,
@@ -525,26 +561,41 @@ fn annexb_nal_chunks_describes_four_byte_start_code() {
 }
 
 #[test]
-fn annexb_nal_chunks_describes_three_byte_start_code() {
+fn annexb_nal_chunks_normalizes_three_byte_start_code() {
     let packet = [&[0, 0, 1, 0x65][..], &[0x22; 5]].concat();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
+    assert_eq!(data, [&[0, 0, 0, 1, 0x65][..], &[0x22; 5]].concat());
     assert_eq!(
-        annexb_nal_chunks(&packet).unwrap(),
+        chunks,
         vec![NalChunk {
             prefix_start: 0,
-            prefix_len: 3,
+            prefix_len: 4,
             data_size: 6,
         }]
     );
 }
 
 #[test]
-fn annexb_nal_chunks_describes_mixed_start_code_lengths() {
+fn annexb_nal_chunks_normalizes_mixed_start_code_lengths() {
     let sps = [&[0, 0, 0, 1, 0x67][..], &[0x42, 0x00, 0x1e]].concat();
     let pps = [&[0, 0, 1, 0x68][..], &[0xce, 0x3c]].concat();
     let idr = [&[0, 0, 0, 1, 0x65][..], &[0x88, 0x84]].concat();
     let packet = [sps, pps, idr].concat();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
     assert_eq!(
-        annexb_nal_chunks(&packet).unwrap(),
+        data,
+        [
+            &[0, 0, 0, 1, 0x67][..],
+            &[0x42, 0x00, 0x1e],
+            &[0, 0, 0, 1, 0x68],
+            &[0xce, 0x3c],
+            &[0, 0, 0, 1, 0x65],
+            &[0x88, 0x84],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        chunks,
         vec![
             NalChunk {
                 prefix_start: 0,
@@ -553,11 +604,11 @@ fn annexb_nal_chunks_describes_mixed_start_code_lengths() {
             },
             NalChunk {
                 prefix_start: 8,
-                prefix_len: 3,
+                prefix_len: 4,
                 data_size: 3,
             },
             NalChunk {
-                prefix_start: 14,
+                prefix_start: 15,
                 prefix_len: 4,
                 data_size: 3,
             },
@@ -571,22 +622,35 @@ fn annexb_nal_chunks_describes_multi_nal_packet() {
     let sei = [&[0, 0, 0, 1, 0x06][..], &[0x05, 0x01]].concat();
     let idr = [&[0, 0, 1, 0x65][..], &[0xaa; 4]].concat();
     let packet = [aud, sei, idr].concat();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
     assert_eq!(
-        annexb_nal_chunks(&packet).unwrap(),
+        data,
+        [
+            &[0, 0, 0, 1, 0x09][..],
+            &[0xf0],
+            &[0, 0, 0, 1, 0x06],
+            &[0x05, 0x01],
+            &[0, 0, 0, 1, 0x65],
+            &[0xaa; 4],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        chunks,
         vec![
             NalChunk {
                 prefix_start: 0,
-                prefix_len: 3,
+                prefix_len: 4,
                 data_size: 2,
             },
             NalChunk {
-                prefix_start: 5,
+                prefix_start: 6,
                 prefix_len: 4,
                 data_size: 3,
             },
             NalChunk {
-                prefix_start: 12,
-                prefix_len: 3,
+                prefix_start: 13,
+                prefix_len: 4,
                 data_size: 5,
             },
         ]
@@ -597,26 +661,26 @@ fn annexb_nal_chunks_describes_multi_nal_packet() {
 fn annexb_nal_chunks_single_idr_covers_exactly_the_packet() {
     let idr_payload = [0x65, 0x88, 0x84, 0x21, 0xa0];
     let packet = [&[0, 0, 1][..], &idr_payload].concat();
-    let chunks = annexb_nal_chunks(&packet).unwrap();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
+    assert_eq!(data, [&[0, 0, 0, 1][..], &idr_payload].concat());
     assert_eq!(chunks.len(), 1);
     let chunk = chunks[0];
     assert_eq!(chunk.prefix_start, 0);
-    assert_eq!(chunk.prefix_len, 3);
+    assert_eq!(chunk.prefix_len, 4);
     assert_eq!(chunk.data_size, idr_payload.len());
-    assert_eq!(
-        &packet[chunk.prefix_start + chunk.prefix_len..chunk.prefix_start + chunk.prefix_len + chunk.data_size],
-        &idr_payload
-    );
+    assert_eq!(&data[chunk.prefix_start + chunk.prefix_len..][..chunk.data_size], &idr_payload);
 }
 
 #[test]
-fn annexb_nal_chunks_accounts_for_leading_zero_padding() {
+fn annexb_nal_chunks_drops_leading_zero_padding() {
     // Two zero bytes of padding, then a four-byte start code.
     let packet = [&[0, 0][..], &[0, 0, 0, 1, 0x65, 0xaa]].concat();
+    let (data, chunks) = annexb_chunks(&packet).unwrap();
+    assert_eq!(data, [0, 0, 0, 1, 0x65, 0xaa]);
     assert_eq!(
-        annexb_nal_chunks(&packet).unwrap(),
+        chunks,
         vec![NalChunk {
-            prefix_start: 2,
+            prefix_start: 0,
             prefix_len: 4,
             data_size: 2,
         }]
@@ -625,8 +689,92 @@ fn annexb_nal_chunks_accounts_for_leading_zero_padding() {
 
 #[test]
 fn annexb_nal_chunks_rejects_malformed_packets() {
-    assert!(annexb_nal_chunks(&[]).is_err());
-    assert!(annexb_nal_chunks(&[0x12, 0x34, 0x56]).is_err());
+    assert!(annexb_chunks(&[]).is_err());
+    assert!(annexb_chunks(&[0x12, 0x34, 0x56]).is_err());
     // A start code without a NAL header byte.
-    assert!(annexb_nal_chunks(&[0, 0, 1]).is_err());
+    assert!(annexb_chunks(&[0, 0, 1]).is_err());
+}
+
+/// Run a packet through the same chunking the renderer uses, then through the
+/// transmitter serializer. Returns the AVCC payload the transmitter produces.
+fn proxied_avcc(packet: &[u8]) -> Result<Vec<u8>, String> {
+    use catplay_carplay::{clock::MediaClockSession, screen::ScreenFrame};
+
+    let mut data = BytesMut::from(packet);
+    let nal_offsets = annexb_nal_chunks(&mut data).map_err(|err| format!("chunk table: {err}"))?;
+    let frame = EncodedVideoFrame {
+        pts: Pts(Instant::now()),
+        width: 800,
+        height: 480,
+        data,
+        config: None,
+        nal_offsets: Some(nal_offsets),
+        is_keyframe: Some(true),
+        chacha_tag_buf: BytesMut::new(),
+        header_buf: BytesMut::new(),
+    };
+    let screen = ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).map_err(|err| format!("transmitter: {err:?}"))?;
+    Ok(screen.data.to_vec())
+}
+
+fn avcc(nals: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+#[test]
+fn video_proxied_accepts_four_byte_prefixes_end_to_end() {
+    let idr = [0x65, 0x88, 0x84, 0x21];
+    let packet = [&[0, 0, 0, 1][..], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&idr]));
+}
+
+#[test]
+fn video_proxied_normalizes_three_byte_prefixes_end_to_end() {
+    let idr = [0x65, 0x88, 0x84];
+    let packet = [&[0, 0, 1][..], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&idr]));
+}
+
+#[test]
+fn video_proxied_normalizes_mixed_prefixes_end_to_end() {
+    let sps = [0x67, 0x42, 0x00, 0x1e];
+    let pps = [0x68, 0xce, 0x3c];
+    let idr = [0x65, 0x88, 0x84];
+    let packet = [&[0, 0, 0, 1][..], &sps[..], &[0, 0, 1], &pps[..], &[0, 0, 0, 1], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&sps, &pps, &idr]));
+}
+
+#[test]
+fn video_proxied_describes_multi_nal_four_byte_packet_end_to_end() {
+    let aud = [0x09, 0xf0];
+    let sei = [0x06, 0x05, 0x01];
+    let idr = [0x65, 0xaa, 0xaa, 0xaa, 0xaa];
+    let packet = [&[0, 0, 0, 1][..], &aud[..], &[0, 0, 0, 1], &sei[..], &[0, 0, 0, 1], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&aud, &sei, &idr]));
+}
+
+#[test]
+fn video_proxied_single_idr_end_to_end() {
+    let idr = [0x65, 0x88, 0x84, 0x21, 0xa0];
+    let packet = [&[0, 0, 1][..], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&idr]));
+}
+
+#[test]
+fn video_proxied_drops_leading_zero_padding_end_to_end() {
+    let idr = [0x65, 0xaa];
+    let packet = [&[0, 0][..], &[0, 0, 0, 1], &idr[..]].concat();
+    assert_eq!(proxied_avcc(&packet).unwrap(), avcc(&[&idr]));
+}
+
+#[test]
+fn video_proxied_rejects_malformed_packets_end_to_end() {
+    assert!(proxied_avcc(&[]).is_err());
+    assert!(proxied_avcc(&[0x12, 0x34, 0x56]).is_err());
+    assert!(proxied_avcc(&[0, 0, 1]).is_err());
 }
