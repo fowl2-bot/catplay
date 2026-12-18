@@ -23,6 +23,14 @@ fn is_auto_selector(selector: &str) -> bool {
     selector.eq_ignore_ascii_case("auto")
 }
 
+/// WPA2 personal passphrase shape shared by setup and the receiver child.
+/// An empty value is rejected here; setup treats a blank field separately as
+/// "generate or reuse the passphrase in private receiver state".
+pub(crate) fn valid_wpa_passphrase(passphrase: &str) -> bool {
+    (8..=63).contains(&passphrase.len())
+        && passphrase.bytes().all(|b| (32..=126).contains(&b))
+}
+
 /// An explicit selector matches by adapter GUID (case-insensitive, braces
 /// optional) or by exact virtual-adapter name. This is the same rule the
 /// runtime selection uses after the publisher starts, so preflight
@@ -544,6 +552,18 @@ mod tests {
         assert_eq!(combine_errors(Err("startup".into()), Ok(())),
             Err("startup".into()));
         assert_eq!(combine_errors(Ok(()), Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn passphrase_shape_requires_8_to_63_printable_ascii() {
+        assert!(valid_wpa_passphrase("12345678"));
+        assert!(valid_wpa_passphrase(&"x".repeat(63)));
+        assert!(valid_wpa_passphrase(" !~#$%^&*"));
+        assert!(!valid_wpa_passphrase(""));
+        assert!(!valid_wpa_passphrase("1234567"));
+        assert!(!valid_wpa_passphrase(&"x".repeat(64)));
+        assert!(!valid_wpa_passphrase("goodpass\n"));
+        assert!(!valid_wpa_passphrase("good pass\u{7f}"));
     }
 
     #[test]

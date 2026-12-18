@@ -185,7 +185,7 @@ fn parse_args(args: &[String]) -> Result<(String, String, String, Signer, Option
 
 fn resolve_password(state_dir: Option<&PathBuf>) -> Result<String, Box<dyn Error>> {
     if let Ok(password) = std::env::var("CATPLAY_LAB_WIFI_PASSWORD") {
-        if !(8..=63).contains(&password.len()) || !password.bytes().all(|b| (32..=126).contains(&b)) {
+        if !wifi_direct::valid_wpa_passphrase(&password) {
             return Err("expected WPA passphrase of 8-63 printable ASCII bytes".into());
         }
         if let Some(dir) = state_dir {

@@ -134,6 +134,42 @@ fn launch_password_env(managed_hotspot: bool, password: &str) -> Vec<(&'static s
     }
 }
 
+/// Mode-specific readiness decisions for the setup dialog. Building a plan is
+/// pure: it never enumerates a radio/adapter, reads a listener table, or
+/// changes network state. Only an explicit Start may perform the remaining
+/// live checks and AP setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModeReadiness {
+    summary: &'static str,
+    live_start_note: Option<&'static str>,
+    listener: ReadinessListener,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadinessListener {
+    /// Existing LAN: a read-only OS listener table probe may run.
+    ProbeLan,
+    /// Managed hotspot: no AP address exists until Start, so do not probe,
+    /// bind, or reserve the port during readiness.
+    ManagedApRequiresStart,
+}
+
+fn mode_readiness(managed_hotspot: bool) -> ModeReadiness {
+    if managed_hotspot {
+        ModeReadiness {
+            summary: "Hotspot: no active Wi-Fi Direct GO; interface selector validated read-only against enumerated virtual adapters; AP/driver start requires Start.",
+            live_start_note: Some("Phone pairing and AP association require live Start; no radio activation attempted."),
+            listener: ReadinessListener::ManagedApRequiresStart,
+        }
+    } else {
+        ModeReadiness {
+            summary: "WLAN: OK (selected interface/SSID snapshot read).",
+            live_start_note: None,
+            listener: ReadinessListener::ProbeLan,
+        }
+    }
+}
+
 /// Persisted display filters for the log-viewer window.
 ///
 /// This is deliberately separate from the receiver's producer logging preset
@@ -740,14 +776,11 @@ mod native {
 
     fn readiness_report(c: &Config) -> Vec<String> {
         let mut lines = Vec::new();
+        let mode = super::mode_readiness(c.managed_hotspot);
         lines.push("Readiness checks (non-invasive; no radio/network changes, no microphone capture, no port reservation):".into());
 
         // WLAN/signer/phone are validated by prepare() before this report is built.
-        lines.push(if c.managed_hotspot {
-            "Hotspot: no active Wi-Fi Direct GO; interface selector validated read-only against enumerated virtual adapters; AP/driver start requires Start.".into()
-        } else {
-            "WLAN: OK (selected interface/SSID snapshot read).".into()
-        });
+        lines.push(mode.summary.into());
         lines.push("Local signer: OK (MFi credentials readable).".into());
 
         // Audio output endpoint (enumeration only; no stream opened, no mic capture).
@@ -794,11 +827,14 @@ mod native {
 
         // Listener/port requirements: cannot probe without reserving ports.
         // Read-only check of the OS listener table. Nothing is bound or listened on.
-        if c.managed_hotspot {
-            lines.push("Listener: scoped AP address and port availability require live Start.".into());
-        } else {
-            lines.push(crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT)
-                .report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT));
+        match mode.listener {
+            super::ReadinessListener::ManagedApRequiresStart => {
+                lines.push("Listener: scoped AP address and port availability require live Start.".into());
+            }
+            super::ReadinessListener::ProbeLan => {
+                lines.push(crate::listener_readiness::probe(&c.iface, crate::listener_readiness::AIRPLAY_LISTENER_PORT)
+                    .report_line(crate::listener_readiness::AIRPLAY_LISTENER_PORT));
+            }
         }
         lines.push(format!("State directory: {}", c.state));
         lines.push("No radio/network changes were made and no microphone was captured.".into());
@@ -827,8 +863,8 @@ mod native {
             Preflight::ResumeFallback(password, plan) => (password, None, Some(plan)),
             Preflight::Check => {
             let mut report = readiness_report(&c);
-            if c.managed_hotspot {
-                report.insert(3, "Phone pairing and AP association require live Start; no radio activation attempted.".into());
+            if let Some(note) = super::mode_readiness(c.managed_hotspot).live_start_note {
+                report.insert(3, note.into());
                 return Ok(Prepared::Checked(report.join("\n")));
             }
             if let Some(ref profile_name) = c.phone_profile {
@@ -849,7 +885,7 @@ mod native {
             }
         };
         if c.managed_hotspot {
-            if !manual.is_empty() && (!(8..=63).contains(&manual.len()) || !manual.bytes().all(|b| (32..=126).contains(&b))) {
+            if !manual.is_empty() && !crate::wifi_direct::valid_wpa_passphrase(&manual) {
                 return Err("Hotspot passphrase must contain 8-63 printable ASCII bytes".into());
             }
             return Ok(Prepared::Launch(c, Launch { args, password: manual, managed_hotspot: true, expected_peer: None, fallback: None }));
@@ -2659,6 +2695,24 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn mode_readiness_is_noninvasive_and_mode_specific() {
+        // Existing LAN keeps its LAN readiness summary and read-only listener probe.
+        let lan = mode_readiness(false);
+        assert!(lan.summary.starts_with("WLAN: OK"));
+        assert_eq!(lan.live_start_note, None);
+        assert_eq!(lan.listener, ReadinessListener::ProbeLan);
+
+        // Managed hotspot neither probes the LAN listener nor starts the AP:
+        // the live-start note is explicit and no radio action is attempted.
+        let hotspot = mode_readiness(true);
+        assert!(hotspot.summary.starts_with("Hotspot: no active Wi-Fi Direct GO"));
+        assert!(hotspot.summary.contains("requires Start"));
+        let note = hotspot.live_start_note.expect("hotspot readiness note");
+        assert!(note.contains("no radio activation attempted"));
+        assert_eq!(hotspot.listener, ReadinessListener::ManagedApRequiresStart);
+    }
+
     #[test]
     fn fresh_and_legacy_setup_default_to_existing_lan() {
         // No saved mode means the current LAN default is retained.
