@@ -79,3 +79,137 @@ impl CarPlayOutputManager {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use catplay_hap::HomekitStorageFile;
+
+    use super::*;
+    use crate::{
+        GadgetConfig, MfiConfig, MfiConfigClient,
+        status::{LinkState, RuntimeStatus},
+    };
+
+    /// The remote signer address is only validated as loopback at
+    /// construction; nothing connects to it while the output manager starts.
+    const CLIENT: &str = "127.0.0.1:1";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "catplay-cp-output-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(gadget_enabled: bool, persist_dir: Option<&Path>) -> AppConfig {
+        AppConfig {
+            persist_dir: persist_dir.map(|dir| dir.to_string_lossy().into_owned()),
+            mfi: MfiConfig {
+                client: Some(MfiConfigClient { remote: CLIENT.into() }),
+                ..Default::default()
+            },
+            gadget: GadgetConfig {
+                enabled: gadget_enabled,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// In-memory HomeKit storage: no files, pairing state or hardware.
+    fn started_homekit() -> HomeKitManager {
+        HomeKitManager {
+            homekit_tx: Some(HomekitStorageFile::memory()),
+            homekit_rx: Some(HomekitStorageFile::memory()),
+        }
+    }
+
+    #[test]
+    fn disabled_gadget_returns_ok_without_a_gadget_manager() {
+        // The disabled check precedes the persist_dir requirement: the default
+        // config has no persist_dir and must still succeed.
+        let mut manager = CarPlayOutputManager::new();
+
+        manager
+            .start(&config(false, None), &MfiManager::new(), &HomeKitManager::default())
+            .unwrap();
+
+        assert!(!manager.enabled);
+        assert!(manager.gadget_manager.is_none());
+    }
+
+    #[test]
+    fn disabled_gadget_publishes_unavailable_transport_status() {
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let mut manager = CarPlayOutputManager::new_with_status(runtime.publisher());
+
+        manager
+            .start(&config(false, None), &MfiManager::new(), &HomeKitManager::default())
+            .unwrap();
+
+        let read = reader.read(Duration::from_secs(5));
+        assert_eq!(read.snapshot.links.car_usb, LinkState::Unavailable);
+        assert_eq!(read.snapshot.links.phone_session, LinkState::Unavailable);
+        assert!(!manager.enabled);
+        assert!(manager.gadget_manager.is_none());
+    }
+
+    #[test]
+    fn enabled_gadget_without_persist_dir_is_invalid_input() {
+        let mut manager = CarPlayOutputManager::new();
+
+        let err = manager
+            .start(&config(true, None), &MfiManager::new(), &HomeKitManager::default())
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "persist_dir is required for bluetooth last-connect cache");
+        assert!(!manager.enabled);
+        assert!(manager.gadget_manager.is_none());
+    }
+
+    #[test]
+    fn enabled_gadget_with_started_dependencies_creates_gadget_manager() {
+        let dir = TempDir::new("enabled");
+        let config = config(true, Some(dir.path()));
+        let mut mfi = MfiManager::new();
+        mfi.start(&config).unwrap();
+        let homekit = started_homekit();
+        let runtime = RuntimeStatus::new();
+        let reader = runtime.reader();
+        let mut manager = CarPlayOutputManager::new_with_status(runtime.publisher());
+
+        manager.start(&config, &mfi, &homekit).unwrap();
+
+        assert!(manager.enabled);
+        assert!(manager.gadget_manager.is_some());
+        // A successful start must not report the transport as disabled.
+        let read = reader.read(Duration::from_secs(5));
+        assert_eq!(read.snapshot.links.car_usb, LinkState::Unknown);
+    }
+}
