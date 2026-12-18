@@ -1826,15 +1826,21 @@ fn run_source_combined(
             } else {
                 crate::dashboard::DashboardData::from_session(None, source.is_projection_active())
             };
+            let idle_surface = crate::dashboard::IdleSurface {
+                disconnected: projected_before,
+                page: dashboard_page,
+                focus: dashboard_focus,
+                data: dashboard_data,
+            };
             #[cfg(windows)]
             if let Some(presenter) = gpu_presenter.as_mut() {
                 use crate::gpu_present::Content;
                 let size = window.get_size();
                 let content = if let Some(f) = source_frame { Content::Video {generation:f.generation, serial:stats.frames} }
-                    else if idle { Content::Idle { disconnected: projected_before, page: dashboard_page as u8, focus: dashboard_focus } }
+                    else if idle { Content::Idle(idle_surface) }
                     else { Content::Black };
                 if presenter.needs_redraw(content,size) {
-                    let ui_pixels = if matches!(content, Content::Idle { .. }) && size.0 > 0 && size.1 > 0 {
+                    let ui_pixels = if matches!(content, Content::Idle(_)) && size.0 > 0 && size.1 > 0 {
                         if size.0 > 7680 || size.1 > 4320 { return Err("projection window too large".into()); }
                         overlay_buf.resize(size.0 * size.1, 0);
                         crate::ui::render_dashboard(&mut overlay_buf, size, projected_before, ui.is_some(), dashboard_page, dashboard_focus, dashboard_data);
@@ -1860,7 +1866,7 @@ fn run_source_combined(
                                     last_gpu_serial = Some(stats.frames);
                                 }
                             }
-                            Content::Idle { .. } | Content::Lab { .. } => {}
+                            Content::Idle(_) | Content::Lab { .. } => {}
                         }
                     }
                 }
@@ -1883,10 +1889,10 @@ fn run_source_combined(
                     window.update();
                 } else {
                     if width > 7680 || height > 4320 { return Err("projection window too large".into()); }
-                    let stamp = (width, height, projected_before, dashboard_page, dashboard_focus, dashboard_data);
+                    let stamp = (width, height, idle_surface);
                     if idle_stamp != Some(stamp) {
                         idle_pixels.resize(width * height, 0);
-                        crate::ui::render_dashboard(&mut idle_pixels, (width, height), projected_before, ui.is_some(), dashboard_page, dashboard_focus, dashboard_data);
+                        crate::ui::render_dashboard(&mut idle_pixels, (width, height), idle_surface.disconnected, ui.is_some(), idle_surface.page, idle_surface.focus, idle_surface.data);
                         idle_stamp = Some(stamp);
                     }
                     window.update_with_buffer(&idle_pixels, width, height)?;
