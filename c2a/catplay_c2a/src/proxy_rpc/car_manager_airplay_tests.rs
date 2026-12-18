@@ -69,6 +69,7 @@ impl EventSink<RtspTransmitterEvent, ()> for ClientInit {
 impl RtspTransmitterCallback for ClientInit {}
 struct CarRequest {
     method: RtspMethod,
+    command: Option<Command>,
     setup: Option<Setup>,
     teardown: Option<TeardownPayload>,
     reply: toneshot::Sender<Option<SetupResponse>>,
@@ -84,9 +85,15 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for MockCar {
     async fn on_event<'a>(&mut self, e: RtspReceiverEvent<'a>) -> RtspReceiverEventResult {
         if let RtspReceiverEvent::Request { request, response } = e {
             let (reply, answer) = toneshot::channel();
+            let command = if request.method == RtspMethod::Post && request.url == "/command" {
+                Command::deserialize(&request.payload).ok()
+            } else {
+                None
+            };
             self.0
                 .send(CarRequest {
                     method: request.method,
+                    command,
                     setup: if request.method == RtspMethod::Setup {
                         Some(request.get_plist().unwrap())
                     } else {
@@ -1061,8 +1068,22 @@ async fn relay_queued_alt_setup_and_command_are_fenced_after_disconnect() {
     assert!(a.retired());
     drive(&mut f.manager, |m| m.pending_phone_drain.is_none()).await;
 
-    // Stale queued work must never reach the car, and the command caller is
-    // released by a closed response rather than a fabricated car response.
+    // Disconnect resets manager-owned modes and intentionally sends one
+    // ModesChanged POST to the car. Stale queued work from the retired phone
+    // must not reach the car, and the command caller is released by a closed
+    // response rather than a fabricated car response.
+    let modes = timeout(LIMIT, f.requests.recv())
+        .await
+        .expect("expected disconnect ModesChanged")
+        .expect("car request channel open");
+    assert_eq!(modes.method, RtspMethod::Post);
+    assert!(
+        matches!(&modes.command, Some(Command::ModesChanged(_))),
+        "unexpected car request after disconnect: {:?}",
+        modes.command
+    );
+    modes.reply.send(None).unwrap();
+    drive(&mut f.manager, |m| m.tx_idle() && m.tx_queue.is_empty()).await;
     assert!(f.requests.try_recv().is_err(), "retired phone reached the car");
     assert!(command_reply.await.is_err());
     assert!(f.manager.phone_source.is_none());
