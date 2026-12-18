@@ -250,6 +250,14 @@ mod tests {
         }
     }
 
+    /// The cache key a concrete encoder at `fps` would use.
+    fn encoder_key(backend: H264EncoderBackend, fps: i32) -> KeyframeCacheKey {
+        KeyframeCacheKey {
+            encoder_config: keyframe_cache_encoder_config(backend, fps).expect("a concrete backend has a cache identity"),
+            ..key()
+        }
+    }
+
     #[test]
     fn stores_and_loads_keyframe_cache_entry() {
         let cache = temp_cache_file("round-trip");
@@ -304,6 +312,85 @@ mod tests {
 
         cache.store(&hardware_key, &entry()).unwrap();
         assert!(matches!(cache.load(&cpu_key), Err(KeyframeCacheFileError::OutOfDate)));
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn returns_out_of_date_when_fps_changes() {
+        let cache = temp_cache_file("fps");
+        let stored = encoder_key(H264EncoderBackend::X264, 30);
+        cache.store(&stored, &entry()).unwrap();
+
+        // Frame rate is part of the encoder identity: a 60 fps stream must
+        // never be served headers encoded for 30 fps.
+        assert!(matches!(
+            cache.load(&encoder_key(H264EncoderBackend::X264, 60)),
+            Err(KeyframeCacheFileError::OutOfDate)
+        ));
+        assert_eq!(cache.load(&stored).unwrap(), entry());
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn stale_key_is_never_reused_or_overwritten_on_miss() {
+        let cache = temp_cache_file("stale");
+        let stored = encoder_key(H264EncoderBackend::X264, 30);
+        cache.store(&stored, &entry()).unwrap();
+        let bytes_before = std::fs::read(cache.path()).unwrap();
+
+        for stale in [
+            encoder_key(H264EncoderBackend::X264, 60),
+            encoder_key(H264EncoderBackend::OpenH264, 30),
+            encoder_key(H264EncoderBackend::CedrusV4l2, 30),
+        ] {
+            assert_ne!(stale, stored);
+            assert!(matches!(cache.load(&stale), Err(KeyframeCacheFileError::OutOfDate)));
+            assert_eq!(
+                std::fs::read(cache.path()).unwrap(),
+                bytes_before,
+                "a cache miss must not rewrite the stored entry"
+            );
+        }
+
+        assert_eq!(cache.load(&stored).unwrap(), entry(), "the valid key still loads unchanged");
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn stored_entry_is_independent_of_later_source_mutation() {
+        let cache = temp_cache_file("source-mutation");
+        let key = key();
+        let mut source = entry();
+        cache.store(&key, &source).unwrap();
+        let expected = source.clone();
+
+        // The cache owns a serialized copy: mutating (or replacing) the source
+        // buffers after storing must not change what is loaded.
+        source.sps_pps.fill(0xff);
+        source.keyframe.clear();
+        source.keyframe.push(0x7f);
+
+        assert_eq!(cache.load(&key).unwrap(), expected);
+        let _ = std::fs::remove_file(cache.path());
+    }
+
+    #[test]
+    fn loaded_entries_are_independent_copies() {
+        let cache = temp_cache_file("loaded-copies");
+        let key = key();
+        cache.store(&key, &entry()).unwrap();
+
+        let first = cache.load(&key).unwrap();
+        let mut second = cache.load(&key).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first.sps_pps.as_ptr(), second.sps_pps.as_ptr());
+        assert_ne!(first.keyframe.as_ptr(), second.keyframe.as_ptr());
+
+        second.sps_pps[0] ^= 0xff;
+        second.keyframe.push(0x99);
+
+        assert_eq!(first, entry(), "mutating one loaded entry must not touch another");
+        assert_eq!(cache.load(&key).unwrap(), entry(), "nor the stored cache");
         let _ = std::fs::remove_file(cache.path());
     }
 

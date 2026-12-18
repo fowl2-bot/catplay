@@ -429,4 +429,86 @@ mod tests {
             Err(AnnexBError::IncompleteParameterSets { sps: false, pps: true })
         );
     }
+
+    fn nal_source_range(nal: &AnnexBNal<'_>, packet: &[u8]) -> std::ops::Range<usize> {
+        let start = (nal.as_annexb().as_ptr() as usize) - (packet.as_ptr() as usize);
+        start..start + nal.as_annexb().len()
+    }
+
+    #[test]
+    fn split_is_deterministic_and_does_not_mutate_the_input() {
+        let data = packet(&[sps(), pps(), idr()]);
+        let original = data.clone();
+
+        fn measure(nals: Vec<AnnexBNal<'_>>) -> Vec<(usize, u8, Vec<u8>)> {
+            nals.into_iter()
+                .map(|nal| (nal.start_code_len(), nal.nal_type(), nal.as_annexb().to_vec()))
+                .collect()
+        }
+        let first = measure(split_annexb_nals(&data).unwrap());
+        let second = measure(split_annexb_nals(&data).unwrap());
+
+        assert_eq!(first, second);
+        assert_eq!(data, original, "splitting only borrows the packet");
+    }
+
+    #[test]
+    fn demuxed_nals_borrow_disjoint_ranges_of_the_packet() {
+        let data = packet(&[sps(), pps(), idr()]);
+        let demuxed = demux_annexb_packet(&data).unwrap();
+
+        let ranges = demuxed
+            .headers()
+            .iter()
+            .chain(std::iter::once(&demuxed.frame()))
+            .map(|nal| nal_source_range(nal, &data))
+            .collect::<Vec<_>>();
+
+        // Every view is inside the packet, in packet order, and no two views
+        // overlap: headers and frame are independent slices, not shared state.
+        assert_eq!(ranges.len(), 3);
+        for range in &ranges {
+            assert!(range.end <= data.len());
+        }
+        for pair in ranges.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "demuxed NAL views must not overlap: {pair:?}");
+        }
+
+        let (headers, frame) = demuxed.into_parts();
+        assert_eq!(headers[0].as_annexb(), sps());
+        assert_eq!(headers[1].as_annexb(), pps());
+        assert_eq!(frame.as_annexb(), idr());
+    }
+
+    #[test]
+    fn independent_packets_produce_independent_views() {
+        let first = packet(&[sps(), pps(), idr()]);
+        let mut second = packet(&[sps(), pps(), idr()]);
+
+        let first_nals = split_annexb_nals(&first).unwrap();
+        let second_nals = split_annexb_nals(&second).unwrap();
+        assert_eq!(
+            first_nals
+                .iter()
+                .map(|nal| nal.as_annexb().to_vec())
+                .collect::<Vec<_>>(),
+            second_nals
+                .iter()
+                .map(|nal| nal.as_annexb().to_vec())
+                .collect::<Vec<_>>()
+        );
+        for (a, b) in first_nals.iter().zip(&second_nals) {
+            assert_ne!(
+                a.as_annexb().as_ptr(),
+                b.as_annexb().as_ptr(),
+                "equal NALs from separate packets must not alias"
+            );
+        }
+
+        // Replacing one packet's bytes leaves the other packet's views intact.
+        drop(second_nals);
+        second.fill(0);
+        assert_eq!(first_nals[2].as_annexb(), idr());
+        assert!(second.iter().all(|&byte| byte == 0));
+    }
 }

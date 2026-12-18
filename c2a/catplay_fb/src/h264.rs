@@ -2113,4 +2113,257 @@ mod tests {
         assert_eq!(fenced.effective_backend(), H264EncoderBackend::X264);
         assert_eq!(fenced.stream_generation(), 7, "a CPU failure must not bump the stream generation");
     }
+
+    fn solid_rgba(width: usize, height: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(width * height * 4);
+        for _ in 0..width * height {
+            frame.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+        }
+        frame
+    }
+
+    fn mean_rgba(rgba: &[u8]) -> (f64, f64, f64) {
+        let pixel_count = rgba.len() / 4;
+        let mut sums = [0f64; 3];
+        for pixel in rgba.chunks_exact(4) {
+            for (sum, channel) in sums.iter_mut().zip(pixel) {
+                *sum += f64::from(*channel);
+            }
+        }
+        (
+            sums[0] / pixel_count as f64,
+            sums[1] / pixel_count as f64,
+            sums[2] / pixel_count as f64,
+        )
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    /// Fresh-decoder interop for the real CPU fallback encoder: every frame is
+    /// a matching SPS/PPS + single IDR packet that a brand new software decoder
+    /// decodes on its own (no predecessor), with the decoded content following
+    /// the input. This is the deterministic offline stand-in for the dashboard
+    /// decoder; it makes no hardware claim.
+    #[test]
+    #[cfg(feature = "x264")]
+    fn cpu_fallback_output_decodes_in_a_fresh_decoder_per_frame() {
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource;
+
+        let (width, height) = (320usize, 240usize);
+        let (mut encoder, effective) =
+            create_dashboard_h264_encoder(width as i32, height as i32, 30, H264EncoderBackend::FutureHardware).unwrap();
+        assert!(
+            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            "the offline fallback must construct a compiled CPU backend, got {effective:?}"
+        );
+
+        let solid = |rgb: [u8; 3]| solid_rgba(width, height, rgb);
+        let mut split = solid_rgba(width, height, [255, 255, 255]);
+        for pixel in split[(height / 2) * width * 4..].chunks_exact_mut(4) {
+            pixel[..3].copy_from_slice(&[0, 0, 0]);
+        }
+        // (name, input frame, mean RGBA channel ranges)
+        let cases: [(&str, Vec<u8>, [(f64, f64); 3]); 4] = [
+            ("solid red", solid([255, 0, 0]), [(200.0, 256.0), (0.0, 60.0), (0.0, 60.0)]),
+            ("solid green", solid([0, 255, 0]), [(0.0, 60.0), (200.0, 256.0), (0.0, 60.0)]),
+            ("solid blue", solid([0, 0, 255]), [(0.0, 60.0), (0.0, 60.0), (200.0, 256.0)]),
+            ("top white / bottom black", split, [(120.0, 135.0); 3]),
+        ];
+
+        for (name, mut source, expected_means) in cases {
+            let mut headers = BytesMut::new();
+            encoder.get_headers(&mut headers).unwrap();
+            assert_eq!(annexb_nal_types(&headers), vec![7, 8], "{name}: matching SPS/PPS");
+
+            let mut frame = BytesMut::new();
+            encoder.update_rgba(&source, &mut frame).unwrap();
+            assert_eq!(annexb_nal_types(&frame), vec![5], "{name}: exactly one IDR slice");
+
+            let mut packet = headers.to_vec();
+            packet.extend_from_slice(&frame);
+            assert_eq!(annexb_nal_types(&packet), vec![7, 8, 5], "{name}: valid IDR ordering");
+
+            // The same packet through the shipped pure parser/demux seam: SPS,
+            // PPS and exactly one IDR, in that order, with no parameter set
+            // after the frame.
+            let parsed = crate::split_annexb_nals(&packet).unwrap();
+            assert_eq!(
+                parsed.iter().map(|nal| nal.nal_type()).collect::<Vec<_>>(),
+                vec![7, 8, 5],
+                "{name}: parser sees SPS, PPS then one IDR"
+            );
+            let demuxed = crate::demux_annexb_packet(&packet).unwrap();
+            assert_eq!(
+                demuxed
+                    .headers()
+                    .iter()
+                    .map(|nal| nal.nal_type())
+                    .collect::<Vec<_>>(),
+                vec![7, 8],
+                "{name}: demux keeps only SPS/PPS as headers"
+            );
+            assert_eq!(demuxed.frame().nal_type(), 5, "{name}: demux keeps only the IDR as the frame");
+
+            assert!(!contains_subslice(&frame, &headers), "{name}: SPS/PPS leaked into the frame");
+            assert!(!contains_subslice(&headers, &frame), "{name}: the IDR leaked into the headers");
+
+            // The packet was produced at encode time: replacing the source
+            // buffer afterwards must not change what the decoder sees.
+            source.fill(0);
+
+            let mut decoder = Decoder::new().unwrap();
+            let decoded = decoder
+                .decode(&packet)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name}: a complete IDR must decode without a predecessor"));
+            assert_eq!(decoded.dimensions(), (width, height), "{name}: decoded geometry");
+
+            let mut rgba = vec![0u8; width * height * 4];
+            decoded.write_rgba8(&mut rgba);
+            let means = mean_rgba(&rgba);
+            let means = [means.0, means.1, means.2];
+            for (channel, (mean, (min, max))) in means.into_iter().zip(expected_means).enumerate() {
+                assert!(
+                    mean >= min && mean <= max,
+                    "{name}: channel mean {mean:.2} outside {min}..={max} (all means {means:?})"
+                );
+            }
+        }
+    }
+
+    /// A hardware failure fences the encoder to the CPU backend and bumps the
+    /// stream generation, so a keyframe cache entry written for the hardware
+    /// stream (or another fps) is stale before the caller's next lookup.
+    #[test]
+    #[cfg(any(feature = "x264", feature = "openh264"))]
+    fn hardware_failover_invalidates_stale_keyframe_cache_keys() {
+        use crate::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
+
+        let cache_path = std::env::temp_dir().join(format!(
+            "catplay-fenced-keyframe-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = KeyframeCacheFile::new(&cache_path);
+
+        let device = FakeCedrusDevice::new();
+        let mut probe = FakeCedrusProbe::available();
+        probe.device_fixture = Some(device);
+        let mut fenced = FencedH264Encoder::with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+        assert_eq!(fenced.effective_backend(), H264EncoderBackend::CedrusV4l2);
+
+        let entry = KeyframeCacheEntry {
+            sps_pps: vec![0, 0, 0, 1, 0x67],
+            keyframe: vec![0, 0, 0, 1, 0x65, 0x88],
+        };
+        let hardware_key = KeyframeCacheKey {
+            hash: "dashboard".to_owned(),
+            width: 320,
+            height: 240,
+            dpi: 160,
+            encoder_config: keyframe_cache_encoder_config(fenced.effective_backend(), 30).unwrap(),
+        };
+        cache.store(&hardware_key, &entry).unwrap();
+
+        // fps is part of the cache identity even while the backend is unchanged.
+        let fps_changed = KeyframeCacheKey {
+            encoder_config: keyframe_cache_encoder_config(fenced.effective_backend(), 60).unwrap(),
+            ..hardware_key.clone()
+        };
+        assert_ne!(fps_changed, hardware_key);
+        assert!(matches!(cache.load(&fps_changed), Err(KeyframeCacheFileError::OutOfDate)));
+
+        // A hardware failure fences to CPU and starts a new stream generation...
+        let mut out = BytesMut::new();
+        fenced
+            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut out)
+            .unwrap();
+        assert!(matches!(
+            fenced.effective_backend(),
+            H264EncoderBackend::X264 | H264EncoderBackend::OpenH264
+        ));
+        assert_eq!(fenced.stream_generation(), 1);
+
+        // ...so the hardware-era key is stale before the next cache lookup.
+        let cpu_key = KeyframeCacheKey {
+            encoder_config: keyframe_cache_encoder_config(fenced.effective_backend(), 30).unwrap(),
+            ..hardware_key.clone()
+        };
+        assert_ne!(cpu_key, hardware_key);
+        assert!(matches!(cache.load(&cpu_key), Err(KeyframeCacheFileError::OutOfDate)));
+        assert_eq!(
+            cache.load(&hardware_key).unwrap(),
+            entry,
+            "the stale entry is left untouched, just never reused"
+        );
+
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn encoded_payload_is_independent_of_source_mutation() {
+        let (width, height) = (32usize, 24usize);
+        let mut encoder = MockH264Encoder::new(width as i32, height as i32, 30);
+        let mut source = vec![0x11; width * height * 4];
+
+        let mut out = BytesMut::new();
+        encoder.update_rgba(&source, &mut out).unwrap();
+        let encoded = out.to_vec();
+
+        // The payload is computed at encode time: replacing the source buffer
+        // afterwards changes neither the packet nor its length.
+        source.fill(0x99);
+        assert_eq!(out.to_vec(), encoded);
+
+        // Encoding the replaced source yields a different packet, so the
+        // output depends on the input at encode time, not on shared storage.
+        let mut reencoded = BytesMut::new();
+        encoder.update_rgba(&source, &mut reencoded).unwrap();
+        assert_ne!(reencoded.to_vec(), encoded);
+    }
+
+    #[test]
+    fn independent_payloads_share_no_state() {
+        let (width, height) = (32usize, 24usize);
+        let mut encoder = MockH264Encoder::new(width as i32, height as i32, 30);
+        let frame = vec![0x5a; width * height * 4];
+
+        let mut first = BytesMut::new();
+        let mut second = BytesMut::new();
+        encoder.update_rgba(&frame, &mut first).unwrap();
+        encoder.update_rgba(&frame, &mut second).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first.as_ptr(), second.as_ptr(), "equal payloads are still separate buffers");
+
+        first[5] ^= 0xff;
+        assert_ne!(first, second, "mutating one payload must not touch the other");
+    }
+
+    #[test]
+    fn headers_and_frame_payloads_do_not_leak_into_each_other() {
+        let mut encoder = MockH264Encoder::new(320, 240, 30);
+        let mut headers = BytesMut::new();
+        encoder.get_headers(&mut headers).unwrap();
+        let mut frame = BytesMut::new();
+        encoder
+            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut frame)
+            .unwrap();
+
+        assert_eq!(annexb_nal_types(&headers), vec![7, 8]);
+        assert_eq!(annexb_nal_types(&frame), vec![5]);
+        assert!(!contains_subslice(&frame, &headers), "SPS/PPS must never be appended to the frame");
+        assert!(
+            !contains_subslice(&headers, &frame),
+            "the IDR must never be appended to the headers"
+        );
+    }
 }
