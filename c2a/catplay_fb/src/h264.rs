@@ -16,6 +16,15 @@
 //! it fails to probe or construct, selection falls back to the CPU chain and
 //! reports the CPU effective backend. `future-hardware` stays an offline
 //! placeholder that can never be an effective backend or enter a cache key.
+//!
+//! Driver-contract negotiation for `cedrus-v4l2` is
+//! [`negotiate_cedrus_v4l2_contract`]: the injected probe reports the driver's
+//! output-queue format and control support, and the pure negotiation forces one
+//! IDR per input (`GOP_SIZE = 1`, or `FORCE_KEY_FRAME` per frame when GOP size
+//! is unavailable), a single slice and no frame skip, while honoring the
+//! driver-reported `bytesperline`/`sizeimage` with the required RGBA (64-byte)
+//! and NV12 (16-byte) row alignments. A contract the driver cannot satisfy
+//! fails closed, so selection stays on the CPU chain.
 
 use bytes::BytesMut;
 use log::warn;
@@ -155,19 +164,265 @@ pub enum CedrusV4l2Error {
     Probe(&'static str),
     #[error("cedrus v4l2 encoder construction failed: {0}")]
     Construct(&'static str),
+    #[error("cedrus v4l2 driver contract unsupported: {0}")]
+    UnsupportedContract(&'static str),
+    #[error("cedrus v4l2 driver-reported format invalid: {0}")]
+    InvalidFormat(&'static str),
+}
+
+/// Raw-frame pixel format of the Cedrus V4L2 output queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CedrusV4l2PixelFormat {
+    /// 32-bit RGBA, four bytes per pixel.
+    Rgba32,
+    /// 8-bit YUV 4:2:0 semi-planar (NV12).
+    Nv12,
+}
+
+impl CedrusV4l2PixelFormat {
+    /// Stable format name for diagnostics and receipts.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rgba32 => "rgba32",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    /// Required driver `bytesperline` alignment in bytes. The dashboard
+    /// composition path requires RGBA rows on 64-byte boundaries and NV12 rows
+    /// on 16-byte boundaries.
+    pub const fn bytesperline_alignment(&self) -> u32 {
+        match self {
+            Self::Rgba32 => 64,
+            Self::Nv12 => 16,
+        }
+    }
+
+    /// Smallest `bytesperline` that can hold `width` pixels.
+    fn min_bytesperline(&self, width: u32) -> Option<u32> {
+        match self {
+            Self::Rgba32 => width.checked_mul(4),
+            Self::Nv12 => Some(width),
+        }
+    }
+
+    /// Smallest `sizeimage` for a `bytesperline` x `height` buffer.
+    fn min_sizeimage(&self, bytesperline: u32, height: u32) -> Option<u32> {
+        match self {
+            Self::Rgba32 => bytesperline.checked_mul(height),
+            Self::Nv12 => {
+                // Luma plane plus one interleaved chroma plane of half the
+                // height (rounded up for odd heights).
+                let chroma_rows = height.checked_add(1)?.checked_div(2)?;
+                bytesperline
+                    .checked_mul(height)?
+                    .checked_add(bytesperline.checked_mul(chroma_rows)?)
+            }
+        }
+    }
+}
+
+/// A V4L2 queue format as reported by the driver: pixel format, coded size,
+/// stride (`bytesperline`) and buffer size (`sizeimage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CedrusV4l2Format {
+    pub pixel_format: CedrusV4l2PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub bytesperline: u32,
+    pub sizeimage: u32,
+}
+
+impl CedrusV4l2Format {
+    /// Validate this driver-reported format for a `width` x `height` stream and
+    /// return the layout the encoder will use.
+    ///
+    /// The driver's `bytesperline`/`sizeimage` are honored when they are
+    /// aligned and large enough; otherwise they are rounded up to the required
+    /// alignment and minimum size. The reported stride is never reduced
+    /// because the driver lays out its buffers with that stride.
+    pub fn negotiated(&self, width: u32, height: u32) -> Result<Self, CedrusV4l2Error> {
+        if width == 0 || height == 0 {
+            return Err(CedrusV4l2Error::InvalidFormat("frame dimensions must be non-zero"));
+        }
+        if self.width != width || self.height != height {
+            return Err(CedrusV4l2Error::InvalidFormat(
+                "driver-reported dimensions differ from the requested stream",
+            ));
+        }
+        if self.bytesperline == 0 {
+            return Err(CedrusV4l2Error::InvalidFormat("driver reported a zero bytesperline"));
+        }
+        if self.sizeimage == 0 {
+            return Err(CedrusV4l2Error::InvalidFormat("driver reported a zero sizeimage"));
+        }
+        let min_bytesperline = self
+            .pixel_format
+            .min_bytesperline(width)
+            .ok_or(CedrusV4l2Error::InvalidFormat("bytesperline overflows"))?;
+        let bytesperline = align_up(self.bytesperline.max(min_bytesperline), self.pixel_format.bytesperline_alignment())
+            .ok_or(CedrusV4l2Error::InvalidFormat("bytesperline overflows alignment"))?;
+        let min_sizeimage = self
+            .pixel_format
+            .min_sizeimage(bytesperline, height)
+            .ok_or(CedrusV4l2Error::InvalidFormat("sizeimage overflows"))?;
+        Ok(Self {
+            bytesperline,
+            sizeimage: self.sizeimage.max(min_sizeimage),
+            ..*self
+        })
+    }
+}
+
+/// Round `value` up to `alignment` (a power of two), or `None` on overflow.
+fn align_up(value: u32, alignment: u32) -> Option<u32> {
+    debug_assert!(alignment.is_power_of_two());
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+}
+
+/// Encoder controls the dashboard contract needs the driver to expose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CedrusV4l2Control {
+    /// `V4L2_CID_MPEG_VIDEO_GOP_SIZE` can be set to 1 (every frame an IDR).
+    GopSize,
+    /// `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME` can be pressed before each input.
+    ForceKeyFrame,
+    /// Slice count can be pinned to exactly one slice per frame.
+    SingleSlice,
+    /// Frame skipping can be disabled.
+    DisableFrameSkip,
+}
+
+/// Host-testable report of what a Cedrus V4L2 driver exposes for a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CedrusV4l2DriverCaps {
+    /// Output (raw frame) queue format reported by the driver.
+    pub output_format: CedrusV4l2Format,
+    /// Controls that can be constrained to satisfy the dashboard contract.
+    pub controls: Vec<CedrusV4l2Control>,
+}
+
+impl CedrusV4l2DriverCaps {
+    /// Whether the driver can constrain `control` as the contract requires.
+    pub fn supports(&self, control: CedrusV4l2Control) -> bool {
+        self.controls.contains(&control)
+    }
+}
+
+/// Control that guarantees exactly one IDR per input frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CedrusV4l2KeyframeControl {
+    /// `GOP_SIZE = 1` set once for the stream: every frame is an IDR.
+    GopSize,
+    /// `FORCE_KEY_FRAME` pressed before every input.
+    ForceKeyFrame,
+}
+
+/// A control write derived from a negotiated [`CedrusV4l2Contract`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CedrusV4l2ControlValue {
+    /// `V4L2_CID_MPEG_VIDEO_GOP_SIZE` value.
+    GopSize(u32),
+    /// `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME`: press before each input.
+    ForceKeyFrame,
+    /// `V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE`/`SLICE_MAX` slice count.
+    SlicesPerFrame(u32),
+    /// Whether frame skipping is enabled.
+    FrameSkip(bool),
+}
+
+/// Negotiated Cedrus V4L2 driver contract for one dashboard stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CedrusV4l2Contract {
+    /// Keyframe control selected to force one IDR per input.
+    pub keyframe: CedrusV4l2KeyframeControl,
+    /// Slices pinned per frame (one).
+    pub slices_per_frame: u32,
+    /// Whether the driver may skip frames (disabled).
+    pub frame_skip: bool,
+    /// Validated output-queue format.
+    pub output_format: CedrusV4l2Format,
+}
+
+impl CedrusV4l2Contract {
+    /// Ordered control writes that realize this contract on the driver.
+    pub fn controls(&self) -> Vec<CedrusV4l2ControlValue> {
+        vec![
+            match self.keyframe {
+                CedrusV4l2KeyframeControl::GopSize => CedrusV4l2ControlValue::GopSize(1),
+                CedrusV4l2KeyframeControl::ForceKeyFrame => CedrusV4l2ControlValue::ForceKeyFrame,
+            },
+            CedrusV4l2ControlValue::SlicesPerFrame(self.slices_per_frame),
+            CedrusV4l2ControlValue::FrameSkip(self.frame_skip),
+        ]
+    }
+
+    /// Whether every input must press `FORCE_KEY_FRAME` before encoding.
+    pub fn forces_key_frame_per_frame(&self) -> bool {
+        self.keyframe == CedrusV4l2KeyframeControl::ForceKeyFrame
+    }
 }
 
 /// Host-testable boundary for the Cedrus V4L2 hardware encoder backend.
 ///
-/// This crate ships no device implementation: production code would probe and
-/// open the V4L2 M2M device behind this trait, while tests inject fakes. The
-/// trait itself performs no device access, V4L2 ioctl or `/dev/video*` open.
+/// This crate ships no device implementation: production code would probe,
+/// report and open the V4L2 M2M device behind this trait, while tests inject
+/// fakes. The trait itself performs no device access, V4L2 ioctl or
+/// `/dev/video*` open.
 pub trait CedrusV4l2Probe {
     /// Report whether a usable Cedrus V4L2 H264 encoder device is present.
     fn probe(&mut self) -> Result<(), CedrusV4l2Error>;
 
-    /// Open and configure the encoder for a dashboard stream.
-    fn create_encoder(&mut self, width: i32, height: i32, fps: i32) -> Result<DashboardH264Encoder, CedrusV4l2Error>;
+    /// Report the driver's output-queue format and encoder control support for
+    /// a `width` x `height` stream. Contract negotiation decides the
+    /// configuration; the driver only reports what it can do.
+    fn driver_caps(&mut self, width: i32, height: i32) -> Result<CedrusV4l2DriverCaps, CedrusV4l2Error>;
+
+    /// Open and configure the encoder using a negotiated contract.
+    fn create_encoder(&mut self, contract: &CedrusV4l2Contract, fps: i32) -> Result<DashboardH264Encoder, CedrusV4l2Error>;
+}
+
+/// Negotiate the Cedrus V4L2 driver contract for a `width` x `height`
+/// dashboard stream.
+///
+/// The dashboard contract needs exactly one IDR per input, a single slice per
+/// frame and no frame skipping. `GOP_SIZE = 1` is preferred when available
+/// (one stream-wide setting); otherwise `FORCE_KEY_FRAME` is pressed per frame.
+/// The driver-reported [`CedrusV4l2Format`] is validated and adjusted by
+/// [`CedrusV4l2Format::negotiated`]. Fails closed with
+/// [`CedrusV4l2Error::UnsupportedContract`] when the driver cannot satisfy the
+/// contract, so backend selection falls back to a CPU encoder.
+pub fn negotiate_cedrus_v4l2_contract(width: i32, height: i32, caps: &CedrusV4l2DriverCaps) -> Result<CedrusV4l2Contract, CedrusV4l2Error> {
+    let width = u32::try_from(width).ok().filter(|width| *width > 0);
+    let height = u32::try_from(height).ok().filter(|height| *height > 0);
+    let (Some(width), Some(height)) = (width, height) else {
+        return Err(CedrusV4l2Error::UnsupportedContract("frame dimensions must be positive"));
+    };
+
+    let keyframe = if caps.supports(CedrusV4l2Control::GopSize) {
+        CedrusV4l2KeyframeControl::GopSize
+    } else if caps.supports(CedrusV4l2Control::ForceKeyFrame) {
+        CedrusV4l2KeyframeControl::ForceKeyFrame
+    } else {
+        return Err(CedrusV4l2Error::UnsupportedContract(
+            "driver supports neither GOP_SIZE=1 nor FORCE_KEY_FRAME",
+        ));
+    };
+    if !caps.supports(CedrusV4l2Control::SingleSlice) {
+        return Err(CedrusV4l2Error::UnsupportedContract("driver cannot pin a single slice per frame"));
+    }
+    if !caps.supports(CedrusV4l2Control::DisableFrameSkip) {
+        return Err(CedrusV4l2Error::UnsupportedContract("driver cannot disable frame skipping"));
+    }
+
+    Ok(CedrusV4l2Contract {
+        keyframe,
+        slices_per_frame: 1,
+        frame_skip: false,
+        output_format: caps.output_format.negotiated(width, height)?,
+    })
 }
 
 /// Probe-aware backend availability: the compiled CPU backends plus
@@ -178,7 +433,7 @@ pub trait CedrusV4l2Probe {
 /// the device first. A probe failure leaves only the CPU backends.
 pub fn available_h264_encoder_backends_with_probe(cedrus_probe: Option<&mut dyn CedrusV4l2Probe>) -> Vec<H264EncoderBackend> {
     let mut available = available_h264_encoder_backends().to_vec();
-    if let Some(mut probe) = cedrus_probe {
+    if let Some(probe) = cedrus_probe {
         match probe.probe() {
             Ok(()) => available.push(H264EncoderBackend::CedrusV4l2),
             Err(err) => warn!("Cedrus V4L2 H264 encoder probe failed ({err}); using CPU backends"),
@@ -287,7 +542,9 @@ pub fn create_dashboard_h264_encoder_with_probe(
             }
             H264EncoderBackend::CedrusV4l2 => match cedrus_probe.as_deref_mut() {
                 Some(probe) => probe
-                    .create_encoder(width, height, fps)
+                    .driver_caps(width, height)
+                    .and_then(|caps| negotiate_cedrus_v4l2_contract(width, height, &caps))
+                    .and_then(|contract| probe.create_encoder(&contract, fps))
                     .map_err(H264FrameBufferError::from),
                 None => Err(H264FrameBufferError::NoAvailableBackend(backend.as_str())),
             },
@@ -426,22 +683,48 @@ mod tests {
         types
     }
 
+    /// Default driver report for a 320x240 RGBA stream that satisfies the
+    /// dashboard contract.
+    fn dashboard_caps() -> CedrusV4l2DriverCaps {
+        CedrusV4l2DriverCaps {
+            output_format: CedrusV4l2Format {
+                pixel_format: CedrusV4l2PixelFormat::Rgba32,
+                width: 320,
+                height: 240,
+                bytesperline: 1280,
+                sizeimage: 1280 * 240,
+            },
+            controls: vec![
+                CedrusV4l2Control::GopSize,
+                CedrusV4l2Control::ForceKeyFrame,
+                CedrusV4l2Control::SingleSlice,
+                CedrusV4l2Control::DisableFrameSkip,
+            ],
+        }
+    }
+
     /// Host-testable fake for the Cedrus device boundary: no device, no
-    /// ioctl, just scripted probe/construct outcomes.
+    /// ioctl, just scripted probe/format/construct outcomes.
     struct FakeCedrusProbe {
         probe_error: Option<CedrusV4l2Error>,
+        caps: Result<CedrusV4l2DriverCaps, CedrusV4l2Error>,
         create_error: Option<CedrusV4l2Error>,
         probe_calls: usize,
+        caps_calls: usize,
         create_calls: usize,
+        contract: Option<CedrusV4l2Contract>,
     }
 
     impl FakeCedrusProbe {
         fn available() -> Self {
             Self {
                 probe_error: None,
+                caps: Ok(dashboard_caps()),
                 create_error: None,
                 probe_calls: 0,
+                caps_calls: 0,
                 create_calls: 0,
+                contract: None,
             }
         }
 
@@ -452,9 +735,42 @@ mod tests {
             }
         }
 
+        fn caps_fail() -> Self {
+            Self {
+                caps: Err(CedrusV4l2Error::Probe("ENOTTY querying controls (fixture)")),
+                ..Self::available()
+            }
+        }
+
         fn construct_fails() -> Self {
             Self {
                 create_error: Some(CedrusV4l2Error::Construct("streamon failed (fixture)")),
+                ..Self::available()
+            }
+        }
+
+        /// A driver that supports neither GOP_SIZE nor FORCE_KEY_FRAME.
+        fn unsupported_contract() -> Self {
+            Self {
+                caps: Ok(CedrusV4l2DriverCaps {
+                    controls: vec![CedrusV4l2Control::SingleSlice, CedrusV4l2Control::DisableFrameSkip],
+                    ..dashboard_caps()
+                }),
+                ..Self::available()
+            }
+        }
+
+        /// A driver reporting an unaligned RGBA stride and a short sizeimage.
+        fn unaligned_stride() -> Self {
+            Self {
+                caps: Ok(CedrusV4l2DriverCaps {
+                    output_format: CedrusV4l2Format {
+                        bytesperline: 1300,
+                        sizeimage: 100,
+                        ..dashboard_caps().output_format
+                    },
+                    ..dashboard_caps()
+                }),
                 ..Self::available()
             }
         }
@@ -469,11 +785,23 @@ mod tests {
             }
         }
 
-        fn create_encoder(&mut self, width: i32, height: i32, fps: i32) -> Result<DashboardH264Encoder, CedrusV4l2Error> {
+        fn driver_caps(&mut self, _width: i32, _height: i32) -> Result<CedrusV4l2DriverCaps, CedrusV4l2Error> {
+            self.caps_calls += 1;
+            self.caps.clone()
+        }
+
+        fn create_encoder(&mut self, contract: &CedrusV4l2Contract, fps: i32) -> Result<DashboardH264Encoder, CedrusV4l2Error> {
             self.create_calls += 1;
             match &self.create_error {
                 Some(err) => Err(err.clone()),
-                None => Ok(Box::new(MockH264Encoder::new(width, height, fps))),
+                None => {
+                    self.contract = Some(contract.clone());
+                    Ok(Box::new(MockH264Encoder::new(
+                        contract.output_format.width as i32,
+                        contract.output_format.height as i32,
+                        fps,
+                    )))
+                }
             }
         }
     }
@@ -589,7 +917,16 @@ mod tests {
             create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
         assert_eq!(effective, H264EncoderBackend::CedrusV4l2);
         assert_eq!(probe.probe_calls, 2, "the factory probes once per factory call");
+        assert_eq!(probe.caps_calls, 1);
         assert_eq!(probe.create_calls, 1);
+        let contract = probe
+            .contract
+            .as_ref()
+            .expect("the device encoder is built from a negotiated contract");
+        assert_eq!(contract.keyframe, CedrusV4l2KeyframeControl::GopSize);
+        assert_eq!(contract.slices_per_frame, 1);
+        assert!(!contract.frame_skip);
+        assert_eq!(contract.output_format.bytesperline, 1280);
         assert_dashboard_encoder_contract(&mut encoder);
     }
 
@@ -606,6 +943,7 @@ mod tests {
         );
         assert!(effective.is_effective_backend());
         assert_eq!(probe.probe_calls, 1);
+        assert_eq!(probe.caps_calls, 0, "a failed probe must not query driver caps");
         assert_eq!(probe.create_calls, 0, "a failed probe must not construct the device encoder");
         assert_dashboard_encoder_contract(&mut encoder);
     }
@@ -623,8 +961,230 @@ mod tests {
         );
         assert!(effective.is_effective_backend());
         assert_eq!(probe.probe_calls, 1);
+        assert_eq!(probe.caps_calls, 1);
         assert_eq!(probe.create_calls, 1, "the probed device is tried before falling back");
         assert_dashboard_encoder_contract(&mut encoder);
+    }
+
+    #[test]
+    #[cfg(any(feature = "x264", feature = "openh264"))]
+    fn cedrus_driver_caps_failure_falls_back_to_cpu_encoder_and_backend() {
+        let mut probe = FakeCedrusProbe::caps_fail();
+        let (mut encoder, effective) =
+            create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+
+        assert!(
+            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            "caps failure must report a CPU effective backend, got {effective:?}"
+        );
+        assert_eq!(probe.caps_calls, 1);
+        assert_eq!(probe.create_calls, 0, "no contract means no device encoder construction");
+        assert_dashboard_encoder_contract(&mut encoder);
+    }
+
+    #[test]
+    #[cfg(any(feature = "x264", feature = "openh264"))]
+    fn cedrus_unsupported_contract_falls_back_to_cpu_encoder_and_backend() {
+        let mut probe = FakeCedrusProbe::unsupported_contract();
+        let (mut encoder, effective) =
+            create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+
+        assert!(
+            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            "an unsupported contract must report a CPU effective backend, got {effective:?}"
+        );
+        assert_eq!(probe.caps_calls, 1);
+        assert_eq!(
+            probe.create_calls, 0,
+            "an unsupported contract must not construct the device encoder"
+        );
+        assert!(probe.contract.is_none());
+        assert_dashboard_encoder_contract(&mut encoder);
+    }
+
+    #[test]
+    fn cedrus_unaligned_driver_stride_is_negotiated_up() {
+        let mut probe = FakeCedrusProbe::unaligned_stride();
+        let (_encoder, effective) =
+            create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
+
+        assert_eq!(effective, H264EncoderBackend::CedrusV4l2);
+        let contract = probe
+            .contract
+            .expect("a valid contract constructs the device encoder");
+        assert_eq!(contract.output_format.bytesperline, 1344, "RGBA rows are 64-byte aligned");
+        assert_eq!(contract.output_format.sizeimage, 1344 * 240);
+    }
+
+    #[test]
+    fn contract_prefers_gop_size_for_one_idr_per_input() {
+        let contract = negotiate_cedrus_v4l2_contract(320, 240, &dashboard_caps()).unwrap();
+        assert_eq!(contract.keyframe, CedrusV4l2KeyframeControl::GopSize);
+        assert!(!contract.forces_key_frame_per_frame());
+        assert_eq!(
+            contract.controls(),
+            vec![
+                CedrusV4l2ControlValue::GopSize(1),
+                CedrusV4l2ControlValue::SlicesPerFrame(1),
+                CedrusV4l2ControlValue::FrameSkip(false),
+            ]
+        );
+    }
+
+    #[test]
+    fn contract_uses_force_key_frame_when_gop_size_is_missing() {
+        let caps = CedrusV4l2DriverCaps {
+            controls: vec![
+                CedrusV4l2Control::ForceKeyFrame,
+                CedrusV4l2Control::SingleSlice,
+                CedrusV4l2Control::DisableFrameSkip,
+            ],
+            ..dashboard_caps()
+        };
+        let contract = negotiate_cedrus_v4l2_contract(320, 240, &caps).unwrap();
+        assert_eq!(contract.keyframe, CedrusV4l2KeyframeControl::ForceKeyFrame);
+        assert!(contract.forces_key_frame_per_frame());
+        assert_eq!(contract.controls()[0], CedrusV4l2ControlValue::ForceKeyFrame);
+    }
+
+    #[test]
+    fn contract_pins_single_slice_and_disables_frame_skip() {
+        let contract = negotiate_cedrus_v4l2_contract(320, 240, &dashboard_caps()).unwrap();
+        assert_eq!(contract.slices_per_frame, 1);
+        assert!(!contract.frame_skip);
+    }
+
+    #[test]
+    fn contract_fails_closed_without_any_keyframe_control() {
+        let caps = CedrusV4l2DriverCaps {
+            controls: vec![CedrusV4l2Control::SingleSlice, CedrusV4l2Control::DisableFrameSkip],
+            ..dashboard_caps()
+        };
+        assert_eq!(
+            negotiate_cedrus_v4l2_contract(320, 240, &caps),
+            Err(CedrusV4l2Error::UnsupportedContract(
+                "driver supports neither GOP_SIZE=1 nor FORCE_KEY_FRAME"
+            ))
+        );
+    }
+
+    #[test]
+    fn contract_fails_closed_without_single_slice() {
+        let caps = CedrusV4l2DriverCaps {
+            controls: vec![CedrusV4l2Control::GopSize, CedrusV4l2Control::DisableFrameSkip],
+            ..dashboard_caps()
+        };
+        assert!(matches!(
+            negotiate_cedrus_v4l2_contract(320, 240, &caps),
+            Err(CedrusV4l2Error::UnsupportedContract(_))
+        ));
+    }
+
+    #[test]
+    fn contract_fails_closed_without_frame_skip_disable() {
+        let caps = CedrusV4l2DriverCaps {
+            controls: vec![CedrusV4l2Control::GopSize, CedrusV4l2Control::SingleSlice],
+            ..dashboard_caps()
+        };
+        assert!(matches!(
+            negotiate_cedrus_v4l2_contract(320, 240, &caps),
+            Err(CedrusV4l2Error::UnsupportedContract(_))
+        ));
+    }
+
+    #[test]
+    fn contract_fails_closed_for_non_positive_dimensions() {
+        for (width, height) in [(0, 240), (320, 0), (-1, 240), (320, -1)] {
+            assert!(matches!(
+                negotiate_cedrus_v4l2_contract(width, height, &dashboard_caps()),
+                Err(CedrusV4l2Error::UnsupportedContract(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pixel_format_alignment_matches_dashboard_requirements() {
+        assert_eq!(CedrusV4l2PixelFormat::Rgba32.as_str(), "rgba32");
+        assert_eq!(CedrusV4l2PixelFormat::Nv12.as_str(), "nv12");
+        assert_eq!(CedrusV4l2PixelFormat::Rgba32.bytesperline_alignment(), 64);
+        assert_eq!(CedrusV4l2PixelFormat::Nv12.bytesperline_alignment(), 16);
+    }
+
+    fn rgba_format(bytesperline: u32, sizeimage: u32) -> CedrusV4l2Format {
+        CedrusV4l2Format {
+            pixel_format: CedrusV4l2PixelFormat::Rgba32,
+            width: 320,
+            height: 240,
+            bytesperline,
+            sizeimage,
+        }
+    }
+
+    #[test]
+    fn aligned_driver_format_is_honored_exactly() {
+        let driver = rgba_format(1280, 1280 * 240);
+        assert_eq!(driver.negotiated(320, 240).unwrap(), driver);
+    }
+
+    #[test]
+    fn unaligned_rgba_stride_and_short_sizeimage_are_adjusted() {
+        let format = rgba_format(1300, 100).negotiated(320, 240).unwrap();
+        assert_eq!(format.bytesperline, 1344, "RGBA rows require 64-byte alignment");
+        assert_eq!(format.sizeimage, 1344 * 240);
+    }
+
+    #[test]
+    fn rgba_stride_below_one_pixel_row_is_raised() {
+        let format = rgba_format(16, 16).negotiated(320, 240).unwrap();
+        assert_eq!(format.bytesperline, 1280);
+        assert_eq!(format.sizeimage, 1280 * 240);
+    }
+
+    #[test]
+    fn nv12_uses_16_byte_alignment_and_luma_plus_chroma_size() {
+        let driver = CedrusV4l2Format {
+            pixel_format: CedrusV4l2PixelFormat::Nv12,
+            width: 320,
+            height: 240,
+            bytesperline: 322,
+            sizeimage: 1,
+        };
+        let format = driver.negotiated(320, 240).unwrap();
+        assert_eq!(format.bytesperline, 336);
+        assert_eq!(format.sizeimage, 336 * 240 + 336 * 120);
+
+        let aligned = CedrusV4l2Format {
+            bytesperline: 320,
+            sizeimage: 320 * 240 * 3 / 2,
+            ..driver
+        };
+        assert_eq!(aligned.negotiated(320, 240).unwrap(), aligned);
+    }
+
+    #[test]
+    fn larger_driver_sizeimage_is_honored() {
+        let format = rgba_format(1280, 400_000).negotiated(320, 240).unwrap();
+        assert_eq!(format.sizeimage, 400_000);
+    }
+
+    #[test]
+    fn format_fails_closed_on_invalid_driver_report() {
+        assert!(matches!(
+            rgba_format(1280, 307_200).negotiated(0, 240),
+            Err(CedrusV4l2Error::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            rgba_format(1280, 307_200).negotiated(640, 480),
+            Err(CedrusV4l2Error::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            rgba_format(0, 307_200).negotiated(320, 240),
+            Err(CedrusV4l2Error::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            rgba_format(1280, 0).negotiated(320, 240),
+            Err(CedrusV4l2Error::InvalidFormat(_))
+        ));
     }
 
     #[test]
