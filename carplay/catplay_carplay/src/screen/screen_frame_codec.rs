@@ -1203,7 +1203,12 @@ mod tests {
             width: 800,
             height: 480,
             respect_timestamps: false,
-            view_rect: None,
+            view_rect: Some(crate::video::VideoViewRect {
+                origin_x: 100,
+                origin_y: 21,
+                width: 600,
+                height: 280,
+            }),
         };
 
         let mut encoded = BytesMut::new();
@@ -1218,6 +1223,15 @@ mod tests {
                 .unwrap(),
             config
         );
+
+        let relayed = ScreenFrame::config(
+            &decoded_config_frame
+                .config_decode(config.video_latency)
+                .unwrap(),
+        )
+        .unwrap();
+        let decoded_relayed = relayed.config_decode(config.video_latency).unwrap();
+        assert_eq!(decoded_relayed.view_rect, config.view_rect);
 
         let annexb = BytesMut::from(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21][..]);
         let pts = Instant::now();

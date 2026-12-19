@@ -1753,7 +1753,7 @@ mod tests {
                 uuid: request.uuid.clone(),
                 view_area_index: request.view_area_index,
                 animation_duration_millis: 3000,
-                adjacent_view_areas: vec![0],
+                adjacent_view_areas: Some(vec![0]),
             };
             *self.answered.lock().unwrap() = Some(answer.clone());
             Some(answer)

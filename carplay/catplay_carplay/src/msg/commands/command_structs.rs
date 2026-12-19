@@ -121,15 +121,6 @@ plist_struct! {
     }
 }
 
-// Receiver -> phone. Select a pre-declared view area, not a rectangle.
-plist_struct! {
-    pub struct CommandUpdateViewArea {
-        pub uuid: String,
-        pub view_area_index: u32,
-        pub animation_duration_millis: u32,
-        pub adjacent_view_areas: Vec<u32>,
-    }
-}
 
 // Phone -> receiver. Advisory request to select a pre-declared view area.
 // The receiver is the authority and answers with `updateViewArea`.
@@ -160,5 +151,27 @@ plist_struct! {
     pub struct CommandPerformHapticFeedback {
         pub haptic_feedback_type: u8,
         pub uuid: String
+    }
+}
+
+plist_struct! {
+    pub struct CommandShowUI {
+        pub uuid: String,
+        pub url: Option<String>,
+    }
+}
+
+plist_struct! {
+    pub struct CommandSuggestUI {
+        pub urls: Vec<String>,
+    }
+}
+
+plist_struct! {
+    pub struct CommandUpdateViewArea {
+        pub uuid: String,
+        pub view_area_index: u32,
+        pub animation_duration_millis: u32,
+        pub adjacent_view_areas: Option<Vec<u32>>,
     }
 }

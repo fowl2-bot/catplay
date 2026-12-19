@@ -8,8 +8,8 @@ use crate::{
     modes::ChangeModes,
     msg::{
         CommandChangeMapZoomLevel, CommandDisableBluetooth, CommandDuckAudio, CommandForceKeyFrame, CommandHidSendReport,
-        CommandHidSetInputMode, CommandIApSendMessage, CommandModesChanged, CommandRequestSiri, CommandRequestUI, CommandSetLimitedUI,
-        CommandRequestViewArea, CommandSetNightMode, CommandType, CommandUnduckAudio, CommandUpdateViewArea,
+        CommandHidSetInputMode, CommandIApSendMessage, CommandModesChanged, CommandRequestSiri, CommandRequestUI, CommandRequestViewArea,
+        CommandSetLimitedUI, CommandSetNightMode, CommandShowUI, CommandSuggestUI, CommandType, CommandUnduckAudio, CommandUpdateViewArea,
     },
     rtsp_frame::RtspString,
 };
@@ -31,8 +31,10 @@ pub enum Command {
     RequestUI(CommandRequestUI),
     SetNightMode(CommandSetNightMode),
     SetLimitedUI(CommandSetLimitedUI),
-    ChangeMapZoomLevel(CommandChangeMapZoomLevel),
+    ShowUI(CommandShowUI),
+    SuggestUI(CommandSuggestUI),
     UpdateViewArea(CommandUpdateViewArea),
+    ChangeMapZoomLevel(CommandChangeMapZoomLevel),
     RequestViewArea(CommandRequestViewArea),
 
     IApSendMessage(CommandIApSendMessage),
@@ -53,8 +55,10 @@ impl Command {
             Command::RequestUI(_) => CommandType::RequestUI,
             Command::SetNightMode(_) => CommandType::SetNightMode,
             Command::SetLimitedUI(_) => CommandType::SetLimitedUI,
-            Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
+            Command::ShowUI(_) => CommandType::ShowUI,
+            Command::SuggestUI(_) => CommandType::SuggestUI,
             Command::UpdateViewArea(_) => CommandType::UpdateViewArea,
+            Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
             Command::RequestViewArea(_) => CommandType::RequestViewArea,
             Command::IApSendMessage(_) => CommandType::IApSendMessage,
         }
@@ -126,8 +130,10 @@ impl Serialize for Command {
             Command::RequestUI(data) => map.serialize_entry("params", data)?,
             Command::SetNightMode(data) => map.serialize_entry("params", data)?,
             Command::SetLimitedUI(data) => map.serialize_entry("params", data)?,
-            Command::ChangeMapZoomLevel(data) => map.serialize_entry("params", data)?,
+            Command::ShowUI(data) => map.serialize_entry("params", data)?,
+            Command::SuggestUI(data) => map.serialize_entry("params", data)?,
             Command::UpdateViewArea(data) => map.serialize_entry("params", data)?,
+            Command::ChangeMapZoomLevel(data) => map.serialize_entry("params", data)?,
             Command::RequestViewArea(data) => map.serialize_entry("params", data)?,
             Command::IApSendMessage(data) => map.serialize_entry("params", data)?,
         }
@@ -151,7 +157,9 @@ impl<'de> Deserialize<'de> for Command {
             .map_err(|_| serde::de::Error::custom(format!("unknown AirPlay command type: {command_type}")))?;
 
         let from_nested = |map: &mut Dictionary| -> Result<Value, D::Error> {
-            Ok(map.remove("params").unwrap_or_else(|| Value::Dictionary(Dictionary::new())))
+            Ok(map
+                .remove("params")
+                .unwrap_or_else(|| Value::Dictionary(Dictionary::new())))
         };
         let from_flat = |map: Dictionary| -> Value { Value::Dictionary(map) };
 
@@ -167,8 +175,10 @@ impl<'de> Deserialize<'de> for Command {
             CommandType::RequestUI => from_value(&from_nested(&mut map)?).map(Command::RequestUI),
             CommandType::SetNightMode => from_value(&from_nested(&mut map)?).map(Command::SetNightMode),
             CommandType::SetLimitedUI => from_value(&from_nested(&mut map)?).map(Command::SetLimitedUI),
-            CommandType::ChangeMapZoomLevel => from_value(&from_nested(&mut map)?).map(Command::ChangeMapZoomLevel),
+            CommandType::ShowUI => from_value(&from_nested(&mut map)?).map(Command::ShowUI),
+            CommandType::SuggestUI => from_value(&from_nested(&mut map)?).map(Command::SuggestUI),
             CommandType::UpdateViewArea => from_value(&from_nested(&mut map)?).map(Command::UpdateViewArea),
+            CommandType::ChangeMapZoomLevel => from_value(&from_nested(&mut map)?).map(Command::ChangeMapZoomLevel),
             CommandType::RequestViewArea => from_value(&from_nested(&mut map)?).map(Command::RequestViewArea),
             CommandType::IApSendMessage => from_value(&from_nested(&mut map)?).map(Command::IApSendMessage),
             CommandType::HidSendReport => from_value(&from_flat(map)).map(Command::HidSendReport),
@@ -187,7 +197,10 @@ struct CommandRawTypeRef {
 mod tests {
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
 
-    use crate::msg::{Command, CommandChangeMapZoomLevel, CommandForceKeyFrame, CommandRequestUI, CommandRequestViewArea};
+    use crate::msg::{
+        Command, CommandChangeMapZoomLevel, CommandForceKeyFrame, CommandRequestUI, CommandRequestViewArea, CommandShowUI, CommandSuggestUI,
+        CommandUpdateViewArea,
+    };
 
     #[test]
     fn update_view_area_wire_payload_is_an_index_not_a_rectangle() {
@@ -195,7 +208,7 @@ mod tests {
             uuid: "display".into(),
             view_area_index: 1,
             animation_duration_millis: 250,
-            adjacent_view_areas: vec![0],
+            adjacent_view_areas: Some(vec![0]),
         });
         let mut params = Dictionary::new();
         params.insert("uuid".into(), "display".into());
@@ -376,5 +389,74 @@ mod tests {
             .serialize()
             .unwrap();
         assert_eq!(from_bytes::<Value>(&payload).unwrap(), command.into());
+    }
+    fn assert_command_wire(name: &str, params: Dictionary, expected: Command) {
+        let fields = Dictionary::from_iter([("type", Value::from(name)), ("params", Value::Dictionary(params))]);
+        let mut wire = Vec::new();
+        to_writer_binary(&mut wire, &fields).unwrap();
+        assert_eq!(Command::deserialize(&wire).unwrap(), expected);
+        assert_eq!(
+            from_bytes::<Value>(&expected.serialize().unwrap()).unwrap(),
+            Value::Dictionary(fields)
+        );
+    }
+
+    #[test]
+    fn show_ui_wire_format() {
+        for url in [None, Some("maps:/car/instrumentcluster")] {
+            let mut params = Dictionary::from_iter([("uuid", Value::from("display"))]);
+            if let Some(url) = url {
+                params.insert("url".into(), url.into());
+            }
+            assert_command_wire(
+                "showUI",
+                params,
+                Command::ShowUI(CommandShowUI {
+                    uuid: "display".into(),
+                    url: url.map(String::from),
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn suggest_ui_wire_format() {
+        for urls in [vec![], vec!["maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map"]] {
+            let params = Dictionary::from_iter([("urls", Value::Array(urls.iter().map(|url| Value::from(*url)).collect()))]);
+            assert_command_wire(
+                "suggestUI",
+                params,
+                Command::SuggestUI(CommandSuggestUI {
+                    urls: urls.into_iter().map(String::from).collect(),
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn update_view_area_wire_format() {
+        for (index, duration, adjacent) in [(0u32, 0u32, Some(vec![])), (2, 250, Some(vec![1u32, 3])), (1, 0, None)] {
+            let mut params = Dictionary::from_iter([
+                ("uuid", Value::from("display")),
+                ("viewAreaIndex", Value::from(index)),
+                ("animationDurationMillis", Value::from(duration)),
+            ]);
+            if let Some(areas) = &adjacent {
+                params.insert(
+                    "adjacentViewAreas".into(),
+                    Value::Array(areas.iter().copied().map(Value::from).collect()),
+                );
+            }
+            assert_command_wire(
+                "updateViewArea",
+                params,
+                Command::UpdateViewArea(CommandUpdateViewArea {
+                    uuid: "display".into(),
+                    view_area_index: index,
+                    animation_duration_millis: duration,
+                    adjacent_view_areas: adjacent,
+                }),
+            );
+        }
     }
 }

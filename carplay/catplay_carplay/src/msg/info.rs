@@ -14,7 +14,9 @@ use serde::Deserialize;
 
 plist_struct! {
     pub struct InfoMessage {
-       pub qualifier: Option<Vec<String>>
+        pub qualifier: Option<Vec<String>>,
+        #[serde(rename = "altScreenURLs")]
+        pub alt_screen_urls: Option<Vec<String>>,
     }
 }
 
@@ -512,11 +514,13 @@ impl ViewAreaTransitionState {
             uuid: self.display_uuid.clone(),
             view_area_index: target as u32,
             animation_duration_millis: self.animation_duration_millis,
-            adjacent_view_areas: self
-                .declared_adjacency(target)
-                .into_iter()
-                .map(|i| i as u32)
-                .collect(),
+            adjacent_view_areas: Some(
+                self
+                    .declared_adjacency(target)
+                    .into_iter()
+                    .map(|i| i as u32)
+                    .collect(),
+            ),
         }
     }
 
@@ -857,6 +861,33 @@ mod audio_format_tests {
 mod display_tests {
     use super::*;
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+    #[test]
+    fn info_request_round_trips_alt_screen_urls() {
+        for urls in [
+            None,
+            Some(vec![]),
+            Some(vec!["maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map"]),
+        ] {
+            let mut fields = Dictionary::new();
+            if let Some(values) = &urls {
+                fields.insert(
+                    "altScreenURLs".into(),
+                    Value::Array(values.iter().map(|url| Value::from(*url)).collect()),
+                );
+            }
+            let mut wire = Vec::new();
+            to_writer_binary(&mut wire, &fields).unwrap();
+            let request: InfoMessage = from_bytes(&wire).unwrap();
+            assert_eq!(
+                request.alt_screen_urls,
+                urls.map(|values| values.into_iter().map(String::from).collect())
+            );
+            wire.clear();
+            to_writer_binary(&mut wire, &request).unwrap();
+            assert_eq!(from_bytes::<Value>(&wire).unwrap(), Value::Dictionary(fields));
+        }
+    }
 
     #[test]
     fn info_response_preserves_zero_primary_input_device_on_main_and_alt_displays() {
@@ -1324,7 +1355,7 @@ mod display_tests {
         };
         assert_eq!(cmd.uuid, "main");
         assert_eq!(cmd.view_area_index, 1);
-        assert_eq!(cmd.adjacent_view_areas, vec![0]);
+        assert_eq!(cmd.adjacent_view_areas, Some(vec![0]));
         assert_eq!(cmd.animation_duration_millis, DEFAULT_VIEW_AREA_ANIMATION_MILLIS);
         // A second request for the in-flight target is a no-op, never a duplicate.
         assert_eq!(state.request(1, 0, false), ViewAreaSwitchDecision::Deferred);
@@ -1344,7 +1375,7 @@ mod display_tests {
         let cmd = state.tick(150, false).expect("debounced switch");
         assert_eq!(cmd.view_area_index, 2);
         // Only area 2's declared adjacency (back to the initial area) is advertised.
-        assert_eq!(cmd.adjacent_view_areas, vec![0]);
+        assert_eq!(cmd.adjacent_view_areas, Some(vec![0]));
         assert_eq!(state.pending_target(), Some(2));
         assert_eq!(state.active_index(), 0, "active area waits for the in-band crop");
     }
@@ -1432,7 +1463,7 @@ mod display_tests {
         let ViewAreaSwitchDecision::Send(cmd) = state.request(1, 0, false) else {
             panic!("expected send");
         };
-        assert_eq!(cmd.adjacent_view_areas, vec![0], "only area 1's declared adjacency");
+        assert_eq!(cmd.adjacent_view_areas, Some(vec![0]), "only area 1's declared adjacency");
 
         // Confirm the switch: adjacency must not widen to area 2.
         let area1 = ViewAreaRect::from(&state.declaration().view_areas[1]);
@@ -1458,7 +1489,7 @@ mod display_tests {
         let ViewAreaSwitchDecision::Send(cmd) = state.request(0, 0, false) else {
             panic!("expected send back to the initial area");
         };
-        assert_eq!(cmd.adjacent_view_areas, vec![1], "declared adjacency of area 0");
+        assert_eq!(cmd.adjacent_view_areas, Some(vec![1]), "declared adjacency of area 0");
     }
 
     #[test]
@@ -1530,7 +1561,7 @@ mod display_tests {
             panic!("expected send after abandonment");
         };
         assert_eq!(cmd.view_area_index, 2);
-        assert_eq!(cmd.adjacent_view_areas, vec![0]);
+        assert_eq!(cmd.adjacent_view_areas, Some(vec![0]));
     }
 
     #[test]

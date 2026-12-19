@@ -23,13 +23,15 @@ pub enum CommandType {
     SetLimitedUI,
     IApSendMessage,
     ChangeMapZoomLevel,
+    ShowUI,
+    SuggestUI,
+    UpdateViewArea,
     // updateVehicleInformation
     // flushAudio
     // performHapticFeedback
     // hidSetReport
     // updateDisplayPanels
     // updateVocoderInfo
-    UpdateViewArea,
     RequestViewArea,
     // changeUIContext
     // uiAppearanceUpdate
@@ -67,9 +69,10 @@ impl FromStr for CommandType {
             "setLimitedUI" => CommandType::SetLimitedUI,
             "iAPSendMessage" => CommandType::IApSendMessage,
             "changeMapZoomLevel" => CommandType::ChangeMapZoomLevel,
+            "showUI" => CommandType::ShowUI,
+            "suggestUI" => CommandType::SuggestUI,
             "updateViewArea" => CommandType::UpdateViewArea,
             "requestViewArea" => CommandType::RequestViewArea,
-
             _ => return Err(()),
         };
         Ok(ret)
@@ -93,6 +96,8 @@ impl AsRef<str> for CommandType {
             CommandType::SetLimitedUI => "setLimitedUI",
             CommandType::IApSendMessage => "iAPSendMessage",
             CommandType::ChangeMapZoomLevel => "changeMapZoomLevel",
+            CommandType::ShowUI => "showUI",
+            CommandType::SuggestUI => "suggestUI",
             CommandType::UpdateViewArea => "updateViewArea",
             CommandType::RequestViewArea => "requestViewArea",
         }
@@ -102,22 +107,24 @@ impl AsRef<str> for CommandType {
 impl CommandType {
     pub fn direction(&self) -> CommandDirection {
         match self {
-            CommandType::DuckAudio
+            CommandType::SuggestUI
+            | CommandType::DuckAudio
             | CommandType::UnduckAudio
             | CommandType::DisableBluetooth
             | CommandType::ModesChanged
             | CommandType::RequestViewArea
             | CommandType::HidSetInputMode => CommandDirection::FromDevice,
 
-            CommandType::ChangeModes
+            CommandType::UpdateViewArea
+            | CommandType::ShowUI
+            | CommandType::ChangeModes
             | CommandType::ForceKeyFrame
             | CommandType::HidSendReport
             | CommandType::RequestSiri
             | CommandType::RequestUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI
-            | CommandType::ChangeMapZoomLevel
-            | CommandType::UpdateViewArea => CommandDirection::FromAccessory,
+            | CommandType::ChangeMapZoomLevel => CommandDirection::FromAccessory,
 
             CommandType::IApSendMessage => CommandDirection::Bidirectional,
         }

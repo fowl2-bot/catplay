@@ -18,7 +18,9 @@ use catplay_carplay::{
     screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
     video::EncodedVideoFrame,
 };
-use catplay_util::{EventReconciler, EventSleeper, EventToken, deadline, event_select, futures_xordered::FuturesOrdered, mpsc};
+use catplay_util::{
+    Deadline, EventReconciler, EventSleeper, EventToken, deadline, deadline_after, event_select, futures_xordered::FuturesOrdered, mpsc,
+};
 use futures::{FutureExt, future::BoxFuture};
 use log::{debug, error, info, warn};
 use std::{
@@ -27,6 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::task::spawn_blocking;
+
+const OVERLAY_REPEAT: Duration = Duration::from_millis(500);
 
 pub struct OverlayManager {
     width: u32,
@@ -45,6 +49,7 @@ pub struct OverlayManager {
     retry_after: Instant,
     overlay_current: Option<UiState>,
     overlay_last_keyframe: Option<EncodedVideoFrame>,
+    next_overlay_repeat: Deadline,
 
     iphone_peer: Option<AirPlayReceiverHandleRef>,
 
@@ -76,6 +81,7 @@ impl OverlayManager {
             retry_after: Instant::now(),
             overlay_current: None,
             overlay_last_keyframe: None,
+            next_overlay_repeat: Deadline::Never,
 
             iphone_peer: None,
 
@@ -103,6 +109,13 @@ impl OverlayManager {
         }
         self.invalidate_overlay();
         self.lazy_screen.replace(lazy_screen);
+        // A new car screen stream (e.g. after the reverse camera hands the screen back) only accepts a keyframe
+        // first. On a still CarPlay screen the iPhone may send nothing new on its own, leaving the car screen blank
+        // while audio plays, so ask it for a keyframe now.
+        if let Some(iphone) = self.iphone_peer.as_mut() {
+            info!("Car screen stream set up: asking the iPhone for a keyframe");
+            iphone.request_keyframe();
+        }
     }
 
     pub fn drop_car_peer(&mut self) -> Option<TeardownGuard<ScreenTransmitProxy>> {
@@ -302,6 +315,7 @@ impl OverlayManager {
         self.pairing = None;
         self.overlay_current = None;
         self.overlay_last_keyframe = None;
+        self.next_overlay_repeat = Deadline::Never;
         self.retry_after = Instant::now();
         // In-flight worker still owns its renderer; keep observing its completion.
         if self.overlay_render_queue.len() == 0 {
@@ -380,6 +394,7 @@ impl OverlayManager {
                                 if self.render_policy.delivered(ticket) {
                                     let visible_at = frame.pts.0.max(Instant::now());
                                     self.overlay_last_keyframe = Some(frame);
+                                    self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
                                     if let Some(UiState::NativeDashboard(view)) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
@@ -429,8 +444,9 @@ impl OverlayManager {
             && let Some(sink) = self.lazy_screen.as_mut()
             && self.render_policy.cached().is_some()
             && let Some(mut frame) = self.overlay_last_keyframe.clone()
-            && sink.needs_keyframe()
+            && (sink.needs_keyframe() || matches!(self.next_overlay_repeat, Deadline::SleepUntil(at) if at <= Instant::now()))
         {
+            self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
             frame.pts = (Instant::now() + Duration::from_millis(75)).into();
             if let Err((err, _)) = sink.push_frame(frame).await {
                 warn!("Sink rejected repeated UI frame: {err}");
@@ -629,6 +645,7 @@ impl OverlayManager {
             && let Some(mut last) = self.overlay_last_keyframe.clone()
         {
             warn!("Force keyframe: overlay frame");
+            self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
             last.pts = (Instant::now() + Duration::from_millis(75)).into();
             let _ = a.push_frame(last.clone()).now_or_never();
         }
@@ -642,6 +659,7 @@ impl EventSleeper for OverlayManager {
             self.policy,
             self.overlay_render_queue,
             self.iphone_screen_rx,
+            self.next_overlay_repeat,
             deadline(Instant::now() + Duration::from_millis(interval))
         )
     }
