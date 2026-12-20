@@ -849,6 +849,7 @@ mod native {
         let _apartment=Apartment;
         let mut args = c.args()?;
         if c.managed_hotspot {
+            // Read-only inventory + selector validation; no publisher/radio start.
             crate::wifi_direct::preflight(&c.iface)?;
         } else {
             crate::lan::snapshot(&c.iface, &c.ssid)?;
@@ -863,8 +864,11 @@ mod native {
             Preflight::ResumeFallback(password, plan) => (password, None, Some(plan)),
             Preflight::Check => {
             let mut report = readiness_report(&c);
-            if let Some(note) = super::mode_readiness(c.managed_hotspot).live_start_note {
-                report.insert(3, note.into());
+            if c.managed_hotspot {
+                report.insert(3, "Interface selector: OK (validated read-only against enumerated virtual adapters; no radio activation).".into());
+                if let Some(note) = super::mode_readiness(c.managed_hotspot).live_start_note {
+                    report.insert(4, note.into());
+                }
                 return Ok(Prepared::Checked(report.join("\n")));
             }
             if let Some(ref profile_name) = c.phone_profile {
