@@ -45,6 +45,8 @@ mod tray;
 #[cfg(windows)]
 mod wlan_profile;
 #[cfg(any(windows,test))]
+mod setup_readiness;
+#[cfg(any(windows,test))]
 mod setup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
