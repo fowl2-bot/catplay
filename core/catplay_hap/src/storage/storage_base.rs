@@ -1,11 +1,11 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+use crate::Ed25519KeyPair;
 use alloc::{string::String, sync::Arc, vec::Vec};
 #[cfg(feature = "std")]
 use catplay_util::ArcBox;
 use core::fmt::Write;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use uuid::Uuid;
 
 pub trait HomekitIdentity: Sync + Send {
@@ -77,7 +77,9 @@ pub trait HomekitStorage: Sync + Send + HomekitIdentity {
     /// Atomically subscribe to revocation of this exact enrolled key.
     /// Unsupported stores must return None; strict sessions fail closed.
     #[cfg(feature = "std")]
-    fn subscribe_revocation(&self, _id: &Uuid, _key: &[u8;32]) -> Option<PairingRevocation> { None }
+    fn subscribe_revocation(&self, _id: &Uuid, _key: &[u8; 32]) -> Option<PairingRevocation> {
+        None
+    }
 
     /// Unpairs a device: returns true if was paired, or false if not
     fn unpair(&self, id: &Uuid) -> Result<bool, HomekitStorageError>;

@@ -79,6 +79,19 @@ pub struct GadgetConfig {
     pub udc_extra: Option<String>,
 }
 
+impl AppConfig {
+    /// Parse a `catplay.conf` / `c2a.toml` document.
+    ///
+    /// Upstream v0.40.0 replaced the serde derive with a hand parser on the
+    /// `boml` crate. This fork keeps the serde/`toml` derive because it also
+    /// decodes the nested `headunit_video_profiles` tables
+    /// ([`crate::headunit_video_profile::HeadUnitVideoProfiles`]) and builds
+    /// from the offline crate cache; this entry point keeps upstream's API.
+    pub fn parse(input: &str) -> Result<Self, String> {
+        toml::from_str(input).map_err(|err| format!("invalid TOML: {err}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +198,73 @@ udc_car = "udc"
             .expect("packaged config has [mfi.server]");
         assert_eq!(server.bind, "127.0.0.1:9000");
         assert_eq!(config.wifi_network.channel, None);
+    }
+
+    #[test]
+    fn decodes_carlinkit_otalib_config() {
+        // Keep this sample in sync with carlinkit_otalib's catplay_formatter::format_catplay.
+        let input = r#"debug = true
+persist_dir = "/persist/"
+
+[mfi]
+selftest = false
+
+[mfi.i2c]
+bus_offset = 0
+dev_addr = 0x10
+timeout_ms = 1000
+
+[mfi.server]
+enabled = true
+bind = "0.0.0.0:9000"
+
+[bluetooth]
+enabled = false
+device = "hci0"
+name = "name"
+
+[wifi]
+enabled = false
+device = "wlan0"
+
+[wifi_network]
+ssid = "ssid"
+password = "pass"
+wpa = true
+channel = 48
+
+[gadget]
+enabled = true
+pinned = false
+udc_car = "udc"
+"#;
+        let config = AppConfig::parse(input).unwrap();
+        assert!(config.debug);
+        assert_eq!(config.persist_dir.as_deref(), Some("/persist/"));
+
+        assert!(!config.mfi.selftest);
+        assert!(config.mfi.client.is_none());
+        let i2c = config.mfi.i2c.unwrap();
+        assert_eq!(i2c.bus_offset, 0);
+        assert_eq!(i2c.dev_addr, 0x10);
+        assert_eq!(i2c.timeout_ms, 1000);
+        let server = config.mfi.server.unwrap();
+        assert!(server.enabled);
+        assert_eq!(server.bind, "0.0.0.0:9000");
+
+        assert!(!config.bluetooth.enabled);
+        assert_eq!(config.bluetooth.device, "hci0");
+        assert_eq!(config.bluetooth.name, "name");
+        assert!(!config.wifi.enabled);
+        assert_eq!(config.wifi.device, "wlan0");
+        assert_eq!(config.wifi_network.ssid, "ssid");
+        assert_eq!(config.wifi_network.password, "pass");
+        assert!(config.wifi_network.wpa);
+        assert_eq!(config.wifi_network.channel, Some(48));
+
+        assert!(config.gadget.enabled);
+        assert!(!config.gadget.pinned);
+        assert_eq!(config.gadget.udc_car.as_deref(), Some("udc"));
+        assert!(config.gadget.udc_extra.is_none());
     }
 }

@@ -20,13 +20,22 @@ members = [
     "core/catplay_reflect",
     "core/catplay_lingo",
     "core/catplay_plist",
+    "core/catplay_plist_macros",
 
     "c2a/catplay_c2a",
+    "c2a/catplay_cache",
+    "c2a/catplay_encoder",
+    "c2a/catplay_decoder",
     "c2a/catplay_fb",
+    "c2a/catplay_jpeg",
+    "c2a/catplay_intra",
     "c2a/catplay_raster",
+    "c2a/catplay_yuv",
 
     "carplay/catplay_carplay",
     "carplay/catplay_audio",
+    "carplay/catplay_aac",
+    "carplay/catplay_opus",
     "carplay/catplay_hid",
     "carplay/catplay_fairplay",
     "carplay/catplay_ring",
@@ -53,7 +62,7 @@ libc = { git = "https://github.com/rust-lang/libc", rev = "a1fcda25057b609984288
 
 [profile.release]
 opt-level = "s"   # z
-lto = true
+lto = "fat"
 codegen-units = 1
 
 # [profile.release]
@@ -72,5 +81,26 @@ codegen-units = 1
 [profile.release.package.catplay_hap]
 opt-level = 3
 
+[profile.release.package.catplay_fb]
+opt-level = 3
+
+[profile.release.package.catplay_intra]
+opt-level = 3
+
+[profile.release.package.catplay_yuv]
+opt-level = 3
+
 [profile.release.package.fdk-aac-sys]
+opt-level = 3
+
+[profile.release.package.catplay_jpeg]
+opt-level = 3
+
+[profile.release.package.catplay_aac]
+opt-level = 3
+
+[profile.release.package.catplay_opus]
+opt-level = 3
+
+[profile.release.package.catplay_audio]
 opt-level = 3

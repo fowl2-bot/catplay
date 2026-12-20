@@ -14,8 +14,10 @@
 //! selection seam whose availability comes from an injected
 //! [`CedrusV4l2Probe`] (a host-testable fake in tests): without one, or when
 //! it fails to probe or construct, selection falls back to the CPU chain and
-//! reports the CPU effective backend. `future-hardware` stays an offline
-//! placeholder that can never be an effective backend or enter a cache key.
+//! reports the CPU effective backend. The only CPU backend is the portable
+//! `catplay_intra` encoder (`intra`), which replaced x264/OpenH264 upstream.
+//! `future-hardware` stays an offline placeholder that can never be an
+//! effective backend or enter a cache key.
 //!
 //! Driver-contract negotiation for `cedrus-v4l2` is
 //! [`negotiate_cedrus_v4l2_contract`]: the injected probe reports the driver's
@@ -38,11 +40,7 @@
 use bytes::BytesMut;
 use log::warn;
 
-#[cfg(feature = "openh264")]
-use crate::OpenH264FrameBuffer;
-#[cfg(feature = "x264")]
-use crate::X264FrameBuffer;
-use crate::YuvShadowBufferError;
+use catplay_intra::{IntraEncoder, IntraError};
 
 pub trait H264Encoder {
     /// Encode one RGBA frame, appending exactly one independent IDR access
@@ -55,23 +53,8 @@ pub trait H264Encoder {
 
 #[derive(Debug, thiserror::Error)]
 pub enum H264FrameBufferError {
-    #[error("x264 EncoderEncode: {0:?}")]
-    X264EncoderEncode(i32),
-    #[error("x264 EncoderHeaders: {0:?}")]
-    X264EncoderHeaders(i32),
-    #[error("x264 EncoderOpenNull")]
-    X264EncoderOpenNull,
-    #[error("x264 DefaultPreset: {0:?}")]
-    X264DefaultPreset(i32),
-    #[error("x264 ApplyProfile: {0:?}")]
-    X264ApplyProfile(i32),
-    #[error("x264 bitstream rewrite: {0}")]
-    X264BitstreamRewrite(&'static str),
-    #[error("OpenH264: {0}")]
-    #[cfg(feature = "openh264")]
-    OpenH264(#[from] openh264::Error),
-    #[error("Yuv error: {0}")]
-    Yuv(#[from] YuvShadowBufferError),
+    #[error("intra encoder: {0}")]
+    Intra(#[from] IntraError),
     #[error("Cedrus V4L2: {0}")]
     CedrusV4l2(#[from] CedrusV4l2Error),
     #[error("no available H264 encoder backend (requested: {0})")]
@@ -86,10 +69,9 @@ pub enum H264EncoderBackend {
     /// The compiled-in preferred CPU backend, updated only when the
     /// preferred backend is unavailable.
     Auto,
-    /// x264 CPU encoder (existing fallback).
-    X264,
-    /// OpenH264 CPU encoder.
-    OpenH264,
+    /// Portable I16/CABAC CPU encoder from `catplay_intra` (the only CPU
+    /// backend since upstream v0.40.0 removed x264 and OpenH264).
+    Intra,
     /// Cedrus V4L2 M2M hardware encoder. Availability is runtime-probed
     /// through an injected [`CedrusV4l2Probe`]; with no probe (the default in
     /// this offline slice) it is never available and never opens a device.
@@ -102,27 +84,20 @@ pub enum H264EncoderBackend {
 }
 
 impl H264EncoderBackend {
-    /// The backend preferred when no specific backend is requested. This
-    /// mirrors the historical compile-time `H264_ENCODER_BACKEND` choice.
+    /// The backend preferred when no specific backend is requested: the
+    /// `catplay_intra` CPU encoder.
     pub const fn preferred_backend() -> Self {
-        #[cfg(feature = "prefer_openh264")]
-        {
-            Self::OpenH264
-        }
-        #[cfg(not(feature = "prefer_openh264"))]
-        {
-            Self::X264
-        }
+        Self::Intra
     }
 
-    /// Stable backend name. The `x264` / `openh264` strings are part of the
-    /// keyframe cache key format (`"<name>-carplay-v1:fps=<n>"`) and must
-    /// not change.
+    /// Stable backend name. Concrete backend names are part of the keyframe
+    /// cache key format (`"<name>-carplay-v1:fps=<n>"`) and must not change.
+    /// Caches written by the removed `x264` / `openh264` backends carry a
+    /// different name and are therefore treated as out of date.
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::X264 => "x264",
-            Self::OpenH264 => "openh264",
+            Self::Intra => "intra",
             Self::CedrusV4l2 => "cedrus-v4l2",
             Self::FutureHardware => "future-hardware",
         }
@@ -133,7 +108,7 @@ impl H264EncoderBackend {
     /// key). `Auto` is a request alias and `FutureHardware` is an offline
     /// placeholder, so neither is ever an effective backend.
     pub const fn is_effective_backend(&self) -> bool {
-        matches!(self, Self::X264 | Self::OpenH264 | Self::CedrusV4l2)
+        matches!(self, Self::Intra | Self::CedrusV4l2)
     }
 }
 
@@ -157,12 +132,7 @@ impl Default for H264EncoderBackend {
 /// Backends compiled into this build, in preference order for the fallback
 /// chain (preferred backend first, then the others).
 pub fn available_h264_encoder_backends() -> &'static [H264EncoderBackend] {
-    const AVAILABLE: &[H264EncoderBackend] = &[
-        #[cfg(feature = "x264")]
-        H264EncoderBackend::X264,
-        #[cfg(feature = "openh264")]
-        H264EncoderBackend::OpenH264,
-    ];
+    const AVAILABLE: &[H264EncoderBackend] = &[H264EncoderBackend::Intra];
     AVAILABLE
 }
 
@@ -707,7 +677,7 @@ pub fn h264_encoder_fallback_chain(requested: H264EncoderBackend, available: &[H
 
     let mut chain = Vec::new();
     match requested {
-        H264EncoderBackend::X264 | H264EncoderBackend::OpenH264 | H264EncoderBackend::CedrusV4l2 => push(&mut chain, available, requested),
+        H264EncoderBackend::Intra | H264EncoderBackend::CedrusV4l2 => push(&mut chain, available, requested),
         H264EncoderBackend::Auto | H264EncoderBackend::FutureHardware => {}
     }
     push(&mut chain, available, H264EncoderBackend::preferred_backend());
@@ -784,14 +754,10 @@ pub fn create_dashboard_h264_encoder_with_probe(
 
     let mut last_err = None;
     for backend in chain {
-        #[allow(unreachable_patterns)]
         let created: Result<DashboardH264Encoder, H264FrameBufferError> = match backend {
-            #[cfg(feature = "x264")]
-            H264EncoderBackend::X264 => X264FrameBuffer::new(width, height, fps).map(|encoder| Box::new(encoder) as DashboardH264Encoder),
-            #[cfg(feature = "openh264")]
-            H264EncoderBackend::OpenH264 => {
-                OpenH264FrameBuffer::new(width, height, fps).map(|encoder| Box::new(encoder) as DashboardH264Encoder)
-            }
+            H264EncoderBackend::Intra => IntraEncoder::new(width, height, fps)
+                .map(|encoder| Box::new(encoder) as DashboardH264Encoder)
+                .map_err(H264FrameBufferError::from),
             H264EncoderBackend::CedrusV4l2 => match cedrus_probe.as_deref_mut() {
                 Some(probe) => probe
                     .driver_caps(width, height)
@@ -800,7 +766,9 @@ pub fn create_dashboard_h264_encoder_with_probe(
                     .map_err(H264FrameBufferError::from),
                 None => Err(H264FrameBufferError::NoAvailableBackend(backend.as_str())),
             },
-            _ => Err(H264FrameBufferError::NoAvailableBackend(backend.as_str())),
+            H264EncoderBackend::Auto | H264EncoderBackend::FutureHardware => {
+                Err(H264FrameBufferError::NoAvailableBackend(backend.as_str()))
+            }
         };
         match created {
             Ok(encoder) => return Ok((encoder, backend)),
@@ -956,6 +924,16 @@ impl H264Encoder for FencedH264Encoder {
     }
 }
 
+impl H264Encoder for IntraEncoder {
+    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        IntraEncoder::update_rgba(self, rgba, out).map_err(H264FrameBufferError::from)
+    }
+
+    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        IntraEncoder::get_headers(self, out).map_err(H264FrameBufferError::from)
+    }
+}
+
 /// Deterministic offline fixture encoder implementing the dashboard
 /// contract without any codec library.
 ///
@@ -1050,7 +1028,6 @@ mod tests {
     use bytes::BytesMut;
 
     use super::*;
-    use crate::H264_ENCODER_BACKEND;
 
     fn annexb_nal_types(data: &[u8]) -> Vec<u8> {
         let mut types = Vec::new();
@@ -1356,31 +1333,31 @@ mod tests {
 
     #[test]
     fn backend_names_are_stable_for_cache_keys() {
-        assert_eq!(H264EncoderBackend::X264.as_str(), "x264");
-        assert_eq!(H264EncoderBackend::OpenH264.as_str(), "openh264");
+        assert_eq!(H264EncoderBackend::Intra.as_str(), "intra");
         assert_eq!(H264EncoderBackend::CedrusV4l2.as_str(), "cedrus-v4l2");
         assert_eq!(H264EncoderBackend::Auto.as_str(), "auto");
         assert_eq!(H264EncoderBackend::FutureHardware.as_str(), "future-hardware");
     }
 
     #[test]
-    fn preferred_backend_matches_legacy_compile_time_choice() {
-        assert_eq!(H264EncoderBackend::preferred_backend().as_str(), H264_ENCODER_BACKEND);
+    fn preferred_backend_is_the_intra_cpu_encoder() {
+        assert_eq!(H264EncoderBackend::preferred_backend(), H264EncoderBackend::Intra);
+        assert_eq!(available_h264_encoder_backends(), &[H264EncoderBackend::Intra]);
         assert_eq!(H264EncoderBackend::default(), H264EncoderBackend::preferred_backend());
     }
 
     #[test]
     fn auto_resolves_to_preferred_available_backend() {
-        let available = [H264EncoderBackend::X264, H264EncoderBackend::OpenH264];
+        let available = [H264EncoderBackend::Intra, H264EncoderBackend::CedrusV4l2];
         assert_eq!(
             resolve_h264_encoder_backend(H264EncoderBackend::Auto, &available),
             Some(H264EncoderBackend::preferred_backend())
         );
-        // With only the non-preferred backend compiled in, Auto uses it.
-        let only_openh264 = [H264EncoderBackend::OpenH264];
+        // With only a non-preferred backend available, Auto uses it.
+        let only_cedrus = [H264EncoderBackend::CedrusV4l2];
         assert_eq!(
-            resolve_h264_encoder_backend(H264EncoderBackend::Auto, &only_openh264),
-            Some(H264EncoderBackend::OpenH264)
+            resolve_h264_encoder_backend(H264EncoderBackend::Auto, &only_cedrus),
+            Some(H264EncoderBackend::CedrusV4l2)
         );
     }
 
@@ -1388,13 +1365,13 @@ mod tests {
     fn future_hardware_request_falls_back_to_cpu() {
         // Offline placeholder: never resolves to itself, never needs a device.
         assert_eq!(
-            resolve_h264_encoder_backend(H264EncoderBackend::FutureHardware, &[H264EncoderBackend::X264]),
-            Some(H264EncoderBackend::X264)
+            resolve_h264_encoder_backend(H264EncoderBackend::FutureHardware, &[H264EncoderBackend::Intra]),
+            Some(H264EncoderBackend::Intra)
         );
         assert_eq!(
             resolve_h264_encoder_backend(
                 H264EncoderBackend::FutureHardware,
-                &[H264EncoderBackend::OpenH264, H264EncoderBackend::X264]
+                &[H264EncoderBackend::CedrusV4l2, H264EncoderBackend::Intra]
             ),
             Some(H264EncoderBackend::preferred_backend())
         );
@@ -1404,16 +1381,16 @@ mod tests {
     #[test]
     fn unavailable_requested_backend_falls_back_to_available_cpu() {
         assert_eq!(
-            resolve_h264_encoder_backend(H264EncoderBackend::OpenH264, &[H264EncoderBackend::X264]),
-            Some(H264EncoderBackend::X264)
+            resolve_h264_encoder_backend(H264EncoderBackend::CedrusV4l2, &[H264EncoderBackend::Intra]),
+            Some(H264EncoderBackend::Intra)
         );
         assert_eq!(
-            resolve_h264_encoder_backend(H264EncoderBackend::X264, &[H264EncoderBackend::OpenH264]),
-            Some(H264EncoderBackend::OpenH264)
+            resolve_h264_encoder_backend(H264EncoderBackend::Intra, &[H264EncoderBackend::CedrusV4l2]),
+            Some(H264EncoderBackend::CedrusV4l2)
         );
         assert_eq!(
-            resolve_h264_encoder_backend(H264EncoderBackend::X264, &[H264EncoderBackend::X264]),
-            Some(H264EncoderBackend::X264)
+            resolve_h264_encoder_backend(H264EncoderBackend::Intra, &[H264EncoderBackend::Intra]),
+            Some(H264EncoderBackend::Intra)
         );
         assert_eq!(resolve_h264_encoder_backend(H264EncoderBackend::Auto, &[]), None);
     }
@@ -1463,14 +1440,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn cedrus_probe_failure_falls_back_to_cpu_encoder_and_backend() {
         let mut probe = FakeCedrusProbe::probe_fails();
         let (mut encoder, effective) =
             create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
 
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "probe failure must report a CPU effective backend, got {effective:?}"
         );
         assert!(effective.is_effective_backend());
@@ -1481,14 +1457,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn cedrus_construct_failure_falls_back_to_cpu_encoder_and_backend() {
         let mut probe = FakeCedrusProbe::construct_fails();
         let (mut encoder, effective) =
             create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
 
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "construct failure must report a CPU effective backend, got {effective:?}"
         );
         assert!(effective.is_effective_backend());
@@ -1499,14 +1474,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn cedrus_driver_caps_failure_falls_back_to_cpu_encoder_and_backend() {
         let mut probe = FakeCedrusProbe::caps_fail();
         let (mut encoder, effective) =
             create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
 
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "caps failure must report a CPU effective backend, got {effective:?}"
         );
         assert_eq!(probe.caps_calls, 1);
@@ -1515,14 +1489,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn cedrus_unsupported_contract_falls_back_to_cpu_encoder_and_backend() {
         let mut probe = FakeCedrusProbe::unsupported_contract();
         let (mut encoder, effective) =
             create_dashboard_h264_encoder_with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
 
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "an unsupported contract must report a CPU effective backend, got {effective:?}"
         );
         assert_eq!(probe.caps_calls, 1);
@@ -1726,11 +1699,7 @@ mod tests {
         assert_eq!(keyframe_cache_encoder_config(H264EncoderBackend::Auto, 30), None);
         assert_eq!(keyframe_cache_encoder_config(H264EncoderBackend::FutureHardware, 30), None);
 
-        for backend in [
-            H264EncoderBackend::X264,
-            H264EncoderBackend::OpenH264,
-            H264EncoderBackend::CedrusV4l2,
-        ] {
+        for backend in [H264EncoderBackend::Intra, H264EncoderBackend::CedrusV4l2] {
             assert!(backend.is_effective_backend());
             let config = keyframe_cache_encoder_config(backend, 30).unwrap();
             assert_eq!(config, format!("{}-carplay-v1:fps=30", backend.as_str()));
@@ -1739,12 +1708,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn factory_effective_backend_is_never_a_placeholder() {
         for requested in [
             H264EncoderBackend::Auto,
-            H264EncoderBackend::X264,
-            H264EncoderBackend::OpenH264,
+            H264EncoderBackend::Intra,
             H264EncoderBackend::CedrusV4l2,
             H264EncoderBackend::FutureHardware,
         ] {
@@ -1812,13 +1779,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "x264")]
     fn factory_future_hardware_request_yields_cpu_fallback_encoder() {
         let (mut encoder, effective) = create_dashboard_h264_encoder(320, 240, 30, H264EncoderBackend::FutureHardware).unwrap();
         assert_ne!(effective, H264EncoderBackend::FutureHardware);
         assert!(effective.is_effective_backend(), "future-hardware must never be effective");
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "fallback must construct a compiled CPU backend"
         );
 
@@ -2009,7 +1975,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn hardware_failure_fails_over_to_cpu_and_tears_down_before_next_lookup() {
         let device = FakeCedrusDevice::new();
         let mut probe = FakeCedrusProbe::available();
@@ -2025,7 +1990,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            matches!(fenced.effective_backend(), H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            fenced.effective_backend() == H264EncoderBackend::Intra,
             "a hardware failure must publish the CPU backend before the caller's next cache lookup"
         );
         assert_eq!(fenced.stream_generation(), 1, "the CPU stream is a new generation");
@@ -2070,7 +2035,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn header_failure_also_fences_to_cpu() {
         let device = FakeCedrusDevice::new();
         let mut probe = FakeCedrusProbe::available();
@@ -2080,10 +2044,7 @@ mod tests {
         let mut headers = BytesMut::new();
         fenced.get_headers(&mut headers).unwrap();
         assert_eq!(annexb_nal_types(&headers), vec![7, 8], "only CPU SPS/PPS are returned");
-        assert!(matches!(
-            fenced.effective_backend(),
-            H264EncoderBackend::X264 | H264EncoderBackend::OpenH264
-        ));
+        assert!(fenced.effective_backend() == H264EncoderBackend::Intra);
         assert_eq!(fenced.stream_generation(), 1);
         assert_eq!(
             device
@@ -2102,7 +2063,7 @@ mod tests {
             height: 240,
             fps: 30,
             encoder: Some(Box::new(MockH264Encoder::failing(320, 240, 30))),
-            effective_backend: H264EncoderBackend::X264,
+            effective_backend: H264EncoderBackend::Intra,
             stream_generation: 7,
         };
         let mut out = BytesMut::new();
@@ -2110,7 +2071,7 @@ mod tests {
             fenced.update_rgba(&vec![0u8; 320 * 240 * 4], &mut out),
             Err(H264FrameBufferError::MockEncoder(_))
         ));
-        assert_eq!(fenced.effective_backend(), H264EncoderBackend::X264);
+        assert_eq!(fenced.effective_backend(), H264EncoderBackend::Intra);
         assert_eq!(fenced.stream_generation(), 7, "a CPU failure must not bump the stream generation");
     }
 
@@ -2150,7 +2111,6 @@ mod tests {
     /// the input. This is the deterministic offline stand-in for the dashboard
     /// decoder; it makes no hardware claim.
     #[test]
-    #[cfg(feature = "x264")]
     fn cpu_fallback_output_decodes_in_a_fresh_decoder_per_frame() {
         use openh264::decoder::Decoder;
         use openh264::formats::YUVSource;
@@ -2159,7 +2119,7 @@ mod tests {
         let (mut encoder, effective) =
             create_dashboard_h264_encoder(width as i32, height as i32, 30, H264EncoderBackend::FutureHardware).unwrap();
         assert!(
-            matches!(effective, H264EncoderBackend::X264 | H264EncoderBackend::OpenH264),
+            effective == H264EncoderBackend::Intra,
             "the offline fallback must construct a compiled CPU backend, got {effective:?}"
         );
 
@@ -2241,9 +2201,8 @@ mod tests {
     /// stream generation, so a keyframe cache entry written for the hardware
     /// stream (or another fps) is stale before the caller's next lookup.
     #[test]
-    #[cfg(any(feature = "x264", feature = "openh264"))]
     fn hardware_failover_invalidates_stale_keyframe_cache_keys() {
-        use crate::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
+        use catplay_cache::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
 
         let cache_path = std::env::temp_dir().join(format!(
             "catplay-fenced-keyframe-cache-{}-{}",
@@ -2287,10 +2246,7 @@ mod tests {
         fenced
             .update_rgba(&vec![0x42; 320 * 240 * 4], &mut out)
             .unwrap();
-        assert!(matches!(
-            fenced.effective_backend(),
-            H264EncoderBackend::X264 | H264EncoderBackend::OpenH264
-        ));
+        assert!(fenced.effective_backend() == H264EncoderBackend::Intra);
         assert_eq!(fenced.stream_generation(), 1);
 
         // ...so the hardware-era key is stale before the next cache lookup.

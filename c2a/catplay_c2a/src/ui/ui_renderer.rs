@@ -4,10 +4,11 @@ use std::{
 };
 
 use bytes::BytesMut;
+use catplay_cache::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
 use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts};
 use catplay_fb::{
-    AnnexBError, Canvas, DashboardH264Encoder, H264Encoder, H264EncoderBackend, H264FrameBufferError, KeyframeCacheEntry,
-    KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey, RenderError, Renderer, split_annexb_nals,
+    AnnexBError, Canvas, DashboardH264Encoder, H264Encoder, H264EncoderBackend, H264FrameBufferError, RenderError, Renderer,
+    split_annexb_nals,
 };
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
@@ -20,7 +21,6 @@ pub struct UiRenderer {
     fps: u32,
     dpi: f32,
     fb: Renderer,
-    h264: Option<DashboardH264Encoder>,
     encoder_backend: H264EncoderBackend,
     headers: BytesMut,
     last_state: UiState,
@@ -42,8 +42,6 @@ pub enum UiError {
 pub type UiResult<T> = Result<T, UiError>;
 
 impl UiRenderer {
-    const RELEASE_ENCODER_MEMORY: bool = true;
-
     pub fn new(width: i32, height: i32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> UiResult<Self> {
         // Pre-resolve the effective backend so keyframe-cache lookups made
         // before the first encode use the same backend name that a
@@ -57,18 +55,11 @@ impl UiRenderer {
             fps,
             dpi,
             fb: Renderer::new(width, height, dpi),
-            h264: None,
             encoder_backend,
             last_state: UiState::Hidden,
             headers: BytesMut::new(),
             persist_dir,
         })
-    }
-
-    fn release_encoder(&mut self) {
-        if Self::RELEASE_ENCODER_MEMORY {
-            self.h264.take();
-        }
     }
 
     fn render_framebuffer(&mut self, state: UiState, reset: bool) -> UiResult<()> {
@@ -99,21 +90,17 @@ impl UiRenderer {
 
     fn encode(&mut self) -> UiResult<BytesMut> {
         let mut out = BytesMut::new();
-        // Lazy-init encoder through the selection interface (`Auto` resolves
-        // to the preferred CPU backend, preserving the x264 fallback).
-        if self.h264.is_none() {
-            let (encoder, effective_backend) =
-                catplay_fb::create_dashboard_h264_encoder(self.width, self.height, self.fps as _, H264EncoderBackend::Auto)?;
-            self.encoder_backend = effective_backend;
-            self.h264.replace(encoder);
-        }
-        let h264 = self.h264.as_mut().unwrap();
+        // Build a fresh encoder per encode through the selection interface
+        // (`Auto` resolves to the preferred CPU backend, the `catplay_intra`
+        // encoder) and drop it afterwards, so no encoder memory is retained
+        // between UI frames. The effective backend feeds the keyframe cache key.
+        let (mut h264, effective_backend): (DashboardH264Encoder, _) =
+            catplay_fb::create_dashboard_h264_encoder(self.width, self.height, self.fps as _, H264EncoderBackend::Auto)?;
+        self.encoder_backend = effective_backend;
         h264.update_rgba(Canvas::as_rgba(self.fb.framebuffer()), &mut out)?;
 
         self.headers.clear();
         h264.get_headers(&mut self.headers)?;
-        // Release memory taken by encoder (X264 + YUV shadow buffer)
-        self.release_encoder();
         Ok(out)
     }
 
@@ -261,6 +248,7 @@ impl UiRenderer {
         self.render_and_encode_frame(self.last_state.clone(), latency, false)
     }
 
+    #[cfg(test)]
     pub fn export_img_to_disk(&mut self, path: PathBuf) -> UiResult<()> {
         self.fb.export_to_disk(path)?;
         Ok(())
@@ -366,7 +354,7 @@ fn test_rendered_frame_can_be_serialized_by_transmitter() {
         )
         .unwrap();
 
-    assert!(!frame.data.is_empty(), "x264 must emit the first frame without requiring a flush");
+    assert!(!frame.data.is_empty(), "intra must emit the first frame without requiring a flush");
 
     ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new())
         .expect("renderer output must be accepted by the transmitter NAL serializer");

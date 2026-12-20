@@ -4,25 +4,24 @@ use crate::{
     common::{AirPlayFeature, AirPlayStatus},
     modes::ChangeModes,
     msg::{
-        AudioFormat, AudioType, CommandUpdateViewArea, DisplayFeature, ExtendedFeature, LimitedUIElement,
-        PrimaryInputDevice, StreamType,
+        AudioFormat, AudioType, CommandUpdateViewArea, DisplayFeature, ExtendedFeature, LimitedUIElement, PrimaryInputDevice, StreamType,
     },
     video::VideoViewRect,
 };
 use catplay_plist::{FlexBool, FlexU64, PlistByteArray, downcast_enum_to_legacy_u64, plist_struct};
-use serde::Deserialize;
+use catplay_plist::{Input, codec::Error};
 
 plist_struct! {
     pub struct InfoMessage {
         pub qualifier: Option<Vec<String>>,
-        #[serde(rename = "altScreenURLs")]
+        #[plist(rename = "altScreenURLs")]
         pub alt_screen_urls: Option<Vec<String>>,
     }
 }
 
 plist_struct! {
     pub struct InfoMessageTxtAirPlayResponse {
-        #[serde(rename = "txtAirPlay")]
+        #[plist(rename = "txtAirPlay")]
         pub txt_airplay: PlistByteArray,
     }
 }
@@ -35,29 +34,29 @@ plist_struct! {
     pub struct InfoMessageResponse {
         pub audio_formats: Vec<AudioFormatStruct>,
         pub audio_latencies: Vec<AudioLatency>,
-        #[serde(rename = "bluetoothIDs", default)]
+        #[plist(rename = "bluetoothIDs", default)]
         pub bluetooth_ids: Vec<String>,
-        #[serde(rename = "deviceID")]
+        #[plist(rename = "deviceID")]
         pub device_id: String,
         pub displays: Vec<Display>,
-        #[serde(default)]
+        #[plist(default)]
         pub extended_features: Vec<ExtendedFeature>,
         pub features: AirPlayFeature,
-        #[serde(default)]
+        #[plist(default)]
         pub firmware_revision: String,
-        #[serde(default)]
+        #[plist(default)]
         pub hardware_revision: String,
-        #[serde(default)]
+        #[plist(default)]
         pub hid_devices: Vec<HidDevice>,
-        #[serde(default)]
+        #[plist(default)]
         pub hid_languages: Vec<String>,
-        #[serde(default)]
+        #[plist(default)]
         pub keep_alive_low_power: bool,
-        #[serde(default)]
+        #[plist(default)]
         pub keep_alive_send_stats_as_body: bool,
-        #[serde(rename = "limitedUIElements", default)]
+        #[plist(rename = "limitedUIElements", default)]
         pub limited_ui_elements: Vec<LimitedUIElement>,
-        #[serde(rename = "limitedUI", default)]
+        #[plist(rename = "limitedUI", default)]
         pub limited_ui: FlexBool,
         pub manufacturer: String,
         pub model: String,
@@ -66,16 +65,16 @@ plist_struct! {
         pub name: String,
         pub night_mode: Option<FlexBool>,
         pub oem_icon: Option<PlistByteArray>,
-        #[serde(default)]
+        #[plist(default)]
         pub oem_icons: Vec<OemIcon>,
         pub oem_icon_label: Option<String>,
-        #[serde(default)]
+        #[plist(default)]
         pub oem_icon_visible: FlexBool,
-        #[serde(rename = "OSInfo")]
+        #[plist(rename = "OSInfo")]
         pub os_info: Option<String>,
         /// 1.0
         pub protocol_version: Option<String>,
-        #[serde(default)]
+        #[plist(default)]
         pub right_hand_drive: FlexBool,
         /// SDK version
         pub source_version: String,
@@ -97,25 +96,23 @@ plist_struct! {
     }
 }
 
-fn deserialize_audio_stream_type<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<StreamType, D::Error> {
-    let value = FlexU64::deserialize(deserializer)?;
-    StreamType::deserialize(serde::de::value::U64Deserializer::<D::Error>::new(*value))
+fn deserialize_audio_stream_type(input: Input<'_>) -> Result<StreamType, Error> {
+    let n = input.decode::<FlexU64>()?;
+    Input::value(&catplay_plist::Value::from(*n)).decode()
 }
 
-fn deserialize_optional_audio_stream_type<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<StreamType>, D::Error> {
-    Option::<FlexU64>::deserialize(deserializer)?
-        .map(|value| StreamType::deserialize(serde::de::value::U64Deserializer::<D::Error>::new(*value)))
-        .transpose()
+fn deserialize_optional_audio_stream_type(input: Input<'_>) -> Result<Option<StreamType>, Error> {
+    deserialize_audio_stream_type(input).map(Some)
 }
 
 plist_struct! {
     pub struct AudioFormatStruct {
-        #[serde(default, with = "downcast_enum_to_legacy_u64::option")]
+        #[plist(default, with = "downcast_enum_to_legacy_u64::option")]
         pub audio_input_formats: Option<AudioFormat>,
-        #[serde(default, with = "downcast_enum_to_legacy_u64::option")]
+        #[plist(default, with = "downcast_enum_to_legacy_u64::option")]
         pub audio_output_formats: Option<AudioFormat>,
-        #[serde(rename = "type")]
-        #[serde(deserialize_with = "deserialize_audio_stream_type")]
+        #[plist(rename = "type")]
+        #[plist(deserialize_with = "deserialize_audio_stream_type")]
         pub stream_type: StreamType,
         /// Absent in v210.81
         pub audio_type: Option<AudioType>
@@ -124,9 +121,9 @@ plist_struct! {
 
 plist_struct! {
     pub struct AudioLatency {
-        #[serde(rename = "type")]
+        #[plist(rename = "type")]
         /// Absent in v210.81
-        #[serde(default, deserialize_with = "deserialize_optional_audio_stream_type")]
+        #[plist(default, deserialize_with = "deserialize_optional_audio_stream_type")]
         pub stream_type: Option<StreamType>,
         pub audio_type: Option<AudioType>,
         pub sr: Option<FlexU64>,
@@ -140,9 +137,9 @@ plist_struct! {
 plist_struct! {
     pub struct Display {
         pub edid: Option<PlistByteArray>,
-        #[serde(default)]
+        #[plist(default)]
         pub features: DisplayFeature,
-        #[serde(rename = "maxFPS")]
+        #[plist(rename = "maxFPS")]
         pub max_fps: Option<u32>,
         pub height_pixels: u32,
         pub width_pixels: u32,
@@ -157,9 +154,9 @@ plist_struct! {
         /// For example "Instrument Cluster".
         pub properties: Option<Vec<String>>,
         /// Stream type used to drive this display (`AltScreen` for secondary displays).
-        #[serde(rename = "type")]
+        #[plist(rename = "type")]
         pub stream_type: Option<StreamType>,
-        #[serde(rename = "initialURL")]
+        #[plist(rename = "initialURL")]
         pub initial_url: Option<String>,
         pub zoom_factor: Option<f64>,
         /// Index into `view_areas` of the view area that is active when the session starts.
@@ -515,8 +512,7 @@ impl ViewAreaTransitionState {
             view_area_index: target as u32,
             animation_duration_millis: self.animation_duration_millis,
             adjacent_view_areas: Some(
-                self
-                    .declared_adjacency(target)
+                self.declared_adjacency(target)
                     .into_iter()
                     .map(|i| i as u32)
                     .collect(),
@@ -680,10 +676,8 @@ impl ViewArea {
             validate_even_positive("safe_area.width_pixels", safe.width_pixels, 2)?;
             validate_even_positive("safe_area.height_pixels", safe.height_pixels, 2)?;
             let origin_ok = safe.origin_x_pixels >= self.origin_x_pixels && safe.origin_y_pixels >= self.origin_y_pixels;
-            let end_ok = safe.origin_x_pixels.saturating_add(safe.width_pixels)
-                <= self.origin_x_pixels.saturating_add(self.width_pixels)
-                && safe.origin_y_pixels.saturating_add(safe.height_pixels)
-                    <= self.origin_y_pixels.saturating_add(self.height_pixels);
+            let end_ok = safe.origin_x_pixels.saturating_add(safe.width_pixels) <= self.origin_x_pixels.saturating_add(self.width_pixels)
+                && safe.origin_y_pixels.saturating_add(safe.height_pixels) <= self.origin_y_pixels.saturating_add(self.height_pixels);
             if !origin_ok || !end_ok {
                 return Err(ViewAreaValidationError::SafeAreaOutOfBounds);
             }
@@ -1110,10 +1104,7 @@ mod display_tests {
 
     fn sample_declaration() -> ViewAreaDeclaration {
         ViewAreaDeclaration {
-            view_areas: vec![
-                sample_view_area(1920, 720, 0, 0),
-                sample_view_area(1200, 720, 0, 0),
-            ],
+            view_areas: vec![sample_view_area(1920, 720, 0, 0), sample_view_area(1200, 720, 0, 0)],
             initial_view_area: 0,
             adjacent_view_areas: vec![1],
             view_area_transition_control: true,
@@ -1154,10 +1145,7 @@ mod display_tests {
             panic!("expected a dictionary");
         };
         assert_eq!(encoded.get("initialViewArea"), Some(&Value::from(0u64)));
-        assert_eq!(
-            encoded.get("adjacentViewAreas"),
-            Some(&Value::Array(vec![Value::from(1u64)]))
-        );
+        assert_eq!(encoded.get("adjacentViewAreas"), Some(&Value::Array(vec![Value::from(1u64)])));
         assert_eq!(encoded.get("viewAreaTransitionControl"), Some(&Value::Boolean(true)));
         let Some(Value::Array(areas)) = encoded.get("viewAreas") else {
             panic!("expected viewAreas array");
@@ -1168,7 +1156,9 @@ mod display_tests {
         assert_eq!(area0.get("heightPixels"), Some(&Value::from(720u64)));
         assert_eq!(area0.get("originXPixels"), Some(&Value::from(0u64)));
         assert_eq!(area0.get("originYPixels"), Some(&Value::from(0u64)));
-        let Some(Value::Dictionary(safe)) = area0.get("safeArea") else { panic!("safeArea") };
+        let Some(Value::Dictionary(safe)) = area0.get("safeArea") else {
+            panic!("safeArea")
+        };
         assert_eq!(safe.get("widthPixels"), Some(&Value::from(1920u64)));
     }
 
@@ -1177,26 +1167,53 @@ mod display_tests {
         let mut decl = sample_declaration();
         decl.view_areas[1].width_pixels = 1201; // odd width
         let err = decl.validate().unwrap_err();
-        assert!(matches!(err, ViewAreaValidationError::OddOrNegative { field: "width_pixels", value: 1201 }));
+        assert!(matches!(
+            err,
+            ViewAreaValidationError::OddOrNegative {
+                field: "width_pixels",
+                value: 1201
+            }
+        ));
     }
 
     #[test]
     fn view_area_validation_rejects_odd_origin_and_height() {
         let mut area = sample_view_area(1920, 720, 0, 0);
         area.origin_x_pixels = 1;
-        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "origin_x_pixels", .. }));
+        assert!(matches!(
+            area.validate().unwrap_err(),
+            ViewAreaValidationError::OddOrNegative {
+                field: "origin_x_pixels",
+                ..
+            }
+        ));
         let mut area = sample_view_area(1920, 720, 0, 0);
         area.height_pixels = 721;
-        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "height_pixels", .. }));
+        assert!(matches!(
+            area.validate().unwrap_err(),
+            ViewAreaValidationError::OddOrNegative {
+                field: "height_pixels",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn view_area_validation_rejects_zero_or_negative_dimensions() {
         let area = sample_view_area(0, 720, 0, 0);
-        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::ZeroOrTooSmall { field: "width_pixels", .. }));
+        assert!(matches!(
+            area.validate().unwrap_err(),
+            ViewAreaValidationError::ZeroOrTooSmall { field: "width_pixels", .. }
+        ));
         let mut area = sample_view_area(1920, -2, 0, 0);
         area.height_pixels = -2;
-        assert!(matches!(area.validate().unwrap_err(), ViewAreaValidationError::OddOrNegative { field: "height_pixels", .. }));
+        assert!(matches!(
+            area.validate().unwrap_err(),
+            ViewAreaValidationError::OddOrNegative {
+                field: "height_pixels",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1206,10 +1223,16 @@ mod display_tests {
         assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::InitialOutOfRange));
         let mut decl = sample_declaration();
         decl.adjacent_view_areas = vec![9];
-        assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::AdjacentOutOfRange(9)));
+        assert!(matches!(
+            decl.validate().unwrap_err(),
+            ViewAreaValidationError::AdjacentOutOfRange(9)
+        ));
         let mut decl = sample_declaration();
         decl.adjacent_view_areas = vec![0];
-        assert!(matches!(decl.validate().unwrap_err(), ViewAreaValidationError::AdjacentContainsInitial(0)));
+        assert!(matches!(
+            decl.validate().unwrap_err(),
+            ViewAreaValidationError::AdjacentContainsInitial(0)
+        ));
     }
 
     #[test]
@@ -1278,10 +1301,7 @@ mod display_tests {
         assert!(!decl.is_declared_adjacent(0));
 
         assert_eq!(decl.validate_switch_target(1, 0), Ok(()));
-        assert_eq!(
-            decl.validate_switch_target(2, 0),
-            Err(ViewAreaValidationError::TargetOutOfRange(2))
-        );
+        assert_eq!(decl.validate_switch_target(2, 0), Err(ViewAreaValidationError::TargetOutOfRange(2)));
         assert_eq!(
             decl.validate_switch_target(0, 0),
             Err(ViewAreaValidationError::TargetSameAsCurrent(0))
@@ -1626,16 +1646,15 @@ mod display_tests {
     }
 }
 
-
 plist_struct! {
     pub struct HidDevice {
-        #[serde(rename = "displayUUID")]
+        #[plist(rename = "displayUUID")]
         pub display_uuid: String,
         pub hid_country_code: Option<u16>,
         pub hid_descriptor: PlistByteArray,
-        #[serde(rename = "hidProductID")]
+        #[plist(rename = "hidProductID")]
         pub hid_product_id: Option<u32>,
-        #[serde(rename = "hidVendorID")]
+        #[plist(rename = "hidVendorID")]
         pub hid_vendor_id: Option<u16>,
         pub name: String,
         pub uuid: String,

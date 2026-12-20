@@ -3,13 +3,13 @@ use std::{mem, time::Instant};
 use bitflags::bitflags;
 use bytes::{Buf, BytesMut};
 use catplay_hap::aes::Aes128Ctr;
-use catplay_hap::cipher::HomeKitChaChaNonce;
+use catplay_hap::chacha::HomeKitChaChaNonce;
 #[cfg(not(test))]
-use catplay_hap::cipher::HomeKitCipher;
+use catplay_hap::chacha::HomeKitCipher;
 // Exercise the real prefetch path on the host too; production backend selection
 // is unchanged. Key derivation and direction still use the shared factory.
 #[cfg(test)]
-use catplay_hap::cipher::HomeKitCipherFast as HomeKitCipher;
+use catplay_hap::chacha::HomeKitCipherFast as HomeKitCipher;
 use catplay_tokio::{BytesMutUtil, Decoder, Encoder, EncoderComposite};
 use log::{debug, trace};
 
@@ -1305,8 +1305,7 @@ mod tests {
             avcc: AvccConfig {
                 nal_size_len: 4,
                 sps_pps: vec![
-                    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0x89, 0x8B,
-                    0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0x89, 0x8B, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
                 ],
             },
             video_latency: Duration::from_millis(1),

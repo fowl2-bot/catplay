@@ -21,7 +21,7 @@ plist_struct! {
 plist_struct! {
     pub struct CommandDisableBluetooth {
         /// MAC address of Bluetooth device to disable connectivity to (that is, the iOS device).
-        #[serde(rename = "deviceID")]
+        #[plist(rename = "deviceID")]
         pub device_id: String,
     }
 }
@@ -107,7 +107,7 @@ plist_struct! {
 plist_struct! {
     pub struct CommandSetLimitedUI {
         /// True if certain UI elements should be limited.
-        #[serde(rename = "limitedUI")]
+        #[plist(rename = "limitedUI")]
         pub limited_ui: bool,
     }
 }
@@ -120,7 +120,6 @@ plist_struct! {
         pub uuid: String
     }
 }
-
 
 // Phone -> receiver. Advisory request to select a pre-declared view area.
 // The receiver is the authority and answers with `updateViewArea`.
