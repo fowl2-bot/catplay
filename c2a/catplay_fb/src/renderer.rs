@@ -181,7 +181,7 @@ impl Renderer {
                     let right = rect.x.saturating_add(rect.w).min(width);
                     let bottom = rect.y.saturating_add(rect.h).min(height);
                     if right > x && bottom > y {
-                        let pixel = crate::canvas::rgba8_to_pixman_a8b8g8r8(*rgba);
+                        let pixel = rgba8_to_raster_pixel(*rgba);
                         for row in self
                             .fb
                             .as_rgba_u32()
@@ -283,4 +283,17 @@ impl Renderer {
     pub fn framebuffer(&mut self) -> &mut Surface {
         &mut self.fb
     }
+}
+
+/// Convert non-premultiplied RGBA (`r << 24 | g << 16 | b << 8 | a`) into the
+/// premultiplied little-endian pixel word used by the raster canvas.
+#[inline(always)]
+fn rgba8_to_raster_pixel(rgba: u32) -> u32 {
+    let r = ((rgba >> 24) & 0xFF) as u8;
+    let g = ((rgba >> 16) & 0xFF) as u8;
+    let b = ((rgba >> 8) & 0xFF) as u8;
+    let a = (rgba & 0xFF) as u8;
+
+    let premultiply = |channel: u8| (((channel as u16) * (a as u16) + 127) / 255) as u8;
+    u32::from_le_bytes([premultiply(r), premultiply(g), premultiply(b), a])
 }

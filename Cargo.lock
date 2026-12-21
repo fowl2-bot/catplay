@@ -656,6 +656,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytes",
+ "catplay_raster",
  "catplay_tracing",
  "catplay_tracing_macro",
  "crc32fast",
@@ -666,7 +667,6 @@ dependencies = [
  "log",
  "openh264",
  "openh264-sys2",
- "pixman",
  "thiserror 2.0.18",
  "turbojpeg",
  "x264-sys",
@@ -888,6 +888,13 @@ dependencies = [
  "serde_with",
  "thiserror 2.0.18",
  "time",
+]
+
+[[package]]
+name = "catplay_raster"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2963,23 +2970,6 @@ dependencies = [
  "fastrand",
  "futures-io",
 ]
-
-[[package]]
-name = "pixman"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cea217d496c19ac0a8e502b37078e1f683d16344adee9eb247a5d57c165e1edf"
-dependencies = [
- "paste",
- "pixman-sys",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "pixman-sys"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1a0483e89e81d7915defe83c51f23f6800594d64f6f4a21253ce87fd8444ada"
 
 [[package]]
 name = "pkcs8"
