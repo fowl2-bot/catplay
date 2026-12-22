@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2981-7r3w33`
-(checkout `chk-2948-g9h827`), branch `orch/ws-2981-7r3w33`, based on `main` =
-`9d16d6227ace12bd4a535b50ae102c08ee0adfe0` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2982-bfcqhc`
+(checkout `chk-2949-jqxjbk`), branch `orch/ws-2982-bfcqhc`, based on `main` =
+`0b832a92cb900bff4a03049af8ff75f795f3b943` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `9d16d6227ace12bd4a535b50ae102c08ee0adfe0` |
+| `refs/heads/main` (hub and local) | commit | `0b832a92cb900bff4a03049af8ff75f795f3b943` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -25,6 +25,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/nv12-compose` | commit | `72aa1f2eb9165ebdbd2593cf121d7a327f5fcd8f` |
 | hub `upstream-contrib/hid-multi` | commit | `19ada07f58f3963b1ad9d47bff4ac0aba4d867bc` |
 | hub `upstream-contrib/ncm-ntb` | commit | `9086e4877ca8269dd3c0606338ba15037edf6fc7` |
+| hub `upstream-contrib/bonjour-portable` | commit | `ec358da2eef600b68e0a0e575f9a7d1eb22a12c3` |
 
 ## Verified facts
 
@@ -43,10 +44,11 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`9d16d622`) is the tip after Orch PR #893 rev1 merged; it
-  follows PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887 (`c23adb08`),
-  the STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1
-  (`1c022790`).
+- Current `main` (`0b832a92`) is the tip after Orch PR #894 rev2 merged
+  (STATUS refresh recording the NCM/NTB ref); it follows PR #893
+  (`9d16d622`), PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887
+  (`c23adb08`), the STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and
+  PR #879 rev1 (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -133,6 +135,35 @@ GitHub Actions) are recorded in PR #879.
   commit; re-review of the tip: approve with non-blocking notes (all code
   findings resolved; remaining notes are submission-time authorship and
   crate placement).
+- **Portable mDNS backend** -- `upstream-contrib/bonjour-portable` =
+  `ec358da2`, parent `bcbc40e1`. Replaces the concrete Linux raw backend of
+  `catplay_bonjour` with a `MdnsBackend` abstraction and adds a portable
+  `mdns-sd` 0.22 backend pinned to one exact adapter (name/id, non-zero
+  per-family interface index, family-matched addresses, no wildcard
+  fallback). Registration state is exposed as a watch token
+  (Pending/Active/Failed/Closed) and reannounce reports
+  Reannounced/Unsupported/NotActive; adapter identity changes disable the
+  backend; the mdns-sd daemon is explicitly shut down (0.22 has no `Drop`)
+  on partial init, disable and last-owner drop. Linux keeps the raw
+  SO_BINDTODEVICE/netlink default; `CATPLAY_BONJOUR_BACKEND` selects
+  `mdns-sd` or `raw`. 10 files, +2531/-165 including `Cargo.lock`.
+  Verified: standalone crate slice (catplay_bonjour + catplay_tracing)
+  `cargo test --offline` -> 26 passed, 1 pre-existing hardware test failed
+  (`test_wifi_register`, needs a real wlan0), 1 ignored (operator
+  socket-count gate); `cargo check --offline --target
+  x86_64-pc-windows-msvc` clean; `cargo check --no-default-features` clean;
+  `rustfmt --check` clean; clippy leaves only pre-existing warnings. The
+  merged `Cargo.lock` was validated with `cargo check -p catplay_bonjour
+  --locked` on an archived copy of the tree (a local boml stub only
+  bypasses the known missing offline index entry). A full workspace build
+  at the upstream base is not possible offline here (`boml 2.0.1`, same
+  limit as the other slices). Independent review by a fresh-context
+  reviewer: request-changes on `f13063aa` (raw event bridge stopped after
+  the first event with no receiver; missing lockfile), then approve on
+  `6be365da` after both blocking findings and the actionable notes were
+  fixed; `ec358da2` unregisters the residual stale daemon entry. Remaining
+  non-blocking notes: no e2e test for the portable browse path, escaped
+  DNS-SD instance names, and the bounded blocking daemon shutdown.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -144,10 +175,10 @@ No upstream submission or push has been made for any of these refs.
   IDR-only headers fixture, post-failover NAL shape assertion).
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
-- Continue subsystem slices from the local delta inventory. The HID slice
-  and the NCM/NTB offline model (both above) are prepared after the v0.40
-  integration; the `catplay_bonjour` portable backend is the next sizable
-  candidate.
+- Continue subsystem slices from the local delta inventory. The HID slice,
+  the NCM/NTB offline model and the `catplay_bonjour` portable backend are
+  prepared after the v0.40 integration; the next candidate is the Windows
+  native DNS-SD backend and its adapter policy from the same delta.
 
 ## Hard gates (unchanged)
 
