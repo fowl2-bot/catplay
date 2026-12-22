@@ -18,9 +18,9 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
 | `upstreaming/v0.37.0` | commit | `ac385d9f8501a33876a6e298d8b4d7c3bffa9262` |
 | `upstreaming/v0.38.0` | commit | `526b90f066196d43fb83dee5a8b8c8ebacded998` (tip) |
-| `refs/research/upstream/catplay-v0.35.0` | commit | `7ff35ac9d3552902ae5a9470db35eb7440a11751` |
-| `refs/research/upstream/catplay-v0.36.0` | commit | `fe669bb47eeedcd6cb9e978f69d6257dc921d805` |
-| `refs/research/upstream/catplay-v0.37.0` | commit | `52f4512f58db3179f395ee7603ba26357457b9dd` |
+| `refs/research/upstream/catplay-v0.35.0` | tag | `7ff35ac9d3552902ae5a9470db35eb7440a11751` -> commit `318bc03ca0b50ec3fd823e6b271fe816abe9e4b2` |
+| `refs/research/upstream/catplay-v0.36.0` | tag | `fe669bb47eeedcd6cb9e978f69d6257dc921d805` -> commit `df4719140de7b59a0071f5b9cd36188b07d34a58` |
+| `refs/research/upstream/catplay-v0.37.0` | tag | `52f4512f58db3179f395ee7603ba26357457b9dd` -> commit `ba5e8fc58922a7aac00273c1e5ec915afa4273e6` |
 | hub `upstream-contrib/annexb` = `contrib/annexb` | commit | `292fff5f9854c0014f3b61560f333d563bc0548b` |
 | hub `upstream-contrib/nv12-compose` | commit | `72aa1f2eb9165ebdbd2593cf121d7a327f5fcd8f` |
 
@@ -30,14 +30,17 @@ push/submission, no hardware/live actions, no network fetch in this slice.
   `git merge-base main bcbc40e1` returns `bcbc40e1`.
 - The v0.38/v0.39 -> v0.40.0 band `f348f3d1..bcbc40e1` is
   `415 files changed, 69451 insertions(+), 41385 deletions(-)`.
-- Local delta over the same base (`46455a9e`): 957 files changed; upstream
-  changed 415; 28 files overlap, and every one was explicitly resolved in the
-  integration commit `34ac1614`.
+- Local delta `f348f3d1..46455a9e` (local tip): 957 files changed; the
+  upstream band `f348f3d1..bcbc40e1` changed 415; 28 files overlap. 27 of the
+  overlapping files appear in `34ac1614`'s first-parent diff;
+  `carplay/catplay_carplay/Cargo.toml` does not (the merge kept first-parent
+  content).
 - `34ac1614851f1afe72cfab0a93fd904cc843ade7` has first parent
   `46455a9e219fb18748bf4bae0c4d718eae9d4783` (#869 head) and second parent
   `bcbc40e1` (v0.40.0). It is an ancestor of `main`.
-- #869 is contained in `main` through `34ac1614`'s first parent and must not
-  merge independently (it would fast-forward main to the v0.38 stack tip).
+- #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
+  is already an ancestor of `main`, so merging #869 now would be a no-op; it
+  must not be merged independently.
 - Current `main` (`b7b8b9bc`) is the tip after Orch PR #879 rev1
   (`1c022790`) and PR #883 merged.
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
