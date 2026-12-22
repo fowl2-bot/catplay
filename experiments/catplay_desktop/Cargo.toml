@@ -16,6 +16,9 @@ native-window = ["dep:x11-dl"]
 [dependencies]
 catplay_hid = { path = "../../carplay/catplay_hid" }
 serde_json = "1.0.154"
+# Exact pin: this package is a path dependency of catplay_carplay_rx_gadget,
+# so it forces the root workspace lock to openh264 0.9.9. catplay_intra's
+# tiled PNG goldens are generated with 0.9.9's corrected BT.601 conversion.
 openh264 = { version = "=0.9.9", optional = true }
 cpal = { version = "=0.16.0", optional = true }
 libc = "0.2"

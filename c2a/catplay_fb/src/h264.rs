@@ -1030,23 +1030,11 @@ mod tests {
     use super::*;
 
     fn annexb_nal_types(data: &[u8]) -> Vec<u8> {
-        let mut types = Vec::new();
-        let mut offset = 0;
-        while offset + 3 <= data.len() {
-            let prefix_len = if data[offset..].starts_with(&[0, 0, 0, 1]) {
-                4
-            } else if data[offset..].starts_with(&[0, 0, 1]) {
-                3
-            } else {
-                offset += 1;
-                continue;
-            };
-            let header = data[offset + prefix_len];
-            assert_eq!(header & 0x80, 0, "forbidden_zero_bit must be 0");
-            types.push(header & 0x1f);
-            offset += prefix_len + 1;
-        }
-        types
+        crate::split_annexb_nals(data)
+            .expect("test bitstream must be valid Annex-B")
+            .iter()
+            .map(|nal| nal.nal_type())
+            .collect()
     }
 
     /// Default driver report for a 320x240 RGBA stream that satisfies the

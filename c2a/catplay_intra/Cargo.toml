@@ -12,4 +12,8 @@ thiserror = "2.0.18"
 [dev-dependencies]
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 insta = "1.44.3"
-openh264 = "0.9.3"
+# Exact: the tiled PNG goldens are generated with 0.9.9's corrected BT.601
+# YUV->RGB conversion (0.9.3 used a wrong green coefficient). The workspace
+# lock resolves 0.9.9 because catplay_carplay_rx_gadget depends on
+# experiments/catplay_desktop, which pins openh264 exactly.
+openh264 = "=0.9.9"
