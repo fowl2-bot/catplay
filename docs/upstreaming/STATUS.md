@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot taken 2026-12-22T18:31Z from Orch workspace `ws-2978-rbthg2`
-(checkout `chk-2945-eyh857`), branch `orch/ws-2978-rbthg2`, based on `main` =
-`b8c4792735c970cc35022aa0ce6d63e2dbe8279d` (local hub `dawnha`). Tracking
+Snapshot taken 2026-12-22T18:55Z from Orch workspace `ws-2980-878mmh`
+(checkout `chk-2947-yt5qzw`), branch `orch/ws-2980-878mmh`, based on `main` =
+`f9723d524146bc7d98ff62b2b0ec8a03ff180d9b` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `b8c4792735c970cc35022aa0ce6d63e2dbe8279d` |
+| `refs/heads/main` (hub and local) | commit | `f9723d524146bc7d98ff62b2b0ec8a03ff180d9b` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -23,6 +23,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | `refs/research/upstream/catplay-v0.37.0` | tag | `52f4512f58db3179f395ee7603ba26357457b9dd` -> commit `ba5e8fc58922a7aac00273c1e5ec915afa4273e6` |
 | hub `upstream-contrib/annexb` = `contrib/annexb` | commit | `292fff5f9854c0014f3b61560f333d563bc0548b` |
 | hub `upstream-contrib/nv12-compose` | commit | `72aa1f2eb9165ebdbd2593cf121d7a327f5fcd8f` |
+| hub `upstream-contrib/hid-multi` | commit | `19ada07f58f3963b1ad9d47bff4ac0aba4d867bc` |
 
 ## Verified facts
 
@@ -41,8 +42,9 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`b8c47927`) is the tip after Orch PR #891 rev1 merged; it
-  follows PR #879 rev1 (`1c022790`) and PR #883.
+- Current `main` (`f9723d52`) is the tip after Orch PR #892 rev1 merged; it
+  follows PR #891 (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh
+  `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -93,8 +95,25 @@ GitHub Actions) are recorded in PR #879.
   upstream `catplay_c2a` requires `boml 2.0.1`, which is absent from the cargo
   cache. `main`'s older `nv12_composition` module is not yet reconciled with
   this ref.
+- **HID multi-contact + media routing** -- `upstream-contrib/hid-multi` =
+  `19ada07f`, parent `bcbc40e1`. Extends the dependency-free `catplay_hid`
+  surface with `TouchScreenMultiReport` (two fixed transducer slots with
+  independent release, and a 141-byte descriptor wrapping two 48-bit finger
+  collections in one application collection, each with an explicit 0..1
+  transducer-index range) and `MediaTransportControl` routing onto the
+  existing `MediaButton` reports with explicit `Unsupported` results. 3
+  files, +265. Verified on the upstream base: `rustc --edition 2024
+  --test` -> 11 passed (2 multi-touch, 5 media routing, 4 existing);
+  standalone crate copy `cargo test` -> 11 passed; `rustfmt --check` clean.
+  A full workspace `cargo test -p catplay_hid` at the upstream base is not
+  possible offline here for the same `boml 2.0.1` reason. Independently
+  reviewed by a fresh-context reviewer: approve on `5268f099`; its
+  non-blocking descriptor findings were fixed and re-reviewed (approve on
+  `118ac529`, N1/N2 resolved), and the final range-pinning assertion was
+  checked on `19ada07f` (approve, N4 resolved). N3 (fixed offsets derived
+  from `touch_single`'s layout) remains a documented non-blocking note.
 
-No upstream submission or push has been made for either ref.
+No upstream submission or push has been made for any of these refs.
 
 ## Remaining work (tracked on #1064)
 
@@ -104,7 +123,10 @@ No upstream submission or push has been made for either ref.
   IDR-only headers fixture, post-failover NAL shape assertion).
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
-- Continue subsystem slices from the local delta inventory.
+- Continue subsystem slices from the local delta inventory. The HID slice
+  (above) is the first one prepared after the v0.40 integration; the
+  `catplay_bonjour` portable backend and the NCM/NTB offline model are the
+  next sizable candidates.
 
 ## Hard gates (unchanged)
 
