@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2987-wq0seh`
-(checkout `chk-2954-sgj3sn`), branch `orch/ws-2987-wq0seh`, based on `main` =
-`8d1c8374c22238831b223f8eaba577ef4053a9c1` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2988-5ehe9j`
+(checkout `chk-2955-r5adt3`), branch `orch/ws-2988-5ehe9j`, based on `main` =
+`62b67b153e1ba2bcaf186eddaf3c69dcc01cc7bd` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `8d1c8374c22238831b223f8eaba577ef4053a9c1` |
+| `refs/heads/main` (hub and local) | commit | `62b67b153e1ba2bcaf186eddaf3c69dcc01cc7bd` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -29,6 +29,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/windows-dnssd` | commit | `d1811a8f290cf34113cf9e6c4537019a96673a25` (parent `ec358da2`) |
 | hub `upstream-contrib/netif` | commit | `111e328226fbdb786e776f7b16390522b78705e1` (parent `bcbc40e1`) |
 | hub `upstream-contrib/mfi` | commit | `3a64bfb768e023ed52b5a5978d9ed999192521cc` (parent `bcbc40e1`) |
+| hub `upstream-contrib/tracing-portable` | commit | `40a0e334756e92bf107514295627a9404d6b939e` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -47,12 +48,12 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`8d1c8374`) is the tip after Orch PR #897 rev1 merged
-  (STATUS refresh recording the netif ref); it follows PR #896 (`bcaaee0d`),
-  PR #895 (`c34cb205`), PR #894 (`0b832a92`), PR #893 (`9d16d622`),
-  PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887 (`c23adb08`), the
-  STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1
-  (`1c022790`).
+- Current `main` (`62b67b15`) is the tip after Orch PR #898 rev1 merged
+  (STATUS refresh recording the mfi ref); it follows PR #897 (`8d1c8374`),
+  PR #896 (`bcaaee0d`), PR #895 (`c34cb205`), PR #894 (`0b832a92`), PR #893
+  (`9d16d622`), PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887
+  (`c23adb08`), the STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and
+  PR #879 rev1 (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -254,6 +255,29 @@ GitHub Actions) are recorded in PR #879.
   differ (65535 vs 1024), multi-address name selection can pick different
   families on each side, `bind` does not expose the ephemeral port, and
   the timeout/accept-limit/zero-length framing paths lack direct tests.
+
+- **Cross-platform tracing worker** -- `upstream-contrib/tracing-portable` =
+  `40a0e334756e92bf107514295627a9404d6b939e`, parent `bcbc40e1`. Gates the
+  Linux-only thread-naming (`pthread_setname_np`/`pthread_self`) and
+  low-priority (`SYS_gettid` + `setpriority`) blocks in
+  `catplay_tracing::lowprio_queue` on `target_os = "linux"` (named no-op
+  elsewhere), and moves `libc` to a Linux-only target dependency; no API
+  change. 2 files, +21/-13. Verified offline: host `cargo test` -> 8 passed;
+  `cargo check` for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`
+  succeeds while the parent fails with 7 errors each (missing
+  `pthread_setname_np`, `pthread_self`, `syscall`, `SYS_gettid`, `id_t`,
+  `setpriority`, `PRIO_PROCESS`); `libc` is absent from the Windows
+  dependency graph (present on Linux); `cargo check` for
+  `aarch64-unknown-linux-musl` and `--no-default-features` passes;
+  `RUSTFLAGS=-D warnings` and clippy are clean; `rustfmt --check` is clean
+  with the repository config. `Cargo.lock` needs no change. Independent
+  review by a fresh-context reviewer: approve at `2d4c6550` with
+  non-blocking notes (commit-message error count, rustfmt width, libc
+  gating); the notes were fixed and the amended `40a0e334` was re-reviewed:
+  approve, no blocking findings. Remaining non-blocking notes: thread naming
+  is a no-op outside Linux (`std::thread::Builder::name` would be portable
+  and could remove the pthread call), and `syn` is a pre-existing unused
+  dependency.
 
 No upstream submission or push has been made for any of these refs.
 
