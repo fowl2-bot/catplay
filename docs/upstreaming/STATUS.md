@@ -1,8 +1,9 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot taken 2026-12-19 from Orch workspace `ws-2798-7c1ty1` (checkout
-`chk-2766-e61pmg`), branch `orch/ws-2798-7c1ty1`, based on `main` =
-`63562fc3dc5e182d006e4dafe88aecadb28e1928`. Tracking issue: Orch #1050.
+Snapshot taken 2026-12-22T15:37Z from Orch workspace `ws-2965-kv953x`
+(checkout `chk-2932-cmpq8z`), branch `orch/ws-2965-kv953x`, based on `main` =
+`b7b8b9bc0e26141cb08f36bfe1734fba250f75a0` (local hub `dawnha`). Tracking
+issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
 push/submission, no hardware/live actions, no network fetch in this slice.
@@ -11,102 +12,100 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` | commit | `63562fc3dc5e182d006e4dafe88aecadb28e1928` |
+| `refs/heads/main` (hub and local) | commit | `b7b8b9bc0e26141cb08f36bfe1734fba250f75a0` |
+| `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
+| upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
 | `upstreaming/v0.37.0` | commit | `ac385d9f8501a33876a6e298d8b4d7c3bffa9262` |
 | `upstreaming/v0.38.0` | commit | `526b90f066196d43fb83dee5a8b8c8ebacded998` (tip) |
-| `refs/research/upstream/catplay-v0.35.0` | tag `7ff35ac9` | `318bc03ca0b50ec3fd823e6b271fe816abe9e4b2` |
-| `refs/research/upstream/catplay-v0.36.0` | tag `fe669bb4` | `df4719140de7b59a0071f5b9cd36188b07d34a58` |
-| `refs/research/upstream/catplay-v0.37.0` | tag `52f4512f` | `ba5e8fc58922a7aac00273c1e5ec915afa4273e6` |
-| upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` (merged in tip) |
-| upstream v0.40.0 | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` -- **ABSENT locally** |
+| `refs/research/upstream/catplay-v0.35.0` | commit | `7ff35ac9d3552902ae5a9470db35eb7440a11751` |
+| `refs/research/upstream/catplay-v0.36.0` | commit | `fe669bb47eeedcd6cb9e978f69d6257dc921d805` |
+| `refs/research/upstream/catplay-v0.37.0` | commit | `52f4512f58db3179f395ee7603ba26357457b9dd` |
+| hub `upstream-contrib/annexb` = `contrib/annexb` | commit | `292fff5f9854c0014f3b61560f333d563bc0548b` |
+| hub `upstream-contrib/nv12-compose` | commit | `72aa1f2eb9165ebdbd2593cf121d7a327f5fcd8f` |
 
 ## Verified facts
 
-- `main` is an ancestor of `upstreaming/v0.38.0`; `git merge-tree --write-tree
-  main upstreaming/v0.38.0` exits 0 with tree
-  `2f5820faa56b4bb58f20b99c103d26659a686974` (= stack tip tree). Current `main`
-  and the stack tip do not conflict.
-- The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git` (local
-  hub). No `upstream` remote is configured.
-- Research tags exist only for v0.35.0, v0.36.0 and v0.37.0. There are no
-  `v0.38.0`/`v0.39.0`/`v0.40.0` tags or research refs.
-- `f348f3d1` (v0.38.0 = v0.39.0) is the newest upstream object available
-  locally; it is already merged at the stack tip.
-- `bcbc40e1` (v0.40.0) is not reachable and has no local object:
-  `git rev-parse --verify bcbc40e1^{commit}` fails. This slice does **not**
-  fetch it.
+- v0.40.0 is present locally and is an ancestor of `main`:
+  `git merge-base main bcbc40e1` returns `bcbc40e1`.
+- The v0.38/v0.39 -> v0.40.0 band `f348f3d1..bcbc40e1` is
+  `415 files changed, 69451 insertions(+), 41385 deletions(-)`.
+- Local delta over the same base (`46455a9e`): 957 files changed; upstream
+  changed 415; 28 files overlap, and every one was explicitly resolved in the
+  integration commit `34ac1614`.
+- `34ac1614851f1afe72cfab0a93fd904cc843ade7` has first parent
+  `46455a9e219fb18748bf4bae0c4d718eae9d4783` (#869 head) and second parent
+  `bcbc40e1` (v0.40.0). It is an ancestor of `main`.
+- #869 is contained in `main` through `34ac1614`'s first parent and must not
+  merge independently (it would fast-forward main to the v0.38 stack tip).
+- Current `main` (`b7b8b9bc`) is the tip after Orch PR #879 rev1
+  (`1c022790`) and PR #883 merged.
+- The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
+  (local hub). No `upstream` remote is configured.
+- Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
+  v0.38.0/v0.39.0/v0.40.0 tags.
 
-## Gap / blocker
+## Modify/delete triage outcomes (v0.40 integration)
 
-The next upstream delta (v0.38.0/v0.39.0 -> v0.40.0) cannot be inspected
-offline. The last authoritative measurement of it was a read-only network probe
-(issue #1050 comment #4886, base `8002187a`): 23 commits, 415 files,
-+69,451/-41,385, 21 conflicts (18 content + 3 modify/delete). That count must be
-recomputed against the current tip `526b90f0` before any replay. The expected
-merge-base once v0.40.0 is pinned is `f348f3d1` (needs confirmation, since the
-v0.40.0 ancestry is not verifiable offline).
+Recorded and reviewed in Orch PR #879 (merged as `1c022790`).
 
-## Modify/delete triage dossiers (local evidence; decision pending v0.40 objects)
+1. `c2a/catplay_fb/src/h264.rs` -- **kept**. Upstream deleted a much smaller
+   encoder API; the local file is larger and was adapted to the upstream
+   intra-encoder contract. Dedup against the shared
+   `catplay_encoder::H264Encoder` remains open (see below).
+2. `core/catplay_hap/src/ring_sha512.rs` -- **upstream deletion accepted**;
+   absent from `main`.
+3. `core/catplay_hap/src/srp/allocated.rs` -- **upstream deletion accepted**;
+   absent from `main`.
 
-All three paths have **identical blobs at `main` and at the stack tip**, so the
-decision applies to the stack as-is. Upstream is reported (#4886 probe) to
-delete all three in the v0.40.0 band.
+## Snapshot resolution
 
-1. `c2a/catplay_fb/src/h264.rs` -- local blob `914b6735`.
-   Local-only growth: +2340 lines over 5 commits (`41926e05`, `c3b77f7b`,
-   `428f307b`, `ab3270a5`, `8135275f`; PRs #811/#1041), 47 `#[test]`s,
-   re-exported by `lib.rs` (`pub use h264::*`), x264/openh264 backends behind
-   Cargo features (default includes `x264`). Upstream deletion is of a much
-   smaller encoder API. Working assumption: keep local and adapt to the new
-   intra-encoder contract; requires the upstream contract to decide.
-2. `core/catplay_hap/src/ring_sha512.rs` -- local blob `7a6857f0`.
-   Local diff (+23/-2, commit `41396e70`): stable `digest` imports plus a FIPS
-   180-4 SHA-512("abc") split-update known-vector test
-   (`sha512_known_vector_split_update`). Accepting upstream deletion is only
-   safe if the replacement HAP path keeps equivalent SHA-512/HMAC vector
-   coverage.
-3. `core/catplay_hap/src/srp/allocated.rs` -- local blob `0dc28157`.
-   Local diff (+3/-2, from the v0.35.0 merge `4c5268b9`, preserving #480):
-   Windows always selects the Rust SRP backend even with `feature = "openssl"`
-   (`not(all(feature = "openssl", not(windows)))` for `srp_crate`;
-   `feature = "openssl", not(windows)` for `srp_openssl`). Accepting upstream
-   deletion is only safe if the replacement SRP path keeps that Windows
-   selection.
+`catplay_intra tiled_pattern_decodes_to_png_snapshots` failed under the locked
+openh264 0.9.9 while the goldens were made with 0.9.3. Raw I420 decode was
+byte-identical between 0.9.3 and 0.9.9 for all seven tiled configurations; only
+the YUV->RGB conversion differed (0.9.3 used an incorrect BT.601 green
+coefficient, fixed in 0.9.9). Against a reference BT.601 limited-range
+conversion, 0.9.9 has mean abs error 0.016-0.017 (max 1) versus 1.85-1.86
+(max 10) for 0.9.3. The old goldens encoded the 0.9.3 bug; PNGs were
+regenerated under the locked 0.9.9 without any source change. Full evidence is
+in the PR #879 body.
 
-## Slice plan for the next increment
+Affected tests on the integration: `catplay_intra` 43 passed;
+`catplay_fb` 81+6+6 passed. Exclusions (full-workspace run, device access,
+GitHub Actions) are recorded in PR #879.
 
-- **S0 (blocked on operator approval; network)** -- pin v0.40.0 objects into a
-  research ref, touching no shared branch and pushing nothing:
-  `git fetch <approved upstream/bundle> refs/tags/v0.40.0:refs/research/upstream/catplay-v0.40.0`
-  then record `git rev-parse refs/research/upstream/catplay-v0.40.0^{}` (expect
-  `bcbc40e1...`). If the operator prefers no hub mutation, pin in a scratch
-  clone with `GIT_ALTERNATE_OBJECT_DIRECTORIES` pointing at the hub.
-- **S1 (offline, after S0)** -- recompute the authoritative conflict set against
-  the current tip:
-  `git merge-tree --write-tree --name-only upstreaming/v0.38.0 refs/research/upstream/catplay-v0.40.0`
-  and `git diff --stat f348f3d1 <v0.40 commit>`; diff the conflict list against
-  the #4886 snapshot and record what the v0.37/v0.38 resolutions absorbed.
-- **S2** -- decide the three modify/delete files first, with the dossiers above,
-  and record keep-local / accept-deletion plus rationale in #1050 before code
-  moves.
-- **S3** -- replay v0.40.0 as small reviewed slices in disposable workspaces
-  from `526b90f0`, split by subsystem: HAP cipher/SRP/storage; codecs
-  (AAC/Opus, JPEG/intra H.264/YUV); fb/raster encoder API; plist/other. Each
-  slice preserves local behavior and runs targeted offline `cargo test` for the
-  affected crates only; no GitHub Actions.
-- **S4** -- publish each slice as a named ref / draft PR with exact SHAs and
-  test evidence. Keep `main` at `63562fc3`; never rewrite
-  `upstreaming/v0.36.0`..`upstreaming/v0.38.0`.
+## Upstream-contribution refs (prepared, not submitted)
 
-Local-change scale to preserve while replaying (commits since v0.35.0
-`318bc03c` on `main`): `core/catplay_hap` 7, `c2a/catplay_fb` 12,
-`c2a/catplay_c2a` 103, `carplay/catplay_carplay` 100. Most-referenced local PRs
-in those paths: #811, #629, #782, #993, #781, #720, #833, #827, #816, #805,
-#726, #676, #641, #628, #480, #274, #1041.
+- **Annex-B splitter** -- `upstream-contrib/annexb` = `292fff5f`, parent
+  `bcbc40e1`. Adds the pure splitter and dashboard packet demux
+  (`c2a/catplay_fb/src/annexb.rs`, 514 lines, 17 unit tests) plus wiring.
+  Tested on the upstream base, offline: `cargo test -p catplay_fb` -> lib 29
+  passed (17 annexb), `jpeg_contract` 6, `raster_contract` 6, 0 failed.
+- **NV12 region composition** -- `upstream-contrib/nv12-compose` =
+  `72aa1f2e`, parent `611d67e6` (based on `bcbc40e1`). Allocation-free NV12
+  region composition with independent luma/chroma strides and an explicit U/V
+  offset, plus lib wiring. Independently reviewed (approve); verification was
+  `rustc --edition 2024 --test` on the upstream tree: 7 passed. A full
+  workspace build at the upstream base is not possible offline here because
+  upstream `catplay_c2a` requires `boml 2.0.1`, which is absent from the cargo
+  cache. `main`'s older `nv12_composition` module is not yet reconciled with
+  this ref.
+
+No upstream submission or push has been made for either ref.
+
+## Remaining work (tracked on #1064)
+
+- **h264/intra dedup:** upstream `catplay_intra` already implements
+  `catplay_encoder::H264Encoder`, while local `c2a/catplay_fb/src/h264.rs`
+  keeps a parallel `H264Encoder` trait plus `impl H264Encoder for
+  IntraEncoder`. Only `c2a/catplay_c2a/src/ui/ui_renderer.rs` consumes the
+  local `DashboardH264Encoder`. Migration scope is about 35 call sites.
+- Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
+  contribution is accepted.
+- Continue subsystem slices from the local delta inventory.
 
 ## Hard gates (unchanged)
 
 No shared history rewrite without explicit approval. No upstream
 submission/push without explicit approval. No hardware/live device actions as
-part of #1050. No GitHub Actions without explicit permission.
+part of this work. No GitHub Actions without explicit permission.
