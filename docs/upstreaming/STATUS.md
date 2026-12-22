@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2983-8sy075`
-(checkout `chk-2950-42dv8k`), branch `orch/ws-2983-8sy075`, based on `main` =
-`c34cb205d3b0efd36e8960eb8d50ccf781eea948` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2985-c83yx0`
+(checkout `chk-2952-z2f34w`), branch `orch/ws-2985-c83yx0`, based on `main` =
+`bcaaee0d9eda5fe78b53240f1da7050d212ef071` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `c34cb205d3b0efd36e8960eb8d50ccf781eea948` |
+| `refs/heads/main` (hub and local) | commit | `bcaaee0d9eda5fe78b53240f1da7050d212ef071` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -27,6 +27,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/ncm-ntb` | commit | `9086e4877ca8269dd3c0606338ba15037edf6fc7` |
 | hub `upstream-contrib/bonjour-portable` | commit | `ec358da2eef600b68e0a0e575f9a7d1eb22a12c3` |
 | hub `upstream-contrib/windows-dnssd` | commit | `d1811a8f290cf34113cf9e6c4537019a96673a25` (parent `ec358da2`) |
+| hub `upstream-contrib/netif` | commit | `111e328226fbdb786e776f7b16390522b78705e1` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -197,6 +198,35 @@ GitHub Actions) are recorded in PR #879.
   executable unit test. Runtime details that need Windows hardware
   validation: IPv4 DNSAPI byte order, dual-stack duplicate fullnames and
   callback cardinality.
+- **Network interface queries** -- `upstream-contrib/netif` = `111e3282`,
+  parent `bcbc40e1`. Adds the self-contained `catplay_netif` crate
+  (read-only interface queries shared by the Bonjour backend and the
+  wireless receivers; no existing upstream crate is modified). Linux: MAC
+  via `SIOCGIFHWADDR` with IFNAMSIZ/NUL validation (a nil MAC is
+  rejected), an operational (`IFF_UP|IFF_RUNNING`) check, and a
+  `/proc/net/if_inet6` IPv6 link-local readiness gate (`fe80::/10`;
+  tentative/DAD-failed addresses rejected) before the scoped mDNS
+  multicast probe. Windows: `GetAdaptersAddresses` inventory with exact
+  adapter name/GUID selection, preferred-unicast addresses scoped to the
+  adapter IPv6 index, conservative Wi-Fi Direct virtual-adapter
+  description correlation and unique-IPv4 ownership checks. Adapter
+  policy fails closed (absent/ambiguous selection, unusable MAC, down or
+  non-multicast link, missing scoped ready IPv6 link-local source); only
+  explicit IPv4 and scoped IPv6 addresses are offered for binding. 2
+  commits, 7 files, +859: the new crate, one workspace member line and the
+  matching `Cargo.lock` entry. Verified offline on the upstream base:
+  standalone `cargo test` -> 9 passed; `clippy --all-targets` clean for
+  the host and `x86_64-pc-windows-msvc`; `cargo fmt --check` clean;
+  workspace `cargo test -p catplay_netif` -> 9 passed with a temporary
+  local `boml` stub that only bypasses the missing offline index entry
+  (the same reproducibility limit as the other slices). Independent
+  review by a fresh-context reviewer: approve on `37a0215e` with
+  non-blocking notes (Linux MAC policy asymmetry, `fe80::/16` vs
+  `fe80::/10`, int ABI for `IPV6_MULTICAST_IF`, probe send-result check,
+  missing unit tests); `111e3282` fixed the prefix, ABI, send check and
+  nil MAC and added the feasible tests, and was re-reviewed: approve.
+  Remaining non-blocking notes: no ARPHRD/multicast MAC check on Linux,
+  and no executable test for the Windows `read_address`.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -209,12 +239,14 @@ No upstream submission or push has been made for any of these refs.
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
 - Continue subsystem slices from the local delta inventory. The HID slice,
-  the NCM/NTB offline model and the `catplay_bonjour` portable and Windows
-  native backends are prepared after the v0.40 integration. The local tree
-  has not absorbed every fix made in the prepared refs (e.g. the raw event
-  bridge loop and fallible address scoping exist only in the refs), so
-  reconcile local `catplay_bonjour` with them before closing. Next: pick
-  the next subsystem from the delta inventory.
+  the NCM/NTB offline model, the `catplay_netif` interface-query crate and
+  the `catplay_bonjour` portable and Windows native backends are prepared
+  after the v0.40 integration. The local tree has not absorbed every fix
+  made in the prepared refs (e.g. the raw event bridge loop and fallible
+  address scoping exist only in the bonjour refs; formatting and clippy
+  fixes exist only in the netif ref), so reconcile the local crates with
+  them before closing. Next: pick the next subsystem from the delta
+  inventory.
 
 ## Hard gates (unchanged)
 
