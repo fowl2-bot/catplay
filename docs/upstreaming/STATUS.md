@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2985-c83yx0`
-(checkout `chk-2952-z2f34w`), branch `orch/ws-2985-c83yx0`, based on `main` =
-`bcaaee0d9eda5fe78b53240f1da7050d212ef071` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2987-wq0seh`
+(checkout `chk-2954-sgj3sn`), branch `orch/ws-2987-wq0seh`, based on `main` =
+`8d1c8374c22238831b223f8eaba577ef4053a9c1` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `bcaaee0d9eda5fe78b53240f1da7050d212ef071` |
+| `refs/heads/main` (hub and local) | commit | `8d1c8374c22238831b223f8eaba577ef4053a9c1` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -28,6 +28,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/bonjour-portable` | commit | `ec358da2eef600b68e0a0e575f9a7d1eb22a12c3` |
 | hub `upstream-contrib/windows-dnssd` | commit | `d1811a8f290cf34113cf9e6c4537019a96673a25` (parent `ec358da2`) |
 | hub `upstream-contrib/netif` | commit | `111e328226fbdb786e776f7b16390522b78705e1` (parent `bcbc40e1`) |
+| hub `upstream-contrib/mfi` | commit | `3a64bfb768e023ed52b5a5978d9ed999192521cc` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -46,11 +47,12 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`c34cb205`) is the tip after Orch PR #895 rev1 merged
-  (STATUS refresh recording the bonjour-portable ref); it follows PR #894
-  (`0b832a92`), PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891
-  (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh `538b52bc`,
-  PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
+- Current `main` (`8d1c8374`) is the tip after Orch PR #897 rev1 merged
+  (STATUS refresh recording the netif ref); it follows PR #896 (`bcaaee0d`),
+  PR #895 (`c34cb205`), PR #894 (`0b832a92`), PR #893 (`9d16d622`),
+  PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887 (`c23adb08`), the
+  STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1
+  (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -227,6 +229,31 @@ GitHub Actions) are recorded in PR #879.
   nil MAC and added the feasible tests, and was re-reviewed: approve.
   Remaining non-blocking notes: no ARPHRD/multicast MAC check on Linux,
   and no executable test for the Windows `read_address`.
+- **MFi signer transport hardening + offline harness** --
+  `upstream-contrib/mfi` = `3a64bfb7`, parent `bcbc40e1`. Hardens the
+  unauthenticated loopback MFi signer RPC: bind/connect are restricted to
+  loopback with a nonzero port, concurrent clients are bounded (16) with
+  per-socket I/O timeouts, responses use exact 16-bit framing with
+  oversize rejection on both sides, remote status codes are validated and
+  error text is checked UTF-8 instead of `from_utf8_unchecked`. Adds an
+  offline loopback signer harness with synthetic devices (no Apple
+  identity material, I2C hardware or secrets) and makes the I2C
+  diagnostic utility explicitly Linux-only. 4 files, +483/-41. Verified
+  offline on the upstream base with a standalone crate export (the crate
+  has no path dependencies): `cargo test` -> 18 passed (20 with
+  `--all-features`), 60 consecutive runs without flakes; `cargo clippy
+  --all-targets` clean on the host (default and all features);
+  `cargo check --target x86_64-pc-windows-gnu --all-features --all-targets`
+  succeeds (only an unused-`libc` manifest warning); `cargo fmt --check`
+  clean. A full-workspace run at the upstream base remains impossible
+  offline (`boml 2.0.1`), but is not needed for this path-dependency-free
+  crate. Independent review by a fresh-context reviewer: approve at
+  `3a64bfb7`, no blocking findings. Remaining non-blocking notes:
+  `libc` is still unconditional (Linux-only after gating), timeouts are
+  per-syscall rather than per-frame, client/server request-length limits
+  differ (65535 vs 1024), multi-address name selection can pick different
+  families on each side, `bind` does not expose the ephemeral port, and
+  the timeout/accept-limit/zero-length framing paths lack direct tests.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -239,14 +266,14 @@ No upstream submission or push has been made for any of these refs.
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
 - Continue subsystem slices from the local delta inventory. The HID slice,
-  the NCM/NTB offline model, the `catplay_netif` interface-query crate and
-  the `catplay_bonjour` portable and Windows native backends are prepared
-  after the v0.40 integration. The local tree has not absorbed every fix
-  made in the prepared refs (e.g. the raw event bridge loop and fallible
-  address scoping exist only in the bonjour refs; formatting and clippy
-  fixes exist only in the netif ref), so reconcile the local crates with
-  them before closing. Next: pick the next subsystem from the delta
-  inventory.
+  the NCM/NTB offline model, the `catplay_netif` interface-query crate, the
+  MFi transport hardening and the `catplay_bonjour` portable and Windows
+  native backends are prepared after the v0.40 integration. The local tree
+  has not absorbed every fix made in the prepared refs (e.g. the raw event
+  bridge loop and fallible address scoping exist only in the bonjour refs;
+  formatting, clippy and `cfg(test)` gating fixes exist only in the netif
+  and mfi refs), so reconcile the local crates with them before closing.
+  Next: pick the next subsystem from the delta inventory.
 
 ## Hard gates (unchanged)
 
