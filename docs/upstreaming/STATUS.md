@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `f9723d524146bc7d98ff62b2b0ec8a03ff180d9b` |
+| `refs/heads/main` (hub and local) | commit | `9d16d6227ace12bd4a535b50ae102c08ee0adfe0` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -43,9 +43,10 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`f9723d52`) is the tip after Orch PR #892 rev1 merged; it
-  follows PR #891 (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh
-  `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
+- Current `main` (`9d16d622`) is the tip after Orch PR #893 rev1 merged; it
+  follows PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887 (`c23adb08`),
+  the STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and PR #879 rev1
+  (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
