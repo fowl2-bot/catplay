@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot taken 2026-12-22T18:55Z from Orch workspace `ws-2980-878mmh`
-(checkout `chk-2947-yt5qzw`), branch `orch/ws-2980-878mmh`, based on `main` =
-`f9723d524146bc7d98ff62b2b0ec8a03ff180d9b` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2981-7r3w33`
+(checkout `chk-2948-g9h827`), branch `orch/ws-2981-7r3w33`, based on `main` =
+`9d16d6227ace12bd4a535b50ae102c08ee0adfe0` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -24,6 +24,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/annexb` = `contrib/annexb` | commit | `292fff5f9854c0014f3b61560f333d563bc0548b` |
 | hub `upstream-contrib/nv12-compose` | commit | `72aa1f2eb9165ebdbd2593cf121d7a327f5fcd8f` |
 | hub `upstream-contrib/hid-multi` | commit | `19ada07f58f3963b1ad9d47bff4ac0aba4d867bc` |
+| hub `upstream-contrib/ncm-ntb` | commit | `9086e4877ca8269dd3c0606338ba15037edf6fc7` |
 
 ## Verified facts
 
@@ -112,6 +113,25 @@ GitHub Actions) are recorded in PR #879.
   `118ac529`, N1/N2 resolved), and the final range-pinning assertion was
   checked on `19ada07f` (approve, N4 resolved). N3 (fixed offsets derived
   from `touch_single`'s layout) remains a documented non-blocking note.
+- **NCM/NTB offline model** -- `upstream-contrib/ncm-ntb` = `9086e487`,
+  parent `bcbc40e1`. Adds a host-only deterministic model of the car-facing
+  CDC-NCM transmit path under `usb/catplay_iap2_usb/tests/ncm_ntb_model/`:
+  one shared FIFO netdev queue, NTB aggregation with byte/datagram caps and
+  a flush deadline, a finite in-flight USB request pool and a serialised
+  bulk service, all ordered by an explicit `(time, rank, sequence)` key.
+  3 files, +1158 (2 commits). Verified on the upstream base: `rustc
+  --edition 2024 --test` -> 18 passed (9 integration scenarios, 9 model
+  fixtures), standalone crate copy `cargo test --offline` -> 18 passed,
+  `rustfmt --check` and `clippy-driver -D warnings` clean. A full
+  workspace `cargo test -p catplay_iap2_usb --test ncm_ntb_model` at the
+  upstream base is not possible offline here because upstream
+  `catplay_c2a` requires `boml 2.0.1`, absent from the cargo cache (same
+  limit as the other slices). Independent review of the first commit:
+  approve with non-blocking notes (model sound; conservation held over
+  4000 random configs); the actionable notes were addressed in the second
+  commit; re-review of the tip: approve with non-blocking notes (all code
+  findings resolved; remaining notes are submission-time authorship and
+  crate placement).
 
 No upstream submission or push has been made for any of these refs.
 
@@ -124,9 +144,9 @@ No upstream submission or push has been made for any of these refs.
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
 - Continue subsystem slices from the local delta inventory. The HID slice
-  (above) is the first one prepared after the v0.40 integration; the
-  `catplay_bonjour` portable backend and the NCM/NTB offline model are the
-  next sizable candidates.
+  and the NCM/NTB offline model (both above) are prepared after the v0.40
+  integration; the `catplay_bonjour` portable backend is the next sizable
+  candidate.
 
 ## Hard gates (unchanged)
 
