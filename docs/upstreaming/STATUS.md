@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`dd122025f21c244e596c9974ab06a4baa255d7ed` (local hub `dawnha`). Tracking
+`a7a3b91516c4b0f303ace1cdde692ed8d57fd074` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `dd122025f21c244e596c9974ab06a4baa255d7ed` |
+| `refs/heads/main` (hub and local) | commit | `a7a3b91516c4b0f303ace1cdde692ed8d57fd074` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -31,6 +31,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/mfi` | commit | `3a64bfb768e023ed52b5a5978d9ed999192521cc` (parent `bcbc40e1`) |
 | hub `upstream-contrib/tracing-portable` | commit | `40a0e334756e92bf107514295627a9404d6b939e` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-packet-length` | commit | `1a1676009d0ac0c374bffc33ee25547851760583` (parent `bcbc40e1`) |
+| hub `upstream-contrib/tokio-tcp-portable` | commit | `99ce15da234ba1871bba2f35ce172671ab926828` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -49,14 +50,15 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`dd122025`) is the tip after Orch PR #899 rev1 merged
-  (STATUS refresh recording the tracing-portable ref); it follows PR #898
-  (`62b67b15`, mfi ref), PR #897 (`8d1c8374`, netif ref), PR #896
-  (`bcaaee0d`, windows-dnssd ref), PR #895 (`c34cb205`, bonjour-portable
-  ref), PR #894 (`0b832a92`), the ncm-ntb STATUS refresh `090f9319`,
-  PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891 (`b8c47927`),
-  PR #887 (`c23adb08`), the STATUS refresh `538b52bc`, PR #883
-  (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
+- Current `main` (`a7a3b915`) is the tip after Orch PR #900 rev1 merged
+  (STATUS refresh recording the iap2 packet-length ref; review waived,
+  see the ref notes); it follows PR #899 (`dd122025`, tracing-portable
+  ref), PR #898 (`62b67b15`, mfi ref), PR #897 (`8d1c8374`, netif ref),
+  PR #896 (`bcaaee0d`, windows-dnssd ref), PR #895 (`c34cb205`,
+  bonjour-portable ref), PR #894 (`0b832a92`), the ncm-ntb STATUS refresh
+  `090f9319`, PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891
+  (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh `538b52bc`,
+  PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -304,6 +306,29 @@ GitHub Actions) are recorded in PR #879.
   `InvalidLength` reports the computed length rather than the declared
   field, the `header.length == size()` invariant is re-derived instead of
   owned by `Packet`, and the overflow branch is not isolated by a test.
+- **TCP helper portability** -- `upstream-contrib/tokio-tcp-portable` =
+  `99ce15da234ba1871bba2f35ce172671ab926828`, parent `bcbc40e1`. Gates
+  `catplay_tokio`'s Linux-only named-interface TCP binding on
+  `target_os = "linux"` with fail-closed `Unsupported` stubs elsewhere (a named
+  interface is never silently broadened to a wildcard listener), gates the
+  libc errno arm in the listener task, and fixes the IPv4 `bind()` call to use
+  `sockaddr_in`'s length instead of `sockaddr_in6`'s (a 12-byte out-of-bounds
+  stack read). Adds TcpBootstrap loopback connect/accept and accept-timeout
+  tests. 3 files, +102/-9. Verified offline on the upstream base:
+  `cargo test -p catplay_tokio` -> 8 passed, 0 failed (temporary local `boml`
+  stub for workspace resolution only); the ported `tcp_bind` module compiles
+  standalone for `x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu` while the
+  base version fails with 23 errors; the non-Linux stub test type-checks for
+  windows-msvc; `clippy --all-targets` reports no warnings from
+  `catplay_tokio`. Independent review by a fresh-context reviewer: approve at
+  `99ce15da`, no blocking findings. Remaining non-blocking notes: the
+  TcpBootstrap tests are a separable concern; only the module is portable
+  (`catplay_tracing` and `catplay_udp` still block a full Windows build);
+  `libc` is still an unconditional dependency; Android is excluded by
+  `target_os = "linux"`; the IPv6 loopback test assumes `::1` exists; the bind
+  length casts could use `socklen_t`; pre-existing `CString`/`SOCK_CLOEXEC`
+  issues and the misleading accept-timeout message; no regression test for
+  the length fix.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -318,8 +343,9 @@ No upstream submission or push has been made for any of these refs.
 - Continue subsystem slices from the local delta inventory. The HID slice,
   the NCM/NTB offline model, the `catplay_netif` interface-query crate, the
   MFi transport hardening, the `catplay_bonjour` portable and Windows
-  native backends, the cross-platform tracing worker and the iAP2 packet
-  length validation are prepared after the v0.40 integration. The local tree
+  native backends, the cross-platform tracing worker, the iAP2 packet
+  length validation and the TCP helper portability are prepared after the
+  v0.40 integration. The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
