@@ -1,13 +1,18 @@
-//! Dashboard H.264 encoder interface and backend selection.
+//! Dashboard H.264 encoder selection and fencing over the shared encoder
+//! contract.
 //!
 //! The dashboard encodes one independently decodable IDR per rendered frame.
-//! [`H264Encoder::update_rgba`] appends that IDR access unit (Annex-B NALs,
-//! without SPS/PPS) for a single RGBA frame, and
-//! [`H264Encoder::get_headers`] appends the matching SPS/PPS for the same
-//! configuration. Selection goes through [`create_dashboard_h264_encoder`],
-//! which resolves a requested backend through a CPU fallback chain and
-//! reports the backend that was actually constructed, so callers (for
-//! example the keyframe cache key) record the effective configuration.
+//! The encoder contract is [`catplay_encoder::H264Encoder`] (re-exported from
+//! this crate): one configured, synchronous stream whose successful `encode`
+//! appends a complete Annex-B access unit, including SPS/PPS for IDRs. That is
+//! the same trait upstream `catplay_intra` implements, so the dashboard adds
+//! no parallel encoder trait. Consumers demux one access unit with
+//! [`demux_annexb_packet`](crate::demux_annexb_packet): the SPS/PPS become the
+//! separately cached headers and the single IDR is the frame packet.
+//! Selection goes through [`create_dashboard_h264_encoder`], which resolves a
+//! requested backend through a CPU fallback chain and reports the backend that
+//! was actually constructed, so callers (for example the keyframe cache key)
+//! record the effective configuration.
 //!
 //! This slice is offline only: no hardware encoder backend is compiled here
 //! and selection never accesses a device. The `cedrus-v4l2` backend is a
@@ -38,29 +43,43 @@
 //! the next lookup.
 
 use bytes::BytesMut;
+use catplay_yuv::YuvShadowBuffer;
 use log::warn;
 
+use catplay_encoder::{EncodeOptions, Frame, H264Encoder as SharedH264Encoder};
 use catplay_intra::{IntraEncoder, IntraError};
-
-pub trait H264Encoder {
-    /// Encode one RGBA frame, appending exactly one independent IDR access
-    /// unit (Annex-B, SPS/PPS excluded) to `out`.
-    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError>;
-    /// Append the SPS/PPS Annex-B headers matching this encoder's
-    /// configuration to `out`.
-    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError>;
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum H264FrameBufferError {
     #[error("intra encoder: {0}")]
     Intra(#[from] IntraError),
+    #[error("encoder frame: {0}")]
+    Frame(#[from] catplay_encoder::FrameError),
     #[error("Cedrus V4L2: {0}")]
     CedrusV4l2(#[from] CedrusV4l2Error),
     #[error("no available H264 encoder backend (requested: {0})")]
     NoAvailableBackend(&'static str),
     #[error("mock H264 encoder: {0}")]
     MockEncoder(&'static str),
+}
+
+/// CPU encoder backed by `catplay_intra`, mapped onto the dashboard error.
+///
+/// The encode itself is the upstream [`catplay_encoder::H264Encoder`]
+/// implementation; this adapter only unifies the error type so the dashboard
+/// can hold every backend behind one trait object.
+struct IntraDashboardEncoder(IntraEncoder);
+
+impl SharedH264Encoder for IntraDashboardEncoder {
+    type Error = H264FrameBufferError;
+
+    fn dimensions(&self) -> (usize, usize) {
+        SharedH264Encoder::dimensions(&self.0)
+    }
+
+    fn encode(&mut self, frame: Frame<'_>, options: EncodeOptions, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        SharedH264Encoder::encode(&mut self.0, frame, options, out).map_err(H264FrameBufferError::from)
+    }
 }
 
 /// A dashboard encoder backend that can be requested at selection time.
@@ -695,8 +714,9 @@ pub fn resolve_h264_encoder_backend(requested: H264EncoderBackend, available: &[
         .next()
 }
 
-/// A dashboard encoder behind the selection interface.
-pub type DashboardH264Encoder = Box<dyn H264Encoder + Send>;
+/// A dashboard encoder behind the selection interface: the shared H.264
+/// encoder contract with the dashboard's unified error type.
+pub type DashboardH264Encoder = Box<dyn SharedH264Encoder<Error = H264FrameBufferError> + Send>;
 
 /// Create a dashboard encoder for `requested`, falling back through the CPU
 /// chain when the requested backend is unavailable or fails to construct.
@@ -756,7 +776,7 @@ pub fn create_dashboard_h264_encoder_with_probe(
     for backend in chain {
         let created: Result<DashboardH264Encoder, H264FrameBufferError> = match backend {
             H264EncoderBackend::Intra => IntraEncoder::new(width, height, fps)
-                .map(|encoder| Box::new(encoder) as DashboardH264Encoder)
+                .map(|encoder| Box::new(IntraDashboardEncoder(encoder)) as DashboardH264Encoder)
                 .map_err(H264FrameBufferError::from),
             H264EncoderBackend::CedrusV4l2 => match cedrus_probe.as_deref_mut() {
                 Some(probe) => probe
@@ -914,36 +934,26 @@ impl FencedH264Encoder {
     }
 }
 
-impl H264Encoder for FencedH264Encoder {
-    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-        self.run_fenced(out, |encoder, out| encoder.update_rgba(rgba, out))
+impl SharedH264Encoder for FencedH264Encoder {
+    type Error = H264FrameBufferError;
+
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width.max(0) as usize, self.height.max(0) as usize)
     }
 
-    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-        self.run_fenced(out, |encoder, out| encoder.get_headers(out))
-    }
-}
-
-impl H264Encoder for IntraEncoder {
-    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-        IntraEncoder::update_rgba(self, rgba, out).map_err(H264FrameBufferError::from)
-    }
-
-    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-        IntraEncoder::get_headers(self, out).map_err(H264FrameBufferError::from)
+    fn encode(&mut self, frame: Frame<'_>, options: EncodeOptions, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+        self.run_fenced(out, |encoder, out| encoder.encode(frame, options, out))
     }
 }
 
-/// Deterministic offline fixture encoder implementing the dashboard
+/// Deterministic offline fixture encoder implementing the shared encoder
 /// contract without any codec library.
 ///
-/// Emits synthetic (not decodable) Annex-B packets: SPS+PPS headers from
-/// [`H264Encoder::get_headers`], and exactly one IDR NAL per
-/// [`H264Encoder::update_rgba`] call whose payload is a hash of the input
-/// frame. Payload bytes are mapped into `0x20..=0x7e` so a fixture packet
-/// can never contain an accidental Annex-B start code. Intended for
-/// mock/fixture contract tests only; it makes no hardware or production
-/// claim.
+/// Emits synthetic (not decodable) Annex-B access units: SPS+PPS followed by
+/// exactly one IDR NAL whose payload is a hash of the input frame. Payload
+/// bytes are mapped into `0x20..=0x7e` so a fixture packet can never contain
+/// an accidental Annex-B start code. Intended for mock/fixture contract tests
+/// only; it makes no hardware or production claim.
 pub struct MockH264Encoder {
     width: i32,
     height: i32,
@@ -983,7 +993,7 @@ impl MockH264Encoder {
         }
     }
 
-    /// A mock whose `update_rgba` always fails, for error-path tests.
+    /// A mock whose `encode` always fails, for error-path tests.
     pub fn failing(width: i32, height: i32, fps: i32) -> Self {
         Self {
             fail_encode: true,
@@ -992,33 +1002,39 @@ impl MockH264Encoder {
     }
 }
 
-impl H264Encoder for MockH264Encoder {
-    fn update_rgba(&mut self, rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
+impl SharedH264Encoder for MockH264Encoder {
+    type Error = H264FrameBufferError;
+
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width.max(0) as usize, self.height.max(0) as usize)
+    }
+
+    fn encode(&mut self, frame: Frame<'_>, _options: EncodeOptions, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
         if self.fail_encode {
             return Err(H264FrameBufferError::MockEncoder("encode failed (fixture)"));
         }
-        let expected_len = self.width as usize * self.height as usize * 4;
-        if rgba.len() != expected_len {
-            return Err(H264FrameBufferError::MockEncoder("RGBA input has wrong length for dimensions"));
+        if frame.dimensions() != self.dimensions() {
+            return Err(H264FrameBufferError::MockEncoder("frame dimensions do not match configuration"));
         }
+        let mut yuv = YuvShadowBuffer::i420(self.dimensions().0, self.dimensions().1);
+        let mut rgba_scratch = Vec::new();
+        frame.copy_to_i420(&mut yuv, &mut rgba_scratch)?;
 
-        // FNV-1a over the input frame; identical frames hash identically,
+        // FNV-1a over the converted planes; identical frames hash identically,
         // like a stateless IDR encode.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &byte in rgba {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for plane in yuv.yuv_slices() {
+            for &byte in plane {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         }
 
+        out.extend_from_slice(&self.headers);
         out.extend_from_slice(&[0, 0, 0, 1, 0x65]);
         for shift in (0..8).map(|i| 56 - 8 * i) {
             out.extend_from_slice(&[0x20 + (((hash >> shift) as u8) % 0x5f)]);
         }
-        Ok(())
-    }
-
-    fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-        out.extend_from_slice(&self.headers);
         Ok(())
     }
 }
@@ -1026,6 +1042,7 @@ impl H264Encoder for MockH264Encoder {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
+    use catplay_encoder::RgbFormat;
 
     use super::*;
 
@@ -1035,6 +1052,18 @@ mod tests {
             .iter()
             .map(|nal| nal.nal_type())
             .collect()
+    }
+
+    /// Encode one RGBA frame through the shared contract at the encoder's
+    /// configured dimensions.
+    fn encode_rgba(
+        encoder: &mut dyn SharedH264Encoder<Error = H264FrameBufferError>,
+        rgba: &[u8],
+        out: &mut BytesMut,
+    ) -> Result<(), H264FrameBufferError> {
+        let (width, height) = encoder.dimensions();
+        let frame = Frame::rgb(width, height, width * 4, RgbFormat::Rgba32, rgba)?;
+        encoder.encode(frame, EncodeOptions::default(), out)
     }
 
     /// Default driver report for a 320x240 RGBA stream that satisfies the
@@ -1156,7 +1185,11 @@ mod tests {
                 None => {
                     self.contract = Some(contract.clone());
                     match &self.device_fixture {
-                        Some(device) => Ok(Box::new(FailingCedrusEncoder::new(device.clone()))),
+                        Some(device) => Ok(Box::new(FailingCedrusEncoder::new(
+                            device.clone(),
+                            contract.output_format.width as usize,
+                            contract.output_format.height as usize,
+                        ))),
                         None => Ok(Box::new(MockH264Encoder::new(
                             contract.output_format.width as i32,
                             contract.output_format.height as i32,
@@ -1255,15 +1288,15 @@ mod tests {
     /// error mid-packet. Dropping it runs the stream teardown.
     struct FailingCedrusEncoder {
         _stream: CedrusV4l2Stream,
-        fail_update: bool,
-        fail_headers: bool,
+        dimensions: (usize, usize),
+        fail_encode: bool,
     }
 
     impl FailingCedrusEncoder {
         /// Marker the test asserts is absent from the fenced output.
         const PARTIAL: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
 
-        fn new(device: FakeCedrusDevice) -> Self {
+        fn new(device: FakeCedrusDevice, width: usize, height: usize) -> Self {
             let mut stream = CedrusV4l2Stream::new(Box::new(device));
             stream.stream_on(CedrusV4l2Queue::Output).unwrap();
             stream.stream_on(CedrusV4l2Queue::Capture).unwrap();
@@ -1275,48 +1308,43 @@ mod tests {
                 .unwrap();
             Self {
                 _stream: stream,
-                fail_update: true,
-                fail_headers: true,
+                dimensions: (width, height),
+                fail_encode: true,
             }
         }
     }
 
-    impl H264Encoder for FailingCedrusEncoder {
-        fn update_rgba(&mut self, _rgba: &[u8], out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-            out.extend_from_slice(&Self::PARTIAL);
-            if self.fail_update {
-                return Err(H264FrameBufferError::CedrusV4l2(CedrusV4l2Error::Device("DQBUF failed (fixture)")));
-            }
-            Ok(())
+    impl SharedH264Encoder for FailingCedrusEncoder {
+        type Error = H264FrameBufferError;
+
+        fn dimensions(&self) -> (usize, usize) {
+            self.dimensions
         }
 
-        fn get_headers(&mut self, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
-            out.extend_from_slice(&[0, 0, 0, 1, 0x67]);
+        fn encode(&mut self, _frame: Frame<'_>, _options: EncodeOptions, out: &mut BytesMut) -> Result<(), H264FrameBufferError> {
             out.extend_from_slice(&Self::PARTIAL);
-            if self.fail_headers {
-                return Err(H264FrameBufferError::CedrusV4l2(CedrusV4l2Error::PollTimeout {
-                    attempts: 3,
-                    timeout_ms: 10,
-                }));
+            if self.fail_encode {
+                return Err(H264FrameBufferError::CedrusV4l2(CedrusV4l2Error::Device("DQBUF failed (fixture)")));
             }
             Ok(())
         }
     }
 
     fn assert_dashboard_encoder_contract(encoder: &mut DashboardH264Encoder) {
-        let mut headers = BytesMut::new();
-        encoder.get_headers(&mut headers).unwrap();
-        assert_eq!(annexb_nal_types(&headers), vec![7, 8]);
-
-        let mut frame = BytesMut::new();
+        let (width, height) = encoder.dimensions();
+        let rgba = vec![0x42; width * height * 4];
+        let frame = Frame::rgb(width, height, width * 4, RgbFormat::Rgba32, &rgba).unwrap();
+        let mut packet = BytesMut::new();
         encoder
-            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut frame)
+            .encode(frame, EncodeOptions::default(), &mut packet)
             .unwrap();
         assert_eq!(
-            annexb_nal_types(&frame),
-            vec![5],
-            "dashboard frames must be single independent IDRs"
+            annexb_nal_types(&packet),
+            vec![7, 8, 5],
+            "dashboard access units must be SPS/PPS plus one independent IDR"
         );
+        let demuxed = crate::demux_annexb_packet(&packet).unwrap();
+        assert_eq!(demuxed.frame().nal_type(), 5);
     }
 
     #[test]
@@ -1711,16 +1739,24 @@ mod tests {
     }
 
     #[test]
-    fn mock_headers_are_sps_then_pps_only() {
+    fn mock_access_unit_is_sps_then_pps_then_one_idr() {
         let mut encoder = MockH264Encoder::new(320, 240, 30);
-        let mut headers = BytesMut::new();
-        encoder.get_headers(&mut headers).unwrap();
-        assert_eq!(annexb_nal_types(&headers), vec![7, 8]);
+        let rgba = vec![0u8; 320 * 240 * 4];
+        let mut first = BytesMut::new();
+        encode_rgba(&mut encoder, &rgba, &mut first).unwrap();
+        assert_eq!(annexb_nal_types(&first), vec![7, 8, 5]);
+        assert_eq!(
+            crate::demux_annexb_packet(&first)
+                .unwrap()
+                .frame()
+                .nal_type(),
+            5
+        );
 
-        // Headers are stable across calls (matching SPS/PPS semantics).
+        // Identical input produces identical bytes (stateless IDR fixture).
         let mut again = BytesMut::new();
-        encoder.get_headers(&mut again).unwrap();
-        assert_eq!(headers, again);
+        encode_rgba(&mut encoder, &rgba, &mut again).unwrap();
+        assert_eq!(first, again);
     }
 
     #[test]
@@ -1730,30 +1766,30 @@ mod tests {
         let rgba = vec![0x5a; width * height * 4];
 
         let mut first = BytesMut::new();
-        encoder.update_rgba(&rgba, &mut first).unwrap();
-        assert_eq!(annexb_nal_types(&first), vec![5]);
+        encode_rgba(&mut encoder, &rgba, &mut first).unwrap();
+        let demuxed = crate::demux_annexb_packet(&first).unwrap();
+        assert_eq!(demuxed.headers().len(), 2);
+        assert_eq!(demuxed.frame().nal_type(), 5);
 
         // A second identical frame is again a standalone IDR (no P slices)
         // and, for this stateless fixture, produces identical bytes.
         let mut second = BytesMut::new();
-        encoder.update_rgba(&rgba, &mut second).unwrap();
-        assert_eq!(annexb_nal_types(&second), vec![5]);
+        encode_rgba(&mut encoder, &rgba, &mut second).unwrap();
         assert_eq!(first, second);
 
         // Different input produces a different packet.
         let mut other = BytesMut::new();
-        encoder
-            .update_rgba(&vec![0xa5; width * height * 4], &mut other)
-            .unwrap();
+        encode_rgba(&mut encoder, &vec![0xa5; width * height * 4], &mut other).unwrap();
         assert_ne!(first, other);
     }
 
     #[test]
-    fn mock_rejects_wrong_sized_input_and_failing_mock_errors() {
+    fn mock_rejects_wrong_sized_frame_and_failing_mock_errors() {
         let mut encoder = MockH264Encoder::new(320, 240, 30);
+        let wrong = Frame::rgb(16, 16, 64, RgbFormat::Rgba32, &[0u8; 16 * 16 * 4]).unwrap();
         let mut out = BytesMut::new();
         assert!(matches!(
-            encoder.update_rgba(&[0u8; 4], &mut out),
+            encoder.encode(wrong, EncodeOptions::default(), &mut out),
             Err(H264FrameBufferError::MockEncoder(_))
         ));
         assert!(out.is_empty(), "failed encodes must not append a packet");
@@ -1761,7 +1797,7 @@ mod tests {
         let mut failing = MockH264Encoder::failing(320, 240, 30);
         let mut out = BytesMut::new();
         assert!(matches!(
-            failing.update_rgba(&vec![0u8; 320 * 240 * 4], &mut out),
+            encode_rgba(&mut failing, &vec![0u8; 320 * 240 * 4], &mut out),
             Err(H264FrameBufferError::MockEncoder(_))
         ));
     }
@@ -1776,17 +1812,21 @@ mod tests {
             "fallback must construct a compiled CPU backend"
         );
 
-        let mut headers = BytesMut::new();
-        encoder.get_headers(&mut headers).unwrap();
-        assert_eq!(annexb_nal_types(&headers), vec![7, 8]);
-
-        let mut frame = BytesMut::new();
-        encoder
-            .update_rgba(&vec![0u8; 320 * 240 * 4], &mut frame)
-            .unwrap();
-        assert!(!frame.is_empty());
-        assert!(
-            annexb_nal_types(&frame).contains(&5),
+        let mut packet = BytesMut::new();
+        encode_rgba(encoder.as_mut(), &vec![0u8; 320 * 240 * 4], &mut packet).unwrap();
+        assert!(!packet.is_empty());
+        let demuxed = crate::demux_annexb_packet(&packet).unwrap();
+        assert_eq!(
+            demuxed
+                .headers()
+                .iter()
+                .map(|nal| nal.nal_type())
+                .collect::<Vec<_>>(),
+            vec![7, 8]
+        );
+        assert_eq!(
+            demuxed.frame().nal_type(),
+            5,
             "dashboard frames must be independently decodable IDRs"
         );
     }
@@ -1973,9 +2013,7 @@ mod tests {
         assert_eq!(fenced.stream_generation(), 0);
 
         let mut out = BytesMut::new();
-        fenced
-            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut out)
-            .unwrap();
+        encode_rgba(&mut fenced, &vec![0x42; 320 * 240 * 4], &mut out).unwrap();
 
         assert!(
             fenced.effective_backend() == H264EncoderBackend::Intra,
@@ -2008,31 +2046,7 @@ mod tests {
 
         // The CPU encoder keeps working and the hardware is never retried.
         let mut second = BytesMut::new();
-        fenced
-            .update_rgba(&vec![0x24; 320 * 240 * 4], &mut second)
-            .unwrap();
-        assert_eq!(fenced.stream_generation(), 1);
-        assert_eq!(
-            device
-                .log()
-                .iter()
-                .filter(|entry| entry.as_str() == "close")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn header_failure_also_fences_to_cpu() {
-        let device = FakeCedrusDevice::new();
-        let mut probe = FakeCedrusProbe::available();
-        probe.device_fixture = Some(device.clone());
-        let mut fenced = FencedH264Encoder::with_probe(320, 240, 30, H264EncoderBackend::CedrusV4l2, Some(&mut probe)).unwrap();
-
-        let mut headers = BytesMut::new();
-        fenced.get_headers(&mut headers).unwrap();
-        assert_eq!(annexb_nal_types(&headers), vec![7, 8], "only CPU SPS/PPS are returned");
-        assert!(fenced.effective_backend() == H264EncoderBackend::Intra);
+        encode_rgba(&mut fenced, &vec![0x24; 320 * 240 * 4], &mut second).unwrap();
         assert_eq!(fenced.stream_generation(), 1);
         assert_eq!(
             device
@@ -2056,7 +2070,7 @@ mod tests {
         };
         let mut out = BytesMut::new();
         assert!(matches!(
-            fenced.update_rgba(&vec![0u8; 320 * 240 * 4], &mut out),
+            encode_rgba(&mut fenced, &vec![0u8; 320 * 240 * 4], &mut out),
             Err(H264FrameBufferError::MockEncoder(_))
         ));
         assert_eq!(fenced.effective_backend(), H264EncoderBackend::Intra);
@@ -2125,38 +2139,30 @@ mod tests {
         ];
 
         for (name, mut source, expected_means) in cases {
-            let mut headers = BytesMut::new();
-            encoder.get_headers(&mut headers).unwrap();
-            assert_eq!(annexb_nal_types(&headers), vec![7, 8], "{name}: matching SPS/PPS");
+            let mut access_unit = BytesMut::new();
+            encode_rgba(encoder.as_mut(), &source, &mut access_unit).unwrap();
 
-            let mut frame = BytesMut::new();
-            encoder.update_rgba(&source, &mut frame).unwrap();
-            assert_eq!(annexb_nal_types(&frame), vec![5], "{name}: exactly one IDR slice");
-
-            let mut packet = headers.to_vec();
-            packet.extend_from_slice(&frame);
-            assert_eq!(annexb_nal_types(&packet), vec![7, 8, 5], "{name}: valid IDR ordering");
-
-            // The same packet through the shipped pure parser/demux seam: SPS,
-            // PPS and exactly one IDR, in that order, with no parameter set
-            // after the frame.
-            let parsed = crate::split_annexb_nals(&packet).unwrap();
+            // One access unit carries SPS, PPS and exactly one IDR, in that
+            // order, with no parameter set after the frame.
+            let parsed = crate::split_annexb_nals(&access_unit).unwrap();
             assert_eq!(
                 parsed.iter().map(|nal| nal.nal_type()).collect::<Vec<_>>(),
                 vec![7, 8, 5],
                 "{name}: parser sees SPS, PPS then one IDR"
             );
-            let demuxed = crate::demux_annexb_packet(&packet).unwrap();
-            assert_eq!(
-                demuxed
-                    .headers()
-                    .iter()
-                    .map(|nal| nal.nal_type())
-                    .collect::<Vec<_>>(),
-                vec![7, 8],
-                "{name}: demux keeps only SPS/PPS as headers"
-            );
-            assert_eq!(demuxed.frame().nal_type(), 5, "{name}: demux keeps only the IDR as the frame");
+            let demuxed = crate::demux_annexb_packet(&access_unit).unwrap();
+            let headers: Vec<u8> = demuxed
+                .headers()
+                .iter()
+                .flat_map(|nal| nal.as_annexb().iter().copied())
+                .collect();
+            let frame = demuxed.frame().as_annexb().to_vec();
+            assert_eq!(annexb_nal_types(&headers), vec![7, 8], "{name}: matching SPS/PPS");
+            assert_eq!(annexb_nal_types(&frame), vec![5], "{name}: exactly one IDR slice");
+
+            let mut packet = headers.clone();
+            packet.extend_from_slice(&frame);
+            assert_eq!(annexb_nal_types(&packet), vec![7, 8, 5], "{name}: valid IDR ordering");
 
             assert!(!contains_subslice(&frame, &headers), "{name}: SPS/PPS leaked into the frame");
             assert!(!contains_subslice(&headers, &frame), "{name}: the IDR leaked into the headers");
@@ -2176,7 +2182,7 @@ mod tests {
             decoded.write_rgba8(&mut rgba);
             let means = mean_rgba(&rgba);
             let means = [means.0, means.1, means.2];
-            for (channel, (mean, (min, max))) in means.into_iter().zip(expected_means).enumerate() {
+            for (mean, (min, max)) in means.into_iter().zip(expected_means) {
                 assert!(
                     mean >= min && mean <= max,
                     "{name}: channel mean {mean:.2} outside {min}..={max} (all means {means:?})"
@@ -2231,9 +2237,7 @@ mod tests {
 
         // A hardware failure fences to CPU and starts a new stream generation...
         let mut out = BytesMut::new();
-        fenced
-            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut out)
-            .unwrap();
+        encode_rgba(&mut fenced, &vec![0x42; 320 * 240 * 4], &mut out).unwrap();
         assert!(fenced.effective_backend() == H264EncoderBackend::Intra);
         assert_eq!(fenced.stream_generation(), 1);
 
@@ -2260,7 +2264,7 @@ mod tests {
         let mut source = vec![0x11; width * height * 4];
 
         let mut out = BytesMut::new();
-        encoder.update_rgba(&source, &mut out).unwrap();
+        encode_rgba(&mut encoder, &source, &mut out).unwrap();
         let encoded = out.to_vec();
 
         // The payload is computed at encode time: replacing the source buffer
@@ -2271,7 +2275,7 @@ mod tests {
         // Encoding the replaced source yields a different packet, so the
         // output depends on the input at encode time, not on shared storage.
         let mut reencoded = BytesMut::new();
-        encoder.update_rgba(&source, &mut reencoded).unwrap();
+        encode_rgba(&mut encoder, &source, &mut reencoded).unwrap();
         assert_ne!(reencoded.to_vec(), encoded);
     }
 
@@ -2283,8 +2287,8 @@ mod tests {
 
         let mut first = BytesMut::new();
         let mut second = BytesMut::new();
-        encoder.update_rgba(&frame, &mut first).unwrap();
-        encoder.update_rgba(&frame, &mut second).unwrap();
+        encode_rgba(&mut encoder, &frame, &mut first).unwrap();
+        encode_rgba(&mut encoder, &frame, &mut second).unwrap();
         assert_eq!(first, second);
         assert_ne!(first.as_ptr(), second.as_ptr(), "equal payloads are still separate buffers");
 
@@ -2295,12 +2299,16 @@ mod tests {
     #[test]
     fn headers_and_frame_payloads_do_not_leak_into_each_other() {
         let mut encoder = MockH264Encoder::new(320, 240, 30);
-        let mut headers = BytesMut::new();
-        encoder.get_headers(&mut headers).unwrap();
-        let mut frame = BytesMut::new();
-        encoder
-            .update_rgba(&vec![0x42; 320 * 240 * 4], &mut frame)
-            .unwrap();
+        let mut access_unit = BytesMut::new();
+        encode_rgba(&mut encoder, &vec![0x42; 320 * 240 * 4], &mut access_unit).unwrap();
+
+        let demuxed = crate::demux_annexb_packet(&access_unit).unwrap();
+        let headers: Vec<u8> = demuxed
+            .headers()
+            .iter()
+            .flat_map(|nal| nal.as_annexb().iter().copied())
+            .collect();
+        let frame = demuxed.frame().as_annexb().to_vec();
 
         assert_eq!(annexb_nal_types(&headers), vec![7, 8]);
         assert_eq!(annexb_nal_types(&frame), vec![5]);

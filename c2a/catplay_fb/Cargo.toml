@@ -8,6 +8,7 @@ export = []
 
 [dependencies]
 catplay_cache = { path = "../catplay_cache" }
+catplay_encoder = { path = "../catplay_encoder" }
 catplay_intra = { path = "../catplay_intra" }
 catplay_raster = { path = "../catplay_raster" }
 catplay_yuv = { path = "../catplay_yuv", default-features = false }

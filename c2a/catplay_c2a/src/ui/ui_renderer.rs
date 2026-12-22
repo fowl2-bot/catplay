@@ -7,8 +7,8 @@ use bytes::BytesMut;
 use catplay_cache::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
 use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts};
 use catplay_fb::{
-    AnnexBError, Canvas, DashboardH264Encoder, H264Encoder, H264EncoderBackend, H264FrameBufferError, RenderError, Renderer,
-    split_annexb_nals,
+    AnnexBError, Canvas, DashboardH264Encoder, EncodeOptions, Frame, H264Encoder, H264EncoderBackend, H264FrameBufferError, RenderError,
+    Renderer, RgbFormat, demux_annexb_packet, split_annexb_nals,
 };
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
@@ -89,7 +89,7 @@ impl UiRenderer {
     }
 
     fn encode(&mut self) -> UiResult<BytesMut> {
-        let mut out = BytesMut::new();
+        let mut access_unit = BytesMut::new();
         // Build a fresh encoder per encode through the selection interface
         // (`Auto` resolves to the preferred CPU backend, the `catplay_intra`
         // encoder) and drop it afterwards, so no encoder memory is retained
@@ -97,11 +97,23 @@ impl UiRenderer {
         let (mut h264, effective_backend): (DashboardH264Encoder, _) =
             catplay_fb::create_dashboard_h264_encoder(self.width, self.height, self.fps as _, H264EncoderBackend::Auto)?;
         self.encoder_backend = effective_backend;
-        h264.update_rgba(Canvas::as_rgba(self.fb.framebuffer()), &mut out)?;
+        let (width, height) = (self.width as usize, self.height as usize);
+        let frame = Frame::rgb(width, height, width * 4, RgbFormat::Rgba32, Canvas::as_rgba(self.fb.framebuffer()))
+            .map_err(H264FrameBufferError::from)?;
+        h264.encode(frame, EncodeOptions { force_keyframe: true }, &mut access_unit)?;
 
-        self.headers.clear();
-        h264.get_headers(&mut self.headers)?;
-        Ok(out)
+        // The shared contract emits one access unit with SPS/PPS for IDRs.
+        // Cache the headers for the AVCC config and keyframe cache and hand
+        // back only the IDR packet. A backend that omits parameter sets (for
+        // example a later Cedrus capture buffer) keeps the last headers.
+        let demuxed = demux_annexb_packet(&access_unit)?;
+        if !demuxed.headers().is_empty() {
+            self.headers.clear();
+            for header in demuxed.headers() {
+                self.headers.extend_from_slice(header.as_annexb());
+            }
+        }
+        Ok(BytesMut::from(demuxed.frame().as_annexb()))
     }
 
     fn cache_file(&self, state: &UiState) -> Option<KeyframeCacheFile> {

@@ -17,6 +17,7 @@ pub mod nv12_composition;
 
 pub use annexb::*;
 pub use asset_cache::*;
+pub use catplay_encoder::{EncodeOptions, Frame, H264Encoder, RgbFormat};
 pub use font_renderer::*;
 pub use h264::*;
 pub use layout::*;
