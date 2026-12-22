@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot taken 2026-12-22T15:37Z from Orch workspace `ws-2965-kv953x`
-(checkout `chk-2932-cmpq8z`), branch `orch/ws-2965-kv953x`, based on `main` =
-`b7b8b9bc0e26141cb08f36bfe1734fba250f75a0` (local hub `dawnha`). Tracking
+Snapshot taken 2026-12-22T18:31Z from Orch workspace `ws-2978-rbthg2`
+(checkout `chk-2945-eyh857`), branch `orch/ws-2978-rbthg2`, based on `main` =
+`b8c4792735c970cc35022aa0ce6d63e2dbe8279d` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `b7b8b9bc0e26141cb08f36bfe1734fba250f75a0` |
+| `refs/heads/main` (hub and local) | commit | `b8c4792735c970cc35022aa0ce6d63e2dbe8279d` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -41,8 +41,8 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`b7b8b9bc`) is the tip after Orch PR #879 rev1
-  (`1c022790`) and PR #883 merged.
+- Current `main` (`b8c47927`) is the tip after Orch PR #891 rev1 merged; it
+  follows PR #879 rev1 (`1c022790`) and PR #883.
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -52,10 +52,10 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 Recorded and reviewed in Orch PR #879 (merged as `1c022790`).
 
-1. `c2a/catplay_fb/src/h264.rs` -- **kept**. Upstream deleted a much smaller
-   encoder API; the local file is larger and was adapted to the upstream
-   intra-encoder contract. Dedup against the shared
-   `catplay_encoder::H264Encoder` remains open (see below).
+1. `c2a/catplay_fb/src/h264.rs` -- **kept and converged**. Upstream deleted a
+   much smaller encoder API; the local file is larger and was adapted to the
+   upstream intra-encoder contract. PR #891 (`b8c47927`) removed the parallel
+   local trait and re-exported the shared `catplay_encoder::H264Encoder`.
 2. `core/catplay_hap/src/ring_sha512.rs` -- **upstream deletion accepted**;
    absent from `main`.
 3. `core/catplay_hap/src/srp/allocated.rs` -- **upstream deletion accepted**;
@@ -98,11 +98,10 @@ No upstream submission or push has been made for either ref.
 
 ## Remaining work (tracked on #1064)
 
-- **h264/intra dedup:** upstream `catplay_intra` already implements
-  `catplay_encoder::H264Encoder`, while local `c2a/catplay_fb/src/h264.rs`
-  keeps a parallel `H264Encoder` trait plus `impl H264Encoder for
-  IntraEncoder`. Only `c2a/catplay_c2a/src/ui/ui_renderer.rs` consumes the
-  local `DashboardH264Encoder`. Migration scope is about 35 call sites.
+- **h264/intra dedup:** done in PR #891 (`b8c47927`): `catplay_fb` re-exports
+  the shared `catplay_encoder::H264Encoder`, `ui_renderer` demuxes one access
+  unit, and review 1440's non-blocking notes are addressed (Annex-B prose,
+  IDR-only headers fixture, post-failover NAL shape assertion).
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
 - Continue subsystem slices from the local delta inventory.

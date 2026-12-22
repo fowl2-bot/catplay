@@ -2026,6 +2026,11 @@ mod tests {
                 .any(|window| window == FailingCedrusEncoder::PARTIAL),
             "partial hardware output must be truncated before the CPU retry"
         );
+        assert_eq!(
+            annexb_nal_types(&out),
+            vec![7, 8, 5],
+            "the retried access unit is one complete IDR with SPS/PPS"
+        );
 
         let log = device.log();
         assert!(log.contains(&"stream_off:output".to_string()));

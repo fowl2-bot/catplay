@@ -106,14 +106,7 @@ impl UiRenderer {
         // Cache the headers for the AVCC config and keyframe cache and hand
         // back only the IDR packet. A backend that omits parameter sets (for
         // example a later Cedrus capture buffer) keeps the last headers.
-        let demuxed = demux_annexb_packet(&access_unit)?;
-        if !demuxed.headers().is_empty() {
-            self.headers.clear();
-            for header in demuxed.headers() {
-                self.headers.extend_from_slice(header.as_annexb());
-            }
-        }
-        Ok(BytesMut::from(demuxed.frame().as_annexb()))
+        demux_access_unit(&mut self.headers, &access_unit)
     }
 
     fn cache_file(&self, state: &UiState) -> Option<KeyframeCacheFile> {
@@ -275,6 +268,22 @@ impl UiRenderer {
 
         Ok(())
     }
+}
+
+/// Split one encoder access unit and keep the dashboard's cached headers.
+///
+/// The SPS/PPS, when present, replace the cached headers; an IDR-only buffer
+/// (a backend that joins the parameter sets only into its first buffer) leaves
+/// them untouched. The returned packet is always exactly the single IDR.
+fn demux_access_unit(headers: &mut BytesMut, access_unit: &[u8]) -> UiResult<BytesMut> {
+    let demuxed = demux_annexb_packet(access_unit)?;
+    if !demuxed.headers().is_empty() {
+        headers.clear();
+        for header in demuxed.headers() {
+            headers.extend_from_slice(header.as_annexb());
+        }
+    }
+    Ok(BytesMut::from(demuxed.frame().as_annexb()))
 }
 
 /// Derive the transmitter's NAL chunk table from an Annex-B packet.
@@ -693,6 +702,36 @@ fn annexb_nal_chunks_rejects_malformed_packets() {
     assert!(annexb_chunks(&[0x12, 0x34, 0x56]).is_err());
     // A start code without a NAL header byte.
     assert!(annexb_chunks(&[0, 0, 1]).is_err());
+}
+
+#[test]
+fn demux_access_unit_keeps_headers_for_idr_only_buffers() {
+    let sps = [&[0, 0, 0, 1, 0x67][..], &[0x42, 0x00, 0x1e]].concat();
+    let pps = [&[0, 0, 0, 1, 0x68][..], &[0xce, 0x3c]].concat();
+    let idr = [&[0, 0, 0, 1, 0x65][..], &[0x88, 0x84]].concat();
+    let cached = [sps.clone(), pps.clone()].concat();
+
+    let mut headers = BytesMut::new();
+    let seeded = [sps.clone(), pps.clone(), idr.clone()].concat();
+    let frame = demux_access_unit(&mut headers, &seeded).unwrap();
+    assert_eq!(headers, BytesMut::from(cached.as_slice()));
+    assert_eq!(frame, BytesMut::from(idr.as_slice()));
+
+    // A later capture buffer may carry only the IDR: the cached headers stay.
+    let frame = demux_access_unit(&mut headers, &idr).unwrap();
+    assert_eq!(
+        headers,
+        BytesMut::from(cached.as_slice()),
+        "an IDR-only buffer must keep the last headers"
+    );
+    assert_eq!(frame, BytesMut::from(idr.as_slice()));
+
+    // A fresh parameter set replaces them instead of appending.
+    let fresh_sps = [&[0, 0, 0, 1, 0x67][..], &[0x4d, 0x00, 0x1f]].concat();
+    let fresh_pps = [&[0, 0, 0, 1, 0x68][..], &[0xce, 0x3d]].concat();
+    let refreshed = [fresh_sps.clone(), fresh_pps.clone(), idr.clone()].concat();
+    demux_access_unit(&mut headers, &refreshed).unwrap();
+    assert_eq!(headers, BytesMut::from([fresh_sps, fresh_pps].concat().as_slice()));
 }
 
 /// Run a packet through the same chunking the renderer uses, then through the

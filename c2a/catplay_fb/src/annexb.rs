@@ -2,11 +2,13 @@
 //!
 //! The Cedrus V4L2 encoder advertises `HEADER_MODE=JOINED_WITH_1ST_FRAME`:
 //! the first capture buffer contains SPS/PPS followed by the first IDR, and
-//! later buffers contain a single IDR. The dashboard encoder contract is the
-//! opposite shape: `get_headers` emits the SPS/PPS while `update_rgba` emits
-//! exactly one independent IDR without parameter sets. [`demux_annexb_packet`]
-//! closes that gap for one packet and [`split_annexb_nals`] exposes the
-//! underlying splitter.
+//! later buffers contain a single IDR. The shared `catplay_encoder::H264Encoder`
+//! contract emits one access unit per encode, with SPS/PPS preceding an IDR
+//! whenever the backend has them. The dashboard keeps the parameter sets
+//! separately for its AVCC config and keyframe cache, so
+//! [`demux_annexb_packet`] separates them from the single IDR frame packet and
+//! [`split_annexb_nals`] exposes the underlying splitter. A backend may emit an
+//! IDR-only buffer, so the headers are optional.
 //!
 //! This is offline-only pure logic: it never opens a device and makes no
 //! hardware claim. Three- and four-byte start codes are accepted; an
@@ -146,7 +148,7 @@ pub fn split_annexb_nals(data: &[u8]) -> Result<Vec<AnnexBNal<'_>>, AnnexBError>
     Ok(nals)
 }
 
-/// A packet demuxed for the dashboard decoder contract.
+/// One access unit demuxed into optional parameter sets and a single IDR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemuxedAnnexBPacket<'a> {
     headers: Vec<AnnexBNal<'a>>,
@@ -154,12 +156,12 @@ pub struct DemuxedAnnexBPacket<'a> {
 }
 
 impl<'a> DemuxedAnnexBPacket<'a> {
-    /// SPS/PPS NAL units for `get_headers`, in their original packet order.
+    /// SPS/PPS NAL units in their original packet order; empty for an IDR-only buffer.
     pub fn headers(&self) -> &[AnnexBNal<'a>] {
         &self.headers
     }
 
-    /// The single IDR NAL unit for `update_rgba`.
+    /// The single IDR NAL unit.
     pub fn frame(&self) -> AnnexBNal<'a> {
         self.frame
     }
@@ -170,13 +172,13 @@ impl<'a> DemuxedAnnexBPacket<'a> {
     }
 }
 
-/// Split one encoder packet into SPS/PPS headers and exactly one IDR.
+/// Split one encoder access unit into SPS/PPS headers and exactly one IDR.
 ///
-/// This is the shape the dashboard decoder contract needs: `get_headers`
-/// receives the SPS/PPS (when present) and `update_rgba` receives only the
-/// IDR. A packet with no IDR, more than one IDR, a parameter set after the
-/// IDR, duplicate or partial parameter sets, or any NAL type other than SPS,
-/// PPS or IDR is rejected.
+/// This is the shape the dashboard needs: the SPS/PPS (when present) feed the
+/// AVCC config and keyframe cache, while the single IDR is the frame packet.
+/// A packet with no IDR, more than one IDR, a parameter set after the IDR,
+/// duplicate or partial parameter sets, or any NAL type other than SPS, PPS
+/// or IDR is rejected.
 pub fn demux_annexb_packet(data: &[u8]) -> Result<DemuxedAnnexBPacket<'_>, AnnexBError> {
     let nals = split_annexb_nals(data)?;
 
