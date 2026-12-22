@@ -1,8 +1,8 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2982-bfcqhc`
-(checkout `chk-2949-jqxjbk`), branch `orch/ws-2982-bfcqhc`, based on `main` =
-`0b832a92cb900bff4a03049af8ff75f795f3b943` (local hub `dawnha`). Tracking
+Snapshot refreshed 2026-12-23 from Orch workspace `ws-2983-8sy075`
+(checkout `chk-2950-42dv8k`), branch `orch/ws-2983-8sy075`, based on `main` =
+`c34cb205d3b0efd36e8960eb8d50ccf781eea948` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `0b832a92cb900bff4a03049af8ff75f795f3b943` |
+| `refs/heads/main` (hub and local) | commit | `c34cb205d3b0efd36e8960eb8d50ccf781eea948` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -26,6 +26,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/hid-multi` | commit | `19ada07f58f3963b1ad9d47bff4ac0aba4d867bc` |
 | hub `upstream-contrib/ncm-ntb` | commit | `9086e4877ca8269dd3c0606338ba15037edf6fc7` |
 | hub `upstream-contrib/bonjour-portable` | commit | `ec358da2eef600b68e0a0e575f9a7d1eb22a12c3` |
+| hub `upstream-contrib/windows-dnssd` | commit | `d1811a8f290cf34113cf9e6c4537019a96673a25` (parent `ec358da2`) |
 
 ## Verified facts
 
@@ -44,11 +45,11 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`0b832a92`) is the tip after Orch PR #894 rev2 merged
-  (STATUS refresh recording the NCM/NTB ref); it follows PR #893
-  (`9d16d622`), PR #892 (`f9723d52`), PR #891 (`b8c47927`), PR #887
-  (`c23adb08`), the STATUS refresh `538b52bc`, PR #883 (`b7b8b9bc`) and
-  PR #879 rev1 (`1c022790`).
+- Current `main` (`c34cb205`) is the tip after Orch PR #895 rev1 merged
+  (STATUS refresh recording the bonjour-portable ref); it follows PR #894
+  (`0b832a92`), PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891
+  (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh `538b52bc`,
+  PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
 - The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
   (local hub). No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
@@ -164,6 +165,38 @@ GitHub Actions) are recorded in PR #879.
   fixed; `ec358da2` unregisters the residual stale daemon entry. Remaining
   non-blocking notes: no e2e test for the portable browse path, escaped
   DNS-SD instance names, and the bounded blocking daemon shutdown.
+- **Windows native DNS-SD backend + adapter policy** --
+  `upstream-contrib/windows-dnssd` = `d1811a8f`, parent `ec358da2`
+  (stacked on the reviewed portable backend ref; the whole stack is on
+  upstream v0.40.0 `bcbc40e1`). Adds the DNSAPI
+  register/browse/resolve backend (`native.rs`) pinned to the adapter's
+  exact nonzero per-family interface index, the adapter policy
+  (`native_policy.rs`: one scoped registration per family, fail closed
+  instead of discarding extra same-family addresses, and an inbound
+  IFLIST admission gate before any resolved instance is published), the
+  explicit `native` `BackendSelector` (selection off Windows fails closed
+  with `Unsupported`), `mark_active` status semantics (Pending -> Active
+  only; a delayed success cannot revive Failed/Closed), and the
+  Windows-only `windows-sys =0.59.0` dependency. 3 commits, 8 files,
+  +1773/-4 including one `Cargo.lock` edge (`catplay_bonjour ->
+  windows-sys 0.59.0`, already locked). Verified offline: host tests 31
+  passed (1 pre-existing hardware test failed: `test_wifi_register`
+  needs a real `wlan0`; 1 ignored), `cargo check`/`clippy` clean for
+  `x86_64-pc-windows-msvc` with and without the `mdns-sd` feature, and
+  the Windows test target type-checks with a stub tracing
+  dev-dependency (the real one is Linux-only at this base).
+  Independent review by a fresh-context reviewer: request-changes on
+  `6943aa3d` (six blocking FFI findings - `ERROR_IO_PENDING` instead of
+  `DNS_REQUEST_PENDING` on every async start, `DnsServiceDeRegister`
+  misuse, callback-owned instance leaks, one-shot resolve assumption,
+  auto-IP flag lost on reconcile), request-changes on `9b8ec899` (the
+  resolve key was retained forever and blocked re-resolution), then
+  approve on `d1811a8f` with no blocking findings. Remaining
+  non-blocking notes: a failed `DnsServiceResolveCancel` can retain a
+  context until disable, and the completion/reclaim state machine has no
+  executable unit test. Runtime details that need Windows hardware
+  validation: IPv4 DNSAPI byte order, dual-stack duplicate fullnames and
+  callback cardinality.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -176,9 +209,12 @@ No upstream submission or push has been made for any of these refs.
 - Reconcile `main`'s `nv12_composition` module with `72aa1f2e` if the upstream
   contribution is accepted.
 - Continue subsystem slices from the local delta inventory. The HID slice,
-  the NCM/NTB offline model and the `catplay_bonjour` portable backend are
-  prepared after the v0.40 integration; the next candidate is the Windows
-  native DNS-SD backend and its adapter policy from the same delta.
+  the NCM/NTB offline model and the `catplay_bonjour` portable and Windows
+  native backends are prepared after the v0.40 integration. The local tree
+  has not absorbed every fix made in the prepared refs (e.g. the raw event
+  bridge loop and fallible address scoping exist only in the refs), so
+  reconcile local `catplay_bonjour` with them before closing. Next: pick
+  the next subsystem from the delta inventory.
 
 ## Hard gates (unchanged)
 
