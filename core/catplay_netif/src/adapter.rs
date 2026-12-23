@@ -23,9 +23,12 @@ pub(crate) fn select<'a>(selector: &str, adapters: &'a [Adapter]) -> io::Result<
     let mut matches = adapters
         .iter()
         .filter(|a| a.name == selector || a.id == selector);
-    let adapter = matches
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("adapter {selector:?} is unavailable")))?;
+    let adapter = matches.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("adapter {selector:?} is unavailable"),
+        )
+    })?;
     if matches.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -40,24 +43,44 @@ pub(crate) fn select<'a>(selector: &str, adapters: &'a [Adapter]) -> io::Result<
 /// Unknown/localized descriptions must fail closed.
 pub(crate) fn wifi_direct_description(description: &str) -> bool {
     let base = "Microsoft Wi-Fi Direct Virtual Adapter";
-    if description.eq_ignore_ascii_case(base) { return true; }
-    let Some((prefix, suffix)) = description.rsplit_once(" #") else { return false; };
-    prefix.eq_ignore_ascii_case(base) && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    if description.eq_ignore_ascii_case(base) {
+        return true;
+    }
+    let Some((prefix, suffix)) = description.rsplit_once(" #") else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(base)
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Adapter {
     pub fn mac_address(&self) -> io::Result<MacAddr6> {
         self.mac
             .filter(|mac| *mac != MacAddr6::nil())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "adapter has no usable MAC address"))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "adapter has no usable MAC address",
+                )
+            })
     }
 
     fn ipv6_addresses(&self, port: u16) -> BTreeSet<SocketAddr> {
         self.addresses
             .iter()
             .filter_map(|&(address, scope)| match address {
-                IpAddr::V6(ip) if ip.is_unicast_link_local() && self.ipv6_index != 0 && (scope == 0 || scope == self.ipv6_index) => {
-                    Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, self.ipv6_index)))
+                IpAddr::V6(ip)
+                    if ip.is_unicast_link_local()
+                        && self.ipv6_index != 0
+                        && (scope == 0 || scope == self.ipv6_index) =>
+                {
+                    Some(SocketAddr::V6(SocketAddrV6::new(
+                        ip,
+                        port,
+                        0,
+                        self.ipv6_index,
+                    )))
                 }
                 _ => None,
             })
@@ -85,7 +108,12 @@ impl Adapter {
                 SocketAddr::V6(addr) => Some(addr),
                 _ => None,
             })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no scoped multicast source"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no scoped multicast source",
+                )
+            })?;
         let destination = SocketAddrV6::new(
             std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb),
             5354,
@@ -101,7 +129,11 @@ impl Adapter {
             .addresses
             .iter()
             .filter_map(|&(address, _)| match address {
-                IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() => Some(SocketAddr::new(address, port)),
+                IpAddr::V4(ip)
+                    if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() =>
+                {
+                    Some(SocketAddr::new(address, port))
+                }
                 _ => None,
             })
             .collect();
@@ -129,28 +161,64 @@ mod tests {
             multicast: true,
             mac: Some(MacAddr6::new(2, 0, 0, 0, 0, 1)),
             ipv6_index: 12,
-            addresses: vec![("192.0.2.2".parse().unwrap(), 0), ("fe80::1".parse().unwrap(), 12)],
+            addresses: vec![
+                ("192.0.2.2".parse().unwrap(), 0),
+                ("fe80::1".parse().unwrap(), 12),
+            ],
         }
     }
 
     #[test]
     fn virtual_adapter_description_is_conservative() {
-        assert!(wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter"));
-        assert!(wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter #12"));
-        assert!(!wifi_direct_description("Intel Wi-Fi Direct Virtual Adapter"));
-        assert!(!wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter #"));
-        assert!(!wifi_direct_description("Microsoft Wi-Fi Direct Virtual Adapter extra"));
-        assert!(!wifi_direct_description("Microsoft Hosted Network Virtual Adapter"));
+        assert!(wifi_direct_description(
+            "Microsoft Wi-Fi Direct Virtual Adapter"
+        ));
+        assert!(wifi_direct_description(
+            "Microsoft Wi-Fi Direct Virtual Adapter #12"
+        ));
+        assert!(!wifi_direct_description(
+            "Intel Wi-Fi Direct Virtual Adapter"
+        ));
+        assert!(!wifi_direct_description(
+            "Microsoft Wi-Fi Direct Virtual Adapter #"
+        ));
+        assert!(!wifi_direct_description(
+            "Microsoft Wi-Fi Direct Virtual Adapter extra"
+        ));
+        assert!(!wifi_direct_description(
+            "Microsoft Hosted Network Virtual Adapter"
+        ));
     }
 
     #[test]
     fn exact_selection_rejects_absence_and_ambiguity() {
         let mut adapters = [adapter("id-a"), adapter("id-b")];
         adapters[1].up = false;
-        assert_eq!(select("missing", &adapters).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(select("Wi-Fi", &adapters).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            select("missing", &adapters).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            select("Wi-Fi", &adapters).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert!(!select("id-b", &adapters).unwrap().up);
-        assert!(select("id-a", &adapters).unwrap().mac_address().is_ok());
+        let selected = select("id-a", &adapters).unwrap();
+        assert_eq!(selected.description, "Physical Wi-Fi");
+        assert!(selected.mac_address().is_ok());
+    }
+
+    #[test]
+    fn selector_matching_one_name_and_another_id_is_ambiguous() {
+        let mut first = adapter("id-a");
+        first.name = "shared".into();
+        let mut second = adapter("id-b");
+        second.id = "shared".into();
+        let adapters = [first, second];
+        assert_eq!(
+            select("shared", &adapters).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -158,17 +226,33 @@ mod tests {
         let mut adapter = adapter("id-a");
         adapter.mac = None;
         assert!(adapter.mac_address().is_err());
+        adapter.mac = Some(MacAddr6::nil());
+        assert_eq!(
+            adapter.mac_address().unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
         adapter.up = false;
         assert!(adapter.local_addresses(5000).is_err());
         adapter.up = true;
         adapter.multicast = false;
         assert!(adapter.require_ipv6_multicast().is_err());
+        adapter.multicast = true;
+        adapter
+            .addresses
+            .retain(|(address, _)| matches!(address, IpAddr::V6(_)));
+        assert_eq!(
+            adapter.local_addresses(5000).unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
     }
 
     #[test]
     fn probe_is_scoped_to_ready_link_local_address_without_requiring_ipv4() {
         let mut adapter = adapter("id-a");
-        adapter.addresses = vec![("fe80::2".parse().unwrap(), 12), ("fe80::1".parse().unwrap(), 0)];
+        adapter.addresses = vec![
+            ("fe80::2".parse().unwrap(), 12),
+            ("fe80::1".parse().unwrap(), 0),
+        ];
         let (source, destination) = adapter.multicast_probe_addresses().unwrap();
         assert_eq!(source, "[fe80::1%12]:0".parse().unwrap());
         assert_eq!(destination, "[ff02::fb%12]:5354".parse().unwrap());
@@ -189,9 +273,12 @@ mod tests {
     #[test]
     fn only_explicit_ipv4_and_scoped_ipv6_can_bind() {
         let mut adapter = adapter("id-a");
-        adapter
-            .addresses
-            .extend([("0.0.0.0".parse().unwrap(), 0), ("2001:db8::1".parse().unwrap(), 0)]);
+        adapter.addresses.extend([
+            ("0.0.0.0".parse().unwrap(), 0),
+            ("224.0.0.251".parse().unwrap(), 0),
+            ("255.255.255.255".parse().unwrap(), 0),
+            ("2001:db8::1".parse().unwrap(), 0),
+        ]);
         assert_eq!(
             adapter.local_addresses(5000).unwrap(),
             [

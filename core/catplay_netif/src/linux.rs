@@ -12,7 +12,10 @@ use macaddr::MacAddr6;
 // out-of-bounds writes, accidental prefix truncation and CString panics.
 fn validate_interface_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid network interface name"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid network interface name",
+        ));
     }
     Ok(())
 }
@@ -31,7 +34,10 @@ fn has_ready_ipv6_link_local(proc_if_inet6: &str, iface: &str) -> bool {
             return false;
         }
         // /proc uses packed hex IPv6 and hexadecimal scope/flags values.
-        let link_local = fields[0].get(..4) == Some("fe80") && fields[0].bytes().all(|c| c.is_ascii_hexdigit());
+        let link_local = u128::from_str_radix(fields[0], 16)
+            .ok()
+            .map(Ipv6Addr::from)
+            .is_some_and(|address| address.is_unicast_link_local());
         let scope = u32::from_str_radix(fields[3], 16).ok();
         let flags = u32::from_str_radix(fields[4], 16).ok();
         // 0x40 IFA_F_TENTATIVE; 0x08 IFA_F_DADFAILED.
@@ -67,6 +73,12 @@ pub fn find_mac_address(ifname: &str) -> io::Result<MacAddr6> {
         sa.sa_data[4] as u8,
         sa.sa_data[5] as u8,
     );
+    if mac == MacAddr6::nil() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "interface has no usable MAC address",
+        ));
+    }
     Ok(mac)
 }
 
@@ -106,9 +118,14 @@ pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
 
     fn if_nametoindex(name: &str) -> io::Result<u32> {
         validate_interface_name(name)?;
-        let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+        let c = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
         let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
-        if idx == 0 { Err(io::Error::last_os_error()) } else { Ok(idx) }
+        if idx == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(idx)
+        }
     }
 
     unsafe fn make_mdns_addr(ifindex: u32) -> libc::sockaddr_in6 {
@@ -120,13 +137,17 @@ pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
 
         // ff02::fb
         let ip = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb);
-        addr.sin6_addr = libc::in6_addr { s6_addr: ip.octets() };
+        addr.sin6_addr = libc::in6_addr {
+            s6_addr: ip.octets(),
+        };
 
         addr
     }
 
     unsafe {
         let ifindex = if_nametoindex(iface)?;
+        // IPV6_MULTICAST_IF takes an int, not the unsigned interface index.
+        let multicast_if = ifindex as libc::c_int;
 
         let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
         if fd < 0 {
@@ -138,8 +159,8 @@ pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
             fd,
             libc::IPPROTO_IPV6,
             libc::IPV6_MULTICAST_IF,
-            &ifindex as *const _ as *const libc::c_void,
-            mem::size_of::<u32>() as _,
+            &multicast_if as *const _ as *const libc::c_void,
+            mem::size_of::<libc::c_int>() as _,
         );
         if ret < 0 {
             let e = io::Error::last_os_error();
@@ -147,7 +168,7 @@ pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
         }
 
         let addr = make_mdns_addr(ifindex);
-        let buf = [b'x'];
+        let buf = b"x";
 
         let ret = libc::sendto(
             fd,
@@ -158,7 +179,14 @@ pub fn is_mdns_v6_stable(iface: &str) -> io::Result<()> {
             mem::size_of::<libc::sockaddr_in6>() as _,
         );
 
-        if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        match ret {
+            1 => Ok(()),
+            0 => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "incomplete multicast readiness probe",
+            )),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 }
 
@@ -170,10 +198,19 @@ mod tests {
     #[test]
     fn invalid_interface_names_fail_before_ioctl_or_socket_creation() {
         for name in ["", "x0123456789abcdef", "wlan0\0bad"] {
-            assert_eq!(validate_interface_name(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+            assert_eq!(
+                validate_interface_name(name).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
             assert!(find_mac_address(name).is_err());
-            assert_eq!(is_iface_running(name).unwrap_err().kind(), ErrorKind::InvalidInput);
-            assert_eq!(is_mdns_v6_stable(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+            assert_eq!(
+                is_iface_running(name).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                is_mdns_v6_stable(name).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
         }
         assert!(validate_interface_name("wlan0").is_ok());
         assert!(validate_interface_name("wlan-1").is_ok());
@@ -193,8 +230,36 @@ mod tests {
         assert!(!has_ready_ipv6_link_local(&rows, "wlan2")); // DAD failed
         assert!(!has_ready_ipv6_link_local(&rows, "wlan3")); // Global only
         assert!(!has_ready_ipv6_link_local(&rows, "wlan4")); // Missing
-        assert!(!has_ready_ipv6_link_local("bogus 03 40 20 80 wlan0", "wlan0"));
+        assert!(!has_ready_ipv6_link_local(
+            "bogus 03 40 20 80 wlan0",
+            "wlan0"
+        ));
+        // Non-hex address, scope or flags fail parsing rather than matching.
+        assert!(!has_ready_ipv6_link_local(
+            "zz000000000000000000000000000001 03 40 20 80 wlan0",
+            "wlan0"
+        ));
+        assert!(!has_ready_ipv6_link_local(
+            "fe800000000000000000000000000001 03 40 zz 80 wlan0",
+            "wlan0"
+        ));
+        assert!(!has_ready_ipv6_link_local(
+            "fe800000000000000000000000000001 03 40 20 zz wlan0",
+            "wlan0"
+        ));
         assert!(!has_ready_ipv6_link_local("", "wlan0"));
+        // fe80::/10, matching Ipv6Addr::is_unicast_link_local, not just fe80::/16.
+        assert!(has_ready_ipv6_link_local(
+            "fe900000000000000000000000000001 03 40 20 80 wlan6",
+            "wlan6"
+        ));
+        // A tentative row before a ready row for the same interface still matches.
+        let tentative_then_ready = [
+            "fe800000000000000000000000000001 03 40 20 40 wlan5",
+            "fe800000000000000000000000000002 03 40 20 80 wlan5",
+        ]
+        .join("\n");
+        assert!(has_ready_ipv6_link_local(&tentative_then_ready, "wlan5"));
     }
 
     #[test]

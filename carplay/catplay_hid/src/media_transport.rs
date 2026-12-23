@@ -1,6 +1,6 @@
 use crate::MediaButton;
 
-/// Compact receiver control requests covered by issue #729's offline backend slice.
+/// Compact receiver control requests for the HID media-button surface.
 ///
 /// This models only the selected control surface; it does not invent playback
 /// state, now-playing metadata, or device-side effects.

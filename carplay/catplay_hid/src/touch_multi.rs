@@ -24,18 +24,25 @@ impl TouchScreenMultiReport {
         out
     }
 
-    pub fn descriptor(width: u16, height: u16) -> [u8; 133] {
+    pub fn descriptor(width: u16, height: u16) -> [u8; 141] {
         // Extend CatPlay's existing finger collection with a one-byte
         // Digitizer Transducer Index field, then repeat the collection.
         let single = TouchScreenSingleReport::descriptor(width, height);
-        let mut out = [0; 133];
+        let mut out = [0; 141];
         out[..6].copy_from_slice(&single[..6]);
-        for offset in [6, 69] {
+        for offset in [6, 73] {
             out[offset..offset + 8].copy_from_slice(&single[6..14]);
-            out[offset + 8..offset + 16].copy_from_slice(&[0x09, 0x38, 0x75, 8, 0x95, 1, 0x81, 2]);
-            out[offset + 16..offset + 63].copy_from_slice(&single[14..61]);
+            out[offset + 8..offset + 20].copy_from_slice(&[
+                0x09, 0x38, // Usage (Transducer Index)
+                0x15, 0x00, // Logical Minimum (0)
+                0x25, 0x01, // Logical Maximum (1)
+                0x75, 0x08, // Report Size (8)
+                0x95, 0x01, // Report Count (1)
+                0x81, 0x02, // Input (Data, Variable, Absolute)
+            ]);
+            out[offset + 20..offset + 67].copy_from_slice(&single[14..61]);
         }
-        out[132] = 0xc0;
+        out[140] = 0xc0;
         out
     }
 }
@@ -47,8 +54,16 @@ mod tests {
     #[test]
     fn two_slots_and_independent_release() {
         let mut report = TouchScreenMultiReport([
-            TouchContact { down: true, x: 0x1234, y: 0x5678 },
-            TouchContact { down: true, x: 0xabcd, y: 0x1020 },
+            TouchContact {
+                down: true,
+                x: 0x1234,
+                y: 0x5678,
+            },
+            TouchContact {
+                down: true,
+                x: 0xabcd,
+                y: 0x1020,
+            },
         ]);
         assert_eq!(report.to_bytes(), [0, 1, 0x34, 0x12, 0x78, 0x56, 1, 1, 0xcd, 0xab, 0x20, 0x10]);
         report.0[0].down = false;
@@ -60,18 +75,29 @@ mod tests {
     #[test]
     fn descriptor_has_two_48_bit_collections_with_matching_geometry() {
         let desc = TouchScreenMultiReport::descriptor(0x1234, 0x5678);
-        assert_eq!(&desc[6..69], &desc[69..132]);
-        assert_eq!(&desc[0x2f..0x31], &[0x34, 0x12]);
-        assert_eq!(&desc[0x3c..0x3e], &[0x78, 0x56]);
-        assert_eq!(&desc[0x6e..0x70], &[0x34, 0x12]);
-        assert_eq!(&desc[0x7b..0x7d], &[0x78, 0x56]);
+        assert_eq!(&desc[6..73], &desc[73..140]);
+        assert_eq!(&desc[0x33..0x35], &[0x34, 0x12]);
+        assert_eq!(&desc[0x40..0x42], &[0x78, 0x56]);
+        assert_eq!(&desc[0x76..0x78], &[0x34, 0x12]);
+        assert_eq!(&desc[0x83..0x85], &[0x78, 0x56]);
+        // The transducer index is 0 or 1, in both collections. An inherited
+        // range would make the two identical fields describe different ranges.
+        for offset in [16, 83] {
+            assert_eq!(&desc[offset..offset + 4], &[0x15, 0x00, 0x25, 0x01]);
+        }
+        // Application collection plus one logical collection per contact,
+        // all closed: the descriptor must not rely on the report size alone.
+        assert_eq!(&[desc[72], desc[139], desc[140]], &[0xc0, 0xc0, 0xc0]);
         let mut size = 0;
         let mut count = 0;
         let mut bits = 0;
         let mut i = 0;
         while i < desc.len() {
             let prefix = desc[i];
-            let n = match prefix & 3 { 3 => 4, n => usize::from(n) };
+            let n = match prefix & 3 {
+                3 => 4,
+                n => usize::from(n),
+            };
             match prefix {
                 0x75 => size = usize::from(desc[i + 1]),
                 0x95 => count = usize::from(desc[i + 1]),
