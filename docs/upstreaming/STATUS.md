@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`8c3f1a16649b8bf76be5916d6ce3afa7e0290ccf` (local hub `dawnha`). Tracking
+`5f19511441391418f95eb896bdccb328daaaa4b8` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `8c3f1a16649b8bf76be5916d6ce3afa7e0290ccf` |
+| `refs/heads/main` (hub and local) | commit | `5f19511441391418f95eb896bdccb328daaaa4b8` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -33,6 +33,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/iap2-packet-length` | commit | `1a1676009d0ac0c374bffc33ee25547851760583` (parent `bcbc40e1`) |
 | hub `upstream-contrib/tokio-tcp-portable` | commit | `99ce15da234ba1871bba2f35ce172671ab926828` (parent `bcbc40e1`) |
 | hub `upstream-contrib/udp-windows` | commit | `516cc515a7a7ec592de3f477bfc4f8bc1e78e81f` (parent `bcbc40e1`) |
+| hub `upstream-contrib/iap2-ident-retry` | commit | `757eaaed539159e070ee292e7977df1515768d6d` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -51,11 +52,12 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`8c3f1a16`) is the tip after Orch PR #901 rev1 merged
-  (STATUS refresh recording the tokio tcp-portable ref; review waived,
-  see the ref notes); it follows PR #900 (`a7a3b915`, iap2 packet-length
-  ref), PR #899 (`dd122025`, tracing-portable
-  ref), PR #898 (`62b67b15`, mfi ref), PR #897 (`8d1c8374`, netif ref),
+- Current `main` (`5f195114`) is the tip after Orch PR #902 rev1 merged
+  (STATUS refresh recording the udp-windows ref; review waived, see the
+  ref notes); it follows PR #901 (`8c3f1a16`, tokio tcp-portable ref),
+  PR #900 (`a7a3b915`, iap2 packet-length ref), PR #899 (`dd122025`,
+  tracing-portable ref), PR #898 (`62b67b15`, mfi ref), PR #897
+  (`8d1c8374`, netif ref),
   PR #896 (`bcaaee0d`, windows-dnssd ref), PR #895 (`c34cb205`,
   bonjour-portable ref), PR #894 (`0b832a92`), the ncm-ntb STATUS refresh
   `090f9319`, PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891
@@ -363,6 +365,33 @@ GitHub Actions) are recorded in PR #879.
   duplicated socket handle is registered with the tokio reactor; no explicit
   yield after a full batch; and upstream submission needs a real author
   identity and sign-off.
+- **iAP2 identification optionality + one-shot retry** --
+  `upstream-contrib/iap2-ident-retry` =
+  `757eaaed539159e070ee292e7977df1515768d6d`, parent `bcbc40e1`.
+  `IdentificationInformation` (0x1D01) parameters are decoded as optional,
+  and the first `IdentificationRejected` (0x1D03) strips the rejected
+  parameters from our identification and re-sends it once; a second
+  rejection is fatal and a rejection that strips nothing fails immediately.
+  The rx gadget session keeps the retry flag in `CarPlayServerSession` so
+  the second rejection is fatal in the real session. 6 files, +335/-108
+  (includes the CSM snapshot shrink from absent optional fields no longer
+  being encoded). Verified offline on the upstream base:
+  `cargo test -p catplay_csm -p catplay_iap2_client` -> all suites passed,
+  0 failed; `cargo check -p catplay_carplay_rx_gadget --all-targets` ->
+  clean (a pkg-config stub satisfies the dbus build script only; the host
+  has no system dbus, so a full workspace check is blocked);
+  `cargo fmt --check` clean. Independent review: request-changes at
+  `14f4c9b1` (the workspace did not compile because the gadget consumer was
+  not updated, and the retry state lived only in the test), approve at
+  `14db428c` after the gadget field/call-site adaptation, and approve at
+  `757eaaed` after the final formatting/borrow notes. Remaining
+  non-blocking notes: the optionality premise lacks a spec citation and the
+  field docs still read as mandatory; a component-list rejection clears the
+  whole list; the retry can emit an invalid identification (e.g. an emptied
+  one_or_more field); `self.id` stays stripped after a retry while the flag
+  resets; `retried` is not cleared on acceptance; the retry budget is one
+  total retry; no gadget-level test of the wiring; and upstream submission
+  needs a real author identity and sign-off.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -378,8 +407,9 @@ No upstream submission or push has been made for any of these refs.
   the NCM/NTB offline model, the `catplay_netif` interface-query crate, the
   MFi transport hardening, the `catplay_bonjour` portable and Windows
   native backends, the cross-platform tracing worker, the iAP2 packet
-  length validation, the TCP helper portability and the UDP
-  batching/readiness port are prepared after the v0.40 integration. The local tree
+  length validation, the TCP helper portability, the UDP
+  batching/readiness port and the iAP2 identification retry are prepared
+  after the v0.40 integration. The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
