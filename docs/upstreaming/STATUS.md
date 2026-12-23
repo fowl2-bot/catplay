@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`5f19511441391418f95eb896bdccb328daaaa4b8` (local hub `dawnha`). Tracking
+`d992060974019e70202b86a69376dc97602c6269` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `5f19511441391418f95eb896bdccb328daaaa4b8` |
+| `refs/heads/main` (hub and local) | commit | `d992060974019e70202b86a69376dc97602c6269` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -34,6 +34,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/tokio-tcp-portable` | commit | `99ce15da234ba1871bba2f35ce172671ab926828` (parent `bcbc40e1`) |
 | hub `upstream-contrib/udp-windows` | commit | `516cc515a7a7ec592de3f477bfc4f8bc1e78e81f` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-ident-retry` | commit | `757eaaed539159e070ee292e7977df1515768d6d` (parent `bcbc40e1`) |
+| hub `upstream-contrib/ring-portable` | commit | `a280fbc30bc8fce2bc079f54c72936c23d5f25b4` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -52,9 +53,10 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`5f195114`) is the tip after Orch PR #902 rev1 merged
-  (STATUS refresh recording the udp-windows ref; review waived, see the
-  ref notes); it follows PR #901 (`8c3f1a16`, tokio tcp-portable ref),
+- Current `main` (`d9920609`) is the tip after Orch PR #903 rev1 merged
+  (STATUS refresh recording the iap2-ident-retry ref; review waived, see
+  the ref notes); it follows PR #902 (`5f195114`, udp-windows ref),
+  PR #901 (`8c3f1a16`, tokio tcp-portable ref),
   PR #900 (`a7a3b915`, iap2 packet-length ref), PR #899 (`dd122025`,
   tracing-portable ref), PR #898 (`62b67b15`, mfi ref), PR #897
   (`8d1c8374`, netif ref),
@@ -392,6 +394,23 @@ GitHub Actions) are recorded in PR #879.
   resets; `retried` is not cleared on acceptance; the retry budget is one
   total retry; no gadget-level test of the wiring; and upstream submission
   needs a real author identity and sign-off.
+- **Ring portability** -- `upstream-contrib/ring-portable` =
+  `a280fbc30bc8fce2bc079f54c72936c23d5f25b4`, parent `bcbc40e1`.
+  `catplay_ring` imported the unix-only `mmap_aligned_capacity`
+  unconditionally, so it did not compile for Windows; the import (and the
+  storage module's unix-only imports) are now gated on `cfg(unix)` and the
+  ring falls back to the mirrored `Vec` backing. 2 files, +7/-9 (the
+  unrelated `RingStats` derive from the local tree is excluded). Verified
+  offline on the upstream base: `cargo test -p catplay_ring` -> 53 passed,
+  0 failed; `cargo check -p catplay_ring --tests --target
+  x86_64-pc-windows-msvc` clean while the parent fails with `E0432`;
+  clippy clean on host and the Windows target. Independent review by a
+  fresh-context reviewer: approve at `a280fbc3`, no blocking findings.
+  Remaining non-blocking notes: the `MirroredVec` fallback has no direct
+  test on unix hosts; `libc`/`log` remain unconditional dependencies;
+  the commit message omits the behavior-preserving `spsc` refactor;
+  `memfd_create_unique` is gated on Linux rather than unix; no notice of
+  the Vec fallback on non-unix.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -408,8 +427,8 @@ No upstream submission or push has been made for any of these refs.
   MFi transport hardening, the `catplay_bonjour` portable and Windows
   native backends, the cross-platform tracing worker, the iAP2 packet
   length validation, the TCP helper portability, the UDP
-  batching/readiness port and the iAP2 identification retry are prepared
-  after the v0.40 integration. The local tree
+  batching/readiness port, the iAP2 identification retry and the ring
+  portability are prepared after the v0.40 integration. The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
