@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-use crate::{RegistrationStatus, ReannounceOutcome, backend::RegistrationToken};
+use crate::{ReannounceOutcome, backend::RegistrationToken};
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum BonjourType {
@@ -33,11 +33,6 @@ pub struct Bonjour {
 }
 
 impl Bonjour {
-    /// Construct the portable backend. This is the selectable API's default.
-    pub fn new(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
-        Self::with_backend(iface, btype, BackendSelector::default())
-    }
-
     /// Use the configured interface backend, preserving the historical Linux
     /// raw transport and portable non-Linux default when no override is set.
     pub fn with_iface(iface: &str, btype: BonjourType) -> Result<Self, BonjourError> {
@@ -213,14 +208,24 @@ impl RawBackendAdapter {
         let mut events = raw.subscribe();
         let tx = event_tx.clone();
         let bridge = tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    // A lagged bridge must keep forwarding later events; the
+                    // watch task rehydrates its cache from the backend snapshot.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!("raw Bonjour backend bridge lagged by {skipped} events");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let event = match event {
                     crate::raw::RawMdnsEvent::Resolved(meta) => BackendEvent::Resolved(meta),
                     crate::raw::RawMdnsEvent::Removed { service_type, fullname } => BackendEvent::Removed { service_type, fullname },
                 };
-                if tx.send(event).is_err() {
-                    return;
-                }
+                // No current receiver is expected (the adapter outlives each
+                // watch); broadcast already drops the event, so keep bridging.
+                let _ = tx.send(event);
             }
         });
         Self {
@@ -306,10 +311,7 @@ mod tests {
         collections::HashMap,
         io,
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::{
-            Arc,
-            atomic::Ordering,
-        },
+        sync::{Arc, atomic::Ordering},
         time::Duration,
     };
 
@@ -317,10 +319,10 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::{
-        Bonjour, BonjourCached, BonjourEntryType, BonjourMeta, RegistrationStatus, ReannounceOutcome,
-        bonjour::BonjourType, get_bonjour_txt_optional,
+        BackendEvent, Bonjour, BonjourCached, BonjourEntryType, BonjourMeta, ReannounceOutcome, RegistrationStatus,
         backend::{MdnsBackend, RegistrationToken, mark_status},
-        BackendEvent,
+        bonjour::BonjourType,
+        get_bonjour_txt_optional,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,7 +366,6 @@ mod tests {
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Unsupported);
     }
 
-
     #[derive(Clone)]
     struct FakeBackend {
         token: RegistrationToken,
@@ -405,22 +406,31 @@ mod tests {
             drop(tx);
             rx
         }
-        fn snapshot_service(&self, _service_type: &str) -> Vec<BonjourMeta> { Vec::new() }
+        fn snapshot_service(&self, _service_type: &str) -> Vec<BonjourMeta> {
+            Vec::new()
+        }
         fn query_service(&self, _service_type: &str) {}
     }
-
 
     #[test]
     fn registration_handle_exposes_async_failure_and_reannounce_semantics() {
         let backend = Arc::new(FakeBackend::new(RegistrationStatus::Pending, ReannounceOutcome::Unsupported));
-        let bonjour = Bonjour { backend: backend.clone(), iface: "lo".into() };
-        let handle = bonjour.register::<CarPlayCtrlBonjourEntry>(
-            CarPlayCtrlBonjourEntry { srcvers: "1".into(), id: "id".into() },
-            "host.local.",
-            "carplay",
-            7000,
-            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        ).unwrap();
+        let bonjour = Bonjour {
+            backend: backend.clone(),
+            iface: "lo".into(),
+        };
+        let handle = bonjour
+            .register::<CarPlayCtrlBonjourEntry>(
+                CarPlayCtrlBonjourEntry {
+                    srcvers: "1".into(),
+                    id: "id".into(),
+                },
+                "host.local.",
+                "carplay",
+                7000,
+                &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            )
+            .unwrap();
         assert_eq!(handle.registration_status(), RegistrationStatus::Pending);
         assert_eq!(handle.reannounce(), ReannounceOutcome::Unsupported);
         assert_eq!(backend.reannounced.load(Ordering::Relaxed), 1);
@@ -438,14 +448,22 @@ mod tests {
     #[test]
     fn registration_handle_reports_actual_reannounce() {
         let backend = Arc::new(FakeBackend::new(RegistrationStatus::Active, ReannounceOutcome::Reannounced));
-        let bonjour = Bonjour { backend: backend.clone(), iface: "lo".into() };
-        let handle = bonjour.register::<CarPlayCtrlBonjourEntry>(
-            CarPlayCtrlBonjourEntry { srcvers: "1".into(), id: "id".into() },
-            "host.local.",
-            "carplay",
-            7000,
-            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        ).unwrap();
+        let bonjour = Bonjour {
+            backend: backend.clone(),
+            iface: "lo".into(),
+        };
+        let handle = bonjour
+            .register::<CarPlayCtrlBonjourEntry>(
+                CarPlayCtrlBonjourEntry {
+                    srcvers: "1".into(),
+                    id: "id".into(),
+                },
+                "host.local.",
+                "carplay",
+                7000,
+                &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            )
+            .unwrap();
         assert_eq!(handle.reannounce(), ReannounceOutcome::Reannounced);
         assert_eq!(backend.reannounced.load(Ordering::Relaxed), 1);
     }
@@ -527,5 +545,38 @@ mod tests {
         drop(handle);
         sleep(Duration::from_secs(3)).await;
         assert_eq!(watcher.borrow().clone(), HashMap::new(), "Unregistration failed");
+    }
+
+    /// Regression: the raw adapter bridge used to exit on the first event sent
+    /// while no watch existed (or on any lag), so every later watch received
+    /// nothing but its initial snapshot.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_event_bridge_survives_a_send_without_receivers() {
+        setup_test_logger(false);
+        let adapter = super::RawBackendAdapter::new(crate::raw::RawMdnsBackend::new("lo", BonjourType::Ipv4).unwrap());
+        let meta = BonjourMeta {
+            iface: "lo".into(),
+            hostname: "bridge-test.local.".into(),
+            port: 7001,
+            ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)],
+            txt: HashMap::new(),
+            service_type: "_bridge-test._tcp.local.".into(),
+            instance_name: "bridge".into(),
+            fullname: "bridge._bridge-test._tcp.local.".into(),
+        };
+        // The registration emits a Resolved event while no receiver exists.
+        adapter.register(&meta).unwrap();
+        sleep(Duration::from_millis(100)).await;
+        // A later subscriber must still receive subsequent events.
+        let mut events = adapter.subscribe();
+        let token = adapter.register(&meta).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("raw event bridge stopped after a send without receivers")
+            .unwrap();
+        assert!(matches!(event, BackendEvent::Resolved(_)));
+        adapter.unregister(&meta, &token);
     }
 }

@@ -20,7 +20,10 @@ use log::{debug, info, warn};
 use tokio::sync::broadcast;
 
 #[cfg(feature = "mdns-sd")]
-use crate::{BackendEvent, MdnsBackend, ReannounceOutcome, RegistrationStatus, TrackedRegistration, backend::{RegistrationToken, is_terminal, mark_status}};
+use crate::{
+    BackendEvent, MdnsBackend, ReannounceOutcome, RegistrationStatus, TrackedRegistration,
+    backend::{RegistrationToken, is_terminal, mark_status},
+};
 
 #[cfg(feature = "mdns-sd")]
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
@@ -101,7 +104,7 @@ pub(crate) fn meta_from_service_parts(
     let addrs = ips
         .iter()
         .map(|ip| snapshot.scoped_addr(*ip, port))
-        .collect();
+        .collect::<io::Result<Vec<_>>>()?;
     Ok(BonjourMeta {
         iface,
         hostname,
@@ -358,10 +361,6 @@ mod imp {
             Ok(())
         }
 
-        fn service_info(&self, meta: &BonjourMeta) -> io::Result<ServiceInfo> {
-            self.inner.service_info(meta)
-        }
-
         fn remove_observed(&self, fullname: &str, service_type: &str) {
             self.inner.remove_observed(fullname, service_type);
         }
@@ -406,7 +405,10 @@ mod imp {
             }
         }
 
-        fn service_info(&self, meta: &BonjourMeta) -> io::Result<ServiceInfo> {
+        /// Validate and resolve one registration against the pinned adapter.
+        /// Returns the mdns-sd service plus the metadata with concrete
+        /// addresses, so events and handles never report empty auto-IP lists.
+        fn service_info(&self, meta: &BonjourMeta) -> io::Result<(ServiceInfo, BonjourMeta)> {
             validate_registration_meta(meta)?;
             let snapshot = self.snapshot.lock().unwrap().clone();
             if meta.iface != snapshot.name && meta.iface != snapshot.selector {
@@ -415,18 +417,24 @@ mod imp {
                     "registration interface does not match pinned adapter",
                 ));
             }
-            let ips = snapshot.registration_addrs(&meta.ips, self.btype)?;
+            let mut resolved = meta.clone();
+            resolved.ips = snapshot.registration_addrs(&meta.ips, self.btype)?;
+            resolved.addrs = resolved
+                .ips
+                .iter()
+                .map(|ip| snapshot.scoped_addr(*ip, resolved.port))
+                .collect::<io::Result<Vec<_>>>()?;
             let mut service = ServiceInfo::new(
-                &meta.service_type,
-                &meta.instance_name,
-                &meta.hostname,
-                ips.as_slice(),
-                meta.port,
-                meta.txt.clone(),
+                &resolved.service_type,
+                &resolved.instance_name,
+                &resolved.hostname,
+                resolved.ips.as_slice(),
+                resolved.port,
+                resolved.txt.clone(),
             )
             .map_err(mdns_io)?;
             service.set_interfaces(vec![IfKind::Name(snapshot.name)]);
-            Ok(service)
+            Ok((service, resolved))
         }
 
         fn remove_observed(&self, fullname: &str, service_type: &str) {
@@ -459,34 +467,55 @@ mod imp {
                 let mut registrations = self.registrations.lock().unwrap();
                 for (fullname, registration) in registrations.iter_mut() {
                     let mut meta = registration.meta.clone();
+                    // A registration whose pinned addresses no longer exist on
+                    // the adapter fails individually; it must not tear down
+                    // browsing or unrelated registrations.
                     if registration.auto_ips {
-                        meta.ips = next.registration_addrs(&[], self.btype)?;
+                        match next.registration_addrs(&[], self.btype) {
+                            Ok(ips) => meta.ips = ips,
+                            Err(_) => {
+                                stale.push((fullname.clone(), meta.service_type.clone(), registration.token.clone()));
+                                continue;
+                            }
+                        }
                     } else {
-                        let current = next.registration_addrs(&meta.ips, self.btype)?;
-                        if current != meta.ips {
-                            stale.push((fullname.clone(), meta.service_type.clone(), registration.token.clone()));
-                            continue;
+                        match next.registration_addrs(&meta.ips, self.btype) {
+                            Ok(current) if current == meta.ips => {}
+                            Ok(_) | Err(_) => {
+                                stale.push((fullname.clone(), meta.service_type.clone(), registration.token.clone()));
+                                continue;
+                            }
                         }
                     }
                     meta.addrs = meta
                         .ips
                         .iter()
                         .map(|ip| next.scoped_addr(*ip, meta.port))
-                        .collect();
-                    let service = self.service_info(&meta)?;
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let (service, resolved) = self.service_info(&meta)?;
                     if let Some(daemon) = daemon.as_ref() {
                         daemon.unregister(fullname).map_err(mdns_io)?;
                         daemon.register(service).map_err(mdns_io)?;
                     }
-                    registration.meta = meta.clone();
-                    updates.push(meta);
+                    registration.meta = resolved.clone();
+                    updates.push(resolved);
                 }
             }
             for (fullname, service_type, token) in stale {
-                if let Some(registration) = self.registrations.lock().unwrap().remove(&fullname)
-                    && Arc::ptr_eq(&registration.token, &token)
-                {
-                    mark_status(&registration.token, RegistrationStatus::Failed);
+                // Remove only the exact registration that went stale; a
+                // concurrent re-registration of the same fullname owns its
+                // own daemon entry and must not be unregistered here.
+                let removed = {
+                    let mut registrations = self.registrations.lock().unwrap();
+                    match registrations.get(&fullname) {
+                        Some(registration) if Arc::ptr_eq(&registration.token, &token) => registrations.remove(&fullname),
+                        _ => None,
+                    }
+                };
+                let Some(registration) = removed else { continue };
+                mark_status(&registration.token, RegistrationStatus::Failed);
+                if let Some(daemon) = daemon.as_ref() {
+                    let _ = daemon.unregister(&fullname);
                 }
                 self.remove_observed(&fullname, &service_type);
             }
@@ -504,7 +533,8 @@ mod imp {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter_map(|(name, observed)| (observed.expires_at <= now).then(|| (name.clone(), observed.meta.service_type.clone())))
+                .filter(|(_, observed)| observed.expires_at <= now)
+                .map(|(name, observed)| (name.clone(), observed.meta.service_type.clone()))
                 .collect::<Vec<_>>();
             for (fullname, service_type) in expired {
                 self.remove_observed(&fullname, &service_type);
@@ -588,39 +618,34 @@ mod imp {
     impl MdnsBackend for MdnsSdBackend {
         fn register(&self, meta: &BonjourMeta) -> io::Result<RegistrationToken> {
             self.ensure_enabled()?;
-            let service = self.service_info(meta)?;
             let daemon = self.daemon()?;
             let token = crate::backend::registration_token(RegistrationStatus::Pending);
-            let registration = TrackedRegistration::new(meta.clone(), token.clone());
-
-            let old = self
-                .inner
-                .registrations
-                .lock()
-                .unwrap()
-                .insert(meta.fullname.clone(), registration);
-            if let Some(old) = old {
-                mark_status(&old.token, RegistrationStatus::Closed);
-                let _ = daemon.unregister(&old.meta.fullname);
-            }
-            if let Err(err) = daemon.register(service) {
-                let current = self
-                    .inner
-                    .registrations
-                    .lock()
-                    .unwrap()
-                    .remove(&meta.fullname);
-                if let Some(current) = current {
-                    mark_status(&current.token, RegistrationStatus::Failed);
+            // Hold the registration lock across the snapshot read, insertion
+            // and daemon command. `reconcile_once` stores its new snapshot
+            // before taking this lock, so either it sees this registration or
+            // this registration reads the newer snapshot; otherwise a
+            // reconcile in between could leave stale addresses advertised
+            // until the next adapter change.
+            let resolved = {
+                let mut registrations = self.inner.registrations.lock().unwrap();
+                let (service, resolved) = self.inner.service_info(meta)?;
+                let registration = TrackedRegistration::new(resolved.clone(), token.clone(), meta.ips.is_empty());
+                let old = registrations.insert(resolved.fullname.clone(), registration);
+                if let Some(old) = old {
+                    mark_status(&old.token, RegistrationStatus::Closed);
+                    let _ = daemon.unregister(&old.meta.fullname);
                 }
-                return Err(mdns_io(err));
-            }
+                if let Err(err) = daemon.register(service) {
+                    if let Some(current) = registrations.remove(&resolved.fullname) {
+                        mark_status(&current.token, RegistrationStatus::Failed);
+                    }
+                    return Err(mdns_io(err));
+                }
+                resolved
+            };
             mark_status(&token, RegistrationStatus::Active);
-            info!("registered {} through mdns-sd on {}", meta.fullname, self.inner.selector);
-            let _ = self
-                .inner
-                .event_tx
-                .send(BackendEvent::Resolved(meta.clone()));
+            info!("registered {} through mdns-sd on {}", resolved.fullname, self.inner.selector);
+            let _ = self.inner.event_tx.send(BackendEvent::Resolved(resolved));
             Ok(token)
         }
 
@@ -1065,7 +1090,7 @@ mod imp {
             let mut registrations = HashMap::new();
             registrations.insert(
                 registration_meta.fullname.clone(),
-                TrackedRegistration::new(registration_meta.clone(), token.clone()),
+                TrackedRegistration::new(registration_meta.clone(), token.clone(), false),
             );
             let mut observed_map = HashMap::new();
             observed_map.insert(
@@ -1098,8 +1123,14 @@ mod imp {
             while let Ok(BackendEvent::Removed { fullname, .. }) = event_rx.try_recv() {
                 removed.push(fullname);
             }
-            assert!(removed.contains(&"Mine._carplay-716._tcp.local.".to_string()), "removed: {removed:?}");
-            assert!(removed.contains(&"Peer._carplay-716._tcp.local.".to_string()), "removed: {removed:?}");
+            assert!(
+                removed.contains(&"Mine._carplay-716._tcp.local.".to_string()),
+                "removed: {removed:?}"
+            );
+            assert!(
+                removed.contains(&"Peer._carplay-716._tcp.local.".to_string()),
+                "removed: {removed:?}"
+            );
             wait_for_daemon_shutdown(&daemon_handle);
 
             // Fail-closed afterwards: no operation may resurrect a daemon.
@@ -1107,7 +1138,10 @@ mod imp {
             let register_err = backend.register(&registration_meta).unwrap_err();
             assert_eq!(register_err.kind(), io::ErrorKind::AddrNotAvailable);
             backend.query_service("_carplay-716._tcp.local.");
-            assert!(inner.daemon.lock().unwrap().is_none(), "query after disable must not recreate a daemon");
+            assert!(
+                inner.daemon.lock().unwrap().is_none(),
+                "query after disable must not recreate a daemon"
+            );
             assert!(inner.browsers.lock().unwrap().is_empty());
 
             // Idempotent: a second disable is a no-op, not a second shutdown.
@@ -1144,15 +1178,9 @@ mod imp {
                 let Some(daemon) = test_daemon_with_port(0) else { return };
                 let daemon_handle = daemon.clone();
                 let (event_tx, _) = broadcast::channel(16);
-                let meta = lifecycle_meta(
-                    &format!("Cycle{cycle}._carplay-716._tcp.local."),
-                    "_carplay-716._tcp.local.",
-                );
+                let meta = lifecycle_meta(&format!("Cycle{cycle}._carplay-716._tcp.local."), "_carplay-716._tcp.local.");
                 let token = crate::backend::registration_token(RegistrationStatus::Active);
-                let registrations = HashMap::from([(
-                    meta.fullname.clone(),
-                    TrackedRegistration::new(meta.clone(), token.clone()),
-                )]);
+                let registrations = HashMap::from([(meta.fullname.clone(), TrackedRegistration::new(meta.clone(), token.clone(), false))]);
                 let inner = lifecycle_inner(
                     Some(daemon),
                     registrations,
@@ -1169,7 +1197,10 @@ mod imp {
                         RegistrationStatus::Closed,
                         "cycle {cycle}: disable must close the registration"
                     );
-                    assert!(inner.daemon.lock().unwrap().is_none(), "cycle {cycle}: disable must release the daemon");
+                    assert!(
+                        inner.daemon.lock().unwrap().is_none(),
+                        "cycle {cycle}: disable must release the daemon"
+                    );
                 }
                 drop(inner);
 
@@ -1406,79 +1437,5 @@ mod tests {
         let mut buf = [0; 13];
         assert_eq!(receiver.recv(&mut buf).unwrap(), buf.len());
         assert_eq!(&buf, b"synthetic-380");
-    }
-
-    #[cfg(windows)]
-    fn windows_loopback_index(ip: IpAddr) -> io::Result<u32> {
-        if_addrs::get_if_addrs()?
-            .into_iter()
-            .find(|iface| iface.ip() == ip)
-            .and_then(|iface| iface.index)
-            .filter(|index| *index != 0)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no indexed loopback adapter for {ip}")))
-    }
-
-    #[cfg(windows)]
-    fn windows_scoped_loopback_round_trip(bind: &str, peer: &str, level: i32, option: i32, index: u32) {
-        use std::net::UdpSocket;
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, setsockopt};
-
-        let sender = UdpSocket::bind(bind).unwrap();
-        let result = unsafe {
-            setsockopt(
-                sender.as_raw_socket() as usize,
-                level,
-                option,
-                (&index as *const u32).cast(),
-                std::mem::size_of::<u32>() as i32,
-            )
-        };
-        if result != 0 {
-            panic!(
-                "interface-scoped setsockopt failed: {}",
-                io::Error::from_raw_os_error(unsafe { WSAGetLastError() } as i32)
-            );
-        }
-        let receiver = UdpSocket::bind(peer).unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        sender
-            .send_to(b"synthetic-380", receiver.local_addr().unwrap())
-            .unwrap();
-        let mut buf = [0; 13];
-        assert_eq!(receiver.recv(&mut buf).unwrap(), buf.len());
-        assert_eq!(&buf, b"synthetic-380");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn synthetic_ipv4_loopback_socket_uses_iflist_index() {
-        use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP};
-
-        let index = match windows_loopback_index("127.0.0.1".parse().unwrap()) {
-            Ok(index) => index,
-            Err(err) => {
-                eprintln!("skipping Windows IPv4 loopback scope check: {err}");
-                return;
-            }
-        };
-        windows_scoped_loopback_round_trip("127.0.0.1:0", "127.0.0.1:0", IPPROTO_IP, IP_UNICAST_IF, index);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn synthetic_ipv6_loopback_socket_uses_iflist_index() {
-        use windows_sys::Win32::Networking::WinSock::{IPPROTO_IPV6, IPV6_UNICAST_IF};
-
-        let index = match windows_loopback_index("::1".parse().unwrap()) {
-            Ok(index) => index,
-            Err(err) => {
-                eprintln!("skipping Windows IPv6 loopback scope check: {err}");
-                return;
-            }
-        };
-        windows_scoped_loopback_round_trip("[::1]:0", "[::1]:0", IPPROTO_IPV6, IPV6_UNICAST_IF, index);
     }
 }

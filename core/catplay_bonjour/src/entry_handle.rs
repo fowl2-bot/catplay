@@ -2,7 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use log::info;
 
-use crate::{BonjourMeta, ReannounceOutcome, RegistrationStatus, backend::{RegistrationToken, status_of}};
+use crate::{
+    BonjourMeta, ReannounceOutcome, RegistrationStatus,
+    backend::{RegistrationToken, status_of},
+};
 
 #[derive(Clone)]
 pub struct BonjourEntryHandle {
@@ -80,4 +83,3 @@ impl Drop for BonjourEntryHandle {
         }
     }
 }
-

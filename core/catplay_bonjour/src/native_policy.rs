@@ -44,10 +44,11 @@ pub(crate) fn plan_registration(
             explicit
                 .iter()
                 .copied()
-                .filter(|ip| match (family, ip) {
-                    (MulticastFamily::Ipv4, std::net::IpAddr::V4(_)) => true,
-                    (MulticastFamily::Ipv6, std::net::IpAddr::V6(_)) => true,
-                    _ => false,
+                .filter(|ip| {
+                    matches!(
+                        (family, ip),
+                        (MulticastFamily::Ipv4, std::net::IpAddr::V4(_)) | (MulticastFamily::Ipv6, std::net::IpAddr::V6(_))
+                    )
                 })
                 .collect()
         };

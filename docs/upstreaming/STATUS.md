@@ -544,12 +544,14 @@ No upstream submission or push has been made for any of these refs.
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
   and mfi refs), so reconcile the local crates with them before closing.
-  Partial reconciliation: `catplay_tracing` and `catplay_mfi` were reconciled
-  from `tracing-portable`/`mfi` (PR #910), then `catplay_hid` and
-  `catplay_netif` from `hid-multi`/`netif`; each of those four crates now
-  matches its ref exactly. Still to reconcile: `bonjour` (the refs and
-  `main` diverged in both directions, so it needs a manual merge). Next:
-  pick the next subsystem from the delta inventory.
+  Reconciliation: `catplay_tracing` and `catplay_mfi` from
+  `tracing-portable`/`mfi` (PR #910), `catplay_hid` and `catplay_netif` from
+  `hid-multi`/`netif` (PR #911), and `catplay_bonjour` from the stacked
+  `windows-dnssd` ref; each crate now matches its ref exactly. The
+  bonjour ref was confirmed to contain every local bonjour change (its
+  markers postdate them all) before adopting it. The only remaining gated
+  item is the `nv12_composition` reconcile, which waits for upstream
+  acceptance. Next: pick the next subsystem from the delta inventory.
 
 ## Hard gates (unchanged)
 

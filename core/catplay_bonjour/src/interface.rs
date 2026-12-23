@@ -214,12 +214,21 @@ impl InterfaceSnapshot {
         Ok(addrs)
     }
 
-    pub fn scoped_addr(&self, ip: IpAddr, port: u16) -> SocketAddr {
-        match ip {
+    /// Scope a resolved address to this snapshot's adapter. A link-local IPv6
+    /// address without a validated, non-zero IPv6 index is an error: index
+    /// zero would widen the socket to the wildcard interface.
+    pub fn scoped_addr(&self, ip: IpAddr, port: u16) -> io::Result<SocketAddr> {
+        Ok(match ip {
             IpAddr::V4(ip) => SocketAddr::new(IpAddr::V4(ip), port),
-            IpAddr::V6(ip) if ip.is_unicast_link_local() => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, self.v6_index.unwrap_or(0))),
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => {
+                let index = self
+                    .v6_index
+                    .filter(|index| *index != 0)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "link-local IPv6 has no pinned interface index"))?;
+                SocketAddr::V6(SocketAddrV6::new(ip, port, 0, index))
+            }
             IpAddr::V6(ip) => SocketAddr::new(IpAddr::V6(ip), port),
-        }
+        })
     }
 }
 
@@ -285,6 +294,7 @@ mod tests {
         assert_eq!(snap.v6_index, Some(9));
         assert_eq!(
             snap.scoped_addr("fe80::10".parse().unwrap(), 7000)
+                .unwrap()
                 .to_string(),
             "[fe80::10%9]:7000"
         );

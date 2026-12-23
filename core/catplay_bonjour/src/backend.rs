@@ -1,8 +1,4 @@
-use std::{
-    io,
-    str::FromStr,
-    sync::Arc,
-};
+use std::{io, str::FromStr, sync::Arc};
 
 use tokio::sync::{broadcast, watch};
 
@@ -15,24 +11,11 @@ pub enum BackendEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum RegistrationStatus {
-    Pending = 0,
-    Active = 1,
-    Failed = 2,
-    Closed = 3,
-}
-
-impl RegistrationStatus {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Pending,
-            1 => Self::Active,
-            2 => Self::Failed,
-            3 => Self::Closed,
-            _ => Self::Failed,
-        }
-    }
+    Pending,
+    Active,
+    Failed,
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +41,10 @@ pub(crate) fn is_terminal(token: &RegistrationToken) -> bool {
 
 pub(crate) fn mark_status(token: &RegistrationToken, status: RegistrationStatus) {
     token.send_if_modified(|current| {
-        if *current == status || matches!(*current, RegistrationStatus::Closed)
-            || (*current == RegistrationStatus::Failed && status != RegistrationStatus::Closed) {
+        if *current == status
+            || matches!(*current, RegistrationStatus::Closed)
+            || (*current == RegistrationStatus::Failed && status != RegistrationStatus::Closed)
+        {
             return false;
         }
         *current = status;
@@ -68,9 +53,12 @@ pub(crate) fn mark_status(token: &RegistrationToken, status: RegistrationStatus)
 }
 
 /// A delayed success callback cannot revive a failed or closed registration.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn mark_active(token: &RegistrationToken) {
     token.send_if_modified(|current| {
-        if *current != RegistrationStatus::Pending { return false; }
+        if *current != RegistrationStatus::Pending {
+            return false;
+        }
         *current = RegistrationStatus::Active;
         true
     });
@@ -93,16 +81,6 @@ pub enum BackendSelector {
     MdnsSd,
     Native,
     Raw,
-}
-
-impl BackendSelector {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MdnsSd => "mdns-sd",
-            Self::Native => "native",
-            Self::Raw => "raw",
-        }
-    }
 }
 
 impl FromStr for BackendSelector {
@@ -153,8 +131,7 @@ pub(crate) struct TrackedRegistration {
 
 #[cfg(feature = "mdns-sd")]
 impl TrackedRegistration {
-    pub fn new(meta: BonjourMeta, token: RegistrationToken) -> Self {
-        let auto_ips = meta.ips.is_empty();
+    pub fn new(meta: BonjourMeta, token: RegistrationToken, auto_ips: bool) -> Self {
         Self { meta, token, auto_ips }
     }
 }
@@ -169,14 +146,14 @@ mod tests {
         let mut observer = token.subscribe();
         assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Pending);
         assert!(!observer.has_changed().unwrap());
-        mark_active(&token);
+        mark_status(&token, RegistrationStatus::Active);
         observer.changed().await.unwrap();
         assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Active);
         mark_status(&token, RegistrationStatus::Pending);
         observer.changed().await.unwrap();
         assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Pending);
         mark_status(&token, RegistrationStatus::Failed);
-        mark_active(&token);
+        mark_status(&token, RegistrationStatus::Active);
         observer.changed().await.unwrap();
         assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Failed);
         mark_status(&token, RegistrationStatus::Closed);
@@ -184,6 +161,19 @@ mod tests {
         mark_status(&token, RegistrationStatus::Pending);
         assert_eq!(*observer.borrow_and_update(), RegistrationStatus::Closed);
         assert!(!observer.has_changed().unwrap());
+    }
+
+    #[test]
+    fn mark_active_only_promotes_a_pending_registration() {
+        let token = registration_token(RegistrationStatus::Pending);
+        mark_active(&token);
+        assert_eq!(status_of(&token), RegistrationStatus::Active);
+        mark_status(&token, RegistrationStatus::Failed);
+        mark_active(&token);
+        assert_eq!(status_of(&token), RegistrationStatus::Failed);
+        let closed = registration_token(RegistrationStatus::Closed);
+        mark_active(&closed);
+        assert_eq!(status_of(&closed), RegistrationStatus::Closed);
     }
 
     #[test]
