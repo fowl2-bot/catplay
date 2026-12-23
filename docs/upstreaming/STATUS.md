@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`ab234994138b273e35dedc7b4eff2e9c276c4477` (local hub `dawnha`). Tracking
+`294becdd87aaba5427d4389d54051cc06d4b9bca` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `ab234994138b273e35dedc7b4eff2e9c276c4477` |
+| `refs/heads/main` (hub and local) | commit | `294becdd87aaba5427d4389d54051cc06d4b9bca` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -37,6 +37,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/ring-portable` | commit | `a280fbc30bc8fce2bc079f54c72936c23d5f25b4` (parent `bcbc40e1`) |
 | hub `upstream-contrib/hap-pairing-revocation` | commit | `a83890a1d42d7d9d8168333b6da25da2646179be` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-transport-tests` | commit | `8e9f39435149db02a339e0d2bed77992cbb58157` (parent `bcbc40e1`) |
+| hub `upstream-contrib/audio-discontinuity-reset` | commit | `654dfc2316d73cb1bca754beb768f7b695505326` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -55,10 +56,11 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`ab234994`) is the tip after Orch PR #905 rev1 merged
-  (STATUS refresh recording the hap-pairing-revocation ref; review
-  waived, see the ref notes); it follows PR #904 (`7828d078`,
-  ring-portable ref), PR #903 (`d9920609`, iap2-ident-retry ref),
+- Current `main` (`294becdd`) is the tip after Orch PR #906 rev1 merged
+  (STATUS refresh recording the iap2-transport-tests ref; review waived,
+  see the ref notes); it follows PR #905 (`ab234994`,
+  hap-pairing-revocation ref), PR #904 (`7828d078`, ring-portable ref),
+  PR #903 (`d9920609`, iap2-ident-retry ref),
   PR #902 (`5f195114`, udp-windows ref),
   PR #901 (`8c3f1a16`, tokio tcp-portable ref),
   PR #900 (`a7a3b915`, iap2 packet-length ref), PR #899 (`dd122025`,
@@ -455,6 +457,28 @@ GitHub Actions) are recorded in PR #879.
   with the already-present copies of two tests; "next frame" wording;
   no position context in the byte-at-a-time asserts; overlap with an
   existing fragmentation test; no partial-header case.
+- **Audio discontinuity reset** -- `upstream-contrib/audio-discontinuity-reset`
+  = `654dfc2316d73cb1bca754beb768f7b695505326`, parent `bcbc40e1`.
+  `AudioEncoder` gains `reset_after_discontinuity()` (default `Ok(false)` =
+  unsupported, so a live recorder fails closed). The native AAC/Opus encoders
+  rebuild from their stored configuration, the C-backed Opus encoder resets
+  in place via `OPUS_RESET_STATE` (keeping bitrate, complexity, mode and
+  application), the C-backed AAC encoder rebuilds with its stored bitrate,
+  PCM is stateless, and the dispatch forwards the request. 7 files, +101.
+  Verified offline on the upstream base: `cargo test -p catplay_audio` ->
+  all suites passed with the default features, with `aac_enc,opus_enc` and
+  with `--no-default-features --features aac_enc,opus_enc`; the new test
+  compares post-reset output bytes and stream description against a fresh
+  encoder and fails when the reset is a no-op; `cargo fmt -p catplay_audio
+  --check` clean. Independent review: request-changes at `c4e959ec` (the
+  C-backed resets lost configured options and the test passed without a
+  reset), then approve at `654dfc23`, no blocking findings. Remaining
+  non-blocking notes: no production caller yet; the C-backed reset paths
+  are untested; the test primes only buffered PCM, not codec history;
+  only default `CodecOptions` are used; a pre-existing clippy
+  `needless_bool`; the `Result<bool, Error>` shape is under-specified; and
+  the "live recorder fails closed" contract is aspirational until a
+  recorder calls it.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -472,8 +496,9 @@ No upstream submission or push has been made for any of these refs.
   native backends, the cross-platform tracing worker, the iAP2 packet
   length validation, the TCP helper portability, the UDP
   batching/readiness port, the iAP2 identification retry, the ring
-  portability, the HomeKit pairing revocation and the iAP2 transport
-  tests are prepared after the v0.40 integration. The RTP live-gap fix is not independently extractable
+  portability, the HomeKit pairing revocation, the iAP2 transport tests
+  and the audio discontinuity reset are prepared after the v0.40
+  integration. The RTP live-gap fix is not independently extractable
   at the upstream base: it depends on the local live-capture recorder
   refactor (`live_capture` / `EncodeStep`). The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
