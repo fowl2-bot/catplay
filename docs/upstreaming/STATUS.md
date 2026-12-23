@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`545f63eb71b643f2a1167e316f8c25f09278d093` (local hub `dawnha`). Tracking
+`3dd1c76c4835208c0829b20e110c5afe8d0c06c5` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `545f63eb71b643f2a1167e316f8c25f09278d093` |
+| `refs/heads/main` (hub and local) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -39,6 +39,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/iap2-transport-tests` | commit | `8e9f39435149db02a339e0d2bed77992cbb58157` (parent `bcbc40e1`) |
 | hub `upstream-contrib/audio-discontinuity-reset` | commit | `654dfc2316d73cb1bca754beb768f7b695505326` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-client-shutdown` | commit | `b60cde17a4099ae07b868c27fd82d3301cf3e761` (parent `bcbc40e1`) |
+| hub `upstream-contrib/hap-aes-portable` | commit | `51b10c95ea12e4ae2501e51151fa9f578303c6bc` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -57,11 +58,12 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`545f63eb`) is the tip after Orch PR #907 rev1 merged
-  (STATUS refresh recording the audio-discontinuity-reset ref; review
-  waived, see the ref notes); it follows PR #906 (`294becdd`,
-  iap2-transport-tests ref), PR #905 (`ab234994`, hap-pairing-revocation
-  ref), PR #904 (`7828d078`, ring-portable ref),
+- Current `main` (`3dd1c76c`) is the tip after Orch PR #908 rev1 merged
+  (STATUS refresh recording the iap2-client-shutdown ref; review waived,
+  see the ref notes); it follows PR #907 (`545f63eb`,
+  audio-discontinuity-reset ref), PR #906 (`294becdd`, iap2-transport-tests
+  ref), PR #905 (`ab234994`, hap-pairing-revocation ref), PR #904
+  (`7828d078`, ring-portable ref),
   PR #903 (`d9920609`, iap2-ident-retry ref),
   PR #902 (`5f195114`, udp-windows ref),
   PR #901 (`8c3f1a16`, tokio tcp-portable ref),
@@ -499,6 +501,23 @@ GitHub Actions) are recorded in PR #879.
   untested; read/write/flush error paths lack tests; the pending-flush test
   would pass if the flush branch were never polled; the branch name still
   mentions shutdown.
+- **AES-CTR portability** -- `upstream-contrib/hap-aes-portable` =
+  `51b10c95ea12e4ae2501e51151fa9f578303c6bc`, parent `bcbc40e1`. The
+  `catplay_hap` AES-CTR backend referenced Linux-only AF_ALG types and an
+  OpenSSL engine unconditionally; AF_ALG is now gated on Linux, the OpenSSL
+  engine on `all(feature = "openssl", not(windows))` with the software CTR
+  fallback, `openssl` moved to a `cfg(not(windows))` target dependency, and
+  the benches are gated the same way. 5 files, +118/-76. Verified offline on
+  the host: `cargo check -p catplay_hap` with and without the `openssl`
+  feature, `--benches`, `--no-default-features` and two musl targets pass;
+  aes tests 9 passed with the 8 kernel failures being the known AF_ALG
+  EACCES sandbox exclusion; no new warnings versus the parent. Independent
+  review: request-changes at `16f441c8` (the prefetch bench was not gated and
+  failed on non-Linux; message rationale imprecise), then approve at
+  `51b10c95`, no blocking findings. A direct Windows check remains blocked
+  at this base by Unix-only code in `catplay_mfi`, `catplay_tracing` and
+  `catplay_async`; remaining notes: the empty `Aes128CtrBackendError` off
+  Linux and the unconditional `libc` dependency.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -517,8 +536,8 @@ No upstream submission or push has been made for any of these refs.
   length validation, the TCP helper portability, the UDP
   batching/readiness port, the iAP2 identification retry, the ring
   portability, the HomeKit pairing revocation, the iAP2 transport tests
-  the audio discontinuity reset and the iAP2 client transport hardening
-  are prepared after the v0.40 integration. The RTP live-gap fix is not independently extractable
+  the audio discontinuity reset, the iAP2 client transport hardening and
+  the AES-CTR portability are prepared after the v0.40 integration. The RTP live-gap fix is not independently extractable
   at the upstream base: it depends on the local live-capture recorder
   refactor (`live_capture` / `EncodeStep`). The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
