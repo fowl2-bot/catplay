@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`294becdd87aaba5427d4389d54051cc06d4b9bca` (local hub `dawnha`). Tracking
+`545f63eb71b643f2a1167e316f8c25f09278d093` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `294becdd87aaba5427d4389d54051cc06d4b9bca` |
+| `refs/heads/main` (hub and local) | commit | `545f63eb71b643f2a1167e316f8c25f09278d093` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -38,6 +38,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/hap-pairing-revocation` | commit | `a83890a1d42d7d9d8168333b6da25da2646179be` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-transport-tests` | commit | `8e9f39435149db02a339e0d2bed77992cbb58157` (parent `bcbc40e1`) |
 | hub `upstream-contrib/audio-discontinuity-reset` | commit | `654dfc2316d73cb1bca754beb768f7b695505326` (parent `bcbc40e1`) |
+| hub `upstream-contrib/iap2-client-shutdown` | commit | `b60cde17a4099ae07b868c27fd82d3301cf3e761` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -56,10 +57,11 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`294becdd`) is the tip after Orch PR #906 rev1 merged
-  (STATUS refresh recording the iap2-transport-tests ref; review waived,
-  see the ref notes); it follows PR #905 (`ab234994`,
-  hap-pairing-revocation ref), PR #904 (`7828d078`, ring-portable ref),
+- Current `main` (`545f63eb`) is the tip after Orch PR #907 rev1 merged
+  (STATUS refresh recording the audio-discontinuity-reset ref; review
+  waived, see the ref notes); it follows PR #906 (`294becdd`,
+  iap2-transport-tests ref), PR #905 (`ab234994`, hap-pairing-revocation
+  ref), PR #904 (`7828d078`, ring-portable ref),
   PR #903 (`d9920609`, iap2-ident-retry ref),
   PR #902 (`5f195114`, udp-windows ref),
   PR #901 (`8c3f1a16`, tokio tcp-portable ref),
@@ -479,6 +481,24 @@ GitHub Actions) are recorded in PR #879.
   `needless_bool`; the `Result<bool, Error>` shape is under-specified; and
   the "live recorder fails closed" contract is aspirational until a
   recorder calls it.
+- **iAP2 async client transport hardening** -- `upstream-contrib/iap2-client-shutdown`
+  = `b60cde17a4099ae07b868c27fd82d3301cf3e761`, parent `bcbc40e1`.
+  `AsyncClientStream` treated a transport EOF as an empty frame (the session
+  kept running against a closed link), accepted a zero-length write and never
+  flushed the write half (buffered TLS could hold a whole iAP2 frame). Now EOF
+  is `UnexpectedEof`, a zero write is `WriteZero`, a pending flush is tracked
+  and served while reads stay pollable, the first transport error is kept, and
+  new-frame intake waits for the flush. 1 file, +190/-6 (4 tests). Verified
+  offline on the upstream base: `cargo test -p catplay_iap2_client` -> 4
+  passed, 0 failed (stable over 100 runs); `cargo fmt --check` clean.
+  Independent review: request-changes at `89eabe15` (the speculative
+  `into_shutdown_stream` claimed a graceful shutdown that is a no-op at this
+  base and had no caller/test), then approve at `b60cde17` after the method
+  was dropped and the first-error/test-bound notes addressed, no blocking
+  findings. Remaining non-blocking notes: the flush gate in `reconcile` is
+  untested; read/write/flush error paths lack tests; the pending-flush test
+  would pass if the flush branch were never polled; the branch name still
+  mentions shutdown.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -497,8 +517,8 @@ No upstream submission or push has been made for any of these refs.
   length validation, the TCP helper portability, the UDP
   batching/readiness port, the iAP2 identification retry, the ring
   portability, the HomeKit pairing revocation, the iAP2 transport tests
-  and the audio discontinuity reset are prepared after the v0.40
-  integration. The RTP live-gap fix is not independently extractable
+  the audio discontinuity reset and the iAP2 client transport hardening
+  are prepared after the v0.40 integration. The RTP live-gap fix is not independently extractable
   at the upstream base: it depends on the local live-capture recorder
   refactor (`live_capture` / `EncodeStep`). The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
