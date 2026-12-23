@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`a7a3b91516c4b0f303ace1cdde692ed8d57fd074` (local hub `dawnha`). Tracking
+`8c3f1a16649b8bf76be5916d6ce3afa7e0290ccf` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `a7a3b91516c4b0f303ace1cdde692ed8d57fd074` |
+| `refs/heads/main` (hub and local) | commit | `8c3f1a16649b8bf76be5916d6ce3afa7e0290ccf` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -32,6 +32,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/tracing-portable` | commit | `40a0e334756e92bf107514295627a9404d6b939e` (parent `bcbc40e1`) |
 | hub `upstream-contrib/iap2-packet-length` | commit | `1a1676009d0ac0c374bffc33ee25547851760583` (parent `bcbc40e1`) |
 | hub `upstream-contrib/tokio-tcp-portable` | commit | `99ce15da234ba1871bba2f35ce172671ab926828` (parent `bcbc40e1`) |
+| hub `upstream-contrib/udp-windows` | commit | `516cc515a7a7ec592de3f477bfc4f8bc1e78e81f` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -50,9 +51,10 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`a7a3b915`) is the tip after Orch PR #900 rev1 merged
-  (STATUS refresh recording the iap2 packet-length ref; review waived,
-  see the ref notes); it follows PR #899 (`dd122025`, tracing-portable
+- Current `main` (`8c3f1a16`) is the tip after Orch PR #901 rev1 merged
+  (STATUS refresh recording the tokio tcp-portable ref; review waived,
+  see the ref notes); it follows PR #900 (`a7a3b915`, iap2 packet-length
+  ref), PR #899 (`dd122025`, tracing-portable
   ref), PR #898 (`62b67b15`, mfi ref), PR #897 (`8d1c8374`, netif ref),
   PR #896 (`bcaaee0d`, windows-dnssd ref), PR #895 (`c34cb205`,
   bonjour-portable ref), PR #894 (`0b832a92`), the ncm-ntb STATUS refresh
@@ -329,6 +331,38 @@ GitHub Actions) are recorded in PR #879.
   length casts could use `socklen_t`; pre-existing `CString`/`SOCK_CLOEXEC`
   issues and the misleading accept-timeout message; no regression test for
   the length fix.
+- **UDP batching/readiness off Linux** -- `upstream-contrib/udp-windows` =
+  `516cc515a7a7ec592de3f477bfc4f8bc1e78e81f`, parent `bcbc40e1`. Keeps the
+  libc `sendmmsg`/`recvmmsg` + tokio `AsyncFd` fast path on Linux; elsewhere
+  drives readiness through a cloned tokio `UdpSocket`, receives one datagram
+  at a time into the aligned batch buffers through a full-size scratch buffer
+  (avoids Winsock `WSAEMSGSIZE`), and batches sends through a `std` socket
+  fallback that preserves datagram boundaries and reports the sent prefix.
+  The fallback is compiled on every platform so tests exercise it on Linux
+  too; `udp_sockaddr` stays Linux-only. `local_pair` binds both ends on
+  loopback, the non-Linux receive path bounds work per readiness event, the
+  Linux `recvmmsg` returns early for an empty buffer list, and `ConnectionReset`
+  is classified as an ICMP error (Winsock `WSAECONNRESET`). 4 files,
+  +368/-61 after normalizing formatting to the repo style. Verified offline on
+  the upstream base: `cargo test -p catplay_udp` -> 14 passed, 0 failed
+  (temporary local `boml` stub for workspace resolution only);
+  `udp_multimsg` and its tests compile standalone for
+  `x86_64-pc-windows-msvc`; `cargo fmt --check` clean. Independent review by a
+  fresh-context reviewer: request-changes at `4496488a` (the portable path was
+  untested and the Windows ICMP classification missed `WSAECONNRESET`), then
+  approve at `e74cce12` (both blocking findings fixed), then approve at
+  `516cc515` after the final notes (gated import, unit-tested ICMP kind
+  predicate). Remaining non-blocking notes: the non-Linux helper readiness
+  path is still not exercised by in-tree tests (it was force-run on Linux and
+  type-checked for Windows during review); 64 KiB zeroed scratch per portable
+  receive call; the portable send can swallow a hard error after partial
+  progress; a shared portable batch constant instead of a literal 128; the
+  IPv6 test silently skips when `::1` is unavailable; `udp_sockaddr` is
+  Linux-only rather than `cfg(unix)`; the scope could be split; the
+  `UdpSender` API differs between platforms; Android takes the fallback; a
+  duplicated socket handle is registered with the tokio reactor; no explicit
+  yield after a full batch; and upstream submission needs a real author
+  identity and sign-off.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -344,8 +378,8 @@ No upstream submission or push has been made for any of these refs.
   the NCM/NTB offline model, the `catplay_netif` interface-query crate, the
   MFi transport hardening, the `catplay_bonjour` portable and Windows
   native backends, the cross-platform tracing worker, the iAP2 packet
-  length validation and the TCP helper portability are prepared after the
-  v0.40 integration. The local tree
+  length validation, the TCP helper portability and the UDP
+  batching/readiness port are prepared after the v0.40 integration. The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
