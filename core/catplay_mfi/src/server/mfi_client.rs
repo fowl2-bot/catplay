@@ -20,10 +20,7 @@ fn send_command(stream: &mut TcpStream, cmd: u8, payload: &[u8]) -> MfiResult<Ve
     let mut status_buf = [0u8; 1];
     stream.read_exact(&mut status_buf)?;
     if status_buf[0] > 1 {
-        return Err(MfiI2cError::Other(format!(
-            "unexpected remote signer status: {}",
-            status_buf[0]
-        )));
+        return Err(MfiI2cError::Other(format!("unexpected remote signer status: {}", status_buf[0])));
     }
     let ok = status_buf[0] == 0;
 
@@ -36,8 +33,7 @@ fn send_command(stream: &mut TcpStream, cmd: u8, payload: &[u8]) -> MfiResult<Ve
 
     if !ok {
         // Remote peers are untrusted even when configured for localhost.
-        let msg = String::from_utf8(resp)
-            .map_err(|_| MfiI2cError::Other("invalid UTF-8 from remote signer".into()))?;
+        let msg = String::from_utf8(resp).map_err(|_| MfiI2cError::Other("invalid UTF-8 from remote signer".into()))?;
         return Err(MfiI2cError::Remote(msg));
     }
 
@@ -72,9 +68,10 @@ fn ensure_loopback_signer_addr(addr: SocketAddr) -> io::Result<SocketAddr> {
 }
 
 fn first_socket_addr(remote: &str) -> io::Result<SocketAddr> {
-    let addr = remote.to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "remote signer has no socket address")
-    })?;
+    let addr = remote
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "remote signer has no socket address"))?;
     ensure_loopback_signer_addr(addr)
 }
 
@@ -148,8 +145,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_remote_error_instead_of_unsafe_utf8() {
-        let client = MfiDeviceRemoteClient::new(fake_remote_response(vec![1, 0, 2, 0xff, 0xfe]))
-            .unwrap();
+        let client = MfiDeviceRemoteClient::new(fake_remote_response(vec![1, 0, 2, 0xff, 0xfe])).unwrap();
         assert!(matches!(client.read_certificate(), Err(MfiI2cError::Other(_))));
     }
 
@@ -178,7 +174,9 @@ mod tests {
     #[test]
     fn rejects_non_loopback_signer_addresses() {
         for bad in ["0.0.0.0:9000", "192.168.1.10:9000", "[::]:9000", "[2001:db8::1]:9000"] {
-            let err = MfiDeviceRemoteClient::new(bad.to_string()).err().expect("should fail");
+            let err = MfiDeviceRemoteClient::new(bad.to_string())
+                .err()
+                .expect("should fail");
             assert!(
                 matches!(err, MfiI2cError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
                 "{bad}: {err:?}"
@@ -188,7 +186,9 @@ mod tests {
 
     #[test]
     fn rejects_loopback_port_zero() {
-        let err = MfiDeviceRemoteClient::new("127.0.0.1:0".to_string()).err().expect("should fail");
+        let err = MfiDeviceRemoteClient::new("127.0.0.1:0".to_string())
+            .err()
+            .expect("should fail");
         assert!(matches!(err, MfiI2cError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied));
     }
 }

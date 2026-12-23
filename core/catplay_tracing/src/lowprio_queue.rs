@@ -38,10 +38,7 @@ fn set_thread_name(name: &str) {
             let rc = libc::pthread_setname_np(libc::pthread_self(), cstr.as_ptr());
 
             if rc != 0 {
-                std::eprintln!(
-                    "pthread_setname_np failed: {}",
-                    std::io::Error::from_raw_os_error(rc)
-                );
+                std::eprintln!("pthread_setname_np failed: {}", std::io::Error::from_raw_os_error(rc));
             }
         }
     }

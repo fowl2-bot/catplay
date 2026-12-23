@@ -2,7 +2,12 @@ use log::{debug, warn};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,9 +22,12 @@ struct MfiClientSlot(Arc<AtomicUsize>);
 
 impl MfiClientSlot {
     fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_MFI_CLIENTS).then_some(count + 1)
-        }).ok().map(|_| Self(Arc::clone(active)))
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_MFI_CLIENTS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(active)))
     }
 }
 
@@ -30,9 +38,8 @@ impl Drop for MfiClientSlot {
 }
 
 fn write_mfi_response(mut stream: impl Write, status: u8, data: &[u8]) -> io::Result<()> {
-    let size = u16::try_from(data.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "signer response exceeds 16-bit wire length")
-    })?;
+    let size =
+        u16::try_from(data.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "signer response exceeds 16-bit wire length"))?;
     stream.write_all(&[status])?;
     stream.write_all(&size.to_be_bytes())?;
     stream.write_all(data)
@@ -148,9 +155,10 @@ impl MfiDeviceServer {
     }
 
     pub fn listen(&mut self) -> Result<(), io::Error> {
-        let listener = self.listener.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "MFi server must bind before listen")
-        })?;
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "MFi server must bind before listen"))?;
         debug!("Server listening on {}", self.addr);
         let active = Arc::new(AtomicUsize::new(0));
 
@@ -183,12 +191,14 @@ impl MfiDeviceServer {
 /// unauthenticated TCP protocol, and stops accepting new connections when
 /// dropped. This is intentionally loopback-only: the protocol has no peer
 /// authentication and must never be exposed on a public listener.
+#[cfg(test)]
 pub struct OfflineLoopbackSigner {
     addr: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl OfflineLoopbackSigner {
     pub fn start(device: Arc<dyn MfiDevice>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -232,7 +242,11 @@ impl OfflineLoopbackSigner {
             }
         });
 
-        Ok(Self { addr, stop, thread: Some(thread) })
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
     }
 
     pub fn addr(&self) -> std::net::SocketAddr {
@@ -240,6 +254,7 @@ impl OfflineLoopbackSigner {
     }
 }
 
+#[cfg(test)]
 impl Drop for OfflineLoopbackSigner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -277,7 +292,9 @@ mod tests {
     #[test]
     fn client_limit_is_bounded_and_released_on_drop() {
         let active = Arc::new(AtomicUsize::new(0));
-        let slots: Vec<_> = (0..MAX_MFI_CLIENTS).map(|_| MfiClientSlot::acquire(&active).unwrap()).collect();
+        let slots: Vec<_> = (0..MAX_MFI_CLIENTS)
+            .map(|_| MfiClientSlot::acquire(&active).unwrap())
+            .collect();
         assert_eq!(active.load(Ordering::Acquire), MAX_MFI_CLIENTS);
         assert!(MfiClientSlot::acquire(&active).is_none());
         drop(slots);
@@ -301,8 +318,12 @@ mod tests {
     fn oversized_signer_certificate_returns_protocol_error_not_truncated_length() {
         struct Oversize;
         impl MfiDevice for Oversize {
-            fn read_certificate(&self) -> MfiResult<Vec<u8>> { Ok(vec![0; 65536]) }
-            fn generate_challenge_response(&self, _: &[u8]) -> MfiResult<Vec<u8>> { Ok(Vec::new()) }
+            fn read_certificate(&self) -> MfiResult<Vec<u8>> {
+                Ok(vec![0; 65536])
+            }
+            fn generate_challenge_response(&self, _: &[u8]) -> MfiResult<Vec<u8>> {
+                Ok(Vec::new())
+            }
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

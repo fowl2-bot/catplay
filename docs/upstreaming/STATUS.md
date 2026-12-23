@@ -544,7 +544,11 @@ No upstream submission or push has been made for any of these refs.
   bridge loop and fallible address scoping exist only in the bonjour refs;
   formatting, clippy and `cfg(test)` gating fixes exist only in the netif
   and mfi refs), so reconcile the local crates with them before closing.
-  Next: pick the next subsystem from the delta inventory.
+  Partial reconciliation: `catplay_tracing` now takes the review fixes from
+  `tracing-portable` (libc as a Linux-only target dependency) and
+  `catplay_mfi` the `cfg(test)` gating and formatting from the `mfi` ref.
+  Still to reconcile: `hid`, `netif` and `bonjour`. Next: pick the next
+  subsystem from the delta inventory.
 
 ## Hard gates (unchanged)
 
