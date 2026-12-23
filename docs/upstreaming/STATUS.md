@@ -2,7 +2,7 @@
 
 Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
 (checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`7828d0783d78f9489cd97a999041afdfdac18ff5` (local hub `dawnha`). Tracking
+`ab234994138b273e35dedc7b4eff2e9c276c4477` (local hub `dawnha`). Tracking
 issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -12,7 +12,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `7828d0783d78f9489cd97a999041afdfdac18ff5` |
+| `refs/heads/main` (hub and local) | commit | `ab234994138b273e35dedc7b4eff2e9c276c4477` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -36,6 +36,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 | hub `upstream-contrib/iap2-ident-retry` | commit | `757eaaed539159e070ee292e7977df1515768d6d` (parent `bcbc40e1`) |
 | hub `upstream-contrib/ring-portable` | commit | `a280fbc30bc8fce2bc079f54c72936c23d5f25b4` (parent `bcbc40e1`) |
 | hub `upstream-contrib/hap-pairing-revocation` | commit | `a83890a1d42d7d9d8168333b6da25da2646179be` (parent `bcbc40e1`) |
+| hub `upstream-contrib/iap2-transport-tests` | commit | `8e9f39435149db02a339e0d2bed77992cbb58157` (parent `bcbc40e1`) |
 
 ## Verified facts
 
@@ -54,9 +55,10 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`7828d078`) is the tip after Orch PR #904 rev1 merged
-  (STATUS refresh recording the ring-portable ref; review waived, see
-  the ref notes); it follows PR #903 (`d9920609`, iap2-ident-retry ref),
+- Current `main` (`ab234994`) is the tip after Orch PR #905 rev1 merged
+  (STATUS refresh recording the hap-pairing-revocation ref; review
+  waived, see the ref notes); it follows PR #904 (`7828d078`,
+  ring-portable ref), PR #903 (`d9920609`, iap2-ident-retry ref),
   PR #902 (`5f195114`, udp-windows ref),
   PR #901 (`8c3f1a16`, tokio tcp-portable ref),
   PR #900 (`a7a3b915`, iap2 packet-length ref), PR #899 (`dd122025`,
@@ -432,6 +434,27 @@ GitHub Actions) are recorded in PR #879.
   "unsupported" with "not enrolled"; the lock-order invariant is comment-only;
   the file test uses the system temp dir; coverage gaps; `std`-only and not
   re-exporting `EventSleeper`; and the API has no in-tree consumer yet.
+- **iAP2 transport/checksum tests** -- `upstream-contrib/iap2-transport-tests`
+  = `8e9f39435149db02a339e0d2bed77992cbb58157`, parent `bcbc40e1`.
+  Test-only addition to `core/catplay_iap2_link/src/packet_coder.rs`:
+  Bluetooth streams reassemble a packet split at every byte boundary (two
+  chunks, and one byte at a time), strict USB transports reject a partial
+  payload without consuming the buffer (a retry with the remaining bytes
+  succeeds), and a payload checksum error is reported after the corrupt
+  frame is consumed so a fresh coder decodes the intact frame. 1 file,
+  +68. Verified offline on the upstream base: `cargo test -p
+  catplay_iap2_link` -> 42 passed, 0 failed (39 at the parent); mutation
+  checks make each test fail when the behavior regresses; fmt and clippy
+  clean. Independent review: request-changes at `3a905848` (the
+  "reconnect" test did not test reconnect; it was renamed to the checksum
+  behavior it pins, the post-error buffer state is asserted, a
+  byte-at-a-time pass was added and the message corrected), then approve
+  at `8e9f3943`, no blocking findings. Remaining non-blocking notes:
+  inputs come from the coder's own encoder; error fields not asserted;
+  buffer checks only at offset 0; rebasing onto current main would collide
+  with the already-present copies of two tests; "next frame" wording;
+  no position context in the byte-at-a-time asserts; overlap with an
+  existing fragmentation test; no partial-header case.
 
 No upstream submission or push has been made for any of these refs.
 
@@ -449,8 +472,8 @@ No upstream submission or push has been made for any of these refs.
   native backends, the cross-platform tracing worker, the iAP2 packet
   length validation, the TCP helper portability, the UDP
   batching/readiness port, the iAP2 identification retry, the ring
-  portability and the HomeKit pairing revocation are prepared after the
-  v0.40 integration. The RTP live-gap fix is not independently extractable
+  portability, the HomeKit pairing revocation and the iAP2 transport
+  tests are prepared after the v0.40 integration. The RTP live-gap fix is not independently extractable
   at the upstream base: it depends on the local live-capture recorder
   refactor (`live_capture` / `EncodeStep`). The local tree
   has not absorbed every fix made in the prepared refs (e.g. the raw event
