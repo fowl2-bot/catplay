@@ -35,7 +35,12 @@ rehearsal ref).
 | b2e15b39 (new) | Refreshed 7 catplay_intra decoded-PNG snapshots. The base lockfile resolves openh264 0.9.9 because experiments/catplay_desktop pins `=0.9.9`, and its YUV-to-RGB conversion differs from 0.9.3. Per-channel delta: max 10, mean 1.39. The `.snap` metadata is unchanged. Pinning 0.9.3 is impossible because of that pin. |
 
 The base's `core/catplay_bonjour/src/{native.rs,native_policy.rs}` remain
-in the tree but are not referenced after the bonjour refs are applied.
+in the tree on every rehearsal ref. On `bonjour-portable`, `lib.rs` does not
+declare them, so they are not compiled. On `windows-dnssd`, `lib.rs`
+declares `mod native` under `cfg(target_os = "windows")` and
+`mod native_policy` under `cfg(any(target_os = "windows", test))`, and
+`bonjour.rs` uses them on Windows. This matches the original
+`windows-dnssd` ref.
 
 ## Results per ref
 
@@ -46,9 +51,9 @@ is one of the environment or base failures listed under the table.
 
 | ref | original SHA | rebased SHA | conflicts | tests (crates) | residual risk |
 |---|---|---|---|---|---|
-| annexb | 292fff5f | b2e15b39 (= stack) | The tip is already in the base as 81a60c02 (#811), and annexb.rs is identical. The pick was empty and dropped. | covered by stack | none; nothing left to submit |
+| annexb | 292fff5f | b2e15b39 (= stack) | The tip is already in the base as 81a60c02 (#811), and annexb.rs is identical. The pick was empty and dropped. | covered by the stack run (`c2a/catplay_fb/src/annexb.rs` is in catplay_fb) | none; nothing left to submit |
 | audio-discontinuity-reset | 654dfc23 | 6a794ed3 | aac_encoder.rs, opus_encoder.rs and audio_encoder_dispatch.rs conflicted with the base's simpler reset (8ffaa315). Took the ref side, which is a superset. | 22/0 (catplay_audio); clippy clean | low |
-| bonjour-portable | ec358da2 | edc5ec84 | add/add conflicts on 8 files in catplay_bonjour. Took the ref side, as in #1064 (526b83e9). | 26/1 (catplay_bonjour), failure is `test_wifi_register`; clippy clean | unused base files native.rs and native_policy.rs |
+| bonjour-portable | ec358da2 | edc5ec84 | add/add conflicts on 8 files in catplay_bonjour. Took the ref side, as in #1064 (526b83e9). | 26/1 (catplay_bonjour), failure is `test_wifi_register`; clippy clean | the base's native.rs and native_policy.rs remain but are not compiled |
 | hap-aes-portable | 51b10c95 | 32ad8635 | Cargo.toml comment and feature lines: kept the base tokio and vendored-openssl features. Bench: took the ref side. | 96/8 (catplay_hap), failures are AF_ALG; clippy clean | AF_ALG path untested here |
 | hap-pairing-revocation | a83890a1 | 9fc9ddd8 | Only rustfmt differences. Kept the base's `#[derive(Clone)]`, removed base tests that the ref duplicates, and kept `dropped_store_revokes_subscribers`. | 97/8 (catplay_hap), failures are AF_ALG; clippy clean | the feature is already in the base, so the ref is mostly formatting and tests |
 | hid-multi | 19ada07f | ad8611c9 | add/add on media_transport.rs and touch_multi.rs. Took the ref side and removed a duplicate `mod touch_multi` left by the auto-merge. | 11/0 (catplay_hid); clippy clean | low |
@@ -60,7 +65,7 @@ is one of the environment or base failures listed under the table.
 | ncm-ntb | 9086e487 | 7296e3a9 | add/add on the tests/ncm_ntb_model files, against #780. Took the ref side; the change is test-only. | 21/0 (catplay_iap2_usb); clippy clean | low |
 | netif | 111e3282 | c1dd1c98 | add/add on adapter.rs, lib.rs, linux.rs and windows.rs, against #1064. Took the ref side. | 9/0 (catplay_netif); clippy clean | Windows path not built |
 | nv12-compose | 72aa1f2e | c26746ba | Textually clean. The base already has the first commit as #873, so it was dropped. The polish commit keeps the base's `pub mod nv12_composition`, adds the re-export, and renames `Nv12Layout` to `Nv12RegionLayout` in benchmarks/nv12_compose.rs. | 98/0 (catplay_fb); clippy clean | low; the bench was compiled standalone only |
-| ring-portable | a280fbc3 | b2e15b39 (= stack) | Already in the base (cfg(unix) gating). The pick was empty and dropped. | covered by stack | none; nothing left to submit |
+| ring-portable | a280fbc3 | b2e15b39 (= stack) | Already in the base (cfg(unix) gating). The pick was empty and dropped. | 53/0 (catplay_ring, run separately at b2e15b39); clippy clean | none; nothing left to submit |
 | tokio-tcp-portable | 99ce15da | 6639df44 | A blank-line hunk only. | 8/0 (catplay_tokio); clippy clean | non-Linux path not built |
 | tracing-portable | 40a0e334 | 514ef4f4 | lowprio_queue.rs conflicted with #1064. Took the ref side. | 8/0 (catplay_tracing); clippy clean | non-Linux path not built |
 | udp-windows | 516cc515 | ff82c2ff | 16 hunks, mostly rustfmt width, plus the ref's icmp test and fallback. Took the ref side. | 14/0 (catplay_udp); clippy clean | Windows path not built |
@@ -101,8 +106,11 @@ already-stripped id, the second rejection hit that guard.
 Rehearsal commit 2e28b27d makes `CarPlayServerSession::respond` rebuild
 `self.id` from `self.identity` on every `StartIdentification`. Each start
 now sends the full identity, and the retry budget applies per start. The
-ref's guard still catches rejections of fields that were never sent. The
-#988 test and the ref's tests pass unchanged.
+ref's guard is unchanged: `handle_id` returns an error only when
+`strip_rejected` leaves the tracked identity unchanged, for example when
+the host rejects a field the current id no longer contains. It does not
+check every rejected field against what was sent. The #988 test and the
+ref's tests pass unchanged.
 
 This is a behavior change: a fresh identification round re-offers fields
 that the host rejected in an earlier round. The iap2 owner should accept
