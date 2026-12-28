@@ -78,6 +78,7 @@ impl PhoneGadgetDriver {
     const PATH_SYS_CLASS_IPHONE_REMOVE: &str = "/sys/class/iphone/remove";
     const PATH_SYS_CLASS_UDC: &str = "/sys/class/udc";
     const PATH_SEP: char = '/';
+    const MAX_RS_NAME_LEN: usize = 128;
 
     fn iphone_param_path(device_name: &str, param: &str) -> String {
         let mut path = String::with_capacity(Self::PATH_SYS_CLASS_IPHONE.len() + device_name.len() + param.len() + 2);
@@ -162,6 +163,7 @@ impl PhoneGadgetDriver {
     }
 
     pub fn set_rs_name(device_name: &str, rs_name: &str) -> GadgetResult<()> {
+        Self::validate_rs_name(rs_name)?;
         Self::set_param(device_name, "rs_name", rs_name)
     }
 
@@ -242,6 +244,7 @@ impl PhoneGadgetDriver {
     }
 
     fn apply_rs_name_at(attr_path: &Path, device_name: &str, rs_name: &str) -> GadgetResult<()> {
+        Self::validate_rs_name(rs_name)?;
         if !attr_path.exists() {
             warn!(
                 "g_iphone device '{device_name}' has no rs_name sysfs attribute at {}; relying on module fallback",
@@ -259,7 +262,42 @@ impl PhoneGadgetDriver {
             .map(|_| ())
     }
 
-    fn modprobe_args(device_name: &str, serial: &str, udc: &str, rs_name: &str) -> Vec<String> {
+    fn validate_optional_name(field: &str, value: &str) -> GadgetResult<()> {
+        if value.is_empty() {
+            return Ok(());
+        }
+        if !UdcHelper::is_valid_name(value) {
+            return Err(GadgetError::OtherString(format!(
+                "invalid g_iphone {field} value {value:?}: must match [A-Za-z0-9._:-], non-empty and not '.' or '..'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_rs_name(rs_name: &str) -> GadgetResult<()> {
+        if !UdcHelper::is_valid_name(rs_name) {
+            return Err(GadgetError::OtherString(format!(
+                "invalid g_iphone rs_name value {rs_name:?}: must match [A-Za-z0-9._:-], non-empty and not '.' or '..'"
+            )));
+        }
+        if rs_name.len() >= Self::MAX_RS_NAME_LEN {
+            return Err(GadgetError::OtherString(format!(
+                "invalid g_iphone rs_name length {}: must be less than {} bytes",
+                rs_name.len(),
+                Self::MAX_RS_NAME_LEN
+            )));
+        }
+        Ok(())
+    }
+
+    fn modprobe_args(device_name: &str, serial: &str, udc: &str, rs_name: &str) -> GadgetResult<Vec<String>> {
+        Self::validate_optional_name("device_name", device_name)?;
+        Self::validate_optional_name("iphone_serial", serial)?;
+        Self::validate_optional_name("udc_name", udc)?;
+        if !rs_name.is_empty() {
+            Self::validate_rs_name(rs_name)?;
+        }
+
         let mut args = vec!["g_iphone".to_string()];
 
         if !device_name.is_empty() {
@@ -275,7 +313,7 @@ impl PhoneGadgetDriver {
             args.push(format!("rs_name={rs_name}"));
         }
 
-        args
+        Ok(args)
     }
 
     pub fn modprobe(device_name: &str, serial: &str, udc: &str) -> GadgetResult<()> {
@@ -283,9 +321,10 @@ impl PhoneGadgetDriver {
     }
 
     pub fn modprobe_with_rs_name(device_name: &str, serial: &str, udc: &str, rs_name: &str) -> GadgetResult<()> {
+        let args = Self::modprobe_args(device_name, serial, udc, rs_name)?;
         let mut cmd = Command::new("/sbin/modprobe");
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        for arg in Self::modprobe_args(device_name, serial, udc, rs_name) {
+        for arg in args {
             cmd.arg(arg);
         }
 
@@ -441,11 +480,11 @@ mod tests {
     #[test]
     fn modprobe_args_include_unquoted_rs_name_when_present() {
         assert_eq!(
-            PhoneGadgetDriver::modprobe_args("", "", "", "4100000.usb"),
+            PhoneGadgetDriver::modprobe_args("", "", "", "4100000.usb").unwrap(),
             vec!["g_iphone", "rs_name=4100000.usb"]
         );
         assert_eq!(
-            PhoneGadgetDriver::modprobe_args("default", "SER", "musb-hdrc.2.auto", "4100000.usb"),
+            PhoneGadgetDriver::modprobe_args("default", "SER", "musb-hdrc.2.auto", "4100000.usb").unwrap(),
             vec![
                 "g_iphone",
                 "device_name=\"default\"",
@@ -454,7 +493,85 @@ mod tests {
                 "rs_name=4100000.usb",
             ]
         );
-        assert_eq!(PhoneGadgetDriver::modprobe_args("", "", "", ""), vec!["g_iphone"]);
+        assert_eq!(PhoneGadgetDriver::modprobe_args("", "", "", "").unwrap(), vec!["g_iphone"]);
+        assert_eq!(
+            PhoneGadgetDriver::modprobe_args("dev:1", "SER-1", "a_b:c-d.e", "4100000.usb").unwrap(),
+            vec![
+                "g_iphone",
+                "device_name=\"dev:1\"",
+                "udc_name=\"a_b:c-d.e\"",
+                "iphone_serial=\"SER-1\"",
+                "rs_name=4100000.usb",
+            ]
+        );
+    }
+
+    #[test]
+    fn modprobe_and_set_rs_name_reject_unsafe_values() {
+        let invalid = [
+            "a b", "a\tb", "a\nb", "a\rb", "a'b", "a\"b", "a=b", "a\0b", "a\x01b", "a\x1bb", "a\x7fb", ".", "..", "a/b", "a@b",
+        ];
+        for value in invalid {
+            assert!(
+                PhoneGadgetDriver::modprobe_args(value, "", "", "").is_err(),
+                "device_name accepted {value:?}"
+            );
+            assert!(
+                PhoneGadgetDriver::modprobe_args("", value, "", "").is_err(),
+                "iphone_serial accepted {value:?}"
+            );
+            assert!(
+                PhoneGadgetDriver::modprobe_args("", "", value, "").is_err(),
+                "udc_name accepted {value:?}"
+            );
+            assert!(
+                PhoneGadgetDriver::modprobe_args("", "", "", value).is_err(),
+                "rs_name accepted {value:?}"
+            );
+            assert!(
+                PhoneGadgetDriver::set_rs_name("default", value).is_err(),
+                "set_rs_name accepted {value:?}"
+            );
+        }
+
+        for injected in [
+            "4100000.usb device_name=evil",
+            "4100000.usb\tudc_name=evil",
+            "4100000.usb\niphone_serial=evil",
+            "4100000.usb'device_name=evil",
+            "4100000.usb\" device_name=evil",
+            "4100000.usb=device_name=evil",
+        ] {
+            assert!(PhoneGadgetDriver::modprobe_with_rs_name("", "", "", injected).is_err());
+        }
+    }
+
+    #[test]
+    fn rs_name_length_must_be_below_128_bytes() {
+        let max_ok = "a".repeat(127);
+        let too_long = "a".repeat(128);
+
+        assert!(PhoneGadgetDriver::modprobe_args("", "", "", &max_ok).is_ok());
+        assert_eq!(
+            PhoneGadgetDriver::modprobe_args("", "", "", &max_ok).unwrap(),
+            vec!["g_iphone".to_string(), format!("rs_name={max_ok}")]
+        );
+        assert!(PhoneGadgetDriver::modprobe_args("", "", "", &too_long).is_err());
+        assert!(PhoneGadgetDriver::modprobe_with_rs_name("", "", "", &too_long).is_err());
+        assert!(PhoneGadgetDriver::set_rs_name("default", &too_long).is_err());
+    }
+
+    #[test]
+    fn apply_rs_name_rejects_invalid_values_before_path_access() {
+        for value in ["", ".", "..", "a b", "a'b", "a=b", "a\nb"] {
+            let tmp = TempDir::new("invalid-apply");
+            let attr = tmp.0.join("rs_name");
+            let err = PhoneGadgetDriver::apply_rs_name_at(&attr, "default", value).unwrap_err();
+            assert!(
+                matches!(err, GadgetError::OtherString(ref msg) if msg.contains("invalid g_iphone rs_name")),
+                "unexpected error for {value:?}: {err:?}"
+            );
+        }
     }
 
     #[test]

@@ -50,15 +50,25 @@ impl UdcHelper {
         entry_name.strip_suffix(ROLE_SWITCH_SUFFIX).filter(|s| !s.is_empty()).map(str::to_owned)
     }
 
+    /// Strict ASCII name allowlist for sysfs UDC/role-switch/device names.
+    pub fn is_valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    }
+
     fn is_valid_udc_name(udc: &str) -> bool {
-        !udc.is_empty() && udc != "." && udc != ".." && !udc.contains('/') && !udc.contains('\0')
+        Self::is_valid_name(udc)
     }
 
     fn is_bus_boundary(dir: &Path) -> bool {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             return true;
         };
-        matches!(name, "platform" | "soc" | "devices" | "sys" | "class")
+        matches!(name, "platform" | "soc" | "devices" | "sys" | "class") || name.starts_with("soc@")
     }
 
     fn resolve_role_switch_entry_in(sys_root: &Path, udc: &str) -> Option<(String, PathBuf)> {
@@ -352,9 +362,42 @@ mod runtime_udc_selection_tests {
         sys.link_udc_device("musb-hdrc.2.auto", &udc_dev_dir);
 
         assert_eq!(UdcHelper::resolve_role_switch_role_path_in(sys.path(), "musb-hdrc.2.auto"), None);
-        for invalid in ["", ".", "..", "../musb", "a/b", "a\0b"] {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../musb",
+            "a/b",
+            "a\0b",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\rb",
+            "a'b",
+            "a\"b",
+            "a=b",
+            "a\x1bb",
+            "a\x7fb",
+            "a@b",
+        ] {
+            assert!(!UdcHelper::is_valid_name(invalid), "accepted invalid name {invalid:?}");
             assert_eq!(UdcHelper::resolve_role_switch_role_path_in(sys.path(), invalid), None);
         }
+        for valid in ["musb-hdrc.2.auto", "ci_hdrc.1", "4100000.usb", "a_b:c-d.e", "A0"] {
+            assert!(UdcHelper::is_valid_name(valid), "rejected valid name {valid:?}");
+        }
+    }
+
+    #[test]
+    fn stops_before_addressed_soc_bus_boundary() {
+        let sys = TempSysfs::new("boundary-soc-at");
+        let soc_dir = sys.path().join("devices/platform/soc@3000000");
+        let udc_dev_dir = soc_dir.join("musb-hdrc.2.auto");
+        sys.register_role_switch(&soc_dir, "4100000.usb-role-switch");
+        sys.link_udc_device("musb-hdrc.2.auto", &udc_dev_dir);
+
+        assert_eq!(UdcHelper::resolve_role_switch_role_path_in(sys.path(), "musb-hdrc.2.auto"), None);
+        assert_eq!(UdcHelper::resolve_role_switch_name_in(sys.path(), "musb-hdrc.2.auto"), None);
     }
 
     #[test]

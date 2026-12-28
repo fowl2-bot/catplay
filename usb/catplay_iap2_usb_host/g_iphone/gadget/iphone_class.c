@@ -106,6 +106,7 @@ static ssize_t rs_name_store(struct device *dev,
 			     const char *buf, size_t count)
 {
 	char rs_name[128];
+	char *name;
 	size_t trimmed = count;
 	int ret;
 
@@ -117,9 +118,11 @@ static ssize_t rs_name_store(struct device *dev,
 	if (trimmed >= sizeof(rs_name))
 		return -E2BIG;
 
-	ATTR_LOAD(rs_name, buf, trimmed);
+	memcpy(rs_name, buf, trimmed);
+	rs_name[trimmed] = '\0';
+	name = strim(rs_name);
 
-	ret = iphone_set_rs_name(dev, rs_name);
+	ret = iphone_set_rs_name(dev, name);
 	if (ret)
 		return ret;
 
