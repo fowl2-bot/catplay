@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/err.h>
+#include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 #include "iphone_rs.h"
 
@@ -28,6 +30,36 @@ static const char *iphone_rs_sysfs_name(const char *udc_name,
 		return "44100000.usb";
 
 	return udc_name;
+}
+
+static const char *iphone_rs_fallback_name(const char *udc_name)
+{
+	/* V851/V851SE expose MUSB through a child UDC of 4100000.usb. */
+	if (udc_name && !strcmp(udc_name, "musb-hdrc.2.auto"))
+		return "4100000.usb";
+
+	return NULL;
+}
+
+static bool iphone_rs_role_exists(struct iphone_rs_sysfs *sysfs, const char *path)
+{
+	struct file *file;
+
+	file = file_open_root(&sysfs->root, path + 1, O_PATH, 0);
+	if (IS_ERR(file))
+		return false;
+	filp_close(file, NULL);
+	return true;
+}
+
+static int iphone_rs_format_path(char *buf, size_t size, const char *name)
+{
+	int len;
+
+	len = snprintf(buf, size, "/sys/class/usb_role/%s-role-switch/role", name);
+	if (len < 0 || (size_t)len >= size)
+		return -ENAMETOOLONG;
+	return 0;
 }
 
 static int iphone_rs_sysfs_set_role(struct iphone_rs *rs, enum usb_role role)
@@ -79,21 +111,32 @@ struct iphone_rs *iphone_rs_sysfs_create(const char *udc_name, const char *rs_na
 {
 	struct iphone_rs_sysfs *sysfs;
 	const char *name = iphone_rs_sysfs_name(udc_name, rs_name);
-	int len;
+	int ret;
 
 	if (!name || !current->fs)
 		return ERR_PTR(-ENODEV);
 	sysfs = kzalloc(sizeof(*sysfs), GFP_KERNEL);
 	if (!sysfs)
 		return ERR_PTR(-ENOMEM);
-	len = snprintf(sysfs->role_path, sizeof(sysfs->role_path),
-		       "/sys/class/usb_role/%s-role-switch/role",
-		       name);
-	if (len < 0 || len >= sizeof(sysfs->role_path)) {
+	ret = iphone_rs_format_path(sysfs->role_path, sizeof(sysfs->role_path), name);
+	if (ret) {
 		kfree(sysfs);
-		return ERR_PTR(-ENAMETOOLONG);
+		return ERR_PTR(ret);
 	}
 	get_fs_root(current->fs, &sysfs->root);
+	if ((!rs_name || !rs_name[0]) &&
+	    !iphone_rs_role_exists(sysfs, sysfs->role_path)) {
+		const char *fallback = iphone_rs_fallback_name(udc_name);
+		char fallback_path[sizeof(sysfs->role_path)];
+
+		if (fallback &&
+		    !iphone_rs_format_path(fallback_path, sizeof(fallback_path), fallback) &&
+		    iphone_rs_role_exists(sysfs, fallback_path)) {
+			strscpy(sysfs->role_path, fallback_path, sizeof(sysfs->role_path));
+			pr_info("iPhone: resolved role switch fallback %s for UDC %s\n",
+				sysfs->role_path, udc_name);
+		}
+	}
 	sysfs->cached_role = USB_ROLE_NONE;
 	sysfs->rs.ops = &iphone_rs_sysfs_ops;
 	return &sysfs->rs;

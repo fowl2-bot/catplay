@@ -9,9 +9,9 @@ use std::{
 };
 
 use catplay_util::spawn_blocking;
-use log::{debug, trace};
+use log::{debug, trace, warn};
 
-use catplay_iap2_usb::{GadgetError, GadgetResult};
+use catplay_iap2_usb::{GadgetError, GadgetResult, UdcHelper};
 
 use crate::{AccessoryData, GadgetStatus};
 
@@ -161,8 +161,16 @@ impl PhoneGadgetDriver {
         Self::set_param(device_name, "udc", udc)
     }
 
+    pub fn set_rs_name(device_name: &str, rs_name: &str) -> GadgetResult<()> {
+        Self::set_param(device_name, "rs_name", rs_name)
+    }
+
     pub fn get_udc(device_name: &str) -> GadgetResult<String> {
         Self::get_param(device_name, "udc")
+    }
+
+    pub fn get_rs_name(device_name: &str) -> GadgetResult<String> {
+        Self::get_param(device_name, "rs_name")
     }
 
     pub fn get_serial(device_name: &str) -> GadgetResult<String> {
@@ -229,19 +237,56 @@ impl PhoneGadgetDriver {
         Self::get_param(device_name, "iap2_accessory/product")
     }
 
-    pub fn modprobe(device_name: &str, serial: &str, udc: &str) -> GadgetResult<()> {
-        let mut cmd = Command::new("/sbin/modprobe");
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd.arg("g_iphone");
+    fn override_rs_name_in(sys_root: &Path, udc: &str) -> Option<String> {
+        UdcHelper::resolve_role_switch_name_in(sys_root, udc).filter(|rs_name| rs_name != udc)
+    }
+
+    fn apply_rs_name_at(attr_path: &Path, device_name: &str, rs_name: &str) -> GadgetResult<()> {
+        if !attr_path.exists() {
+            warn!(
+                "g_iphone device '{device_name}' has no rs_name sysfs attribute at {}; relying on module fallback",
+                attr_path.display()
+            );
+            return Ok(());
+        }
+        debug!("set_param {device_name} rs_name {rs_name}");
+        File::options()
+            .write(true)
+            .open(attr_path)
+            .map_err(|e| GadgetError::FailedGadgetStatusCheck(e.into()))?
+            .write(rs_name.as_bytes())
+            .map_err(|e| GadgetError::FailedGadgetStatusCheck(e.into()))
+            .map(|_| ())
+    }
+
+    fn modprobe_args(device_name: &str, serial: &str, udc: &str, rs_name: &str) -> Vec<String> {
+        let mut args = vec!["g_iphone".to_string()];
 
         if !device_name.is_empty() {
-            cmd.arg(format!("device_name={:?}", device_name));
+            args.push(format!("device_name={:?}", device_name));
         }
         if !udc.is_empty() {
-            cmd.arg(format!("udc_name={:?}", udc));
+            args.push(format!("udc_name={:?}", udc));
         }
         if !serial.is_empty() {
-            cmd.arg(format!("iphone_serial={:?}", serial));
+            args.push(format!("iphone_serial={:?}", serial));
+        }
+        if !rs_name.is_empty() {
+            args.push(format!("rs_name={rs_name}"));
+        }
+
+        args
+    }
+
+    pub fn modprobe(device_name: &str, serial: &str, udc: &str) -> GadgetResult<()> {
+        Self::modprobe_with_rs_name(device_name, serial, udc, "")
+    }
+
+    pub fn modprobe_with_rs_name(device_name: &str, serial: &str, udc: &str, rs_name: &str) -> GadgetResult<()> {
+        let mut cmd = Command::new("/sbin/modprobe");
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        for arg in Self::modprobe_args(device_name, serial, udc, rs_name) {
+            cmd.arg(arg);
         }
 
         let out = cmd.spawn()?.wait_with_output()?;
@@ -293,13 +338,20 @@ impl PhoneGadgetDriver {
             debug!("Taking over device that already exists: {device_name}");
             ownership = false;
         } else {
+            let rs_name = Self::override_rs_name_in(Path::new("/sys"), udc);
             if !Self::driver_loaded() {
                 debug!("Attempting modprobe");
-                Self::modprobe("", "", "").map_err(PhoneGadgetDriverError::DriverLoad)?;
+                Self::modprobe_with_rs_name("", "", "", rs_name.as_deref().unwrap_or(""))
+                    .map_err(PhoneGadgetDriverError::DriverLoad)?;
             }
             debug!("Attempting to create device: {device_name}");
             Self::create(device_name).map_err(PhoneGadgetDriverError::Create)?;
             Self::set_udc(device_name, udc).map_err(PhoneGadgetDriverError::Create)?;
+            if let Some(rs_name) = rs_name.as_deref() {
+                let rs_path = Self::iphone_param_path(device_name, "rs_name");
+                Self::apply_rs_name_at(Path::new(&rs_path), device_name, rs_name)
+                    .map_err(PhoneGadgetDriverError::Create)?;
+            }
         }
 
         let me = Self {
@@ -353,5 +405,92 @@ impl Drop for PhoneGadgetDriver {
         if self.ownership {
             let _ = self.unregister();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::unix::fs::symlink,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("catplay-phone-driver-{label}-{}-{nanos}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn modprobe_args_include_unquoted_rs_name_when_present() {
+        assert_eq!(
+            PhoneGadgetDriver::modprobe_args("", "", "", "4100000.usb"),
+            vec!["g_iphone", "rs_name=4100000.usb"]
+        );
+        assert_eq!(
+            PhoneGadgetDriver::modprobe_args("default", "SER", "musb-hdrc.2.auto", "4100000.usb"),
+            vec![
+                "g_iphone",
+                "device_name=\"default\"",
+                "udc_name=\"musb-hdrc.2.auto\"",
+                "iphone_serial=\"SER\"",
+                "rs_name=4100000.usb",
+            ]
+        );
+        assert_eq!(PhoneGadgetDriver::modprobe_args("", "", "", ""), vec!["g_iphone"]);
+    }
+
+    #[test]
+    fn override_rs_name_only_returned_when_different_from_udc() {
+        let tmp = TempDir::new("override");
+        let sys = &tmp.0;
+        fs::create_dir_all(sys.join("class/usb_role/ci_hdrc.1-role-switch")).unwrap();
+        fs::write(sys.join("class/usb_role/ci_hdrc.1-role-switch/role"), "device\n").unwrap();
+        assert_eq!(PhoneGadgetDriver::override_rs_name_in(sys, "ci_hdrc.1"), None);
+
+        let glue_dir = sys.join("devices/platform/soc/4100000.usb");
+        let udc_dev_dir = glue_dir.join("musb-hdrc.2.auto");
+        let rs_dir = glue_dir.join("usb_role/4100000.usb-role-switch");
+        fs::create_dir_all(&udc_dev_dir).unwrap();
+        fs::create_dir_all(&rs_dir).unwrap();
+        fs::write(rs_dir.join("role"), "device\n").unwrap();
+        symlink(&rs_dir, sys.join("class/usb_role/4100000.usb-role-switch")).unwrap();
+        fs::create_dir_all(sys.join("class/udc/musb-hdrc.2.auto")).unwrap();
+        symlink(&udc_dev_dir, sys.join("class/udc/musb-hdrc.2.auto/device")).unwrap();
+
+        assert_eq!(
+            PhoneGadgetDriver::override_rs_name_in(sys, "musb-hdrc.2.auto").as_deref(),
+            Some("4100000.usb")
+        );
+        assert_eq!(PhoneGadgetDriver::override_rs_name_in(sys, "dummy_udc.0"), None);
+    }
+
+    #[test]
+    fn apply_rs_name_writes_when_present_and_tolerates_missing_attr() {
+        let tmp = TempDir::new("apply");
+        let missing = tmp.0.join("rs_name_missing");
+        PhoneGadgetDriver::apply_rs_name_at(&missing, "default", "4100000.usb").unwrap();
+
+        let attr = tmp.0.join("rs_name");
+        fs::write(&attr, "").unwrap();
+        PhoneGadgetDriver::apply_rs_name_at(&attr, "default", "4100000.usb").unwrap();
+        assert_eq!(fs::read_to_string(&attr).unwrap(), "4100000.usb");
     }
 }

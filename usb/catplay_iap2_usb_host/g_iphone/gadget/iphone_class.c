@@ -82,6 +82,52 @@ static ssize_t udc_store(struct device *dev,
 
 static DEVICE_ATTR_RW(udc);
 
+/* sysfs - rs_name */
+static ssize_t rs_name_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct iphone_dev *data;
+	int ret;
+
+	device_lock(dev);
+	data = dev_get_drvdata(dev);
+	if (!data) {
+		device_unlock(dev);
+		return -ENODEV;
+	}
+
+	ret = sysfs_emit(buf, "%s\n", data->rs_name);
+	device_unlock(dev);
+	return ret;
+}
+
+static ssize_t rs_name_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	char rs_name[128];
+	size_t trimmed = count;
+	int ret;
+
+	while (trimmed > 0 &&
+	       (buf[trimmed - 1] == '\n' || buf[trimmed - 1] == '\r' ||
+		buf[trimmed - 1] == ' ' || buf[trimmed - 1] == '\t')) {
+		trimmed--;
+	}
+	if (trimmed >= sizeof(rs_name))
+		return -E2BIG;
+
+	ATTR_LOAD(rs_name, buf, trimmed);
+
+	ret = iphone_set_rs_name(dev, rs_name);
+	if (ret)
+		return ret;
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(rs_name);
+
 /* sysfs - bind/unbind */
 static ssize_t bind_store(struct device *dev,
 								   struct device_attribute *attr,
@@ -231,6 +277,7 @@ int iphone_add(char *name)
 	static struct device_attribute *iphone_attrs[] = {
 		&dev_attr_serial,
 		&dev_attr_udc,
+		&dev_attr_rs_name,
 		&dev_attr_bind,
 		&dev_attr_status,
 		NULL
