@@ -65,7 +65,7 @@ corner mask, session management and vehicle-state-**protocol capability**
 booleans. It never exports device UUIDs, OEM assets, HID descriptors, names,
 MACs, pairing data, arbitrary strings, or actual speed/location readings.
 Truncation flags preserve honesty when a car advertises more than the limits.
-`car_observed_at` describes the original car `/info`, not an HTTP read time.
+`car_observed_at` describes the active car `/info` session, not an HTTP read time; the runtime heartbeat refreshes it while the car session remains active so strict 60-second freshness consumers stay live, and disconnect/reconnect clears the snapshot and starts a new observation. The original `/info` fields themselves remain cached for the session.
 
 A firmware integrator may later expose `GET /api/v1/diagnostics/headunit` using
 this schema; that requires a reviewed IPC/export bridge in addition to the

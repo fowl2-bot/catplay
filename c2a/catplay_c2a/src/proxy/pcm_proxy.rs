@@ -13,6 +13,7 @@ use catplay_carplay::{
     msg::StreamType,
     rtsp_frame::{RtspError, RtspResult},
 };
+use log::info;
 use tokio::{sync::Notify, task::JoinHandle};
 
 #[derive(Default)]
@@ -36,7 +37,7 @@ struct ProxyShared {
 }
 
 impl ProxyShared {
-    fn stop(&self) {
+    fn stop(&self, reason: &'static str) {
         let mut state = self.state.lock().unwrap();
         if state.stopped { return; }
         state.stopped = true;
@@ -46,6 +47,7 @@ impl ProxyShared {
         state.source = None;
         state.destination = None;
         drop(state);
+        info!("audio pcm proxy stop: reason={reason}");
         // Invalidate session telemetry promptly even if the reciprocal ring
         // owner remains alive. The worker can no longer transfer after Stop.
         if let Some(observer) = self.audio_observer.as_ref() {
@@ -61,7 +63,7 @@ impl ProxyShared {
         if state.stopped {
             return false;
         }
-        let (observation, transferred, ready) = {
+        let (observation, transferred, ready, playing_now, recorder_ready_now, source_present, destination_present) = {
             let ProxyState {
                 source,
                 destination,
@@ -72,6 +74,10 @@ impl ProxyShared {
             } = &mut *state;
             let mut observation = None;
             let ready = *playing && *recorder_ready;
+            let playing_now = *playing;
+            let recorder_ready_now = *recorder_ready;
+            let source_present = source.is_some();
+            let destination_present = destination.is_some();
             let mut transferred = 0;
             if let (Some(source), Some(destination), Some(control)) = (source, destination, control) {
                 // Read only atomic queue head/capacity values. No media bytes.
@@ -98,7 +104,15 @@ impl ProxyShared {
                     ready,
                 });
             }
-            (observation, transferred, ready)
+            (
+                observation,
+                transferred,
+                ready,
+                playing_now,
+                recorder_ready_now,
+                source_present,
+                destination_present,
+            )
         };
         // No extra timer and no allocations on most PCM wakeups: at most
         // four queue samples per second, plus immediate readiness changes.
@@ -107,7 +121,8 @@ impl ProxyShared {
             .timeline_transferred
             .saturating_add(transferred as u64);
         let now = Instant::now();
-        let due = state.last_telemetry_ready != Some(ready)
+        let readiness_changed = state.last_telemetry_ready != Some(ready);
+        let due = readiness_changed
             || state
                 .last_telemetry_at
                 .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(250));
@@ -122,6 +137,12 @@ impl ProxyShared {
             None
         };
         drop(state); // No status/user callbacks under the PCM ring lock.
+        if readiness_changed {
+            info!(
+                "audio pcm proxy readiness: ready={} playing={} recorder_ready={} source_present={} destination_present={} reason=readiness_transition",
+                ready, playing_now, recorder_ready_now, source_present, destination_present
+            );
+        }
         if let (Some(status), Some(value)) = (self.audio_observer.as_ref(), observation) {
             status.observe_pipeline(value);
         }
@@ -151,7 +172,7 @@ impl PcmProxyRevocation {
     pub(crate) fn alive(&self) -> bool { self.guard.strong_count() != 0 }
 
     pub(crate) fn revoke(&self) {
-        if let Some(shared) = self.shared.upgrade() { shared.stop(); }
+        if let Some(shared) = self.shared.upgrade() { shared.stop("route_revoked"); }
         if let Some(guard) = self.guard.upgrade() {
             let old = guard.lock().unwrap().take();
             drop(old);
@@ -226,10 +247,8 @@ impl AudioPlayer for PcmProxyPlayer {
 
     fn on_event(&mut self, event: AudioPlayerEvent) {
         if event == AudioPlayerEvent::Stop {
-            self.shared.stop();
-            if let Some(status) = self.audio_observer.take() {
-                status.stopped();
-            }
+            self.shared.stop("player_stop");
+            self.audio_observer.take();
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
@@ -250,8 +269,14 @@ impl AudioPlayer for PcmProxyPlayer {
         drop(state);
         if let Some(observer) = self.audio_observer.as_ref() {
             match event {
-                AudioPlayerEvent::Start => observer.started(),
-                AudioPlayerEvent::Pause => observer.paused(),
+                AudioPlayerEvent::Start => {
+                    info!("audio player event: stream=active reason=player_start");
+                    observer.started();
+                }
+                AudioPlayerEvent::Pause => {
+                    info!("audio player event: stream=stopped reason=player_pause");
+                    observer.paused();
+                }
                 AudioPlayerEvent::Anchor | AudioPlayerEvent::AddedDataToRing => {}
                 AudioPlayerEvent::Stop => unreachable!(),
             }
@@ -289,7 +314,7 @@ impl AudioRecorder for PcmProxyRecorder {
 
     fn on_event(&mut self, event: AudioRecorderEvent) {
         if event == AudioRecorderEvent::Stop {
-            self.shared.stop();
+            self.shared.stop("recorder_stop");
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
@@ -297,8 +322,12 @@ impl AudioRecorder for PcmProxyRecorder {
             return;
         }
         match event {
-            AudioRecorderEvent::Start => state.recorder_ready = true,
+            AudioRecorderEvent::Start => {
+                info!("audio recorder event: recorder_ready=true reason=recorder_start");
+                state.recorder_ready = true;
+            }
             AudioRecorderEvent::Pause => {
+                info!("audio recorder event: recorder_ready=false reason=recorder_pause");
                 state.recorder_ready = false;
                 if let Some(control) = state.control.as_ref() {
                     control.pause();
@@ -314,7 +343,7 @@ impl AudioRecorder for PcmProxyRecorder {
 
 impl Drop for PcmProxyRecorder {
     fn drop(&mut self) {
-        self.shared.stop();
+        self.shared.stop("recorder_drop");
     }
 }
 

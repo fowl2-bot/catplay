@@ -1232,3 +1232,52 @@ async fn audio_proxy_simplex_has_no_pending_microphone() {
         "simplex open_audio must not allocate a microphone"
     );
 }
+
+async fn observed_audio_routes(duplex: bool) -> crate::audio_diagnostics::AudioDiagnosticsV1 {
+    use crate::status::{Dimensions, RuntimeStatus};
+    let mut f = fixture().await;
+    let runtime = RuntimeStatus::new();
+    let car_status = runtime
+        .publisher()
+        .car_connected(Dimensions::default(), false);
+    let observer = car_status.begin_audio().unwrap();
+    let car: AirPlayTransmitterProxyRef = f.manager.car_state.as_ref().clone();
+    let source = PhoneSession::default();
+    let lease = source.claim_output().unwrap();
+    let opening = crate::audiov2::AudioProxyUtil::open_audio(
+        car,
+        Duration::from_millis(250),
+        StreamType::MainAudio,
+        AudioType::Default,
+        AudioFormat::PCM_48000_STEREO,
+        AudioFormat::PCM_48000_STEREO.as_asbd().unwrap(),
+        duplex,
+        Some(observer.clone()),
+        &lease,
+    );
+    let (result, _car_streams) = tokio::join!(opening, respond_audio_setup(&mut f, duplex));
+    let (_player, microphone) = result.unwrap();
+    assert_eq!(microphone.is_some(), duplex);
+    runtime.heartbeat();
+    runtime
+        .reader()
+        .read_audio(Duration::from_secs(60))
+        .expect("observed audio")
+        .snapshot
+}
+
+#[tokio::test]
+async fn audio_proxy_output_only_records_output_route_without_inventing_input() {
+    let snapshot = observed_audio_routes(false).await;
+    assert_eq!(snapshot.output_route, "headunit");
+    assert_eq!(snapshot.input_route, "unknown");
+    assert_eq!(snapshot.sample_rate_hz, Some(48_000));
+    assert_eq!(snapshot.channels, Some(2));
+}
+
+#[tokio::test]
+async fn audio_proxy_duplex_records_both_negotiated_routes() {
+    let snapshot = observed_audio_routes(true).await;
+    assert_eq!(snapshot.output_route, "headunit");
+    assert_eq!(snapshot.input_route, "headunit");
+}

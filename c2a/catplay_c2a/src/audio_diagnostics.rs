@@ -1,7 +1,60 @@
 //! Redacted observations of the proxied audio *lifecycle*, not audio content.
 //! Only an actual SETUP, successful car audio route setup and player events
 //! can move these fields. Unknown fields are deliberately never inferred.
+//!
+//! The serialized `audio-v1` schema is intentionally frozen: firmware parses
+//! it with `deny_unknown_fields`. Detailed negotiation evidence is emitted only
+//! as bounded, redacted log lines (see `proxy_rpc::audio_negotiation`).
+use catplay_carplay::msg::{AudioFormat, AudioType, StreamType};
 use serde::Serialize;
+
+pub(crate) fn stream_type_label(stream_type: StreamType) -> &'static str {
+    match stream_type {
+        StreamType::Invalid => "invalid",
+        StreamType::GeneralAudio => "general_audio",
+        StreamType::MainAudio => "main_audio",
+        StreamType::AltAudio => "alt_audio",
+        StreamType::MainHighAudio => "main_high_audio",
+        StreamType::BufferedAudio => "buffered_audio",
+        StreamType::Screen => "screen",
+        StreamType::AltScreen => "alt_screen",
+    }
+}
+
+pub(crate) fn stream_type_option_label(stream_type: Option<StreamType>) -> &'static str {
+    match stream_type {
+        Some(stream_type) => stream_type_label(stream_type),
+        None => "any",
+    }
+}
+
+pub(crate) fn audio_type_label(audio_type: AudioType) -> &'static str {
+    match audio_type {
+        AudioType::Default => "default",
+        AudioType::Alert => "alert",
+        AudioType::Media => "media",
+        AudioType::Telephony => "telephony",
+        AudioType::SpeechRecognition => "speech_recognition",
+        AudioType::Compatibility => "compatibility",
+    }
+}
+
+pub(crate) fn audio_type_option_label(audio_type: Option<AudioType>) -> &'static str {
+    match audio_type {
+        Some(audio_type) => audio_type_label(audio_type),
+        None => "any",
+    }
+}
+
+/// A bitmask as fixed ASCII hex. AudioFormat is 128-bit, so it cannot be
+/// represented by a JSON number on the frozen wire contract; logs use hex.
+pub(crate) fn mask_label(mask: Option<AudioFormat>) -> Option<String> {
+    mask.map(|format| format!("0x{:x}", format.bits()))
+}
+
+pub(crate) fn format_label(format: AudioFormat) -> String {
+    format!("{}:0x{:x}", format.debug_label(), format.bits())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AudioDiagnosticsV1 {
@@ -44,6 +97,14 @@ impl AudioDiagnosticsV1 {
         self.channels = (1..=8).contains(&channels).then_some(channels);
     }
 
+    /// A successful bidirectional SETUP with an adopted microphone proxy is
+    /// an observed input route. Simplex output-only SETUP leaves it unknown.
+    pub(crate) fn configured_input(&mut self, duplex: bool) {
+        if duplex && self.output_route == "headunit" {
+            self.input_route = "headunit";
+        }
+    }
+
     pub(crate) fn started(&mut self) {
         if self.output_route == "headunit" {
             self.stream = "active";
@@ -81,6 +142,48 @@ mod tests {
         assert!(json.get("device_id").is_none());
         audio.paused();
         assert_eq!(audio.stream, "stopped");
+    }
+
+    #[test]
+    fn audio_v1_wire_fields_stay_strictly_backward_compatible() {
+        // Firmware deep.rs rejects unknown audio-v1 keys. Negotiation evidence
+        // must therefore stay in redacted logs, not in this DTO.
+        let audio = AudioDiagnosticsV1::starting("2026-11-24T08:00:00Z".into());
+        let json = serde_json::to_value(&audio).unwrap();
+        let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "buffer_ms",
+                "channels",
+                "ducking",
+                "input_route",
+                "output_route",
+                "overruns",
+                "sample_rate_hz",
+                "sampled_at",
+                "schema_version",
+                "stream",
+                "underruns",
+            ]
+        );
+    }
+
+    #[test]
+    fn duplex_setup_records_input_route_but_simplex_does_not() {
+        let mut simplex = AudioDiagnosticsV1::starting("2026-11-24T08:00:00Z".into());
+        simplex.configured(48_000, 2);
+        simplex.configured_input(false);
+        assert_eq!(simplex.input_route, "unknown");
+
+        let mut duplex = AudioDiagnosticsV1::starting("2026-11-24T08:00:00Z".into());
+        duplex.configured(16_000, 1);
+        duplex.configured_input(true);
+        assert_eq!(duplex.output_route, "headunit");
+        assert_eq!(duplex.input_route, "headunit");
+        assert_eq!(duplex.sample_rate_hz, Some(16_000));
+        assert_eq!(duplex.channels, Some(1));
     }
 
     #[test]

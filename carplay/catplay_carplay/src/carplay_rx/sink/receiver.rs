@@ -1136,13 +1136,33 @@ impl AirPlayReceiver {
     }
 
     async fn setup_audio(&mut self, mut stream: StreamDescriptionAudio) -> RtspResult<StreamDescriptionResponse> {
+        // Bounded redacted request summary: no ports, connection IDs or payload.
+        info!(
+            "iPhone audio SETUP request: stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={} latency_ms={}",
+            stream.stream_type,
+            stream.audio_type,
+            stream.audio_format.debug_label(),
+            stream.audio_format.bits(),
+            stream.input,
+            stream.audio_latency_ms
+        );
         let audio_stream = match stream.stream_type {
             StreamType::GeneralAudio | StreamType::MainAudio | StreamType::MainHighAudio => &mut self.streams.main_audio,
             StreamType::AltAudio => &mut self.streams.alt_audio,
-            _ => return Err(RtspError::Code(HttpStatus::NotAcceptable)),
+            _ => {
+                warn!(
+                    "iPhone audio SETUP rejected: reason=unsupported_stream_type stream_type={:?}",
+                    stream.stream_type
+                );
+                return Err(RtspError::Code(HttpStatus::NotAcceptable));
+            }
         };
 
         if audio_stream.is_some() {
+            warn!(
+                "iPhone audio SETUP rejected: reason=stream_already_active stream_type={:?}",
+                stream.stream_type
+            );
             error!("Attempted to start audio stream without TEARDOWN of previous one!");
             return Err(RtspError::Code(HttpStatus::NotAcceptable));
         }
@@ -1158,6 +1178,13 @@ impl AirPlayReceiver {
         let codec = match RtpReceiver::init_codec(&stream) {
             Ok(v) => v,
             Err(err) => {
+                warn!(
+                    "iPhone audio SETUP failed: reason=codec_init stream_type={:?} audio_type={:?} audio_format={}:0x{:x}",
+                    stream.stream_type,
+                    stream.audio_type,
+                    stream.audio_format.debug_label(),
+                    stream.audio_format.bits()
+                );
                 error!("Failed to init audio codec: {err}");
                 return Err(err);
             }
@@ -1177,16 +1204,34 @@ impl AirPlayReceiver {
         {
             Ok(sink) => sink,
             Err(err) => {
+                warn!(
+                    "iPhone audio SETUP failed: reason=open_audio stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={}",
+                    stream.stream_type,
+                    stream.audio_type,
+                    stream.audio_format.debug_label(),
+                    stream.audio_format.bits(),
+                    stream.input
+                );
                 error!("Failed to open audio sink: {err}");
                 return Err(RtspError::Code(HttpStatus::InternalServerError));
             }
         };
 
         if stream.input {
-            warn!("Setting up microphone stream, format {:?}", stream.audio_format);
+            warn!(
+                "Setting up microphone stream: stream_type={:?} audio_type={:?} audio_format={}:0x{:x} duplex=true",
+                stream.stream_type,
+                stream.audio_type,
+                stream.audio_format.debug_label(),
+                stream.audio_format.bits()
+            );
             let codec = match RtpReceiver::init_codec_record(&stream) {
                 Ok(v) => v,
                 Err(err) => {
+                    warn!(
+                        "iPhone audio SETUP failed: reason=mic_codec_init stream_type={:?} audio_type={:?}",
+                        stream.stream_type, stream.audio_type
+                    );
                     error!("Failed to init mic audio codec: {err}");
                     return Err(err);
                 }
@@ -1199,6 +1244,10 @@ impl AirPlayReceiver {
                     .await
                 {
                     Err(err) => {
+                        warn!(
+                            "iPhone audio SETUP failed: reason=open_microphone stream_type={:?} audio_type={:?} pending_mic=missing",
+                            stream.stream_type, stream.audio_type
+                        );
                         error!("Failed to open microphone sink: {err}");
                         return Err(RtspError::Code(HttpStatus::InternalServerError));
                     }
@@ -1220,6 +1269,10 @@ impl AirPlayReceiver {
         ) {
             Ok(v) => v,
             Err(err) => {
+                warn!(
+                    "iPhone audio SETUP failed: reason=rtp_receiver stream_type={:?} audio_type={:?} input={}",
+                    stream.stream_type, stream.audio_type, stream.input
+                );
                 error!("Failed to start RTP receiver: {err}");
                 return Err(RtspError::Code(HttpStatus::InternalServerError));
             }
@@ -1238,8 +1291,13 @@ impl AirPlayReceiver {
         audio_stream.replace(receiver);
 
         info!(
-            "Opening audio stream with type {:?} latency {:?}",
-            stream.stream_type, stream.audio_latency_ms
+            "iPhone audio SETUP accepted: stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={} latency_ms={}",
+            stream.stream_type,
+            stream.audio_type,
+            stream.audio_format.debug_label(),
+            stream.audio_format.bits(),
+            stream.input,
+            stream.audio_latency_ms
         );
 
         Ok(resp)

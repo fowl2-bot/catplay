@@ -22,7 +22,12 @@ impl AirPlayReceiver {
         // --- Alt Audio - Compatibility ---
         r.audio_formats.push(AudioFormatStruct {
             audio_input_formats: None,
-            audio_output_formats: Some(AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO),
+            audio_output_formats: Some(
+                AudioFormat::PCM_16000_MONO
+                    | AudioFormat::PCM_24000_MONO
+                    | AudioFormat::PCM_44100_STEREO
+                    | AudioFormat::PCM_48000_STEREO,
+            ),
             stream_type: StreamType::AltAudio,
             audio_type: Some(AudioType::Compatibility),
         });
@@ -73,8 +78,16 @@ impl AirPlayReceiver {
 
         // --- Main Audio - SpeechRecognition (Siri) ---
         r.audio_formats.push(AudioFormatStruct {
-            audio_input_formats: Some(AudioFormat::PCM_24000_MONO),
-            audio_output_formats: Some(AudioFormat::PCM_24000_MONO),
+            audio_input_formats: Some(
+                AudioFormat::PCM_8000_MONO
+                    | AudioFormat::PCM_16000_MONO
+                    | AudioFormat::PCM_24000_MONO,
+            ),
+            audio_output_formats: Some(
+                AudioFormat::PCM_8000_MONO
+                    | AudioFormat::PCM_16000_MONO
+                    | AudioFormat::PCM_24000_MONO,
+            ),
             stream_type: StreamType::MainAudio,
             audio_type: Some(AudioType::SpeechRecognition),
         });
@@ -83,7 +96,9 @@ impl AirPlayReceiver {
         r.audio_formats.push(AudioFormatStruct {
             audio_input_formats: None,
             audio_output_formats: Some(
-                AudioFormat::PCM_44100_STEREO
+                AudioFormat::PCM_16000_MONO
+                    | AudioFormat::PCM_24000_MONO
+                    | AudioFormat::PCM_44100_STEREO
                     | AudioFormat::PCM_48000_STEREO,
             ),
             stream_type: StreamType::AltAudio,
@@ -245,5 +260,24 @@ mod tests {
                 && f.audio_output_formats.is_some_and(|m| m.contains(AudioFormat::PCM_24000_MONO | AudioFormat::PCM_16000_MONO))
         });
         assert!(has_main_default_pcm, "MainAudio/Default PCM must remain advertised");
+
+        let speech_pcm = AudioFormat::PCM_8000_MONO | AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO;
+        let has_speech_pcm = r.audio_formats.iter().any(|f| {
+            f.stream_type == StreamType::MainAudio
+                && f.audio_type == Some(AudioType::SpeechRecognition)
+                && f.audio_input_formats.is_some_and(|m| m.contains(speech_pcm))
+                && f.audio_output_formats.is_some_and(|m| m.contains(speech_pcm))
+        });
+        assert!(has_speech_pcm, "MainAudio/SpeechRecognition must advertise 8/16/24 kHz mono PCM");
+
+        let alt_pcm = AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO;
+        for audio_type in [AudioType::Compatibility, AudioType::Default] {
+            let has_alt = r.audio_formats.iter().any(|f| {
+                f.stream_type == StreamType::AltAudio
+                    && f.audio_type == Some(audio_type)
+                    && f.audio_output_formats.is_some_and(|m| m.contains(alt_pcm))
+            });
+            assert!(has_alt, "AltAudio/{audio_type:?} must advertise 16/24 kHz mono and 44.1/48 kHz stereo PCM");
+        }
     }
 }
