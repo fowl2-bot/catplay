@@ -55,3 +55,25 @@ test('export is explicit and performs only three fixed same-origin GETs', async 
   assert.equal(button.disabled, false);
   assert.match(message.textContent, /Redacted report downloaded/);
 });
+
+test('epoch device timestamps stay fresh against response Date while report wall time stays the browser clock', async () => {
+  const listeners = new Map(), downloaded = [];
+  const button = { disabled: false, addEventListener: (event, callback) => listeners.set(event, callback) };
+  const message = { textContent: '' };
+  const doc = { getElementById: (id) => id === 'downloadReport' ? button : message };
+  const epochStatus = JSON.parse(valid());
+  epochStatus.captured_at = '1970-01-01T00:00:00Z';
+  const network = async (url) => ({
+    ok: url === '/api/v1/status',
+    headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:00 GMT' : null },
+    text: async () => JSON.stringify(epochStatus),
+  });
+  const send = async (_doc, text, filename) => downloaded.push([JSON.parse(text), filename]);
+  init(doc, network, send, () => Date.parse('2026-11-23T08:00:05Z'));
+  await listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(downloaded.length, 1);
+  assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');
+  assert.notEqual(downloaded[0][0].status, null);
+  assert.equal(downloaded[0][0].generated_at, '2026-11-23T08:00:05.000Z');
+});

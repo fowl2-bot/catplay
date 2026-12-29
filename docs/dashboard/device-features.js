@@ -2,7 +2,7 @@
  * supplies baseline Wi-Fi and version observations. No invented telemetry. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const WIFI_URL = '/api/v1/diagnostics/wifi';
   const FIRMWARE_URL = '/api/v1/firmware';
@@ -68,7 +68,7 @@
     text(doc,'firmwareSoc', snapshot?.platform.soc || null);
     text(doc,'firmwareRam', formatBytes(snapshot?.platform.ram_bytes));
   }
-  async function get(url, fetcher) {
+  async function get(url, fetcher, clock) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
@@ -78,7 +78,7 @@
       requireOk(response);
       const raw = await response.text();
       if (new TextEncoder().encode(raw).length > MAX_BYTES) fail();
-      return raw;
+      return { raw, now: responseNow(response, clock) };
     } finally { clearTimeout(timeout); }
   }
   function init(doc, fetcher = root.fetch, clock = Date.now, timers = root) {
@@ -101,9 +101,10 @@
       busyWifi = true;
       const area = doc.getElementById('wifiDetails');
       try {
-        const d = validateWifi(await get(WIFI_URL, fetcher));
+        const { raw, now } = await get(WIFI_URL, fetcher, clock);
+        const d = validateWifi(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, clock());
+        requireFresh(sampledAt, now);
         const labels = [
           ['Mode', d.mode.toUpperCase()], ['Observed state', d.state],
           ['Channel', d.channel], ['Frequency', d.frequency_mhz === null ? null : `${d.frequency_mhz} MHz`],
@@ -120,7 +121,7 @@
         }
         root.CatPlayRadioHistorySession?.record(d);
         text(doc,'wifiDetailsMessage','Observed radio diagnostics; counters are cumulative, not interference measurements.');
-        wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'));
+        wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearWifi(unavailable('Detailed radio measurements', error));
       } finally { busyWifi = false; }
@@ -130,9 +131,10 @@
       busyFirmware = true;
       const area = doc.getElementById('firmwareDetails');
       try {
-        const d = validateFirmware(await get(FIRMWARE_URL, fetcher));
+        const { raw, now } = await get(FIRMWARE_URL, fetcher, clock);
+        const d = validateFirmware(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, clock());
+        requireFresh(sampledAt, now);
         const items = [
           ['Reported image version',d.firmware_version], ['Kernel',d.kernel_release],
           ['Root filesystem',d.rootfs_version],['Build',d.build_id],
@@ -148,7 +150,7 @@
           row.append(label,field);area.append(row);
         }
         text(doc,'firmwareDetailsMessage','Optional device build information observed.');
-        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build, storage and update details expired. Refresh to retry.'));
+        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build, storage and update details expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearFirmware(unavailable('Build, storage and update details', error));
       } finally { busyFirmware = false; }

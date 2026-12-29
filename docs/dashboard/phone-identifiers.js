@@ -3,7 +3,7 @@
  * the literal display preference, never server response bytes. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/phones/identifiers';
   const PREF='catplay.phone_identifiers.show_every_time.v1';
@@ -21,7 +21,7 @@
         !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) fail();
     const time=Date.parse(value);
     const [year,month,day]=value.slice(0,10).split('-').map(Number);
-    if(!Number.isFinite(time)||year<2000||year>2200||month<1||month>12||day<1||
+    if(!Number.isFinite(time)||year<1970||year>2200||month<1||month>12||day<1||
        day>new Date(Date.UTC(year,month,0)).getUTCDate()) fail();
     return time;
   }
@@ -87,6 +87,8 @@
     const note=doc.getElementById('phoneIdentifierPreference');
     let always=false, connected=false, fetching=false, requested=false;
     let sequence=0, controller=null, expiryTimer=null, expiresAt=null;
+    let clockShift=0;
+    const deviceNow=()=>clock()+clockShift;
     if (!store) {try{store=root.localStorage;}catch{/* storage blocked -> session-only */}}
     try {always=store?.getItem(PREF)==='always';}catch{/* disabled storage -> default private */}
     function preference() {
@@ -154,7 +156,9 @@
         });
         requireOk(reply);
         if(reply.status!==200)fail();
-        const data=validate(await readBounded(reply),clock());
+        const serverNow=responseNow(reply,clock);
+        clockShift=serverNow-clock();
+        const data=validate(await readBounded(reply),deviceNow());
         if(sequence!==current||!connected||doc.hidden===true||abort.signal.aborted)return false;
         render(data.phones);
         doc.getElementById('phoneIdentityDisclosure').open=true;
@@ -165,7 +169,7 @@
           if(current!==sequence)return;
           clear();
           msg.textContent='Identifier observation expired. Choose Show now to request a fresh reading.';
-        },Math.max(0,expiresAt-clock()));
+        },Math.max(0,expiresAt-deviceNow()));
         expiryTimer?.unref?.();
         msg.textContent=`Identifiers displayed from one explicit, current device observation (${data.phones.length} reported).`;
         return true;
@@ -190,7 +194,7 @@
         connected=false;requested=false;return;
       }
       if(!connected){connected=true;requested=false;}
-      if(expiresAt!==null && clock()>=expiresAt){
+      if(expiresAt!==null && deviceNow()>=expiresAt){
         clear();msg.textContent='Identifier observation expired. Choose Show now to refresh.';
       }
       auto();

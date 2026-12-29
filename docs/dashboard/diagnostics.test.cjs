@@ -201,3 +201,32 @@ test('diagnostic panel script only uses fixed endpoints and safe DOM text', () =
   assert.doesNotMatch(script, /\.innerHTML\s*=|\beval\s*\(|\blocalStorage\b|\bWebSocket\b/);
   assert.doesNotMatch(script, /method:\s*'PUT'|method:\s*'POST'/);
 });
+
+test('epoch timestamps compare against response Date rather than browser clock', async () => {
+  const doc = document();
+  let header = 'Thu, 01 Jan 1970 00:00:30 GMT';
+  let stale = false;
+  const network = async (url) => {
+    const d = url.endsWith('/system') ? system() : headunit();
+    const stamp = stale ? '1970-01-01T00:00:00Z' : '1970-01-01T00:00:30Z';
+    if (url.endsWith('/system')) d.sampled_at = stamp;
+    else d.car_observed_at = stamp;
+    return {
+      ok: true,
+      headers: { get: (name) => name === 'date' ? header : null },
+      text: async () => JSON.stringify(d),
+    };
+  };
+  const reader = init(doc, network, { setInterval: () => 1, clearInterval() {} });
+  await flush();
+  assert.ok(doc.getElementById('systemDiagnostics').children.length > 0);
+  assert.ok(doc.getElementById('headunitDiagnostics').children.length > 0);
+  stale = true;
+  header = 'Thu, 01 Jan 1970 00:01:31 GMT';
+  await reader.system();
+  await reader.headunit();
+  assert.equal(doc.getElementById('systemDiagnostics').children.length, 0);
+  assert.equal(doc.getElementById('headunitDiagnostics').children.length, 0);
+  assert.match(doc.getElementById('systemDiagnosticsMessage').textContent, /stale/);
+  reader.stop();
+});

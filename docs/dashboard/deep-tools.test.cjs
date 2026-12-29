@@ -415,3 +415,22 @@ test('timeout abandons stalled GET and allows a newer sample',async()=>{
   requests[0].resolve(ok(usb()));await flush();
   assert.equal(doc.getElementById('usbDeepData').children,current);
 });
+
+test('epoch advanced diagnostics render using response Date freshness', async () => {
+  const doc = fakeDoc();
+  const stamp = '1970-01-01T00:00:00Z';
+  const fixtures = { usb: {...usb(), sampled_at: stamp}, audio: {...audio(), sampled_at: stamp},
+    health: {...health(), sampled_at: stamp}, recovery: {...recovery(), sampled_at: stamp},
+    phones: {...phones(), sampled_at: stamp} };
+  init(doc, async (url) => {
+    const kind = Object.keys(deep.URLS).find((key) => deep.URLS[key] === url);
+    return { ok: true,
+      headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:03 GMT' : null },
+      text: async () => JSON.stringify(fixtures[kind]) };
+  }, () => Date.parse('2026-12-29T00:00:00Z'));
+  await flush();
+  for (const kind of Object.keys(deep.URLS)) {
+    assert.ok(doc.getElementById(`${kind}DeepData`).children.length > 0, kind);
+  }
+  assert.equal(doc.getElementById('phonesDeepData').children[2].children[2].disabled, false);
+});

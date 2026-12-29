@@ -94,3 +94,20 @@ test('Wi-Fi and firmware observations expire from the sampling time without poll
   assert.equal(doc.getElementById('firmwareDetails').children.length,0);
   assert.equal(reads,2);
 });
+
+test('epoch Wi-Fi and firmware snapshots use response Date freshness', async () => {
+  const doc = fakeDoc();
+  const fetcher = async (url) => {
+    const d = url.includes('wifi') ? wifi() : firmware();
+    d.sampled_at = '1970-01-01T00:00:00Z';
+    return {
+      ok: true,
+      headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:03 GMT' : null },
+      text: async () => JSON.stringify(d),
+    };
+  };
+  init(doc, fetcher, () => Date.parse('2026-12-29T00:00:00Z'), { setTimeout: () => 1, clearTimeout() {} });
+  await flush();
+  assert.ok(doc.getElementById('wifiDetails').children.length > 0);
+  assert.ok(doc.getElementById('firmwareDetails').children.length > 0);
+});

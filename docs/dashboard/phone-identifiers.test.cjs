@@ -338,3 +338,18 @@ test('hiding a tab mid-flight immediately restores both Show controls without re
   assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0,
     'Show now is not remembered when the user returns to the tab');
 });
+
+test('epoch identity observations validate against response Date', async () => {
+  const doc = makeDom(), store = makeStore();
+  const data = { ...fresh(), sampled_at: '1970-01-01T00:00:00Z' };
+  const transport = async () => ({
+    status: 200, ok: true,
+    headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:03 GMT' : null },
+    text: async () => JSON.stringify(data),
+  });
+  const timers = { setTimeout: () => 1, clearTimeout() {} };
+  const session = identity.init(doc, transport, store, () => Date.parse('2026-12-29T00:00:00Z'), timers);
+  session.status(connected());
+  assert.equal(await session.reveal(), true);
+  assert.equal(doc.getElementById('phoneIdentifiersData').children.length, 2);
+});

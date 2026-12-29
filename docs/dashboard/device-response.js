@@ -7,6 +7,15 @@
     error.httpStatus = response.status;
     throw error;
   }
+  function responseNow(response, fallback = Date.now) {
+    let header;
+    try { header = response?.headers?.get?.('date'); } catch { /* strict test transport */ }
+    if (typeof header === 'string' && header.length <= 64) {
+      const parsed = Date.parse(header);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return typeof fallback === 'function' ? fallback() : fallback;
+  }
   function requireFresh(sampledAt, now, maxAge = 60000) {
     const age = now - sampledAt;
     if (Number.isFinite(age) && age >= -5000 && age <= maxAge) return;
@@ -30,15 +39,15 @@
       timers.clearTimeout(timer);
       timer = undefined;
     }
-    function schedule(sampledAt, clear, maxAge = 60000) {
+    function schedule(sampledAt, clear, maxAge = 60000, now = clock()) {
       cancel();
-      const remaining = Math.max(0, Math.min(maxAge, maxAge - (clock() - sampledAt)));
+      const remaining = Math.max(0, Math.min(maxAge, maxAge - (now - sampledAt)));
       timer = timers.setTimeout(clear, remaining);
       timer?.unref?.();
     }
     return { cancel, schedule };
   }
-  const api = { requireOk, requireFresh, unavailable, expiry };
+  const api = { requireOk, responseNow, requireFresh, unavailable, expiry };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayDeviceResponse = api;
 })(typeof window === 'undefined' ? globalThis : window);

@@ -146,3 +146,18 @@ test('timeout clears stale values and permits retry despite ignored abort',async
   requests[0].resolve(response({...sample(),source_queued_ms:1}));await flush();
   assert.equal(doc.getElementById('audioPipelineQueues').children[0].children[1].attributes['aria-valuenow'],'61');
 });
+
+test('epoch device timestamps accept response Date and schedule expiry from it', async () => {
+  const doc = dom(), timers = fakeTimers();
+  const value = { ...sample(), sampled_at: '1970-01-01T00:00:00Z' };
+  const reply = {
+    ok: true, status: 200,
+    headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:03 GMT' : null },
+    text: async () => JSON.stringify(value),
+  };
+  pipeline.init(doc, async () => reply, () => Date.parse('2026-12-29T00:00:00Z'), timers);
+  await flush();
+  assert.equal(doc.getElementById('audioPipelineQueues').children.length, 2);
+  assert.match(doc.getElementById('audioPipelineMessage').textContent, /event-driven; not speaker latency/);
+  assert.equal(doc.getElementById('audioPipelineQueues').children[0].children[1].attributes['aria-valuenow'], '61');
+});

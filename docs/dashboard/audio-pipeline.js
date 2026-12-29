@@ -2,7 +2,7 @@
  * queue occupancy is not end-to-end playback latency or an audio XRUN. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/diagnostics/audio/pipeline';
   const MAX_AGE=10000;
@@ -20,7 +20,7 @@
        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(d.sampled_at))fail();
     const t=Date.parse(d.sampled_at);
     const [y,m,day]=d.sampled_at.slice(0,10).split('-').map(Number);
-    if(!Number.isFinite(t)||y<2000||y>2200||m<1||m>12||day<1||
+    if(!Number.isFinite(t)||y<1970||y>2200||m<1||m>12||day<1||
        day>new Date(Date.UTC(y,m,0)).getUTCDate())fail();
     requireFresh(t,now,MAX_AGE);
     for(const field of ['sample_rate_hz','channels','source_queued_ms','output_queued_ms',
@@ -55,7 +55,7 @@
       if(className)el.className=className;
       return el;
     };
-    function render(d) {
+    function render(d, now = clock()) {
       queues.replaceChildren();stats.replaceChildren();
       for(const [label,value,capacity] of [
         ['Phone-side PCM ring',d.source_queued_ms,d.source_capacity_ms],
@@ -89,7 +89,7 @@
       cancelExpiry();
       // Expire from the source observation, not the time of the GET. A
       // future-tolerated timestamp cannot extend the visible lifetime.
-      const remaining=Math.max(0,Math.min(MAX_AGE,MAX_AGE-(clock()-Date.parse(d.sampled_at))));
+      const remaining=Math.max(0,Math.min(MAX_AGE,MAX_AGE-(now-Date.parse(d.sampled_at))));
       expiry=timers.setTimeout(()=>{
         expiry=null;
         clear('PCM queue observation expired. Refresh for current measurements.');
@@ -116,7 +116,8 @@
         if(!bounded)fail();
         const raw=await bounded(reply);
         if(pending!==request||controller.signal.aborted||doc.hidden===true)return;
-        render(validate(raw,clock()));
+        const now=responseNow(reply,clock);
+        render(validate(raw,now),now);
       } catch (error) {
         if(pending===request)clear(unavailable('PCM queue instrumentation',error,
           'No current forwarding sample. Refresh during active audio playback.'));

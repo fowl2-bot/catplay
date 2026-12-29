@@ -3,7 +3,7 @@
  * closed as 'unavailable', never as fabricated measurements. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const SYSTEM_URL = '/api/v1/diagnostics/system';
   const HEADUNIT_URL = '/api/v1/diagnostics/headunit';
@@ -212,7 +212,7 @@
         requireOk(response);
         const text = await response.text();
         if (new TextEncoder().encode(text).length > MAX_RESPONSE) throw new Error('Oversized');
-        return text;
+        return { raw: text, now: responseNow(response) };
       } finally { clearTimeout(timeout); }
     };
     const systemExpiry = expiry();
@@ -234,13 +234,14 @@
       if (busySystem) return;
       busySystem = true;
       try {
-        const d = validateSystem(await get(SYSTEM_URL));
+        const { raw, now } = await get(SYSTEM_URL);
+        const d = validateSystem(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, Date.now());
+        requireFresh(sampledAt, now);
         renderSystem(d, doc);
         root.CatPlayDeepToolsSession?.system(d);
         msgSystem.textContent = 'Live system measurements';
-        systemExpiry.schedule(sampledAt, () => clearSystem('System measurements expired. Refresh to retry.'));
+        systemExpiry.schedule(sampledAt, () => clearSystem('System measurements expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearSystem(unavailable('System diagnostics', error));
       } finally { busySystem = false; }
@@ -249,12 +250,13 @@
       if (busyHeadunit) return;
       busyHeadunit = true;
       try {
-        const d = validateHeadunit(await get(HEADUNIT_URL));
+        const { raw, now } = await get(HEADUNIT_URL);
+        const d = validateHeadunit(raw);
         const sampledAt = timestamp(d.car_observed_at);
-        requireFresh(sampledAt, Date.now());
+        requireFresh(sampledAt, now);
         renderHeadunit(d, doc);
         msgHeadunit.textContent = 'Head-unit capabilities from the current car session';
-        headunitExpiry.schedule(sampledAt, () => clearHeadunit('Head-unit observation expired. Refresh to retry.'));
+        headunitExpiry.schedule(sampledAt, () => clearHeadunit('Head-unit observation expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearHeadunit(unavailable('Head-unit diagnostics', error, 'No current head-unit observation. Connect the head unit and refresh.'));
       } finally { busyHeadunit = false; }

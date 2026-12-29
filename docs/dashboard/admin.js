@@ -3,7 +3,7 @@
  * This client is NOT authorization; the firmware server owns access control. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const MAX_PROPS = 64;
   const MAX_PROPS_JSON = 32768;
@@ -213,14 +213,14 @@
         requireOk(response);
         const result = await response.text();
         if (utf8Length(result) > limit) throw new Error('Oversized response');
-        return result;
+        return { raw: result, now: responseNow(response) };
       } finally { clearTimeout(timer); }
     };
     async function save(prop, value) {
       pendingWrites++;
       try {
-        const body = await fetcher(endpoint(prop.name), 'PUT', value, MAX_WRITE_RESPONSE);
-        return checkValue(prop, body);
+        const { raw } = await fetcher(endpoint(prop.name), 'PUT', value, MAX_WRITE_RESPONSE);
+        return checkValue(prop, raw);
       } finally { pendingWrites--; }
     }
     let loadingSettings = false;
@@ -231,7 +231,7 @@
       editor.inert = true;
       settingsMsg.textContent = 'Loading settings…';
       try {
-        const raw = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
+        const { raw } = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
         const props = validateProps(raw);
         knownProps = props.length;
         editor.hidden = false;
@@ -261,10 +261,10 @@
       loadingStatus = true;
       try {
         if (!statusApi) throw new Error('Status client missing');
-        const raw = await fetcher('/api/v1/status', 'GET', undefined, MAX_STATUS_JSON);
+        const { raw, now } = await fetcher('/api/v1/status', 'GET', undefined, MAX_STATUS_JSON);
         const snapshot = statusApi.validateSnapshot(raw);
-        requireFresh(Date.parse(snapshot.captured_at), Date.now());
-        statusApi.render(snapshot, doc);
+        requireFresh(Date.parse(snapshot.captured_at), now);
+        statusApi.render(snapshot, doc, now);
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
         root.CatPlayPhoneIdentifiersSession?.status(snapshot);

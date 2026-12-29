@@ -3,7 +3,7 @@
  * vehicle motion inference, external resources or generic command endpoints. */
 (function (root) {
   'use strict';
-  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const LIMIT = 4096;
   const MAX_AGE = 60000;
@@ -37,7 +37,7 @@
         !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) fail();
     const date = Date.parse(value);
     const [y, m, d] = value.slice(0, 10).split('-').map(Number);
-    if (!Number.isFinite(date) || y < 2000 || y > 2200 || m < 1 || m > 12 || d < 1 ||
+    if (!Number.isFinite(date) || y < 1970 || y > 2200 || m < 1 || m > 12 || d < 1 ||
         d > new Date(Date.UTC(y, m, 0)).getUTCDate()) fail();
     return date;
   }
@@ -282,6 +282,8 @@
     try {return new TextDecoder('utf-8',{fatal:true}).decode(data);}catch {fail();}
   }
   function init(doc, transport = root.fetch, clock = Date.now, timers = root) {
+    let clockShift = 0;
+    const deviceNow = () => clock() + clockShift;
     const active = new Map();
     const expiry = new Map();
     let capabilityExpiry = null;
@@ -313,15 +315,16 @@
     async function get(kind, request) {
       const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:request.controller.signal});
       requireOk(response);
+      clockShift=responseNow(response,clock)-clock();
       if (active.get(kind)!==request) fail();
       const raw=await readBounded(response);
       if(active.get(kind)!==request||request.controller.signal.aborted||doc.hidden===true)fail();
       const value=VALIDATORS[kind](raw);
-      requireFresh(when(value.sampled_at),clock(),MAX_AGE);
+      requireFresh(when(value.sampled_at),deviceNow(),MAX_AGE);
       return value;
     }
     function remaining(sampledAt,maxAge) {
-      return Math.max(0,Math.min(maxAge,maxAge-(clock()-sampledAt)));
+      return Math.max(0,Math.min(maxAge,maxAge-(deviceNow()-sampledAt)));
     }
     function scheduleExpiry(kind,data) {
       if(expiry.has(kind))timers.clearTimeout(expiry.get(kind));
@@ -334,7 +337,7 @@
       const area=doc.getElementById('phonesDeepData');area.replaceChildren();
       disableSelection();
       phoneSampleAt=when(data.sampled_at);
-      lastPhoneLoadedAt=clock();
+      lastPhoneLoadedAt=deviceNow();
       const row=makeText(doc,'p',`Phone session: ${show(data.session)} · ${data.slots.length} anonymous slot${data.slots.length===1?'':'s'} reported`);
       row.className='micro';area.append(row);
       if (!data.slots.length) area.append(makeText(doc,'p','No known phone slots reported.'));
@@ -367,7 +370,7 @@
       if (sending || active.has('phones') || !slotAvailability.has(slot) || slotAvailability.get(slot)!==button) return false;
       // The GET capability is a short-lived hint, not permission. A hidden
       // browser tab or old snapshot must never send a switch operation.
-      const now=clock();
+      const now=deviceNow();
       const stale=phoneSampleAt===null || lastPhoneLoadedAt===null ||
         now-phoneSampleAt >= PHONE_SELECTION_AGE || now-lastPhoneLoadedAt >= PHONE_SELECTION_AGE ||
         now-phoneSampleAt < -5000 || doc.hidden===true;

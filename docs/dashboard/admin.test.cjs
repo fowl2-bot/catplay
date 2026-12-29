@@ -355,3 +355,24 @@ test('single ssh_enabled property saves the canonical value and surfaces recover
   ]);
   session.stop();
 });
+
+test('status freshness uses response Date when the device clock is epoch', async () => {
+  const doc = document();
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
+  fixture.captured_at = '1970-01-01T00:00:30Z';
+  const network = async (url) => {
+    if (url === '/props') return response(JSON.stringify(props()));
+    if (url === '/api/v1/status') return {
+      ok: true,
+      headers: { get: (name) => name === 'date' ? 'Thu, 01 Jan 1970 00:00:30 GMT' : null },
+      text: async () => JSON.stringify(fixture),
+    };
+    return response('unknown', false);
+  };
+  const session = init(doc, network, status, { setInterval: () => 1, clearInterval() {} });
+  await flush();
+  assert.equal(doc.getElementById('statusMessage').textContent, 'Connected to status service');
+  assert.equal(doc.getElementById('freshness').textContent, 'Fresh');
+  assert.equal(doc.getElementById('age').textContent, '0s since capture');
+  session.stop();
+});
