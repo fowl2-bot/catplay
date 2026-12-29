@@ -1212,7 +1212,7 @@ impl AirPlayReceiver {
                     stream.audio_format.bits(),
                     stream.input
                 );
-                error!("Failed to open audio sink: {err:?}");
+                error!("Failed to open audio sink: {err}");
                 return Err(RtspError::Code(HttpStatus::InternalServerError));
             }
         };
@@ -1248,7 +1248,7 @@ impl AirPlayReceiver {
                             "iPhone audio SETUP failed: reason=open_microphone stream_type={:?} audio_type={:?} pending_mic=missing",
                             stream.stream_type, stream.audio_type
                         );
-                        error!("Failed to open microphone sink: {err:?}");
+                        error!("Failed to open microphone sink: {err}");
                         return Err(RtspError::Code(HttpStatus::InternalServerError));
                     }
                     Ok(sink) => sink,

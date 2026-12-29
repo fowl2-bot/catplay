@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_48k_only_stereo_records_telephony_and_speech_collapse() {
+    fn profile_48k_only_stereo_falls_back_to_playable_telephony_and_speech() {
         let car = [
             car_format(
                 StreamType::MainAudio,
@@ -341,41 +341,41 @@ mod tests {
         );
         assert_eq!(
             output(&iphone, StreamType::MainAudio, AudioType::Telephony),
-            AudioFormat::empty(),
-            "unsupported 16/24/32 kHz telephony must not survive a 48k stereo-only car"
+            AudioFormat::PCM_48000_STEREO,
+            "telephony must fall back to a car-supported playable layout"
+        );
+        assert_eq!(
+            input(&iphone, StreamType::MainAudio, AudioType::Telephony),
+            Some(AudioFormat::PCM_48000_STEREO)
         );
         assert_eq!(
             output(&iphone, StreamType::MainAudio, AudioType::SpeechRecognition),
-            AudioFormat::empty()
+            AudioFormat::PCM_48000_STEREO
         );
         assert_eq!(
             output(&iphone, StreamType::AltAudio, AudioType::Default),
             AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO
-        );
-
-        // The car omitted audio_input_formats (output-only capability table),
-        // so input capability is left unknown/unfiltered rather than invented.
-        assert_eq!(
-            input(&iphone, StreamType::MainAudio, AudioType::Telephony),
-            Some(AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::PCM_32000_MONO)
         );
         let telephony = evidence_entry(&evidence, "main_audio", "telephony");
         assert_eq!(
             telephony.requested_output_mask,
             mask_label(Some(AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::PCM_32000_MONO))
         );
-        assert_eq!(telephony.filtered_output_mask.as_deref(), Some("0x0"));
+        assert_eq!(
+            telephony.filtered_output_mask,
+            mask_label(Some(AudioFormat::PCM_48000_STEREO))
+        );
         assert_eq!(
             telephony.filtered_input_mask,
-            telephony.requested_input_mask,
-            "output-only car must not fabricate a microphone filtering result"
+            mask_label(Some(AudioFormat::PCM_48000_STEREO)),
+            "duplex input mirrors the fallback layout when the car omitted input masks"
         );
         assert_eq!(
             evidence_entry(&evidence, "main_audio", "speech_recognition")
-                .filtered_output_mask
-                .as_deref(),
-            Some("0x0")
+                .filtered_output_mask,
+            mask_label(Some(AudioFormat::PCM_48000_STEREO))
         );
+        assert!(evidence.output_advertised);
     }
 
     #[test]
@@ -418,10 +418,18 @@ mod tests {
                 AudioFormat::PCM_16000_MONO
             );
         }
-        assert_eq!(output(&iphone, StreamType::MainAudio, AudioType::Media), AudioFormat::empty());
+        assert_eq!(
+            output(&iphone, StreamType::MainAudio, AudioType::Media),
+            AudioFormat::PCM_16000_MONO
+        );
+        assert_eq!(
+            input(&iphone, StreamType::MainAudio, AudioType::Media),
+            None
+        );
         assert_eq!(
             output(&iphone, StreamType::MainHighAudio, AudioType::Media),
-            AudioFormat::empty()
+            AudioFormat::empty(),
+            "MainHighAudio keeps its compressed-only advertisement policy"
         );
     }
 
@@ -462,16 +470,16 @@ mod tests {
         filter_audio_sample_rates_observed(&mut iphone, &absent_car, &[]);
         assert_eq!(
             output(&iphone, StreamType::MainAudio, AudioType::Telephony),
-            AudioFormat::empty()
+            AudioFormat::PCM_48000_STEREO
         );
         assert_eq!(
-            input(&iphone, StreamType::MainAudio, AudioType::Telephony).unwrap_or(AudioFormat::empty()),
-            AudioFormat::empty()
+            input(&iphone, StreamType::MainAudio, AudioType::Telephony),
+            Some(AudioFormat::PCM_48000_STEREO)
         );
     }
 
     #[test]
-    fn output_only_then_separate_microphone_profile_shows_empty_duplex_intersection() {
+    fn output_only_car_profile_mirrors_supported_output_for_coherent_duplex() {
         // Car can play 48k stereo but advertises no capture formats at all.
         let car = [car_format(
             StreamType::MainAudio,
@@ -483,11 +491,12 @@ mod tests {
         let evidence = filter_audio_sample_rates_observed(&mut iphone, &car, &[]);
         let telephony_output = output(&iphone, StreamType::MainAudio, AudioType::Telephony);
         let telephony_input = input(&iphone, StreamType::MainAudio, AudioType::Telephony).unwrap_or(AudioFormat::empty());
-        assert_eq!(telephony_output, AudioFormat::empty());
-        assert!(!telephony_input.intersects(telephony_output));
+        assert_eq!(telephony_output, AudioFormat::PCM_48000_STEREO);
+        assert_eq!(telephony_input, telephony_output);
+        assert!(telephony_input.intersects(telephony_output));
         let telephony = evidence_entry(&evidence, "main_audio", "telephony");
-        assert_eq!(telephony.filtered_output_mask.as_deref(), Some("0x0"));
-        assert!(telephony.filtered_input_mask.is_some());
+        assert_eq!(telephony.filtered_output_mask, mask_label(Some(AudioFormat::PCM_48000_STEREO)));
+        assert_eq!(telephony.filtered_input_mask, mask_label(Some(AudioFormat::PCM_48000_STEREO)));
         assert_eq!(evidence.truncated, false);
         assert_eq!(evidence.total_entries, defaults().len());
     }
@@ -520,8 +529,12 @@ mod tests {
         );
         assert_eq!(
             output(&iphone, StreamType::MainAudio, AudioType::Telephony),
-            AudioFormat::empty(),
-            "telephony has no 8k default and must not inherit Siri's 8k capability"
+            AudioFormat::PCM_8000_MONO,
+            "telephony falls back to the car-supported 8k mono layout"
+        );
+        assert_eq!(
+            input(&iphone, StreamType::MainAudio, AudioType::Telephony),
+            Some(AudioFormat::PCM_8000_MONO)
         );
         assert_eq!(
             output(&iphone, StreamType::AltAudio, AudioType::Default),
@@ -605,8 +618,9 @@ mod tests {
     }
 
     #[test]
-    fn channel_mismatch_is_not_advertised_as_playable() {
-        // 48 kHz mono cannot consume 48 kHz stereo PCM without remixing.
+    fn channel_mismatch_falls_back_to_car_supported_mono_layout() {
+        // 48 kHz mono cannot consume stereo PCM without remixing; fallback
+        // must advertise only the exact mono layout the car supports.
         let car = [
             car_format(
                 StreamType::MainAudio,
@@ -623,15 +637,21 @@ mod tests {
         ];
         let mut iphone = defaults();
         let evidence = filter_audio_sample_rates_observed(&mut iphone, &car, &[]);
-        assert!(!evidence.output_advertised);
+        assert!(evidence.output_advertised);
         assert_eq!(
             output(&iphone, StreamType::AltAudio, AudioType::Default),
-            AudioFormat::empty()
+            AudioFormat::PCM_48000_MONO
         );
         assert_eq!(
             output(&iphone, StreamType::MainAudio, AudioType::Compatibility),
-            AudioFormat::empty()
+            AudioFormat::PCM_48000_MONO
         );
+        for entry in &iphone {
+            if entry.stream_type == StreamType::MainHighAudio { continue; }
+            let out = entry.audio_output_formats.unwrap_or(AudioFormat::empty());
+            assert!(!out.is_empty(), "expected fallback output for {:?}/{:?}", entry.stream_type, entry.audio_type);
+            assert_eq!(out - AudioFormat::PCM_48000_MONO, AudioFormat::empty());
+        }
         assert!(evidence.car_output_advertised);
     }
 

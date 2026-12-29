@@ -55,9 +55,34 @@ fn required_car_pcm(format: AudioFormat) -> Option<AudioFormat> {
     Some(pcm)
 }
 
+/// Preferred 16-bit PCM fallback layouts for a car that does not expose a
+/// default rate/channel for a stream. All are pass-through i16 PCM formats
+/// supported by the existing decoder/proxy path.
+const FALLBACK_PCM: [AudioFormat; 12] = [
+    AudioFormat::PCM_48000_STEREO,
+    AudioFormat::PCM_44100_STEREO,
+    AudioFormat::PCM_48000_MONO,
+    AudioFormat::PCM_44100_MONO,
+    AudioFormat::PCM_32000_MONO,
+    AudioFormat::PCM_32000_STEREO,
+    AudioFormat::PCM_24000_MONO,
+    AudioFormat::PCM_24000_STEREO,
+    AudioFormat::PCM_16000_MONO,
+    AudioFormat::PCM_16000_STEREO,
+    AudioFormat::PCM_8000_MONO,
+    AudioFormat::PCM_8000_STEREO,
+];
+
+fn preferred_car_pcm(pcm: AudioFormat) -> Option<AudioFormat> {
+    FALLBACK_PCM.into_iter().find(|candidate| pcm.intersects(*candidate))
+}
+
 fn filter_formats_by_pcm(formats: &mut AudioFormat, pcm: AudioFormat) {
     for format in *formats {
         let Some(required) = required_car_pcm(format) else {
+            // No conversion path exists for an unknown format; never leak it
+            // through as if the car had advertised support.
+            formats.remove(format);
             continue;
         };
         // No resampling, remixing or bit-depth conversion: the car must
@@ -68,9 +93,22 @@ fn filter_formats_by_pcm(formats: &mut AudioFormat, pcm: AudioFormat) {
     }
 }
 
+fn filter_or_fallback(formats: &mut AudioFormat, pcm: AudioFormat, allow_fallback: bool) {
+    let had_formats = !formats.is_empty();
+    filter_formats_by_pcm(formats, pcm);
+    if allow_fallback && had_formats && formats.is_empty() {
+        if let Some(fallback) = preferred_car_pcm(pcm) {
+            *formats = fallback;
+        }
+    }
+}
+
 /// The proxy decodes to PCM without resampling or remixing. Advertise formats
 /// only where the car can consume (output) or produce (input) the exact PCM
-/// rate/channel layout, including for compressed input formats.
+/// rate/channel layout, including for compressed input formats. When the
+/// head unit exposes a supported PCM layout but none of our call/default
+/// masks match it, fall back to that exact layout so iPhone can still select
+/// a playable stream (e.g. telephony at 48 kHz stereo on a 48k-only car).
 pub(super) fn filter_audio_sample_rates(iphone: &mut [AudioFormatStruct], car: &[AudioFormatStruct]) {
     for entry in iphone {
         // AudioProxyUtil opens MainHighAudio on the car as MainAudio.
@@ -78,18 +116,21 @@ pub(super) fn filter_audio_sample_rates(iphone: &mut [AudioFormatStruct], car: &
             StreamType::MainHighAudio => StreamType::MainAudio,
             stream_type => stream_type,
         };
+        let allow_fallback = entry.stream_type != StreamType::MainHighAudio;
 
-        let out_pcm = car_formats_for(car, stream_type, entry.audio_type, |other| other.audio_output_formats)
-            .unwrap_or(AudioFormat::empty());
+        let out_pcm = car_formats_for(car, stream_type, entry.audio_type, |other| other.audio_output_formats);
         if let Some(formats) = entry.audio_output_formats.as_mut() {
-            filter_formats_by_pcm(formats, out_pcm);
+            filter_or_fallback(formats, out_pcm.unwrap_or(AudioFormat::empty()), allow_fallback);
         }
 
-        if let (Some(formats), Some(in_pcm)) = (
-            entry.audio_input_formats.as_mut(),
-            car_formats_for(car, stream_type, entry.audio_type, |other| other.audio_input_formats),
-        ) {
-            filter_formats_by_pcm(formats, in_pcm);
+        // Older/compatibility head units sometimes omit audio_input_formats.
+        // Keep legacy input advertisement when the car gave no capability at
+        // all, but when it exposes output formats mirror those for a coherent
+        // duplex format instead of leaving an incompatible input-only mask.
+        let in_pcm = car_formats_for(car, stream_type, entry.audio_type, |other| other.audio_input_formats)
+            .or(out_pcm);
+        if let (Some(formats), Some(in_pcm)) = (entry.audio_input_formats.as_mut(), in_pcm) {
+            filter_or_fallback(formats, in_pcm, allow_fallback);
         }
     }
 }
@@ -147,7 +188,10 @@ mod tests {
             assert_eq!(output(&info, StreamType::MainHighAudio, AudioType::Media), aac);
             assert_eq!(output(&info, StreamType::MainAudio, AudioType::Media), pcm);
             for (entry, original) in info.iter().zip(&original) {
-                assert_eq!(entry.audio_input_formats, original.audio_input_formats);
+                assert_eq!(entry.audio_input_formats.is_some(), original.audio_input_formats.is_some());
+                if let Some(input) = entry.audio_input_formats {
+                    assert_eq!(input, pcm, "duplex input must use the car-supported layout");
+                }
                 for format in entry.audio_output_formats.unwrap() {
                     assert_ne!(
                         AudioStreamBasicDescription::try_from(format)
@@ -157,15 +201,23 @@ mod tests {
                     );
                 }
             }
-            // The car advertises no PCM at 16/24/32 kHz, so 32 kHz mono
-            // telephony is removed too instead of leaking an unsupported rate.
+            // The car supports one PCM layout: unmatching call/default masks
+            // fall back to that exact layout instead of advertising 0x0.
             assert_eq!(
                 output(&info, StreamType::MainAudio, AudioType::Telephony),
-                AudioFormat::empty()
+                pcm
+            );
+            assert_eq!(
+                input(&info, StreamType::MainAudio, AudioType::Telephony),
+                pcm
             );
             assert_eq!(
                 output(&info, StreamType::MainAudio, AudioType::SpeechRecognition),
-                AudioFormat::empty()
+                pcm
+            );
+            assert_eq!(
+                input(&info, StreamType::MainAudio, AudioType::SpeechRecognition),
+                pcm
             );
         }
     }
@@ -188,20 +240,53 @@ mod tests {
         ];
         filter_audio_sample_rates(&mut info, &car);
         // Supporting both media rates does not imply support for 8/16/24/32 kHz
-        // microphone/voice output. When the car omits audio_input_formats,
-        // input capabilities remain unchanged.
+        // microphone/voice output. Entries that lose every offered layout fall
+        // back to the preferred supported car layout (48 kHz stereo), and an
+        // omitted car input mask mirrors the output mask for coherent duplex.
         let unsupported = AudioFormat::PCM_8000_MONO
             | AudioFormat::PCM_16000_MONO
             | AudioFormat::PCM_24000_MONO
             | AudioFormat::PCM_32000_MONO;
+        let supported = AudioFormat::PCM_44100_STEREO | AudioFormat::PCM_48000_STEREO;
         for (entry, original) in info.iter().zip(original) {
+            let expected_output = original.audio_output_formats.map(|formats| {
+                let filtered = formats - unsupported;
+                if filtered.is_empty() { AudioFormat::PCM_48000_STEREO } else { filtered }
+            });
+            assert_eq!(entry.audio_output_formats, expected_output);
             assert_eq!(
-                entry.audio_output_formats,
-                original
-                    .audio_output_formats
-                    .map(|formats| formats - unsupported)
+                entry.audio_input_formats,
+                original.audio_input_formats.map(|formats| {
+                    let filtered = formats - unsupported;
+                    if filtered.is_empty() { AudioFormat::PCM_48000_STEREO } else { filtered }
+                })
             );
-            assert_eq!(entry.audio_input_formats, original.audio_input_formats);
+            assert!(entry.audio_output_formats.unwrap_or(AudioFormat::empty()).intersects(supported) ||
+                entry.stream_type == StreamType::MainHighAudio);
+            assert!(entry.audio_input_formats.unwrap_or(AudioFormat::empty()) - supported == AudioFormat::empty());
+        }
+    }
+
+    #[test]
+    fn stereo_48k_only_car_gets_playable_call_and_output_fallback() {
+        let car = [
+            car_format(StreamType::MainAudio, None, AudioFormat::PCM_48000_STEREO),
+            car_format(StreamType::AltAudio, None, AudioFormat::PCM_48000_STEREO),
+        ];
+        let mut info = defaults();
+        filter_audio_sample_rates(&mut info, &car);
+        for audio_type in [AudioType::Telephony, AudioType::SpeechRecognition, AudioType::Default] {
+            assert_eq!(output(&info, StreamType::MainAudio, audio_type), AudioFormat::PCM_48000_STEREO);
+            assert_eq!(input(&info, StreamType::MainAudio, audio_type), AudioFormat::PCM_48000_STEREO);
+        }
+        assert_eq!(output(&info, StreamType::MainAudio, AudioType::Media), AudioFormat::PCM_48000_STEREO);
+        assert_eq!(output(&info, StreamType::AltAudio, AudioType::Default), AudioFormat::PCM_48000_STEREO);
+        assert_eq!(output(&info, StreamType::AltAudio, AudioType::Compatibility), AudioFormat::PCM_48000_STEREO);
+        assert_eq!(output(&info, StreamType::MainHighAudio, AudioType::Media), AudioFormat::AAC_LC_48000_STEREO);
+        for entry in &info {
+            if let Some(out) = entry.audio_output_formats {
+                assert!(!out.is_empty(), "output mask must stay playable for {:?}/{:?}", entry.stream_type, entry.audio_type);
+            }
         }
     }
 
