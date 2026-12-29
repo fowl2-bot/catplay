@@ -252,7 +252,15 @@ impl RuntimeStatus {
         StatusReader(self.publisher.0.clone())
     }
     pub(crate) fn heartbeat(&self) {
-        self.publisher.update(None, |_| {});
+        let now = timestamp(SystemTime::now());
+        self.publisher.update(None, |s| {
+            if s.session
+                && let Some(headunit) = s.headunit.as_mut()
+                && let Some(now) = now
+            {
+                headunit.car_observed_at = now;
+            }
+        });
     }
 }
 impl Drop for RuntimeStatus {
@@ -756,6 +764,23 @@ mod tests {
                 .is_none()
         );
         drop(second);
+        assert!(reader.read_headunit(Duration::from_secs(60)).is_none());
+    }
+    #[test]
+    fn active_headunit_heartbeat_refreshes_observation_time_without_inventing_session() {
+        let source = RuntimeStatus::new();
+        let session = source.publisher().car_connected(dimensions(), false);
+        session.publish_headunit(sample_headunit());
+        let reader = source.reader();
+        let before = reader.read_headunit(Duration::from_secs(60)).unwrap().snapshot;
+        assert_eq!(before.car_observed_at, "2026-11-23T00:00:00Z");
+        source.heartbeat();
+        let after = reader.read_headunit(Duration::from_secs(60)).unwrap().snapshot;
+        assert_ne!(after.car_observed_at, before.car_observed_at);
+        assert_eq!(after.displays, before.displays);
+        assert_eq!(after.car_enabled, before.car_enabled);
+        drop(session);
+        source.heartbeat();
         assert!(reader.read_headunit(Duration::from_secs(60)).is_none());
     }
     #[test]
