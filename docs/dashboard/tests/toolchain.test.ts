@@ -11,16 +11,17 @@ test("build entry remains a framework-free static SPA", () => {
     "./viewer.js",
     "./overview.js",
     "./activity.js",
+    "./device-response.js",
     "./device-events.js",
     "./device-features.js",
-    "./admin.js",
-    "./diagnostics.js",
     "./support.js",
     "./quick-actions.js",
     "./deep-tools.js",
     "./wifi-history.js",
     "./phone-identifiers.js",
     "./audio-pipeline.js",
+    "./diagnostics.js",
+    "./admin.js",
   ]);
   expect(entry).not.toMatch(/react|angular|vue|preact|svelte/i);
 });
