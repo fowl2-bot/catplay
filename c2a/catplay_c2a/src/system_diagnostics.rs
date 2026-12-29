@@ -230,7 +230,25 @@ mod tests {
         assert!(json.len() < 2048);
         let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.len(), 12);
-        assert!(parsed.contains_key("mem_total_bytes"));
-        assert!(parsed.contains_key("process_rss_bytes"));
+        assert_eq!(parsed["schema_version"], 1);
+        let mut keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "load_1",
+                "load_15",
+                "load_5",
+                "mem_available_bytes",
+                "mem_total_bytes",
+                "process_rss_bytes",
+                "process_rss_peak_bytes",
+                "sampled_at",
+                "schema_version",
+                "swap_free_bytes",
+                "swap_total_bytes",
+                "uptime_seconds",
+            ]
+        );
     }
 }

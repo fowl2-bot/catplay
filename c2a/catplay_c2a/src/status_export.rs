@@ -23,7 +23,9 @@ pub const EVENTS_FILENAME: &str = "events-v1.json";
 pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
 pub const AUDIO_FILENAME: &str = "audio-v1.json";
 pub const AUDIO_PIPELINE_FILENAME: &str = "audio-pipeline-v1.json";
+pub const SYSTEM_FILENAME: &str = "system-v1.json";
 pub const MAX_AUDIO_BYTES: usize = 4096;
+pub const MAX_SYSTEM_BYTES: usize = 2048;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(5);
@@ -273,6 +275,34 @@ impl AudioPipelineFileExporter {
     }
 }
 
+/// Explicit on-demand system diagnostics sample, independent of the strict
+/// status-v1 contract. Every publish takes a fresh bounded procfs sample; if a
+/// sample cannot be serialized or published, callers invalidate the old file.
+pub struct SystemFileExporter {
+    dir: PathBuf,
+}
+
+impl SystemFileExporter {
+    pub fn new(private_directory: impl AsRef<Path>) -> Result<Self, StatusExportError> {
+        let dir = private_directory.as_ref().to_path_buf();
+        private_dir(&dir)?;
+        Ok(Self { dir })
+    }
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(SYSTEM_FILENAME)
+    }
+    pub fn invalidate(&self) -> Result<(), StatusExportError> {
+        invalidate(&self.dir, SYSTEM_FILENAME)
+    }
+    pub fn publish_once(&self) -> Result<usize, StatusExportError> {
+        private_dir(&self.dir)?;
+        let body = crate::system_diagnostics::collect()
+            .to_json()
+            .map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        publish_bytes(&self.dir, SYSTEM_FILENAME, body.as_bytes(), MAX_SYSTEM_BYTES)
+    }
+}
+
 /// An EXPLICIT opt-in, cooperative publisher run by the existing engine
 /// reconcile loop. No background thread, listener or directory creation.
 /// The file lock prevents overlapping publisher processes from clobbering
@@ -284,6 +314,7 @@ pub struct RuntimeSnapshotPublisher {
     headunit: HeadUnitFileExporter,
     audio: AudioFileExporter,
     audio_pipeline: AudioPipelineFileExporter,
+    system: SystemFileExporter,
     _lock: File,
     next_due: Instant,
 }
@@ -313,6 +344,7 @@ impl RuntimeSnapshotPublisher {
             headunit: HeadUnitFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             audio: AudioFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             audio_pipeline: AudioPipelineFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
+            system: SystemFileExporter::new(dir)?,
             _lock: file,
             next_due: now,
         };
@@ -329,6 +361,7 @@ impl RuntimeSnapshotPublisher {
         invalidate(&self.headunit.dir, HEADUNIT_FILENAME)?;
         invalidate(&self.audio.dir, AUDIO_FILENAME)?;
         invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME)?;
+        self.system.invalidate()?;
         Ok(())
     }
 
@@ -367,6 +400,10 @@ impl RuntimeSnapshotPublisher {
                 let _ = invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME);
                 log::warn!("CatPlay private PCM pipeline observation unavailable: {err}");
             }
+        }
+        if let Err(err) = self.system.publish_once() {
+            let _ = self.system.invalidate();
+            log::warn!("CatPlay private system diagnostics export unavailable: {err}");
         }
         true
     }
@@ -629,37 +666,42 @@ mod tests {
         let status = dir.0.join(STATUS_FILENAME);
         let events = dir.0.join(EVENTS_FILENAME);
         let headunit = dir.0.join(HEADUNIT_FILENAME);
+        let system = dir.0.join(SYSTEM_FILENAME);
         assert!(!status.exists());
         assert!(!events.exists());
         assert!(!headunit.exists());
+        assert!(!system.exists());
         assert!(worker.tick(now));
-        for path in [&status, &events] {
+        for path in [&status, &events, &system] {
             assert!(path.exists());
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(!headunit.exists());
         let before = fs::metadata(&status).unwrap().modified().unwrap();
+        let system_before = fs::metadata(&system).unwrap().modified().unwrap();
         assert!(!worker.tick(now + Duration::from_secs(4)));
         assert_eq!(fs::metadata(&status).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::metadata(&system).unwrap().modified().unwrap(), system_before);
         source.heartbeat();
         assert!(worker.tick(now + SNAPSHOT_PERIOD));
         drop(worker);
         assert!(!status.exists());
         assert!(!events.exists());
         assert!(!headunit.exists());
+        assert!(!system.exists());
         assert!(dir.0.join(PUBLISHER_LOCK).exists(), "lock inode must persist");
     }
 
     #[test]
     fn publisher_owns_single_lease_and_invalidates_previous_run_files() {
         let dir = TestDir::new();
-        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME] {
+        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME, SYSTEM_FILENAME] {
             fs::write(dir.0.join(name), b"old source data").unwrap();
         }
         let source = RuntimeStatus::new();
         let now = Instant::now();
         let first = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
-        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME] {
+        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME, SYSTEM_FILENAME] {
             assert!(!dir.0.join(name).exists(), "old process data must be cleared");
         }
         assert!(matches!(
@@ -853,5 +895,96 @@ mod tests {
         assert!(!dir.0.join(AUDIO_PIPELINE_FILENAME).exists());
         drop(publisher);
         assert!(!dir.0.join(AUDIO_PIPELINE_FILENAME).exists());
+    }
+
+    #[test]
+    fn system_export_is_private_bounded_and_exact_v1_schema() {
+        let dir = TestDir::new();
+        let exporter = SystemFileExporter::new(&dir.0).unwrap();
+        let bytes = exporter.publish_once().unwrap();
+        assert!(bytes > 0 && bytes <= MAX_SYSTEM_BYTES);
+        let path = exporter.path();
+        assert_eq!(path, dir.0.join("system-v1.json"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let json = fs::read_to_string(&path).unwrap();
+        assert_eq!(json.len(), bytes);
+        assert!(json.len() <= MAX_SYSTEM_BYTES);
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["schema_version"], 1);
+        assert!(doc["sampled_at"].is_string());
+        let mut keys: Vec<&str> = doc
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "load_1",
+                "load_15",
+                "load_5",
+                "mem_available_bytes",
+                "mem_total_bytes",
+                "process_rss_bytes",
+                "process_rss_peak_bytes",
+                "sampled_at",
+                "schema_version",
+                "swap_free_bytes",
+                "swap_total_bytes",
+                "uptime_seconds",
+            ]
+        );
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn system_export_replaces_symlink_atomically_and_rejects_public_directory() {
+        let dir = TestDir::new();
+        let exporter = SystemFileExporter::new(&dir.0).unwrap();
+        let sentinel = dir.0.join("sentinel");
+        fs::write(&sentinel, b"unchanged").unwrap();
+        symlink(&sentinel, exporter.path()).unwrap();
+        exporter.publish_once().unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+        assert!(
+            fs::symlink_metadata(exporter.path())
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        let first_inode = fs::metadata(exporter.path()).unwrap().ino();
+        exporter.publish_once().unwrap();
+        assert_ne!(fs::metadata(exporter.path()).unwrap().ino(), first_inode);
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(exporter.path()).unwrap()).unwrap();
+        assert_eq!(doc["schema_version"], 1);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(exporter.publish_once(), Err(StatusExportError::UnsafeDirectory)));
+    }
+
+    #[test]
+    fn system_publish_error_invalidates_previous_file() {
+        let dir = TestDir::new();
+        let source = RuntimeStatus::new();
+        let now = Instant::now();
+        let mut publisher = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
+        let system = dir.0.join(SYSTEM_FILENAME);
+        fs::write(&system, b"old system snapshot").unwrap();
+        // Force the next temporary-file creations to collide with existing
+        // entries while the private directory itself stays valid. Covers the
+        // publisher error path without altering the exporter API.
+        let start = TEMP_COUNTER.load(Ordering::SeqCst);
+        for count in start..start + 2048 {
+            fs::write(
+                dir.0
+                    .join(format!(".{SYSTEM_FILENAME}.tmp-{}-{count}", std::process::id())),
+                b"collision",
+            )
+            .unwrap();
+        }
+        assert!(publisher.tick(now));
+        assert!(!system.exists(), "failed system export must invalidate old file");
     }
 }
