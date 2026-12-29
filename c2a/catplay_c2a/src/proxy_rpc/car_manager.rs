@@ -41,7 +41,7 @@ use crate::{
     },
 };
 
-use super::audio_info::filter_audio_sample_rates;
+use super::audio_negotiation::filter_audio_sample_rates_observed;
 
 pub struct CarManager {
     status: Option<crate::status::CarStatusSession>,
@@ -1219,7 +1219,7 @@ impl CarManager {
             // Sync data based on car probe
             // Time-sensitive fields: modes, night_mode (best-effort initial sync)
             // Use cached info; protocol says /info could be called more than once, but that never happens in practice.
-            filter_audio_sample_rates(&mut info.audio_formats, &other.audio_formats);
+            let _ = filter_audio_sample_rates_observed(&mut info.audio_formats, &other.audio_formats, &other.audio_latencies);
             let info_clone = info.clone();
 
             if !self.iphone_features.contains(&ControllerFeature::AltScreen) {

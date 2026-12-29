@@ -1,18 +1,17 @@
 ---
 source: c2a/catplay_c2a/src/proxy_rpc/audio_info.rs
-assertion_line: 226
 expression: iphone
 ---
 [
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_8000_MONO | PCM_16000_MONO | PCM_24000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         audio_output_formats: Some(
             AudioFormat(
-                PCM_8000_MONO | PCM_16000_MONO | PCM_48000_STEREO,
+                PCM_16000_MONO | PCM_48000_STEREO,
             ),
         ),
         stream_type: MainAudio,
@@ -24,7 +23,7 @@ expression: iphone
         audio_input_formats: None,
         audio_output_formats: Some(
             AudioFormat(
-                0x0,
+                PCM_16000_MONO,
             ),
         ),
         stream_type: AltAudio,
@@ -47,7 +46,7 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_24000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         audio_output_formats: Some(
@@ -75,12 +74,12 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_24000_MONO | PCM_32000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         audio_output_formats: Some(
             AudioFormat(
-                PCM_16000_MONO | PCM_32000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         stream_type: MainAudio,
@@ -91,12 +90,12 @@ expression: iphone
     AudioFormatStruct {
         audio_input_formats: Some(
             AudioFormat(
-                PCM_24000_MONO,
+                PCM_16000_MONO,
             ),
         ),
         audio_output_formats: Some(
             AudioFormat(
-                0x0,
+                PCM_16000_MONO,
             ),
         ),
         stream_type: MainAudio,
@@ -108,7 +107,7 @@ expression: iphone
         audio_input_formats: None,
         audio_output_formats: Some(
             AudioFormat(
-                0x0,
+                PCM_16000_MONO,
             ),
         ),
         stream_type: AltAudio,

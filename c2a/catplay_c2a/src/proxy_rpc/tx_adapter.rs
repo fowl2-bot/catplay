@@ -11,7 +11,11 @@ use catplay_carplay::{
 use catplay_util::{mpsc, oneshot};
 use log::{debug, info, warn};
 
-use crate::{proxy::pcm_proxy::PcmProxyRevocation, proxy_rpc::{ScreenProxyOp, proxy_screen::ScreenProxy}};
+use crate::{
+    audio_diagnostics::{audio_type_label, format_label, stream_type_label},
+    proxy::pcm_proxy::PcmProxyRevocation,
+    proxy_rpc::{ScreenProxyOp, proxy_screen::ScreenProxy},
+};
 
 pub struct TxAdapter {
     car: mpsc::UnboundedSender<TxAdapterOp>,
@@ -208,8 +212,26 @@ impl TxAdapter {
         });
 
         let (player, pending_mic) = os.1.await.map_err(|_| RtspError::Closed)??;
-        if self.source.retired() { return Err(RtspError::Closed); }
+        if self.source.retired() {
+            drop(pending_mic);
+            warn!(
+                "iPhone audio proxy failed: reason=source_retired stream_type={} audio_type={} input={} pending_mic=dropped",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            return Err(RtspError::Closed);
+        }
         self.pending_mic = pending_mic;
+        info!(
+            "iPhone audio proxy accepted: stream_type={} audio_type={} audio_format={} input={} latency_ms={} pending_mic={}",
+            stream_type_label(stream_type),
+            audio_type_label(audio_type),
+            format_label(audio_format),
+            duplex,
+            latency.as_millis(),
+            if self.pending_mic.is_some() { "present" } else { "none" }
+        );
         Ok(player)
     }
 
@@ -217,15 +239,35 @@ impl TxAdapter {
         &mut self,
         stream_type: StreamType,
         audio_type: AudioType,
-        _pcm_format: AudioStreamBasicDescription,
+        pcm_format: AudioStreamBasicDescription,
     ) -> RtspResult<AudioRecorderBox<i16>> {
         if self.source.retired() {
-            self.pending_mic.take();
+            let had_pending = self.pending_mic.take().is_some();
+            warn!(
+                "iPhone microphone proxy failed: reason=source_retired stream_type={} audio_type={} pending_mic={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                if had_pending { "dropped" } else { "none" }
+            );
             return Err(RtspError::Closed);
         }
         match self.pending_mic.take() {
-            Some(mic) => Ok(mic),
+            Some(mic) => {
+                info!(
+                    "iPhone microphone proxy accepted: stream_type={} audio_type={} sample_rate={} channels={} pending_mic=taken",
+                    stream_type_label(stream_type),
+                    audio_type_label(audio_type),
+                    pcm_format.sample_rate,
+                    pcm_format.channels_per_frame
+                );
+                Ok(mic)
+            }
             None => {
+                warn!(
+                    "iPhone microphone proxy failed: reason=no_pending_mic stream_type={} audio_type={} pending_mic=missing",
+                    stream_type_label(stream_type),
+                    audio_type_label(audio_type)
+                );
                 warn!("Attempted to open microphone stream, but none was pre-initialized! {stream_type:?}, {audio_type:?}");
                 Err(RtspError::NotSupported)
             }

@@ -1,7 +1,7 @@
 use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, Deadline, EventReconciler, EventSleeper, mpsc, spawn_fork};
 use futures::{FutureExt, StreamExt};
-use log::{debug, info};
+use log::{debug, info, warn};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -74,6 +74,24 @@ struct MediaStreams {
 impl MediaStreams {
     fn is_idle(&self) -> bool {
         !self.main_audio.is_connected() && !self.alt_audio.is_connected() && !self.screen.is_connected() && !self.alt_screen.is_connected()
+    }
+}
+
+fn rtsp_error_category(err: &RtspError) -> &'static str {
+    match err {
+        RtspError::Timeout => "timeout",
+        RtspError::NotSupported => "not_supported",
+        RtspError::Closed | RtspError::DisconnectNow => "closed",
+        RtspError::StreamConflict(_) => "stream_conflict",
+        RtspError::Busy => "busy",
+        RtspError::Teardown => "teardown",
+        RtspError::ProtocolViolationGeneric | RtspError::ProtocolViolation(_) | RtspError::ProtocolViolationString(_) => {
+            "protocol_violation"
+        }
+        RtspError::Code(_) => "http_status",
+        RtspError::Io(_) => "io",
+        RtspError::Crypto(_) => "crypto",
+        _ => "other",
     }
 }
 
@@ -264,6 +282,7 @@ impl AirPlayTransmitterImpl {
             _ => 0,
         };
         let client = self.streams.client.as_ref().ok_or(RtspError::Unknown)?;
+        let has_input = player.is_some();
 
         let mut desc = StreamDescriptionAudio::new(
             id,
@@ -273,7 +292,7 @@ impl AirPlayTransmitterImpl {
             audio_type,
             None,
             None,
-            player.is_some(),
+            has_input,
             false,
             true,
         );
@@ -299,18 +318,61 @@ impl AirPlayTransmitterImpl {
 
         let guard = Self::create_guard(stream_type, stream_type, self.teardown_queue_tx.clone());
 
-        info!("Audio setup request to send: {setup:?}");
+        // Redacted request/response evidence: omit ports, connection IDs and payload.
+        info!(
+            "Car audio SETUP request: stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={} latency_ms={}",
+            stream_type,
+            audio_type,
+            audio_format.debug_label(),
+            audio_format.bits(),
+            has_input,
+            latency.as_millis()
+        );
 
-        let resp = client.setup(setup).await?;
-        let resp = resp
-            .streams
-            .first()
-            .ok_or(RtspError::ProtocolViolationGeneric)?;
+        let resp = client.setup(setup).await.map_err(|err| {
+            warn!(
+                "Car audio SETUP failed: reason={} stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={}",
+                rtsp_error_category(&err),
+                stream_type,
+                audio_type,
+                audio_format.debug_label(),
+                audio_format.bits(),
+                has_input
+            );
+            err
+        })?;
+        let resp = match resp.streams.first() {
+            Some(resp) => resp,
+            None => {
+                warn!(
+                    "Car audio SETUP failed: reason=empty_response stream_type={:?} audio_type={:?}",
+                    stream_type, audio_type
+                );
+                return Err(RtspError::ProtocolViolationGeneric);
+            }
+        };
         if resp.stream_type != stream_type {
+            warn!(
+                "Car audio SETUP failed: reason=response_stream_type_mismatch stream_type={:?} response_stream_type={:?}",
+                stream_type, resp.stream_type
+            );
             return Err(RtspError::ProtocolViolationGeneric);
         }
 
-        info!("Audio setup response received: {resp:?}");
+        info!(
+            "Car audio SETUP accepted: stream_type={:?} audio_type={:?} audio_format={}:0x{:x} input={} latency_ms={} response_stream_type={:?} response_data_port_present={} response_control_port_present={} supports_rtp_packet_redundancy={} supports_high_accuracy_timestamps={}",
+            stream_type,
+            audio_type,
+            audio_format.debug_label(),
+            audio_format.bits(),
+            has_input,
+            latency.as_millis(),
+            resp.stream_type,
+            resp.data_port != 0,
+            resp.control_port.is_some_and(|port| port != 0),
+            resp.supports_rtp_packet_redundancy,
+            resp.supports_high_accuracy_timestamps
+        );
         // self.feedback_drift.register_stream(resp.stream_connection_id, stream_type, sample_rate);
 
         rtp.finish_tx(

@@ -6,9 +6,31 @@ use catplay_carplay::{
     msg::{AudioFormat, AudioType, StreamType},
     rtsp_frame::{RtspError, RtspResult},
 };
-use log::{debug, error};
+use log::{info, warn};
 
-use crate::{proxy::pcm_proxy::PcmProxyPlayer, proxy_rpc::OutputLease};
+use crate::{
+    audio_diagnostics::{audio_type_label, format_label, stream_type_label},
+    proxy::pcm_proxy::PcmProxyPlayer,
+    proxy_rpc::OutputLease,
+};
+
+fn rtsp_error_category(err: &RtspError) -> &'static str {
+    match err {
+        RtspError::Timeout => "timeout",
+        RtspError::NotSupported => "not_supported",
+        RtspError::Closed | RtspError::DisconnectNow => "closed",
+        RtspError::StreamConflict(_) => "stream_conflict",
+        RtspError::Busy => "busy",
+        RtspError::Teardown => "teardown",
+        RtspError::ProtocolViolationGeneric | RtspError::ProtocolViolation(_) | RtspError::ProtocolViolationString(_) => {
+            "protocol_violation"
+        }
+        RtspError::Code(_) => "http_status",
+        RtspError::Io(_) => "io",
+        RtspError::Crypto(_) => "crypto",
+        _ => "other",
+    }
+}
 
 pub struct AudioProxyUtil;
 
@@ -24,21 +46,66 @@ impl AudioProxyUtil {
         audio_observer: Option<crate::status::AudioStatusHandle>,
         source: &OutputLease,
     ) -> RtspResult<(AudioPlayerBox<i16>, Option<AudioRecorderBox<i16>>)> {
-        debug!(
-            "Starting stream {stream_type:?} with {audio_format:?}; mapped pcm is {:?}",
-            AudioFormat::try_from(pcm_format)
+        info!(
+            "Audio proxy open: stream_type={} audio_type={} requested_format={} input={} latency_ms={}",
+            stream_type_label(stream_type),
+            audio_type_label(audio_type),
+            format_label(audio_format),
+            duplex,
+            _latency.as_millis()
         );
-        let audio_format = AudioFormat::try_from(pcm_format).map_err(|_| RtspError::Unknown)?;
+        let pcm_audio_format = AudioFormat::try_from(pcm_format).map_err(|_| {
+            warn!(
+                "Audio proxy open failed: reason=unknown_pcm_format stream_type={} audio_type={} sample_rate={} channels={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                pcm_format.sample_rate,
+                pcm_format.channels_per_frame
+            );
+            RtspError::Unknown
+        })?;
+        info!(
+            "Audio proxy mapped pcm format: stream_type={} audio_type={} audio_format={} input={}",
+            stream_type_label(stream_type),
+            audio_type_label(audio_type),
+            format_label(pcm_audio_format),
+            duplex
+        );
 
         // Open a proxy audio stream towards the car
 
         // The serialized car task must finish any released previous stream
         // before reusing its downstream stream type.
-        car.drain_teardown_queue().await?;
-        if source.retired() { return Err(RtspError::Closed); }
+        car.drain_teardown_queue().await.map_err(|err| {
+            warn!(
+                "Audio proxy open failed: stage=drain_teardown reason={} stream_type={} audio_type={} input={}",
+                rtsp_error_category(&err),
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            err
+        })?;
+        if source.retired() {
+            warn!(
+                "Audio proxy open failed: reason=source_retired stage=before_setup stream_type={} audio_type={} input={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            return Err(RtspError::Closed);
+        }
         let audio_pair = PcmProxyPlayer::pair_with_audio(audio_observer.clone());
         let player_guard = audio_pair.0.revocation();
-        source.register_audio(player_guard.clone())?;
+        source.register_audio(player_guard.clone()).map_err(|err| {
+            warn!(
+                "Audio proxy open failed: reason=route_unavailable stage=register_output stream_type={} audio_type={} input={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            err
+        })?;
         let mut mic_player = None;
         let mut pending_mic = None;
 
@@ -47,7 +114,15 @@ impl AudioProxyUtil {
             // in such case, `open_microphone` will follow `open_audio` (that order is a small implementation detail)
             // and we will have an instance of AudioRecorder to return as a microphone proxy
             let p = PcmProxyPlayer::pair();
-            source.register_audio(p.0.revocation())?;
+            source.register_audio(p.0.revocation()).map_err(|err| {
+                warn!(
+                    "Audio proxy open failed: reason=route_unavailable stage=register_microphone stream_type={} audio_type={} input={}",
+                    stream_type_label(stream_type),
+                    audio_type_label(audio_type),
+                    duplex
+                );
+                err
+            })?;
             pending_mic.replace(Box::new(p.1) as _);
             mic_player.replace(Box::new(p.0) as _);
         }
@@ -65,23 +140,58 @@ impl AudioProxyUtil {
         let guard_fut = car.setup_audio(
             pcm_latency,
             stream_type,
-            audio_format,
+            pcm_audio_format,
             audio_type,
             mic_player,
             Box::new(audio_pair.1),
         );
 
-        let guard = guard_fut
-            .await // blocks RTSP thread with a 2s timeout
-            .inspect_err(|err| error!("Failed to setup audio transmitter? {err}"))?;
-        player_guard.install_guard(guard)?;
-        if source.retired() { return Err(RtspError::Closed); }
+        let guard = guard_fut.await.map_err(|err| {
+            warn!(
+                "Audio proxy car SETUP failed: reason={} stream_type={} audio_type={} audio_format={} input={} latency_ms={}",
+                rtsp_error_category(&err),
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                format_label(pcm_audio_format),
+                duplex,
+                pcm_latency.as_millis()
+            );
+            err
+        })?; // blocks RTSP thread with a 2s timeout
+        player_guard.install_guard(guard).map_err(|err| {
+            warn!(
+                "Audio proxy open failed: reason=guard_rejected stage=install_guard stream_type={} audio_type={} input={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            err
+        })?;
+        if source.retired() {
+            warn!(
+                "Audio proxy open failed: reason=source_retired stage=after_setup stream_type={} audio_type={} input={}",
+                stream_type_label(stream_type),
+                audio_type_label(audio_type),
+                duplex
+            );
+            return Err(RtspError::Closed);
+        }
 
         // Car SETUP succeeded; this is now a real negotiated output route,
         // but playback remains "starting" until AudioPlayerEvent::Start.
         if let Some(status) = audio_observer.as_ref() {
             status.configured(pcm_format.sample_rate, pcm_format.channels_per_frame);
+            status.configured_input(duplex);
         }
+        info!(
+            "Audio proxy car SETUP accepted: stream_type={} audio_type={} audio_format={} input={} latency_ms={} pending_mic={}",
+            stream_type_label(stream_type),
+            audio_type_label(audio_type),
+            format_label(pcm_audio_format),
+            duplex,
+            pcm_latency.as_millis(),
+            if pending_mic.is_some() { "pending" } else { "none" }
+        );
         Ok((Box::new(audio_pair.0), pending_mic))
     }
 }
