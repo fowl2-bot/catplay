@@ -25,8 +25,10 @@ test('Wi-Fi diagnostic payload is strict and never fabricates AP RSSI', () => {
     d=>d.frequency_mhz=99999, d=>d.schema_version=2, d=>d.mode='<script>',
     d=>d.sampled_at='yesterday', d=>d.tx_retries=-1,
   ]) { const d=wifi();mutate(d);assert.throws(()=>validateWifi(JSON.stringify(d)),/Invalid|invalid|Unsupported/); }
-  const sta=wifi();sta.mode='station';sta.signal_dbm=-50;
+  const sta=wifi();sta.mode='station';sta.client_count=null;sta.signal_dbm=-50;
   assert.equal(validateWifi(JSON.stringify(sta)).signal_dbm,-50);
+  assert.throws(() => validateWifi(JSON.stringify({...sta,client_count:1})),/invalid/i);
+  assert.throws(() => validateWifi(JSON.stringify({...sta,state:'disconnected'})),/invalid/i);
 });
 test('firmware metadata validation refuses unknown keys, identifiers and inconsistent storage',()=>{
   assert.deepEqual(validateFirmware(JSON.stringify(firmware())),firmware());
@@ -47,10 +49,10 @@ test('firmware and Wi-Fi always display actual status-v1 fields or Unknown',()=>
   assert.equal(doc.getElementById('firmwareEngine').textContent,'Unknown');
 });
 test('optional Wi-Fi and firmware GETs render only fresh data and clear on failure',async()=>{
-  const doc=fakeDoc();let healthy=true;const seen=[];
+  const doc=fakeDoc();let mode=200;let current=now;const seen=[];
   const fetcher=async (url,options)=>{ seen.push([url,options.method,options.credentials,options.redirect]);
-    return healthy ? {ok:true,text:async()=>JSON.stringify(url.includes('wifi')?wifi():firmware())} : {ok:false}; };
-  const service=init(doc,fetcher,()=>now);await flush();
+    return mode===200 ? {ok:true,text:async()=>JSON.stringify(url.includes('wifi')?wifi():firmware())} : {ok:false,status:mode}; };
+  const service=init(doc,fetcher,()=>current);await flush();
   assert.deepEqual(seen.map(x=>x[0]),['/api/v1/diagnostics/wifi','/api/v1/firmware']);
   assert.ok(seen.every(x=>x[1]==='GET'&&x[2]==='same-origin'&&x[3]==='error'));
   assert.match(doc.getElementById('wifiDetailsMessage').textContent,/Observed/);
@@ -58,8 +60,37 @@ test('optional Wi-Fi and firmware GETs render only fresh data and clear on failu
   assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/observed/);
   assert.equal(doc.getElementById('firmwareDetails').children[1].children[1].textContent,'5.4.0');
   assert.equal(doc.getElementById('firmwareDetails').children[0].children[1].textContent,'v1.0');
-  healthy=false;await service.wifi();await service.firmware();
+  for (const outcome of [404, 503, 'stale']) {
+    mode=outcome==='stale'?200:outcome;
+    if (outcome==='stale') current+=61000;
+    await service.wifi();
+    await service.firmware();
+    for (const id of ['wifiDetails','firmwareDetails']) {
+      assert.equal(doc.getElementById(id).children.length,0);
+      assert.match(doc.getElementById(id+'Message').textContent,new RegExp(String(outcome)));
+    }
+  }
+});
+
+test('Wi-Fi and firmware observations expire from the sampling time without polling',async()=>{
+  const doc=fakeDoc();
+  const scheduled=new Map();
+  let reads=0, id=0;
+  const timers={
+    setTimeout(callback, delay) { scheduled.set(++id,{callback,delay}); return id; },
+    clearTimeout(key) { scheduled.delete(key); },
+  };
+  init(doc,async url=>{
+    reads++;
+    return {ok:true,text:async()=>JSON.stringify(url.includes('wifi')?wifi():firmware())};
+  },()=>now+55000,timers);
+  await flush();
+  assert.equal(scheduled.size,2);
+  for (const {callback,delay} of scheduled.values()) {
+    assert.equal(delay,5000);
+    callback();
+  }
   assert.equal(doc.getElementById('wifiDetails').children.length,0);
   assert.equal(doc.getElementById('firmwareDetails').children.length,0);
-  assert.match(doc.getElementById('wifiDetailsMessage').textContent,/unavailable/);
+  assert.equal(reads,2);
 });

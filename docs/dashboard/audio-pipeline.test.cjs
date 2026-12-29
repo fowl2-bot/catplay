@@ -97,7 +97,7 @@ test('unsupported/stale route clears prior queue details, hidden tab never reque
   available=false;await controller.refresh();
   assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
   assert.equal(document.getElementById('audioPipelineStats').children.length,0);
-  assert.match(document.getElementById('audioPipelineMessage').textContent,/unavailable/);
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/unavailable \(404\)/);
   document.hidden=true;
   await controller.refresh();assert.equal(calls.length,2);
   document.events.get('visibilitychange')();

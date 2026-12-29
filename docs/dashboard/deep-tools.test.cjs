@@ -95,7 +95,7 @@ test('missing optional firmware routes show unavailable and no unsupported phone
   assert.deepEqual(calls.map(c=>c[0]),Object.values(deep.URLS));
   assert.ok(calls.every(([,opts])=>opts.method==='GET'&&opts.credentials==='same-origin'&&opts.redirect==='error'));
   for(const k of Object.keys(deep.URLS)) {
-    assert.match(doc.getElementById(`${k}DeepMessage`).textContent,/unavailable/);
+    assert.match(doc.getElementById(`${k}DeepMessage`).textContent,/unavailable \(404\)/);
     assert.equal(doc.getElementById(`${k}DeepData`).children.length,0);
   }
   assert.equal(await service.select(1,{textContent:''}),false);
@@ -109,8 +109,8 @@ test('missing optional firmware routes show unavailable and no unsupported phone
 test('all five fresh responses render, stale/error clears; recovery remains strictly read-only',async()=>{
   const map={'/api/v1/diagnostics/usb':usb(),'/api/v1/diagnostics/audio':audio(),
     '/api/v1/diagnostics/health':health(),'/api/v1/diagnostics/recovery':recovery(),'/api/v1/phones':phones()};
-  let online=true;
-  const doc=fakeDoc();const service=init(doc,async(url)=>online?{ok:true,text:async()=>JSON.stringify(map[url])}:{ok:false},()=>clock);
+  let online=true, now=clock;
+  const doc=fakeDoc();const service=init(doc,async(url)=>online?{ok:true,text:async()=>JSON.stringify(map[url])}:{ok:false,status:503},()=>now);
   await flush();
   assert.match(doc.getElementById('usbDeepData').children[1].children[1].textContent,/Configured/);
   assert.match(doc.getElementById('audioDeepData').children[3].children[1].textContent,/48,000 Hz/);
@@ -121,10 +121,14 @@ test('all five fresh responses render, stale/error clears; recovery remains stri
   assert.equal(doc.getElementById('phonesDeepData').children[2].children[2].disabled,false);
   service.system({mem_total_bytes:500,mem_available_bytes:250,load_1:0.5});
   assert.match(doc.getElementById('healthSystemFallback').textContent,/50% RAM used/);
-  online=false;
-  for(const kind of Object.keys(map).map(u=>Object.keys(deep.URLS).find(k=>deep.URLS[k]===u))) {
-    await service.refresh(kind);
-    assert.equal(doc.getElementById(`${kind}DeepData`).children.length,0);
+  for(const outcome of ['503','stale']) {
+    online=outcome==='stale';
+    if(online) now+=61000;
+    for(const kind of Object.keys(deep.URLS)) {
+      await service.refresh(kind);
+      assert.equal(doc.getElementById(`${kind}DeepData`).children.length,0);
+      assert.match(doc.getElementById(`${kind}DeepMessage`).textContent,new RegExp(outcome));
+    }
   }
   service.system(null);
   assert.match(doc.getElementById('healthSystemFallback').textContent,/unavailable/);

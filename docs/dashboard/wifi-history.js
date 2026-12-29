@@ -93,19 +93,19 @@
       const clients=data.client_count;
       const retry=data.tx_retries;
       const interval=last ? t-last.time : null;
-      const sameRadio=last && data.mode===last.mode && data.channel===last.channel &&
-        data.frequency_mhz===last.frequency_mhz;
+      const sameRadio=last && data.state===last.state && data.mode===last.mode &&
+        data.channel===last.channel && data.frequency_mhz===last.frequency_mhz;
       const gap=last && (interval>MAX_INTERVAL_MS || !sameRadio);
       const reset=last && !gap && last.retry!==null && retry!==null && retry<last.retry;
       const retryDelta=last && !gap && !reset && retry!==null && last.retry!==null && retry>=last.retry ? retry-last.retry : null;
       const note=!last?'New comparison baseline':
         interval>MAX_INTERVAL_MS?'Sampling gap >45s':
-        !sameRadio?'Radio configuration changed':
+        !sameRadio?'Radio state or configuration changed':
         reset?'TX retry counter reset':
         retryDelta===null?'Retry counters unavailable':'Comparable interval';
       samples.push({ time:t, clients:clients===null?null:clients, retryDelta, reset:Boolean(reset), gap:Boolean(gap), note });
       if(samples.length>MAX)samples.shift();
-      last={time:t,retry,mode:data.mode,channel:data.channel,frequency_mhz:data.frequency_mhz};
+      last={time:t,retry,state:data.state,mode:data.mode,channel:data.channel,frequency_mhz:data.frequency_mhz};
       paint();
     }
     function unavailable() {

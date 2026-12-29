@@ -3,6 +3,8 @@
  * the literal display preference, never server response bytes. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/phones/identifiers';
   const PREF='catplay.phone_identifiers.show_every_time.v1';
   const LIMIT=4096;
@@ -37,8 +39,7 @@
     let data;try{data=JSON.parse(raw);}catch{fail();}
     shape(data,['schema_version','sampled_at','phones']);
     if(data.schema_version!==1)fail();
-    const age=now-stamp(data.sampled_at);
-    if(age< -5000 || age>MAX_AGE)fail();
+    requireFresh(stamp(data.sampled_at),now,MAX_AGE);
     if(!Array.isArray(data.phones)||data.phones.length>4)fail();
     const slots=new Set();
     for(const phone of data.phones) {
@@ -151,7 +152,8 @@
           headers:{'Content-Type':'application/json','X-CatPlay-Action':'1'},
           body:JSON.stringify({confirm:true}),signal:abort.signal,
         });
-        if(!reply.ok||reply.status!==200)fail();
+        requireOk(reply);
+        if(reply.status!==200)fail();
         const data=validate(await readBounded(reply),clock());
         if(sequence!==current||!connected||doc.hidden===true||abort.signal.aborted)return false;
         render(data.phones);
@@ -167,8 +169,11 @@
         expiryTimer?.unref?.();
         msg.textContent=`Identifiers displayed from one explicit, current device observation (${data.phones.length} reported).`;
         return true;
-      } catch {
-        if(sequence===current){clear();msg.textContent='Identifiers unavailable, invalid or stale. No details retained.';}
+      } catch (error) {
+        if(sequence===current){
+          clear();
+          msg.textContent=unavailable('Identifiers',error,'No current identifier observation. Choose Show now to retry.');
+        }
         return false;
       } finally {
         timers.clearTimeout(timeout);

@@ -109,6 +109,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         wifi_samples = [0]
         action_writes = []
         writes = []
+        ssh_setting = {"name": "ssh_enabled", "type": "bool", "value": "true"}
         demo_properties = [
             {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
             {"name": "boot_enable", "type": "bool", "value": "true"},
@@ -126,6 +127,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             elif request.method == "PUT" and path == "/prop/video_fps" and settings_mode[0] == "editable":
                 writes.append(request.post_data)
                 route.fulfill(status=200, content_type="text/plain", body=request.post_data or "")
+            elif request.method == "PUT" and path == "/prop/ssh_enabled" and settings_mode[0] == "ssh":
+                assert request.headers.get("content-type") == "text/plain; charset=utf-8"
+                assert request.post_data in ("true", "false")
+                ssh_setting["value"] = request.post_data
+                route.fulfill(status=200, content_type="text/plain", body=ssh_setting["value"])
             elif request.method == "POST" and path == "/api/v1/actions/reconnect-phone" and actions_mode[0] == "advertised":
                 assert request.headers.get('content-type') == 'application/json'
                 assert request.headers.get('x-catplay-action') == '1'
@@ -245,6 +251,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             elif path == "/props":
                 if settings_mode[0] == "editable":
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(demo_properties).encode("utf8"))
+                elif settings_mode[0] == "ssh":
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps([ssh_setting]))
                 else:
                     route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
             elif path in ("/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit"):
@@ -280,8 +288,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.route("**/*", serve)
         page.goto(TEST_ORIGIN + "/", wait_until="domcontentloaded")
         page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')", timeout=7000)
-        page.wait_for_function("() => document.querySelector('#settingsMessage')?.textContent.includes('Local property writes are not enabled')", timeout=7000)
-        page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('unavailable or stale')", timeout=7000)
+        page.wait_for_function("() => document.querySelector('#settingsMessage')?.textContent.includes('Settings unavailable (403)')", timeout=7000)
+        page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('System diagnostics unavailable (503)')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#headunitDiagnosticsMessage')?.textContent.includes('unavailable')", timeout=7000)
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
         assert identifier_requests == [], 'default page and status must never request phone identities'
@@ -517,6 +525,18 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/video_fps"):
             page.locator("#prop-video_fps").locator("..").get_by_role("button", name="Save change").click()
         assert writes == ["48"], f"expected one explicit canonical write: {writes}"
+        page.get_by_text("Saved", exact=True).wait_for()
+        settings_mode[0] = "ssh"
+        page.locator("#reloadSettings").click()
+        ssh = page.locator("#prop-ssh_enabled")
+        ssh.wait_for(state="visible")
+        assert page.locator("#settings form.setting").count() == 1
+        assert ssh.input_value() == "true"
+        ssh.select_option("false")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/ssh_enabled"):
+            page.locator("#settings form").get_by_role("button", name="Save change").click()
+        page.get_by_text("Saved", exact=True).wait_for()
+        assert ssh.input_value() == "false"
         settings_mode[0] = "locked"
         with page.expect_response(lambda r: urlsplit(r.url).path == "/props"):
             page.locator("#reloadSettings").click()
@@ -676,7 +696,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.locator('#hidePhoneIdentifiers').click()
         assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
         assert {path for _, path, _ in seen} == {
-            "/", script_url, "/props", "/api/v1/status", "/prop/video_fps",
+            "/", script_url, "/props", "/api/v1/status", "/prop/video_fps", "/prop/ssh_enabled",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
             "/api/v1/events", "/api/v1/actions/reconnect-phone",
@@ -685,7 +705,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/audio/pipeline",
             "/api/v1/phones", "/api/v1/phones/select", "/api/v1/phones/identifiers",
         }, seen
-        assert sum(method == "PUT" for method, _, _ in seen) == 1, seen
+        assert sum(method == "PUT" for method, _, _ in seen) == 2, seen
         assert sum(method == 'POST' for method,_,_ in seen) == 2 + len(identifier_requests), seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()

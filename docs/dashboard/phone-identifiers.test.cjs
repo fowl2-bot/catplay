@@ -40,6 +40,7 @@ function service(doc=makeDom(),store=makeStore(),response=fresh(),now=at) {
   const calls=[];const watch={clock:now, data:response, mode:'ok'};
   const transport=async(url,options)=>{
     calls.push({url,options});
+    if(typeof watch.mode==='number')return {status:watch.mode,ok:false};
     if(watch.mode==='bad')return {status:503,ok:false};
     return {status:200,ok:true,headers:{get(name){assert.equal(name,'content-length');return null;}},
       text:async()=>JSON.stringify(watch.data)};
@@ -175,13 +176,16 @@ test('invalid/stale/failed server read never leaves previously displayed identif
   session.status(connected());
   assert.equal(await session.reveal(),true);
   assert.equal(doc.getElementById('phoneIdentifiersData').children.length,2);
-  watch.mode='bad';
-  assert.equal(await session.reveal(),false);
-  assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0);
+  for (watch.mode of [403,404,503]) {
+    assert.equal(await session.reveal(),false);
+    assert.equal(doc.getElementById('phoneIdentifiersData').children.length,0);
+    assert.match(doc.getElementById('phoneIdentifiersMessage').textContent,new RegExp(String(watch.mode)));
+  }
   watch.mode='ok'; watch.clock+=65_000;
   assert.equal(await session.reveal(),false);
   assert.equal(doc.getElementById('phoneIdentifiersData').hidden,true);
-  assert.equal(calls.length,3,'no retry even after errors');
+  assert.match(doc.getElementById('phoneIdentifiersMessage').textContent,/stale/);
+  assert.equal(calls.length,5,'no retry even after errors');
 });
 
 test('hidden browser tab and stale disconnect clear without any silent requests',async()=>{

@@ -45,9 +45,36 @@ test('unsupported action does not send POST; action requires two explicit clicks
 });
 test('a missing firmware route leaves all four actions disabled and no writes',async()=>{
   const document=doc(), seen=[];
-  init(document,async(url,opts)=>{seen.push([url,opts.method]);return{ok:false};});
+  init(document,async(url,opts)=>{seen.push([url,opts.method]);return{ok:false,status:404};});
   await flush();
   assert.deepEqual(seen,[['/api/v1/actions','GET']]);
   assert.ok(ACTIONS.every(({id})=>document.getElementById('action-'+id).disabled));
-  assert.match(document.getElementById('actionsMessage').textContent,/not available/);
+  assert.match(document.getElementById('actionsMessage').textContent,/unavailable \(404\)/);
+});
+
+test('503 capability response and device cooldown keep commands disabled until refreshed',async()=>{
+  const document=doc();let available=false;let posts=0;
+  const service=init(document,async(_url,opts)=>{
+    if(opts.method==='POST') {
+      posts++;
+      return {ok:false,status:429};
+    }
+    return available
+      ? {ok:true,text:async()=>JSON.stringify({schema_version:1,available:['restart-service']})}
+      : {ok:false,status:503};
+  });
+  await flush();
+  const message=document.getElementById('actionsMessage');
+  const button=document.getElementById('action-restart-service');
+  assert.match(message.textContent,/503/);
+  assert.equal(button.disabled,true);
+  available=true;
+  await service.refresh();
+  assert.equal(button.disabled,false);
+  await service.run('restart-service');
+  await service.run('restart-service');
+  assert.match(message.textContent,/cooling down/);
+  assert.equal(button.disabled,true);
+  await service.run('restart-service');
+  assert.equal(posts,1);
 });

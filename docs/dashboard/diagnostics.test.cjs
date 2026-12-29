@@ -28,7 +28,7 @@ const controls = () => ({
 });
 const headunit = () => ({
   schema_version: 1,
-  car_observed_at: '2026-11-22T10:00:00Z',
+  car_observed_at: new Date().toISOString(),
   displays: [{
     width_px: 800, height_px: 480, max_fps: 30,
     input: {
@@ -169,25 +169,24 @@ test('optional same-origin diagnostics endpoints render actual values, no write 
 
 test('missing backend and stale data clear panels instead of retaining green metrics', async () => {
   const doc = document();
-  let active = true;
-  const network = async (url) => active
-    ? response(JSON.stringify(url.endsWith('/system') ? system() : headunit()))
-    : response('No API', false);
+  let mode = 200;
+  const network = async (url) => {
+    if (mode !== 200 && mode !== 'stale') return { ok: false, status: mode };
+    const d = url.endsWith('/system') ? system() : headunit();
+    if (mode === 'stale') d[url.endsWith('/system') ? 'sampled_at' : 'car_observed_at'] = '2025-01-01T00:00:00Z';
+    return response(JSON.stringify(d));
+  };
   const reader = init(doc, network, { setInterval: () => 1, clearInterval: () => {} });
   await flush();
-  active = false;
-  await reader.system();
-  await reader.headunit();
-  assert.equal(doc.getElementById('systemDiagnostics').children.length, 0);
-  assert.equal(doc.getElementById('headunitDiagnostics').children.length, 0);
-  assert.match(doc.getElementById('systemDiagnosticsMessage').textContent, /unavailable/);
-  assert.match(doc.getElementById('headunitDiagnosticsMessage').textContent, /unavailable/);
-  active = true;
-  const old = system(); old.sampled_at = '2025-01-01T00:00:00Z';
-  const staleReader = init(document(), async (url) => response(JSON.stringify(url.endsWith('/system') ? old : headunit())),
-    { setInterval: () => 1, clearInterval: () => {} });
-  await staleReader.system();
-  staleReader.stop();
+  for (const result of [404, 503, 'stale']) {
+    mode = result;
+    await reader.system();
+    await reader.headunit();
+    for (const id of ['systemDiagnostics', 'headunitDiagnostics']) {
+      assert.equal(doc.getElementById(id).children.length, 0);
+      assert.match(doc.getElementById(id+'Message').textContent, new RegExp(String(result)));
+    }
+  }
   reader.stop();
 });
 

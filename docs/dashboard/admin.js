@@ -3,13 +3,15 @@
  * This client is NOT authorization; the firmware server owns access control. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const MAX_PROPS = 64;
   const MAX_PROPS_JSON = 32768;
   const MAX_STATUS_JSON = 16384;
   const MAX_WRITE_RESPONSE = 1024;
   const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-  const TOKEN = /^[^\t\r\n]*$/;
-  const INT = /^-?[0-9]+$/;
+  const TOKEN = /^\P{Cc}*$/u;
+  const INT = /^[+-]?[0-9]+$/;
   const utf8Length = (s) => new TextEncoder().encode(s).length;
   const fail = () => { throw new Error('Invalid property response'); };
   function fields(obj, keys) {
@@ -41,7 +43,7 @@
     if (!Array.isArray(list) || list.length > MAX_PROPS) fail();
     const seen = new Set();
     return list.map((p) => {
-      if (!p || typeof p !== 'object' || !NAME.test(p.name) || seen.has(p.name)) fail();
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string' || !NAME.test(p.name) || seen.has(p.name)) fail();
       seen.add(p.name);
       if (p.type === 'bool') {
         fields(p, ['name', 'value', 'type']);
@@ -57,8 +59,7 @@
         fields(p, ['name', 'value', 'type', 'min_len', 'max_len']);
         if (!bound(p.min_len, 0, 256) || !bound(p.max_len, p.min_len, 256)) fail();
       } else fail();
-      try { checkValue(p, p.value); } catch { fail(); }
-      return p;
+      try { return { ...p, value: checkValue(p, p.value) }; } catch { fail(); }
     });
   }
   function endpoint(name) {
@@ -93,8 +94,8 @@
     return element;
   }
   function displayName(key) {
-    const acronyms = { usb: 'USB', fps: 'FPS', wifi: 'Wi-Fi', ip: 'IP', ssid: 'SSID', bt: 'BT' };
-    return key.split(/[._-]+/).map((part) => acronyms[part.toLowerCase()] ||
+    const acronyms = { ssh: 'SSH', usb: 'USB', fps: 'FPS', wifi: 'Wi-Fi', ip: 'IP', ssid: 'SSID', bt: 'BT' };
+    return key.split(/[._-]+/).map((part) => (Object.hasOwn(acronyms, part.toLowerCase()) ? acronyms[part.toLowerCase()] : null) ||
       part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
   }
   function renderProps(props, doc, save, onChange) {
@@ -153,9 +154,11 @@
           field.value = actual;
           prop.value = actual;
           message.textContent = 'Saved';
-        } catch {
-          field.value = prop.value; // revert an unconfirmed write
-          message.textContent = 'Save unconfirmed; displayed value reverted. Reload to verify.';
+        } catch (error) {
+          field.value = prop.value;
+          message.textContent = error?.httpStatus === 409 && prop.name === 'ssh_enabled'
+            ? 'SSH setting was not saved. Recovery mode cannot persist this change.'
+            : 'Save unconfirmed; displayed value reverted. Reload to verify.';
         } finally {
           field.disabled = false;
           button.disabled = false;
@@ -174,6 +177,7 @@
     const dirtySummary = doc.getElementById('settingsDirtyCount');
     let knownProps = null;
     let pendingDiscard = false;
+    let pendingWrites = 0;
     function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
     function dirtyCount() { return forms().filter((form) => form.className.includes('is-dirty')).length; }
     function applyFilter() {
@@ -206,31 +210,31 @@
       const timer = setTimeout(() => controller.abort(), 4000);
       try {
         const response = await transport(url, options);
-        if (!response.ok) {
-          const error = new Error('Remote endpoint unavailable');
-          error.httpStatus = response.status;
-          throw error;
-        }
+        requireOk(response);
         const result = await response.text();
         if (utf8Length(result) > limit) throw new Error('Oversized response');
         return result;
       } finally { clearTimeout(timer); }
     };
     async function save(prop, value) {
-      const body = await fetcher(endpoint(prop.name), 'PUT', value, MAX_WRITE_RESPONSE);
-      // The firmware returns the canonical value after a successful write.
-      return checkValue(prop, body);
+      pendingWrites++;
+      try {
+        const body = await fetcher(endpoint(prop.name), 'PUT', value, MAX_WRITE_RESPONSE);
+        return checkValue(prop, body);
+      } finally { pendingWrites--; }
     }
     let loadingSettings = false;
     async function loadSettings() {
-      if (loadingSettings) return;
+      if (loadingSettings || pendingWrites) return;
       loadingSettings = true;
+      const editor = doc.getElementById('settingsEditor');
+      editor.inert = true;
       settingsMsg.textContent = 'Loading settings…';
       try {
         const raw = await fetcher('/props', 'GET', undefined, MAX_PROPS_JSON);
         const props = validateProps(raw);
         knownProps = props.length;
-        doc.getElementById('settingsEditor').hidden = false;
+        editor.hidden = false;
         doc.getElementById('settingsLocked').hidden = true;
         renderProps(props, doc, save, updateChanges);
         filterInput.disabled = props.length === 0;
@@ -239,16 +243,16 @@
       } catch (error) {
         doc.getElementById('settings').replaceChildren();
         knownProps = null;
-        doc.getElementById('settingsEditor').hidden = true;
+        editor.hidden = true;
         doc.getElementById('settingsLocked').hidden = error?.httpStatus !== 403;
         filterInput.disabled = true;
         changedOnly.disabled = true;
         dirtySummary.textContent = 'No unsaved changes';
         pendingDiscard = false;
         settingsMsg.textContent = error?.httpStatus === 403
-          ? 'Local property writes are not enabled by this firmware.'
-          : 'Settings unavailable. This firmware may not provide the property API.';
-      } finally { loadingSettings = false; }
+          ? 'Settings unavailable (403). The device denied access to local properties.'
+          : unavailable('Settings', error, 'The device could not load its properties. Reload settings to retry.');
+      } finally { loadingSettings = false; editor.inert = false; }
     }
     const recordActivity = root.CatPlayActivity?.createHistory?.(doc);
     let loadingStatus = false;
@@ -259,8 +263,7 @@
         if (!statusApi) throw new Error('Status client missing');
         const raw = await fetcher('/api/v1/status', 'GET', undefined, MAX_STATUS_JSON);
         const snapshot = statusApi.validateSnapshot(raw);
-        const current = statusApi.buildModel(snapshot);
-        if (current.freshness !== 'fresh') throw new Error('Stale status');
+        requireFresh(Date.parse(snapshot.captured_at), Date.now());
         statusApi.render(snapshot, doc);
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
@@ -268,19 +271,25 @@
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
         if (recordActivity) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
-      } catch {
+      } catch (error) {
         doc.getElementById('report').hidden = true;
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
         root.CatPlayDeepToolsSession?.status(null);
         root.CatPlayPhoneIdentifiersSession?.status(null);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
         if (recordActivity) recordActivity(null);
-        statusMsg.textContent = 'Live status unavailable (endpoint not installed or snapshot stale).';
+        const badge = doc.getElementById('statusBadge');
+        badge.textContent = error?.freshness === 'stale' ? 'Status stale' : 'Status unavailable';
+        statusMsg.textContent = unavailable('Live status', error, 'The device has no current status snapshot. Refresh to retry.');
       } finally { loadingStatus = false; }
     }
     filterInput.addEventListener('input', applyFilter);
     changedOnly.addEventListener('change', applyFilter);
     doc.getElementById('reloadSettings').addEventListener('click', () => {
+      if (pendingWrites) {
+        settingsMsg.textContent = 'Wait for the current save to finish before reloading settings.';
+        return;
+      }
       if (dirtyCount() > 0 && !pendingDiscard) {
         pendingDiscard = true;
         settingsMsg.textContent = 'Unsaved changes. Select Reload settings again to discard your edits.';
@@ -295,7 +304,7 @@
       // The optional diagnostics modules own their own GET-only refreshes.
       for (const id of [
         'reloadSystemDiagnostics','reloadHeadunitDiagnostics',
-        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions','reloadAudioPipeline',
+        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
         'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
       ]) {
         const button = doc.getElementById(id);

@@ -44,7 +44,7 @@
     try {
       const d = apis.diagnostics.validateHeadunit(raw.headunit);
       const age = now - Date.parse(d.car_observed_at);
-      if (age >= -5000 && age <= 3600000) report.headunit = {
+      if (age >= -5000 && age <= 60000) report.headunit = {
         observed_at: d.car_observed_at,
         hid_devices_count: d.hid_devices_count,
         displays_count: d.displays.length,

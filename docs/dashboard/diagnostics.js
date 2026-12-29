@@ -3,10 +3,11 @@
  * closed as 'unavailable', never as fabricated measurements. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const SYSTEM_URL = '/api/v1/diagnostics/system';
   const HEADUNIT_URL = '/api/v1/diagnostics/headunit';
   const MAX_RESPONSE = 16384;
-  const MAX_SYSTEM_AGE_MS = 60000;
   const CAPABILITY_KEYS = [
     'alt_screen', 'hevc', 'view_areas', 'corner_masks',
     'vehicle_state_protocol', 'session_management',
@@ -74,8 +75,10 @@
     if (d.phone_negotiated !== null) capabilities(d.phone_negotiated);
     for (const display of d.displays) {
       shape(display, DISPLAY_KEYS);
-      for (const key of ['width_px', 'height_px']) optionalInteger(display[key], 16384);
-      optionalInteger(display.max_fps, 240);
+      for (const [key, max] of [['width_px', 16384], ['height_px', 16384], ['max_fps', 240]]) {
+        optionalInteger(display[key], max);
+        if (display[key] === 0) fail();
+      }
       shape(display.input, INPUT_KEYS);
       if (!['touch_screen', 'touchpad', 'knob', null].includes(display.input.primary_input_device)) fail();
       for (const key of INPUT_KEYS.filter((x) => x !== 'primary_input_device')) {
@@ -206,12 +209,25 @@
         const response = await transport(url, {
           method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
         });
-        if (!response.ok) throw new Error('Unavailable');
+        requireOk(response);
         const text = await response.text();
-        if (text.length > MAX_RESPONSE) throw new Error('Oversized');
+        if (new TextEncoder().encode(text).length > MAX_RESPONSE) throw new Error('Oversized');
         return text;
       } finally { clearTimeout(timeout); }
     };
+    const systemExpiry = expiry();
+    const headunitExpiry = expiry();
+    function clearSystem(message) {
+      systemExpiry.cancel();
+      doc.getElementById('systemDiagnostics').replaceChildren();
+      root.CatPlayDeepToolsSession?.system(null);
+      msgSystem.textContent = message;
+    }
+    function clearHeadunit(message) {
+      headunitExpiry.cancel();
+      doc.getElementById('headunitDiagnostics').replaceChildren();
+      msgHeadunit.textContent = message;
+    }
     let busySystem = false;
     let busyHeadunit = false;
     async function system() {
@@ -219,15 +235,14 @@
       busySystem = true;
       try {
         const d = validateSystem(await get(SYSTEM_URL));
-        const age = Date.now() - timestamp(d.sampled_at);
-        if (age > MAX_SYSTEM_AGE_MS || age < -5000) throw new Error('Stale');
+        const sampledAt = timestamp(d.sampled_at);
+        requireFresh(sampledAt, Date.now());
         renderSystem(d, doc);
         root.CatPlayDeepToolsSession?.system(d);
         msgSystem.textContent = 'Live system measurements';
-      } catch {
-        doc.getElementById('systemDiagnostics').replaceChildren();
-        root.CatPlayDeepToolsSession?.system(null);
-        msgSystem.textContent = 'System diagnostics unavailable or stale';
+        systemExpiry.schedule(sampledAt, () => clearSystem('System measurements expired. Refresh to retry.'));
+      } catch (error) {
+        clearSystem(unavailable('System diagnostics', error));
       } finally { busySystem = false; }
     }
     async function headunit() {
@@ -235,11 +250,13 @@
       busyHeadunit = true;
       try {
         const d = validateHeadunit(await get(HEADUNIT_URL));
+        const sampledAt = timestamp(d.car_observed_at);
+        requireFresh(sampledAt, Date.now());
         renderHeadunit(d, doc);
-        msgHeadunit.textContent = 'Head unit capabilities from latest car handshake (not live sensor values)';
-      } catch {
-        doc.getElementById('headunitDiagnostics').replaceChildren();
-        msgHeadunit.textContent = 'Head-unit diagnostics unavailable (no active car session or endpoint not installed)';
+        msgHeadunit.textContent = 'Head-unit capabilities from the current car session';
+        headunitExpiry.schedule(sampledAt, () => clearHeadunit('Head-unit observation expired. Refresh to retry.'));
+      } catch (error) {
+        clearHeadunit(unavailable('Head-unit diagnostics', error, 'No current head-unit observation. Connect the head unit and refresh.'));
       } finally { busyHeadunit = false; }
     }
     doc.getElementById('reloadSystemDiagnostics').addEventListener('click', () => { void system(); });
@@ -247,7 +264,7 @@
     void system();
     void headunit();
     const timer = clocks.setInterval(() => { if (doc.hidden !== true) { void system(); void headunit(); } }, 15000);
-    return { system, headunit, stop: () => clocks.clearInterval(timer) };
+    return { system, headunit, stop() { clocks.clearInterval(timer); systemExpiry.cancel(); headunitExpiry.cancel(); } };
   }
   const api = { validateSystem, validateHeadunit, renderSystem, renderHeadunit, init, MAX_RESPONSE };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

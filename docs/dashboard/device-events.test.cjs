@@ -24,12 +24,15 @@ test('device event renderer shows monotonic time, categorical cause only, latest
   assert.match(document.getElementById('deviceEventsMessage').textContent,/since boot/);
 });
 test('missing or error device feed clears previously observed events and uses GET only',async()=>{
-  const document=doc(),calls=[];let online=true;
-  const service=init(document,async(url,opts)=>{calls.push([url,opts.method,opts.credentials]);return online?{ok:true,text:async()=>JSON.stringify(sample())}:{ok:false};});
+  const document=doc(),calls=[];let status=200;
+  const service=init(document,async(url,opts)=>{calls.push([url,opts.method,opts.credentials]);return status===200?{ok:true,text:async()=>JSON.stringify(sample())}:{ok:false,status};});
   await new Promise(r=>setImmediate(r));
   assert.equal(document.getElementById('deviceEventsList').children.length,2);
-  online=false;await service.refresh();
-  assert.equal(document.getElementById('deviceEventsList').children.length,0);
-  assert.match(document.getElementById('deviceEventsMessage').textContent,/unavailable/);
+  for (status of [503,404]) {
+    await service.refresh();
+    assert.equal(document.getElementById('deviceEventsList').children.length,0);
+    assert.equal(document.getElementById('exportDeviceEvents').disabled,true);
+    assert.match(document.getElementById('deviceEventsMessage').textContent,new RegExp(String(status)));
+  }
   assert.ok(calls.every(([url,method,credentials])=>url==='/api/v1/events'&&method==='GET'&&credentials==='same-origin'));
 });

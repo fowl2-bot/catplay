@@ -3,6 +3,8 @@
  * vehicle motion inference, external resources or generic command endpoints. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const LIMIT = 4096;
   const MAX_AGE = 60000;
   const PHONE_SELECTION_AGE = 30000;
@@ -310,12 +312,12 @@
     }
     async function get(kind, request) {
       const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:request.controller.signal});
-      if (!response.ok || active.get(kind)!==request) fail();
+      requireOk(response);
+      if (active.get(kind)!==request) fail();
       const raw=await readBounded(response);
       if(active.get(kind)!==request||request.controller.signal.aborted||doc.hidden===true)fail();
       const value=VALIDATORS[kind](raw);
-      const age=clock() - when(value.sampled_at);
-      if (age < -5000 || age > MAX_AGE) fail();
+      requireFresh(when(value.sampled_at),clock(),MAX_AGE);
       return value;
     }
     function remaining(sampledAt,maxAge) {
@@ -406,7 +408,7 @@
         if(active.get(kind)!==request)return;
         active.delete(kind);request.controller.abort();
         clear(kind);
-        message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
+        message(kind,`${friendly(kind)} diagnostics unavailable. Request timed out. Refresh to retry.`);
       },4000);
       try {
         const data=await get(kind,request);
@@ -430,10 +432,10 @@
           message('phones',slotAvailability.size ? 'Selection enabled only for slots explicitly advertised by firmware. Confirm twice to switch.' : data.slots.some(p=>p.can_select) ? 'Phone selection expired. Refresh phones before selecting a session.' : 'Read-only phone slots. Switching is not advertised by this firmware.');
         } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);
         scheduleExpiry(kind,data);
-      } catch {
+      } catch (error) {
         if(active.get(kind)===request) {
           clear(kind);
-          message(kind,`${friendly(kind)} diagnostics unavailable, unsupported or stale. No values inferred.`);
+          message(kind,unavailable(`${friendly(kind)} diagnostics`,error));
         }
       } finally {
         timers.clearTimeout(request.timeout);

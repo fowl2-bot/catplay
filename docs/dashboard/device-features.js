@@ -2,10 +2,11 @@
  * supplies baseline Wi-Fi and version observations. No invented telemetry. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const WIFI_URL = '/api/v1/diagnostics/wifi';
   const FIRMWARE_URL = '/api/v1/firmware';
   const MAX_BYTES = 4096;
-  const MAX_AGE = 60000;
   function fail() { throw new Error('Unsupported or invalid device diagnostics'); }
   function object(value, keys) {
     if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -41,8 +42,10 @@
     integerOrNull(d.client_count, 0, 64);
     integerOrNull(d.tx_retries, 0, 1000000000);
     integerOrNull(d.disconnects, 0, 1000000000);
-    // A dongle operating as an AP cannot infer its own received signal strength.
     if (d.mode !== 'station' && d.signal_dbm !== null) fail();
+    if (d.mode === 'station' && d.client_count !== null) fail();
+    if (['disconnected', 'unavailable'].includes(d.state) &&
+        (d.signal_dbm !== null || ![null, 0].includes(d.client_count))) fail();
     return d;
   }
   function validateFirmware(raw) {
@@ -51,7 +54,7 @@
     if (d.schema_version !== 1 || !['unknown','idle','updating','failed'].includes(d.update_state)) fail();
     timestamp(d.sampled_at);
     for (const key of ['firmware_version','kernel_release','rootfs_version','build_id']) stringOrNull(d[key]);
-    integerOrNull(d.storage_total_bytes, 0, 1099511627776);
+    integerOrNull(d.storage_total_bytes, 1, 1099511627776);
     integerOrNull(d.storage_free_bytes, 0, 1099511627776);
     if (d.storage_total_bytes !== null && d.storage_free_bytes !== null && d.storage_free_bytes > d.storage_total_bytes) fail();
     return d;
@@ -72,13 +75,26 @@
       const response = await fetcher(url, {
         method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
       });
-      if (!response.ok) fail();
+      requireOk(response);
       const raw = await response.text();
       if (new TextEncoder().encode(raw).length > MAX_BYTES) fail();
       return raw;
     } finally { clearTimeout(timeout); }
   }
-  function init(doc, fetcher = root.fetch, clock = Date.now) {
+  function init(doc, fetcher = root.fetch, clock = Date.now, timers = root) {
+    const wifiExpiry = expiry(clock, timers);
+    const firmwareExpiry = expiry(clock, timers);
+    function clearWifi(message) {
+      wifiExpiry.cancel();
+      doc.getElementById('wifiDetails').replaceChildren();
+      root.CatPlayRadioHistorySession?.unavailable();
+      text(doc,'wifiDetailsMessage',message);
+    }
+    function clearFirmware(message) {
+      firmwareExpiry.cancel();
+      doc.getElementById('firmwareDetails').replaceChildren();
+      text(doc,'firmwareDetailsMessage',message);
+    }
     let busyWifi = false, busyFirmware = false;
     async function wifi() {
       if (busyWifi) return;
@@ -86,8 +102,8 @@
       const area = doc.getElementById('wifiDetails');
       try {
         const d = validateWifi(await get(WIFI_URL, fetcher));
-        const age = clock() - timestamp(d.sampled_at);
-        if (age < -5000 || age > MAX_AGE) fail();
+        const sampledAt = timestamp(d.sampled_at);
+        requireFresh(sampledAt, clock());
         const labels = [
           ['Mode', d.mode.toUpperCase()], ['Observed state', d.state],
           ['Channel', d.channel], ['Frequency', d.frequency_mhz === null ? null : `${d.frequency_mhz} MHz`],
@@ -104,10 +120,9 @@
         }
         root.CatPlayRadioHistorySession?.record(d);
         text(doc,'wifiDetailsMessage','Observed radio diagnostics; counters are cumulative, not interference measurements.');
-      } catch {
-        area.replaceChildren();
-        root.CatPlayRadioHistorySession?.unavailable();
-        text(doc,'wifiDetailsMessage','Detailed radio measurements unavailable on this firmware.');
+        wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'));
+      } catch (error) {
+        clearWifi(unavailable('Detailed radio measurements', error));
       } finally { busyWifi = false; }
     }
     async function firmware() {
@@ -116,8 +131,8 @@
       const area = doc.getElementById('firmwareDetails');
       try {
         const d = validateFirmware(await get(FIRMWARE_URL, fetcher));
-        const age = clock() - timestamp(d.sampled_at);
-        if (age < -5000 || age > MAX_AGE) fail();
+        const sampledAt = timestamp(d.sampled_at);
+        requireFresh(sampledAt, clock());
         const items = [
           ['Reported image version',d.firmware_version], ['Kernel',d.kernel_release],
           ['Root filesystem',d.rootfs_version],['Build',d.build_id],
@@ -133,9 +148,9 @@
           row.append(label,field);area.append(row);
         }
         text(doc,'firmwareDetailsMessage','Optional device build information observed.');
-      } catch {
-        area.replaceChildren();
-        text(doc,'firmwareDetailsMessage','Additional build, storage and update details unavailable.');
+        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build, storage and update details expired. Refresh to retry.'));
+      } catch (error) {
+        clearFirmware(unavailable('Build, storage and update details', error));
       } finally { busyFirmware = false; }
     }
     doc.getElementById('reloadWifi').addEventListener('click', () => { void wifi(); });

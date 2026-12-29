@@ -2,6 +2,8 @@
  * event timestamps are monotonic milliseconds since this dongle boot. */
 (function(root) {
   'use strict';
+  const { requireOk, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const EVENTS_URL = '/api/v1/events';
   const MAX_BYTES = 16384;
   const MAX_EVENTS = 128;
@@ -53,20 +55,21 @@
       try{
         const controller=new AbortController();
         const timeout=setTimeout(()=>controller.abort(),4000);
-        let response;
-        try{response=await fetcher(EVENTS_URL,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal});}
-        finally{clearTimeout(timeout);}
-        if(!response.ok)fail();
-        const raw=await response.text();
+        let raw;
+        try {
+          const response=await fetcher(EVENTS_URL,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal});
+          requireOk(response);
+          raw=await response.text();
+        } finally {clearTimeout(timeout);}
         if(new TextEncoder().encode(raw).length>MAX_BYTES)fail();
         const data=validate(raw);
         retained=data.events.slice();
         render(data,doc);
-      }catch{
+      }catch(error){
         retained=[];
         list.replaceChildren();
         if(exportButton)exportButton.disabled=true;
-        doc.getElementById('deviceEventsMessage').textContent='Device-side event history is unavailable on this firmware.';
+        doc.getElementById('deviceEventsMessage').textContent=unavailable('Device-side event history',error,'No event ring was provided for the current boot. Refresh to retry.');
       }finally{busy=false;}
     }
     doc.getElementById('reloadDeviceEvents').addEventListener('click',()=>{void refresh();});

@@ -321,7 +321,7 @@
     <section id="audio" class="panel" aria-labelledby="audioDeepTitle">
       <div class="section-head"><div><span class="eyebrow">03 / Media</span><h2 id="audioDeepTitle">Audio cockpit</h2></div><button id="reloadAudioDeep" type="button" class="ghost">Refresh audio</button></div>
       <div class="deep-headline"><p>See playback and microphone routing, negotiated format, buffering and underrun/overrun counters.</p></div>
-      <p id="audioDeepMessage" class="message" role="status" aria-live="polite">Checking audio pipeline…</p>
+      <p id="audioDeepMessage" class="message" role="status" aria-live="polite">Checking audio stream…</p>
       <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>
       <p id="audioDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="audioDeepData" class="deep-rows"></div>
@@ -399,7 +399,7 @@
       <p class="micro">Capture up to 128 observed state changes, filter connection events and export a CSV for troubleshooting. This is not a persistent dongle log.</p>
       <details id="activityDetails" class="technical-details">
         <summary class="details-label"><span>Recent activity <small id="activityCount" class="micro">· This tab</small></span></summary>
-        <p class="micro">Observed by this browser tab only. Device-side history is not installed yet; closing the tab discards these events.</p>
+        <p class="micro">Closing this tab discards its recent activity. The dongle flight recorder below reports events from the device.</p>
         <div class="feature-controls">
           <label for="activityFilter">Show</label>
           <select id="activityFilter"><option value="all">All events</option><option value="connection">Connection changes</option><option value="feed">Feed interruptions</option></select>
@@ -455,8 +455,8 @@
         <p class="hint">Each setting is saved individually. A change is never sent until you select Save. Persistence and restart requirements depend on firmware.</p>
       </div>
       <div id="settingsLocked" class="locked-help" hidden>
-        <h3>Settings not enabled by this firmware</h3>
-        <p>The current firmware rejects property changes. This console does not require a login; local configuration writes need to be enabled safely by the firmware. Read-only status remains available.</p>
+        <h3>Local settings access denied</h3>
+        <p>Open the dashboard on the device’s local management interface to access properties.</p>
       </div>
     </section>
     <section id="system" class="panel" aria-labelledby="systemDiagnosticsTitle">

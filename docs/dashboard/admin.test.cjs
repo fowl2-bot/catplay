@@ -57,6 +57,7 @@ test('upstream prop JSON typed forms validate and preserve canonical values', ()
 test('bounds and name validation reject arbitrary, duplicated or secret-bearing fields', () => {
   const corruptions = [
     (xs) => { xs[0].name = '../cgi-bin/reboot.cgi'; },
+    (xs) => { xs[0].name = 123; },
     (xs) => { xs[0].name = '<script>secret</script>'; },
     (xs) => { xs[1].name = xs[0].name; },
     (xs) => { xs[0].secret = 'DO_NOT_RENDER'; },
@@ -247,7 +248,7 @@ test('firmware 403 locks settings without exposing edit controls or retrying wri
   await flush();
   assert.deepEqual(doc.getElementById('settings').children, []);
   assert.equal(doc.getElementById('settingsFilter').disabled, true);
-  assert.match(doc.getElementById('settingsMessage').textContent, /Local property writes are not enabled/);
+  assert.match(doc.getElementById('settingsMessage').textContent, /denied access to local properties/);
   assert.doesNotMatch(doc.getElementById('settingsMessage').textContent, /secret/);
   assert.ok(calls.every(([, method]) => method === 'GET'));
   session.stop();
@@ -316,5 +317,41 @@ test('changed-only setting filter and two-step reload protect unsaved edits', as
   assert.equal(doc.getElementById('settings').children[1].children[1].value, '30');
   assert.match(doc.getElementById('settingsDirtyCount').textContent, /No unsaved/);
   assert.ok(calls.every(([, method]) => method === 'GET'), 'filter and reload cannot write');
+  session.stop();
+});
+
+test('single ssh_enabled property saves the canonical value and surfaces recovery conflict', async () => {
+  const doc = document(), calls = [];
+  let enabled = 'true', recovery = false;
+  const transport = async (url, options) => {
+    calls.push([url, options.method, options.body]);
+    if (url === '/props') return response(JSON.stringify([{name: 'ssh_enabled', type: 'bool', value: enabled}]));
+    if (url === '/prop/ssh_enabled') {
+      if (recovery) return {ok:false, status:409, text:async () => assert.fail('Error body must not be read')};
+      enabled = options.body;
+      return response(enabled);
+    }
+    return {ok:false, status:503};
+  };
+  const session = init(doc, transport, status, { setInterval: () => 1, clearInterval() {} });
+  await flush();
+  assert.equal(doc.getElementById('settingsMessage').textContent, '1 setting available');
+  assert.match(doc.getElementById('statusMessage').textContent, /503.*no current status snapshot/);
+  const [form] = doc.getElementById('settings').children;
+  const [label, field, , result] = form.children;
+  assert.equal(label.children[0].textContent, 'SSH Enabled');
+  assert.equal(field.value, 'true');
+  field.value = 'false';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.equal(field.value, 'false');
+  assert.equal(result.textContent, 'Saved');
+  recovery = true;
+  field.value = 'true';
+  await form.events.get('submit')({ preventDefault() {} });
+  assert.equal(field.value, 'false');
+  assert.match(result.textContent, /Recovery mode cannot persist/);
+  assert.deepEqual(calls.filter(([, method]) => method === 'PUT'), [
+    ['/prop/ssh_enabled', 'PUT', 'false'], ['/prop/ssh_enabled', 'PUT', 'true'],
+  ]);
   session.stop();
 });

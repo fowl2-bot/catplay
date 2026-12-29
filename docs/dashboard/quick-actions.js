@@ -3,6 +3,8 @@
  * NOT authentication; local-network exposure must be reviewed by firmware. */
 (function (root) {
   'use strict';
+  const { requireOk, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL = '/api/v1/actions';
   const ACTIONS = Object.freeze([
     { id:'reconnect-phone', label:'Reconnect phone', description:'Interrupt the current phone session.' },
@@ -28,7 +30,7 @@
     const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 4000);
     try {
       const response = await fetcher(URL,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal});
-      if (!response.ok) throw new Error('Unavailable');
+      requireOk(response);
       const raw = await response.text();
       if (new TextEncoder().encode(raw).length > MAX_BYTES) throw new Error('Invalid actions');
       return validate(raw);
@@ -38,6 +40,7 @@
     let ready = new Set();
     let pending = null;
     let busy = false;
+    let refreshing = false;
     const message = doc.getElementById('actionsMessage');
     const buttons = ACTIONS.map((action) => ({ action, button: doc.getElementById('action-' + action.id) }));
     function reset() {
@@ -47,13 +50,15 @@
       }
     }
     async function refresh() {
-      if (busy) return;
+      if (busy || refreshing) return;
+      refreshing = true;
       ready = new Set(); pending = null; reset();
       try {
         ready = new Set(await get(fetcher));
         message.textContent = ready.size ? 'Available commands are reported by this firmware. Choose one twice to confirm.' : 'Firmware advertises no available commands.';
-      } catch { message.textContent = 'Quick actions are not available on this firmware.'; }
-      reset();
+      } catch (error) {
+        message.textContent = unavailable('Quick actions', error, 'The device did not advertise any commands. Refresh to retry.');
+      } finally { refreshing = false; reset(); }
     }
     async function run(id) {
       if (busy || !ready.has(id) || !ACTIONS.some((action) => action.id === id)) return;
@@ -76,12 +81,15 @@
             body:'{"confirm":true}',signal:controller.signal,
           });
         } finally {clearTimeout(timer);}
-        if (!response.ok || response.status !== 202) throw new Error('Not accepted');
+        requireOk(response);
+        if (response.status !== 202) throw new Error('Unexpected action response');
         ready.delete(id); // One request, not a retry loop.
         message.textContent = `${action.label}: request accepted. Check the device for the result.`;
-      } catch {
+      } catch (error) {
         ready.clear();
-        message.textContent = `${action.label}: not confirmed. Status may be unknown; refresh before trying again.`;
+        message.textContent = error?.httpStatus === 409 || error?.httpStatus === 429
+          ? `${action.label}: device busy or cooling down. Refresh available actions before trying again.`
+          : `${action.label}: not confirmed. Check the device and refresh actions before trying again.`;
       } finally { busy = false; reset(); }
     }
     for (const {action,button} of buttons) button.addEventListener('click', () => { void run(action.id); });

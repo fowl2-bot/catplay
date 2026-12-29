@@ -2,6 +2,8 @@
  * queue occupancy is not end-to-end playback latency or an audio XRUN. */
 (function (root) {
   'use strict';
+  const { requireOk, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/diagnostics/audio/pipeline';
   const MAX_AGE=10000;
   const FIELDS=['schema_version','sampled_at','sample_rate_hz','channels','source_queued_ms',
@@ -19,7 +21,8 @@
     const t=Date.parse(d.sampled_at);
     const [y,m,day]=d.sampled_at.slice(0,10).split('-').map(Number);
     if(!Number.isFinite(t)||y<2000||y>2200||m<1||m>12||day<1||
-       day>new Date(Date.UTC(y,m,0)).getUTCDate()||now-t>MAX_AGE||now-t< -5000)fail();
+       day>new Date(Date.UTC(y,m,0)).getUTCDate())fail();
+    requireFresh(t,now,MAX_AGE);
     for(const field of ['sample_rate_hz','channels','source_queued_ms','output_queued_ms',
       'source_capacity_ms','output_capacity_ms','source_overflow_samples','output_overflow_samples',
       'transferred_timeline_samples']) {
@@ -101,20 +104,22 @@
         controller.abort();
         if(pending===request) {
           pending=null;
-          clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
+          clear('PCM queue instrumentation unavailable. Request timed out. Refresh to retry.');
         }
       },4000);
       try {
         const reply=await fetcher(URL,{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
         if(pending!==request||controller.signal.aborted)return;
-        if(!reply.ok||reply.status!==200)fail();
+        requireOk(reply);
+        if(reply.status!==200)fail();
         const bounded=root.CatPlayDeepTools?.readBounded;
         if(!bounded)fail();
         const raw=await bounded(reply);
         if(pending!==request||controller.signal.aborted||doc.hidden===true)return;
         render(validate(raw,clock()));
-      } catch {
-        if(pending===request)clear('PCM queue instrumentation unavailable, unsupported or stale. No measurements inferred.');
+      } catch (error) {
+        if(pending===request)clear(unavailable('PCM queue instrumentation',error,
+          'No current forwarding sample. Refresh during active audio playback.'));
       } finally {
         timers.clearTimeout(request.timeout);
         if(pending===request)pending=null;

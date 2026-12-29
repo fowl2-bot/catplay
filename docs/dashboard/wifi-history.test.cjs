@@ -34,7 +34,9 @@ test('radio history bounded, deduplicated, counter reset does not become negativ
   assert.equal(session.samples.at(-1).retryDelta,null,'long sampling gap invalidates comparison');
   assert.equal(session.samples.at(-1).gap,true);
   assert.ok(document.getElementById('wifiClientsChart').attributes['aria-label'].includes('measured'));
-  for(let i=12;i<55;i++)add(i,i%5,i+100,{channel:44});
+  add(12,0,26,{channel:44,state:'disconnected'});
+  assert.equal(session.samples.at(-1).retryDelta,null,'link state change invalidates comparison');
+  for(let i=13;i<55;i++)add(i,i%5,i+100,{channel:44});
   assert.equal(session.samples.length,MAX);
   document.getElementById('wifiCaptureClear').click();
   assert.equal(session.samples.length,0);
@@ -85,7 +87,7 @@ test('accessible radio sample ledger exposes bounded measured UTC values and com
   add(3,4,4,{channel:44});
   assert.equal(rowBody.children.length,4);
   const cols=rowBody.children.map(x=>x.children.map(td=>td.textContent));
-  assert.deepEqual(cols[0],['05:00:45Z','4','Not comparable','Radio configuration changed']);
+  assert.deepEqual(cols[0],['05:00:45Z','4','Not comparable','Radio state or configuration changed']);
   assert.equal(cols[1][3],'TX retry counter reset');
   assert.equal(cols[2][1],'Unknown');
   assert.equal(cols[2][2],'+2');
