@@ -41,7 +41,7 @@ test('accessible navigation has unique IDs and correct anchor targets', () => {
   for (const [before, after] of [
     ['status','usb'],['usb','audio'],['audio','wifi'],['wifi','health'],
     ['health','recovery'],['recovery','phones'],['phones','recorder'],
-    ['recorder','headunit'],['headunit','firmware'],
+    ['recorder','actions'],['actions','headunit'],['headunit','firmware'],
     ['firmware','section-settings'],['section-settings','system'],
   ]) assert.ok(html.indexOf(`id="${before}"`) < html.indexOf(`id="${after}"`));
 });

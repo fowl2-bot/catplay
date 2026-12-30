@@ -134,6 +134,7 @@
         requireFresh(sampledAt, now);
         const items = [
           ['Firmware version',d.firmware_version],['Kernel',d.kernel_release],
+          ['Root filesystem',d.rootfs_version],['Build',d.build_id],
           ['Storage capacity',formatBytes(d.storage_total_bytes)],
           ['Storage available',formatBytes(d.storage_free_bytes)],
         ];

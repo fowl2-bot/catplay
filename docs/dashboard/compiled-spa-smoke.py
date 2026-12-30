@@ -191,6 +191,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='application/json',body='{"error":"unavailable"}')
+            elif path == "/api/v1/actions":
+                route.fulfill(status=200, content_type="application/json", body='{"schema_version":1,"available":[]}')
             elif path == "/api/v1/diagnostics/wifi":
                 if wifi_mode[0] == "fresh":
                     timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
@@ -254,7 +256,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('System diagnostics unavailable (503)')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#headunitDiagnosticsMessage')?.textContent.includes('unavailable')", timeout=7000)
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
-        assert page.locator('#actions').count() == 0, "unsupported quick actions section must be absent"
+        assert page.locator('#actions').count() == 1, "implemented quick actions panel must exist"
+        assert all(page.locator('#action-' + name).is_disabled() for name in ['reconnect-phone','rescan-usb','restart-service','reboot-dongle'])
         assert page.locator('#phoneIdentityDisclosure').count() == 0, "unsupported identifier disclosure must be absent"
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
@@ -334,7 +337,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
             assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
             if kind in ('usb','audio','health','recovery'):
-                expected_nodes = {'usb':2,'audio':3,'health':2,'recovery':3}[kind]
+                expected_nodes = {'usb':3,'audio':3,'health':3,'recovery':4}[kind]
                 page.wait_for_function("([k,n]) => document.querySelectorAll('#'+k+'DeepVisual .evidence-node').length === n",arg=[kind,expected_nodes])
                 assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
         assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
@@ -545,12 +548,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert not errors, f"unexpected network routes or methods: {errors}"
         # Removed unsupported management controls must not exist or issue writes.
         assert page.locator('#phoneIdentityDisclosure').count() == 0
-        assert page.locator('#actions').count() == 0
+        assert page.locator('#actions').count() == 1
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps", "/prop/ssh_enabled",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
-            "/api/v1/diagnostics/wifi", "/api/v1/firmware",
+            "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
             "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",

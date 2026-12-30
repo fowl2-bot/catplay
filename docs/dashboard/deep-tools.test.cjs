@@ -6,11 +6,11 @@ const init = (doc, transport, clock, timers = { setTimeout(cb, ms) { const id = 
 const stamp = '2026-11-24T06:30:00Z';
 const clock = Date.parse(stamp) + 3000;
 const base = () => ({ schema_version: 1, sampled_at: stamp });
-const usb = () => ({ ...base(), role: 'unknown', enumeration: 'configured', speed: 'high', vbus_present: null,
+const usb = () => ({ ...base(), role: 'device', enumeration: 'configured', speed: 'high', vbus_present: null,
   advertised_ma: null, resets: null, disconnects: null, protocol_errors: null, last_failure: null });
 const audio = () => ({ ...base(), stream: 'active', output_route: 'headunit', input_route: 'phone', sample_rate_hz: 48000,
   channels: 2, buffer_ms: null, underruns: null, overruns: null, ducking: 'unknown' });
-const health = () => ({ ...base(), uptime_seconds: 500, soc_temp_mc: null, service_restarts: null,
+const health = () => ({ ...base(), uptime_seconds: 500, soc_temp_mc: null, service_restarts: 2,
   last_boot_reason: 'watchdog', watchdog: 'armed', brownouts: null });
 const recovery = () => ({ ...base(), boot_medium: 'nand', active_slot: 'a', fallback_slot: 'b',
   image_integrity: 'unknown', recovery_tested: 'unknown', fallback_available: null, last_boot: 'normal' });
@@ -37,10 +37,10 @@ for (const [name, fn, fixture] of serializers) {
   });
 }
 test('USB rows expose only measured UDC enumeration and link speed', () => {
-  assert.deepEqual(deep.rows('usb', usb()).map((x) => x[0]), ['Enumeration', 'Link speed']);
-  const unknown = usb(); unknown.enumeration = 'failed'; unknown.speed = 'unknown';
+  assert.deepEqual(deep.rows('usb', usb()).map((x) => x[0]), ['Controller role', 'Enumeration', 'Link speed']);
+  const unknown = usb(); unknown.role = 'unknown'; unknown.enumeration = 'failed'; unknown.speed = 'unknown';
   assert.deepEqual(deep.rows('usb', deep.validateUsb(JSON.stringify(unknown))), [
-    ['Enumeration', 'Failed'], ['Link speed', 'Unknown'],
+    ['Controller role', 'Unknown'], ['Enumeration', 'Failed'], ['Link speed', 'Unknown'],
   ]);
   for (const mutate of [(d) => (d.role = 'server'), (d) => (d.speed = '4.0'), (d) => (d.resets = -1),
     (d) => (d.vbus_present = 'no'), (d) => (d.protocol_errors = 1e22), (d) => (d.last_failure = '/etc/passwd')]) {
@@ -58,7 +58,7 @@ test('Audio rows expose stream, routes, sample rate and channels only', () => {
 });
 test('Health rows expose uptime, boot reason and watchdog only', () => {
   assert.deepEqual(deep.rows('health', health()), [
-    ['Uptime', '500 s'], ['Last boot reason', 'Watchdog'], ['Watchdog', 'Armed'],
+    ['Uptime', '500 s'], ['Last boot reason', 'Watchdog'], ['Watchdog', 'Armed'], ['Service restarts', '2'],
   ]);
   for (const mutate of [(d) => (d.soc_temp_mc = 200000), (d) => (d.service_restarts = -1),
     (d) => (d.last_boot_reason = 'guessed overheating'), (d) => (d.watchdog = true), (d) => (d.uptime_seconds = 100000000000)]) {
@@ -67,7 +67,7 @@ test('Health rows expose uptime, boot reason and watchdog only', () => {
 });
 test('Recovery rows expose observed slot/boot evidence and keep impossible fields out of the UI', () => {
   assert.deepEqual(deep.rows('recovery', recovery()).map((x) => x[0]),
-    ['Boot medium', 'Active slot', 'Fallback slot', 'Recovery test evidence', 'Last boot']);
+    ['Boot medium', 'Active slot', 'Fallback slot', 'Image integrity', 'Recovery test evidence', 'Last boot']);
   assert.equal(deep.rows('recovery', recovery()).find((x) => x[0] === 'Recovery test evidence')[1], 'Unknown');
   for (const mutate of [(d) => (d.active_slot = 'b'), (d) => { d.fallback_available = true; d.fallback_slot = 'unknown'; },
     (d) => { d.recovery_tested = 'observed'; d.image_integrity = 'failed'; },
@@ -120,7 +120,8 @@ test('all five fresh responses render, stale/error clears; recovery remains stri
   const doc = fakeDoc();
   const service = init(doc, async (url) => online ? { ok: true, text: async () => JSON.stringify(map[url]) } : { ok: false, status: 503 }, () => now);
   await flush();
-  assert.equal(doc.getElementById('usbDeepData').children[0].children[1].textContent, 'Configured');
+  assert.equal(doc.getElementById('usbDeepData').children[0].children[1].textContent, 'Device');
+  assert.equal(doc.getElementById('usbDeepData').children[1].children[1].textContent, 'Configured');
   assert.equal(doc.getElementById('audioDeepData').children[3].children[1].textContent, '48,000 Hz');
   assert.equal(doc.getElementById('healthDeepData').children[1].children[1].textContent, 'Watchdog');
   assert.match(doc.getElementById('recoveryDeepMessage').textContent, /not observed on this boot/);
@@ -144,12 +145,13 @@ test('all five fresh responses render, stale/error clears; recovery remains stri
 test('summary lines describe only measured fields and never imply rates', () => {
   const text = deep.sourceSummary('usb', deep.validateUsb(JSON.stringify(usb())));
   assert.match(text, /USB Configured/);
+  assert.match(text, /Controller role Device/);
   assert.match(text, /High speed observed/);
   assert.doesNotMatch(text, /per second|\/s|Mbps|resets/i);
   const healthText = deep.sourceSummary('health', health());
   assert.match(healthText, /Watchdog Armed/);
   assert.match(healthText, /Last boot reason Watchdog/);
-  assert.doesNotMatch(healthText, /temperature|restart|brownout/i);
+  assert.doesNotMatch(healthText, /temperature|brownout/i);
 });
 test('bounded GET reader refuses announced oversized replies before download', async () => {
   let consumed = 0;
@@ -184,24 +186,24 @@ test('bounded GET reader accepts fragmented valid JSON and aborts oversized stre
 });
 test('visual instrumentation panels show only real reported states and never imply safe recovery', () => {
   const u = deep.visualRows('usb', usb());
-  assert.deepEqual(u.map((x) => x[0]), ['Enumeration now', 'Observed link speed']);
-  assert.deepEqual(u[0], ['Enumeration now', 'Configured', 'good']);
+  assert.deepEqual(u.map((x) => x[0]), ['Controller role', 'Enumeration now', 'Observed link speed']);
+  assert.deepEqual(u[1], ['Enumeration now', 'Configured', 'good']);
   const failed = deep.visualRows('usb', { ...usb(), enumeration: 'failed', speed: 'unknown' });
-  assert.deepEqual(failed[0], ['Enumeration now', 'Failed', 'bad']);
-  assert.equal(failed[1][1], 'Unknown');
+  assert.deepEqual(failed[1], ['Enumeration now', 'Failed', 'bad']);
+  assert.equal(failed[2][1], 'Unknown');
   const a = deep.visualRows('audio', audio());
   assert.equal(a[0][1], 'Active'); assert.equal(a[1][1], 'Head unit'); assert.equal(a[2][1], 'Phone');
   assert.equal(deep.visualRows('audio', { ...audio(), stream: 'stalled' })[0][2], 'bad');
   const h = deep.visualRows('health', health());
-  assert.deepEqual(h.map((x) => x[0]), ['Watchdog reported', 'Boot reason']);
+  assert.deepEqual(h.map((x) => x[0]), ['Watchdog reported', 'Boot reason', 'Restart counter']);
   const rec = deep.visualRows('recovery', recovery());
-  assert.deepEqual(rec.map((x) => x[0]), ['Reported active slot', 'Reported fallback', 'Recovery test evidence']);
-  assert.equal(rec[2][1], 'Unknown');
+  assert.deepEqual(rec.map((x) => x[0]), ['Reported active slot', 'Reported fallback', 'Image integrity', 'Recovery test evidence']);
+  assert.equal(rec[3][1], 'Unknown');
   assert.ok(rec.every(([name]) => !name.toLowerCase().includes('safe')));
   const doc = fakeDoc();
   deep.renderVisual(doc, 'recovery', recovery());
   const nodes = doc.getElementById('recoveryDeepVisual').children;
-  assert.equal(nodes.length, 3);
+  assert.equal(nodes.length, 4);
   assert.equal(nodes[0].children[1].textContent, 'A');
   assert.equal(nodes[1].children[1].textContent, 'B');
   assert.equal(doc.getElementById('recoveryDeepVisual').textContent, '');
@@ -211,7 +213,7 @@ test('stale advanced read clears the previous visual panels as well as the metri
   const service = init(doc, async (url) => url === deep.URLS.usb && live ?
     { ok: true, text: async () => JSON.stringify(usb()) } : { ok: false }, () => clock);
   await flush();
-  assert.equal(doc.getElementById('usbDeepVisual').children.length, 2);
+  assert.equal(doc.getElementById('usbDeepVisual').children.length, 3);
   live = false;
   await service.refresh('usb');
   assert.equal(doc.getElementById('usbDeepVisual').children.length, 0);

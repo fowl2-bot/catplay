@@ -59,11 +59,11 @@ test('optional Wi-Fi and firmware GETs render only fresh data and clear on failu
   assert.equal(doc.getElementById('wifiDetails').children[2].children[1].textContent,'36');
   assert.ok(!doc.getElementById('wifiDetails').children.some((row)=>row.children[0].textContent.includes('signal')));
   assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/Observed device build and storage/);
-  assert.equal(doc.getElementById('firmwareDetails').children.length,4);
+  assert.equal(doc.getElementById('firmwareDetails').children.length,6);
   assert.equal(doc.getElementById('firmwareDetails').children[1].children[1].textContent,'5.4.0');
   assert.equal(doc.getElementById('firmwareDetails').children[0].children[1].textContent,'v1.0');
   assert.deepEqual(doc.getElementById('firmwareDetails').children.map((row)=>row.children[0].textContent),
-    ['Firmware version','Kernel','Storage capacity','Storage available']);
+    ['Firmware version','Kernel','Root filesystem','Build','Storage capacity','Storage available']);
   for (const outcome of [404, 503, 'stale']) {
     mode=outcome==='stale'?200:outcome;
     if (outcome==='stale') current+=61000;

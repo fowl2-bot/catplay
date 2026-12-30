@@ -139,7 +139,7 @@
   function rows(kind, d) {
     switch(kind) {
       case 'usb': return [
-        ['Enumeration',show(d.enumeration)],['Link speed',show(d.speed)],
+        ['Controller role',show(d.role)],['Enumeration',show(d.enumeration)],['Link speed',show(d.speed)],
       ];
       case 'audio': return [
         ['Stream',show(d.stream)],['Playback route',show(d.output_route)],['Microphone route',show(d.input_route)],
@@ -147,12 +147,12 @@
       ];
       case 'health': return [
         ['Uptime',number(d.uptime_seconds,' s')],['Last boot reason',show(d.last_boot_reason)],
-        ['Watchdog',show(d.watchdog)],
+        ['Watchdog',show(d.watchdog)],['Service restarts',number(d.service_restarts,'')],
       ];
       case 'recovery': return [
         ['Boot medium',show(d.boot_medium)],['Active slot',show(d.active_slot)],
-        ['Fallback slot',show(d.fallback_slot)],['Recovery test evidence',show(d.recovery_tested)],
-        ['Last boot',show(d.last_boot)],
+        ['Fallback slot',show(d.fallback_slot)],['Image integrity',show(d.image_integrity)],
+        ['Recovery test evidence',show(d.recovery_tested)],['Last boot',show(d.last_boot)],
       ];
     }
     return [];
@@ -164,6 +164,7 @@
   function visualRows(kind, d) {
     switch (kind) {
       case 'usb': return [
+        ['Controller role',show(d.role),'neutral'],
         ['Enumeration now',show(d.enumeration),d.enumeration==='configured'?'good':d.enumeration==='failed'?'bad':d.enumeration==='enumerating'?'warning':'neutral'],
         ['Observed link speed',show(d.speed),'neutral'],
       ];
@@ -175,10 +176,12 @@
       case 'health': return [
         ['Watchdog reported',show(d.watchdog),'neutral'],
         ['Boot reason',show(d.last_boot_reason),'neutral'],
+        ['Restart counter',number(d.service_restarts,''),'neutral'],
       ];
       case 'recovery': return [
         ['Reported active slot',show(d.active_slot),'neutral'],
         ['Reported fallback',show(d.fallback_slot),'neutral'],
+        ['Image integrity',show(d.image_integrity),d.image_integrity==='failed'?'bad':d.image_integrity==='verified'?'good':'neutral'],
         ['Recovery test evidence',show(d.recovery_tested),'neutral'],
       ];
       default:return [];
@@ -200,6 +203,7 @@
     const parts=[];
     if (kind==='usb') {
       parts.push(`USB ${show(current.enumeration)}`);
+      if (current.role!=='unknown')parts.push(`Controller role ${show(current.role)}`);
       if (current.speed!=='unknown')parts.push(`${show(current.speed)} speed observed`);
     } else if (kind==='audio') {
       parts.push(`${show(current.stream)} audio stream`);
@@ -208,6 +212,7 @@
     } else if (kind==='health') {
       parts.push(`Watchdog ${show(current.watchdog)}`);
       parts.push(`Last boot reason ${show(current.last_boot_reason)}`);
+      if (current.service_restarts!==null)parts.push(`Service restarts ${current.service_restarts}`);
     }
     return parts.join(' · ');
   }
@@ -324,7 +329,7 @@
         if (kind==='recovery') {
           message('recovery',data.recovery_tested==='observed'
             ? 'A fallback boot was observed from U-Boot boot markers. No flashing, switching or rollback controls are enabled.'
-            : 'Recovery evidence was not observed on this boot. No flashing, switching or rollback controls are enabled.');
+            : 'Recovery fallback was not observed on this boot. No flashing, switching or rollback controls are enabled.');
         } else if (kind==='phones') {
           message('phones','Read-only phone session. This firmware exposes no saved inventory, identifiers or switching controls.');
         } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);

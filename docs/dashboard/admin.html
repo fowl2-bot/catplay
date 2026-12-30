@@ -146,7 +146,9 @@
     progress::-webkit-progress-value { background:var(--mint); border-radius:99px; }
     progress::-moz-progress-bar { background:var(--mint); }
     .feature-tag { display:inline-flex; border-radius:999px; border:1px solid #4b716d; color:var(--mint-dim); font-size:12px; font-weight:750; padding:7px 11px; }
-    .firmware-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:16px 0; }
+    .action-grid, .firmware-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:16px 0; }
+    .action-button { display:flex; align-items:center; justify-content:center; min-height:66px; white-space:normal; text-align:center; overflow-wrap:anywhere; }
+    .action-button:disabled { color:#b2c6c3; opacity:.65; border-style:dashed; }
     .firmware-grid .summary-item strong { font-size:clamp(16px,4vw,23px); }
     .feature-highlight { display:block; align-items:center; gap:18px; justify-content:space-between; margin:16px 0; padding:17px; background:#18343a; border-radius:14px; border:1px solid #385d63; }
     .feature-highlight strong { display:block; font-size:24px; font-weight:800; text-transform:capitalize; }
@@ -267,6 +269,7 @@
       <a href="#recovery">Recovery</a>
       <a href="#phones">Phones</a>
       <a href="#recorder">Events</a>
+      <a href="#actions">Actions</a>
       <a href="#headunit">Head unit</a>
       <a href="#firmware">Firmware</a>
       <a href="#section-settings">Settings</a>
@@ -308,12 +311,12 @@
     <section id="usb" class="panel" aria-labelledby="usbDeepTitle">
       <div class="section-head"><div><span class="eyebrow">02 / Transport</span><h2 id="usbDeepTitle">USB microscope</h2></div><button id="reloadUsbDeep" type="button" class="ghost">Refresh USB</button></div>
       <div class="deep-headline"><span id="usbDeepFallback" class="feature-tag">Head-unit USB link: Unknown</span>
-        <p>Inspect the observed USB gadget enumeration state and link speed. No control transfers are sent by this page.</p></div>
+        <p>Inspect the observed USB controller role, gadget enumeration state and link speed. No control transfers are sent by this page.</p></div>
       <p id="usbDeepMessage" class="message" role="status" aria-live="polite">Checking USB instrumentation…</p>
       <div id="usbDeepVisual" class="evidence-rail" role="group" aria-label="Current reported usb observations"></div>
       <p id="usbDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="usbDeepData" class="deep-rows"></div>
-      <p class="deep-footnote">Only UDC state and current speed are read from the kernel; unavailable values stay Unknown.</p>
+      <p class="deep-footnote">Controller role, UDC state and current speed are read from the kernel; unavailable values stay Unknown.</p>
     </section>
     <section id="audio" class="panel" aria-labelledby="audioDeepTitle">
       <div class="section-head"><div><span class="eyebrow">03 / Media</span><h2 id="audioDeepTitle">Audio cockpit</h2></div><button id="reloadAudioDeep" type="button" class="ghost">Refresh audio</button></div>
@@ -354,16 +357,16 @@
     <section id="health" class="panel" aria-labelledby="healthDeepTitle">
       <div class="section-head"><div><span class="eyebrow">05 / Reliability</span><h2 id="healthDeepTitle">Device health</h2></div><button id="reloadHealthDeep" type="button" class="ghost">Refresh health</button></div>
       <p class="micro" id="healthSystemFallback">System memory and load data appear in System diagnostics when available.</p>
-      <p id="healthDeepMessage" class="message" role="status" aria-live="polite">Checking watchdog and boot observations…</p>
+      <p id="healthDeepMessage" class="message" role="status" aria-live="polite">Checking watchdog, boot and service restart observations…</p>
       <div id="healthDeepVisual" class="evidence-rail" role="group" aria-label="Current reported health observations"></div>
       <p id="healthDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="healthDeepData" class="deep-rows"></div>
-      <p class="deep-footnote">Watchdog state and boot reason come only from watchdog sysfs; missing sources stay Unknown. A healthy-looking status is not proof of reliable power.</p>
+      <p class="deep-footnote">Watchdog state and boot reason come only from watchdog sysfs; service restarts are counted by the boot supervisor from CatPlay PID changes since boot. Missing sources stay Unknown; a healthy-looking status is not proof of reliable power.</p>
     </section>
     <section id="recovery" class="panel" aria-labelledby="recoveryDeepTitle">
       <div class="section-head"><div><span class="eyebrow">06 / Boot safety</span><h2 id="recoveryDeepTitle">Firmware &amp; recovery</h2></div><span class="feature-tag">Read-only</span></div>
       <p class="hint">No flashing, boot-slot switching, rollback or recovery commands are available here. We cannot claim unbrickable recovery without a tested boot-ROM/FEL path.</p>
-      <div class="section-head"><p class="micro">Observed boot medium, active/fallback slot and boot evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
+      <div class="section-head"><p class="micro">Observed boot medium, active/fallback slot, FIT image verification and boot evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
       <p id="recoveryDeepMessage" class="message" role="status" aria-live="polite">Checking recovery evidence…</p>
       <div id="recoveryDeepVisual" class="evidence-rail" role="group" aria-label="Current reported recovery observations"></div>
       <p id="recoveryDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
@@ -396,14 +399,25 @@
       <ol id="deviceEventsList" class="activity-list"></ol>
       <p class="micro">This shows the bounded RAM ring of events since boot when the firmware publishes it. Event times are monotonic uptime, not clock times; no raw logs or identifiers.</p>
     </section>
+    <section id="actions" class="panel" aria-labelledby="actionsTitle">
+      <div class="section-head"><div><span class="eyebrow">09 / Controls</span><h2 id="actionsTitle">Quick actions</h2></div><button id="reloadActions" type="button" class="ghost">Check availability</button></div>
+      <p id="actionsMessage" class="message" role="status" aria-live="polite">Checking supported commands…</p>
+      <div class="action-grid">
+        <button type="button" class="action-button" id="action-reconnect-phone" disabled>Reconnect phone</button>
+        <button type="button" class="action-button" id="action-rescan-usb" disabled>Rescan USB</button>
+        <button type="button" class="action-button" id="action-restart-service" disabled>Restart CatPlay</button>
+        <button type="button" class="action-button" id="action-reboot-dongle" disabled>Reboot dongle</button>
+      </div>
+      <p class="micro">Commands are disabled unless this firmware advertises them. Only use disruptive commands when it is safe to interrupt projection. Select an available action twice to confirm; an accepted request is executed after a short delay and does not prove it succeeded.</p>
+    </section>
     <section id="headunit" class="panel" aria-labelledby="headunitDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">09 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">10 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
       <div id="headunitDiagnostics" class="panels"></div>
       <p class="micro">Handshake capabilities are not live vehicle speed, GPS, motion, or safety information.</p>
     </section>
     <section id="firmware" class="panel" aria-labelledby="firmwareTitle">
-      <div class="section-head"><div><span class="eyebrow">10 / Device identity</span><h2 id="firmwareTitle">Firmware &amp; build</h2></div><button id="reloadFirmware" type="button" class="ghost">Refresh firmware</button></div>
+      <div class="section-head"><div><span class="eyebrow">11 / Device identity</span><h2 id="firmwareTitle">Firmware &amp; build</h2></div><button id="reloadFirmware" type="button" class="ghost">Refresh firmware</button></div>
       <div class="firmware-grid">
         <div class="summary-item"><span class="eyebrow">Engine revision</span><strong id="firmwareEngine">Unknown</strong></div>
         <div class="summary-item"><span class="eyebrow">Processor</span><strong id="firmwareSoc">Unknown</strong></div>
@@ -414,7 +428,7 @@
       <p class="micro">Build marker, kernel and persist storage are reported by the device, not inferred from this page. Firmware flashing/update is not available on this firmware.</p>
     </section>
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
-      <div class="section-head"><div><span class="eyebrow">11 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
+      <div class="section-head"><div><span class="eyebrow">12 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
       <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
@@ -431,7 +445,7 @@
       </div>
     </section>
     <section id="system" class="panel" aria-labelledby="systemDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">12 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">13 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
     </section>

@@ -28,6 +28,7 @@
     ['firmware', '/api/v1/firmware', MAX_BYTES],
     ['events', '/api/v1/events', MAX_BYTES],
     ['logs', '/api/v1/diagnostics/logs', MAX_LOG_BYTES],
+    ['actions', '/api/v1/actions', 2048],
   ];
   const fail = () => { throw new Error('Invalid diagnostics response'); };
   function parse(raw) {
@@ -70,13 +71,14 @@
     const features = apis?.deviceFeatures || moduleApi('./device-features.js', 'CatPlayDeviceFeatures');
     const pipeline = apis?.audioPipeline || moduleApi('./audio-pipeline.js', 'CatPlayAudioPipeline');
     const events = apis?.deviceEvents || moduleApi('./device-events.js', 'CatPlayEventFeed');
+    const actions = apis?.quickActions || moduleApi('./quick-actions.js', 'CatPlayQuickActions');
     const report = {
       report_version: 1,
       generated_at: new Date(generatedAt).toISOString(),
       description: 'User-initiated CatPlay device diagnostics. Missing sections were unavailable or stale.',
       status: null, system: null, headunit: null, audio: null, audio_pipeline: null,
       usb: null, health: null, recovery: null, phones: null, wifi: null,
-      firmware: null, events: null, logs: null,
+      firmware: null, events: null, logs: null, actions: null,
     };
     try {
       const d = statusApi.validateSnapshot(raw.status);
@@ -142,6 +144,7 @@
     });
     include('events', (v) => events.validate(v));
     include('logs', (v) => validateLogs(v, now));
+    include('actions', (v) => actions.validate(v));
     return report;
   }
   async function get(url, transport, clock, maxBytes = MAX_BYTES) {
