@@ -61,42 +61,42 @@ pub fn resolve_rect(r: UiRect, w: i32, h: i32, dpi: f32) -> DirtyRect {
     match r.anchor {
         Anchor::TopLeft => {}
         Anchor::TopCenter => {
-            x -= rw / 2;
+            x = x.saturating_sub(rw / 2);
         }
         Anchor::TopRight => {
-            x -= rw;
+            x = x.saturating_sub(rw);
         }
 
         Anchor::CenterLeft => {
-            y -= rh / 2;
+            y = y.saturating_sub(rh / 2);
         }
         Anchor::Center => {
-            x -= rw / 2;
-            y -= rh / 2;
+            x = x.saturating_sub(rw / 2);
+            y = y.saturating_sub(rh / 2);
         }
         Anchor::CenterRight => {
-            x -= rw;
-            y -= rh / 2;
+            x = x.saturating_sub(rw);
+            y = y.saturating_sub(rh / 2);
         }
 
         Anchor::BottomLeft => {
-            y -= rh;
+            y = y.saturating_sub(rh);
         }
         Anchor::BottomCenter => {
-            x -= rw / 2;
-            y -= rh;
+            x = x.saturating_sub(rw / 2);
+            y = y.saturating_sub(rh);
         }
         Anchor::BottomRight => {
-            x -= rw;
-            y -= rh;
+            x = x.saturating_sub(rw);
+            y = y.saturating_sub(rh);
         }
 
         Anchor::BaselineLeft => {}
         Anchor::BaselineCenter => {
-            x -= rw / 2;
+            x = x.saturating_sub(rw / 2);
         }
         Anchor::BaselineRight => {
-            x -= rw;
+            x = x.saturating_sub(rw);
         }
     }
 

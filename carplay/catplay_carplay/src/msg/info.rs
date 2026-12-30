@@ -852,6 +852,35 @@ mod audio_format_tests {
 }
 
 #[cfg(test)]
+mod oem_icon_tests {
+    use super::*;
+    use catplay_plist::{Value, from_bytes, to_value, to_writer_binary};
+
+    #[test]
+    fn modern_oem_icons_use_camelcase_wire_fields() {
+        let icon = OemIcon {
+            image_data: PlistByteArray::from([0x89, 0x50, 0x4e, 0x47]),
+            height_pixels: 104,
+            width_pixels: 104,
+            prerendered: true.into(),
+        };
+        let Value::Dictionary(fields) = to_value(&icon).unwrap() else {
+            panic!("expected an oem icon dictionary");
+        };
+        for key in ["imageData", "heightPixels", "widthPixels", "prerendered"] {
+            assert!(fields.contains_key(key), "missing wire field {key}");
+        }
+        let mut wire = Vec::new();
+        to_writer_binary(&mut wire, &icon).unwrap();
+        let decoded: OemIcon = from_bytes(&wire).unwrap();
+        assert_eq!(decoded.width_pixels, 104);
+        assert_eq!(decoded.height_pixels, 104);
+        assert!(decoded.prerendered.to_bool());
+        assert_eq!(decoded.image_data.as_ref(), &[0x89, 0x50, 0x4e, 0x47]);
+    }
+}
+
+#[cfg(test)]
 mod display_tests {
     use super::*;
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};

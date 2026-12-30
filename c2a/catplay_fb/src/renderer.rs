@@ -108,6 +108,10 @@ impl fmt::Debug for RenderOp {
         }
     }
 }
+
+/// Widest a single line of text may get, as a fraction of the screen width.
+const TEXT_MAX_SCREEN_FRACTION: f32 = 0.95;
+
 pub struct Renderer {
     fb: Surface,
     dpi: f32,
@@ -237,7 +241,22 @@ impl Renderer {
                 } => {
                     let r = resolve_rect(*rect, self.fb.width, self.fb.height, self.dpi);
                     let (rx, ry, rw, rh) = (r.x, r.y, r.w, r.h);
-                    let px = font_size_pt * self.dpi / 72.0;
+                    let mut px = font_size_pt * self.dpi / 72.0;
+
+                    // Shrink text that would overflow the screen so that long
+                    // strings (for example the pairing prompt with a long device
+                    // name) stay fully readable. Text that already fits keeps its
+                    // original size.
+                    let max_w = self.fb.width as f32 * TEXT_MAX_SCREEN_FRACTION;
+                    if max_w > 0.0 {
+                        let measured = self
+                            .assets
+                            .load_font_scale((*font_id).clone(), px.round() as _)?
+                            .measure_text_width(text);
+                        if measured > max_w {
+                            px = (px.round() * max_w / measured).floor().max(1.0);
+                        }
+                    }
 
                     let font_renderer = self
                         .assets
@@ -296,4 +315,88 @@ fn rgba8_to_raster_pixel(rgba: u32) -> u32 {
 
     let premultiply = |channel: u8| (((channel as u16) * (a as u16) + 127) / 255) as u8;
     u32::from_le_bytes([premultiply(r), premultiply(g), premultiply(b), a])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Unit;
+
+    const FONT: &[u8] = include_bytes!("../../catplay_c2a/assets/Exo2-Light.otf");
+
+    /// Renders `text` the way the overlay does (30 pt, centered, 700 dp box) on a
+    /// `width` x 200 screen at 160 dpi and returns the first and last columns with
+    /// text ink.
+    fn ink_columns(width: i32, text: &str) -> (usize, usize) {
+        let mut renderer = Renderer::new(width, 200, 160.0);
+        renderer
+            .execute(&[
+                RenderOp::SetBackground { rgba: 0xFF000000 },
+                RenderOp::LoadAssetConst {
+                    id: "font",
+                    buf: FONT,
+                    asset_type: AssetType::Font,
+                },
+                RenderOp::DrawText {
+                    text: text.into(),
+                    rect: UiRect {
+                        x: Unit::Percent(0.5),
+                        y: Unit::Percent(0.3),
+                        w: Unit::Percent(0.9),
+                        h: Unit::Dp(0.0),
+                        anchor: Anchor::BaselineCenter,
+                    },
+                    align: TextAlign::Center,
+                    font_id: "font".into(),
+                    font_size_pt: 30.0,
+                    color: 0xFFFFFFFF,
+                },
+            ])
+            .unwrap();
+
+        let fb = renderer.framebuffer();
+        let bg = Canvas::rgba_u32(fb)[0];
+        let w = fb.width as usize;
+        let mut min = usize::MAX;
+        let mut max = 0;
+        for y in 0..fb.height as usize {
+            for x in 0..w {
+                if fb.rgba_u32()[y * w + x] != bg {
+                    min = min.min(x);
+                    max = max.max(x);
+                }
+            }
+        }
+        assert_ne!(min, usize::MAX, "text must produce ink");
+        (min, max)
+    }
+
+    #[test]
+    fn text_wider_than_screen_is_shrunk_to_fit() {
+        let wide = "Press any key to pair: iPhone van Bas with a long name | 459608";
+        for width in [240, 480, 800] {
+            let (min, max) = ink_columns(width, wide);
+            assert!(min >= 1, "text starts outside left edge on {width}px screen: {min}");
+            assert!(
+                max + 1 < width as usize,
+                "text runs past right edge on {width}px screen: {max}"
+            );
+            let max_ink = (width as f32 * TEXT_MAX_SCREEN_FRACTION).ceil() as usize + 2;
+            assert!(
+                max - min + 1 <= max_ink,
+                "ink width {} exceeds {} on {width}px screen",
+                max - min + 1,
+                max_ink
+            );
+        }
+    }
+
+    #[test]
+    fn text_that_fits_keeps_its_size() {
+        let small = "Hi";
+        let (min_800, max_800) = ink_columns(800, small);
+        let (min_1600, max_1600) = ink_columns(1600, small);
+        assert_eq!(max_800 - min_800, max_1600 - min_1600);
+        assert!(max_800 - min_800 < 200);
+    }
 }

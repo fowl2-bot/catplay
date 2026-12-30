@@ -53,10 +53,15 @@ impl UiState {
         if let Self::NativePairing { device, pin, .. } = self {
             return native_pairing_ops(device, *pin, width, height, dpi);
         }
+        if let Self::Pairing { device, pin } = self {
+            return pairing_ops(device, pin, width, height, dpi);
+        }
         let mut ops = ASSET_OPS.to_vec();
         ops.extend_from_slice(&match self {
             UiState::Hidden => vec![],
-            UiState::NativeDashboard(_) | UiState::NativePairing { .. } => unreachable!("handled above"),
+            UiState::NativeDashboard(_) | UiState::NativePairing { .. } | UiState::Pairing { .. } => {
+                unreachable!("handled above")
+            }
             UiState::WaitingForConnection => vec![
                 RenderOp::SetBackground { rgba: BG_COLOR },
                 RenderOp::BlitAsset {
@@ -101,36 +106,6 @@ impl UiState {
                 },
                 RenderOp::DrawText {
                     text: format!("Connecting to device: {device}{}", ".".repeat(ticks % 3 + 1)),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.8),
-                        w: Unit::Dp(700.0),
-                        h: Unit::Dp(0.0),
-                        anchor: Anchor::BaselineCenter,
-                    },
-                    align: TextAlign::Center,
-                    font_id: "font".into(),
-                    font_size_pt: 30.0,
-                    color: 0xFFFFFFFF,
-                },
-                RenderOp::ReleaseAsset { id: "logo".into() },
-                RenderOp::ReleaseFont { id: "font".into() },
-            ],
-
-            UiState::Pairing { device, pin } => vec![
-                RenderOp::SetBackground { rgba: BG_COLOR },
-                RenderOp::BlitAsset {
-                    id: "logo".into(),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.5),
-                        w: Unit::Dp(300.0),
-                        h: Unit::Dp(300.0),
-                        anchor: Anchor::Center,
-                    },
-                },
-                RenderOp::DrawText {
-                    text: format!("Press any key to pair: {device} | {pin}"),
                     rect: UiRect {
                         x: Unit::Percent(0.5),
                         y: Unit::Percent(0.8),
@@ -297,6 +272,59 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
     });
 }
 
+fn pairing_ops(device: &str, pin: &str, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    let mut ops = ASSET_OPS.to_vec();
+    ops.push(RenderOp::SetBackground { rgba: BG_COLOR });
+    if !dpi.is_finite() || dpi <= 0.0 || width <= 0 || height <= 0 {
+        return ops;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let logo = (h * 0.38).min(w * 0.38);
+    ops.push(RenderOp::BlitAsset {
+        id: "logo".into(),
+        rect: UiRect {
+            x: Unit::Px(w * 0.5),
+            y: Unit::Px(h * 0.29),
+            w: Unit::Px(logo),
+            h: Unit::Px(logo),
+            anchor: Anchor::Center,
+        },
+    });
+
+    let pin_line = if !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit()) {
+        format!("PIN: {pin}")
+    } else {
+        pin.to_owned()
+    };
+    let lines = ["Press any key to pair:", device, pin_line.as_str()];
+    let px = (h * 0.074).clamp(12.0, 64.0);
+    let font_size_pt = px * 72.0 / dpi;
+    let line_step = h * 0.108;
+    let first_y = h * 0.63;
+    for (index, text) in lines.into_iter().enumerate() {
+        if text.is_empty() {
+            continue;
+        }
+        ops.push(RenderOp::DrawText {
+            text: text.to_owned(),
+            rect: UiRect {
+                x: Unit::Px(w * 0.5),
+                y: Unit::Px(first_y + line_step * index as f32),
+                w: Unit::Px(w * 0.9),
+                h: Unit::Px(0.0),
+                anchor: Anchor::BaselineCenter,
+            },
+            align: TextAlign::Center,
+            font_id: "font".into(),
+            font_size_pt,
+            color: 0xFFFFFFFF,
+        });
+    }
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
+}
+
 fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::{
         controller::PAIR_CONFIRM,
@@ -429,6 +457,34 @@ mod native_dashboard_visual_tests {
                 };
                 let i = (y * 4 + x) * 4;
                 assert_eq!(&pixels[i..i + 4], &expected);
+            }
+        }
+    }
+    #[test]
+    fn pairing_prompt_wraps_and_stays_on_screen() {
+        let state = UiState::Pairing {
+            device: "iPhone van Bas with a long device name".into(),
+            pin: "459608".into(),
+        };
+        for (w, h, dpi) in [(800, 480, 160.0), (320, 240, 160.0), (1920, 720, 168.0)] {
+            let ops = state.as_ops(w, h, dpi);
+            let texts: Vec<String> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    RenderOp::DrawText { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, ["Press any key to pair:", "iPhone van Bas with a long device name", "PIN: 459608"]);
+
+            let mut renderer = Renderer::new(w, h, dpi);
+            renderer.execute(&ops).unwrap();
+            let fb = renderer.framebuffer();
+            let bg = fb.rgba_u32()[0];
+            let width = fb.width as usize;
+            for y in 0..fb.height as usize {
+                assert_eq!(fb.rgba_u32()[y * width], bg, "left edge clipped at y={y} on {w}x{h}");
+                assert_eq!(fb.rgba_u32()[y * width + width - 1], bg, "right edge clipped at y={y} on {w}x{h}");
             }
         }
     }
