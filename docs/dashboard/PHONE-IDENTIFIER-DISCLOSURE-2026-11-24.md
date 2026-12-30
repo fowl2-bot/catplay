@@ -85,18 +85,17 @@ provided. A 503 displays “unavailable,” never its raw error body.
 
 ## Acceptance and remaining work
 
-- **96 Node tests** pass across the dashboard suite, including 13 dedicated
-  disclosure tests: no default request, explicit Show now, remembered choice
-  across visits, Hide, malformed or oversized JSON,
+- **14 dedicated Node tests** in `phone-identifiers.test.cjs` cover: no default
+  request, explicit Show now, Hide, malformed or oversized JSON,
   invalid Unicode/MAC/device IDs, 60s expiry, disconnect/hidden tab,
-  in-flight abort/race and inert rendering.
+  in-flight abort/race, inert rendering, and no storage, logging or export
+  of identifiers. There is no remembered choice across visits.
 - **2 Vitest** tests and Vite+ strict lint/type/format pass; five negative
   asset-integrity tests and precompressed SHA identity checks pass.
-- Compiled production Chromium at **320×694, 390×844 and 1280×800** passes
-  synthetic 503/200, inert HTML-like names, no default disclosure, explicit
-  hide, and no new unexpected external URLs or horizontal overflow.
-- One static HTML plus hashed JS, **105,844 bytes raw / 26,225 Brotli-11 /
-  30,161 gzip-9 bytes**. No framework, fonts, remote dependencies or
+- The compiled-browser smoke (Chromium) was not re-run for this revision
+  because Playwright is unavailable in the build environment.
+- Static HTML plus hashed JS, 114,294 bytes raw / 27,808 Brotli-11 /
+  32,186 gzip-9 bytes. No framework, fonts, remote dependencies or
   browser persistence of identity payloads.
 
 The backend source owner must separately verify that any legitimate
