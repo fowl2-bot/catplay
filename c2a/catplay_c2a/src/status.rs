@@ -550,6 +550,12 @@ impl AudioStatusHandle {
     pub(crate) fn configured(&self, rate: u32, channels: u32) {
         self.update(|v| v.configured(rate, channels));
     }
+    pub(crate) fn configured_target(&self, rate: u32, channels: u32, buffer_ms: u32) {
+        self.update(|v| {
+            v.configured(rate, channels);
+            v.set_buffer_target(buffer_ms);
+        });
+    }
     pub(crate) fn configured_input(&self, duplex: bool) {
         self.update(|v| v.configured_input(duplex));
     }

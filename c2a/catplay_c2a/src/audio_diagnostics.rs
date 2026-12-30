@@ -105,6 +105,12 @@ impl AudioDiagnosticsV1 {
         }
     }
 
+    /// The PCM latency requested by the audio proxy for the car SETUP. This is
+    /// a configured target, not a measured end-to-end buffer occupancy.
+    pub(crate) fn set_buffer_target(&mut self, buffer_ms: u32) {
+        self.buffer_ms = (1..=2000).contains(&buffer_ms).then_some(buffer_ms);
+    }
+
     pub(crate) fn started(&mut self) {
         if self.output_route == "headunit" {
             self.stream = "active";
@@ -139,6 +145,12 @@ mod tests {
         }
         assert_eq!(json["input_route"], "unknown");
         assert_eq!(json["ducking"], "unknown");
+        audio.set_buffer_target(32);
+        assert_eq!(audio.buffer_ms, Some(32));
+        audio.set_buffer_target(0);
+        assert_eq!(audio.buffer_ms, None);
+        audio.set_buffer_target(2001);
+        assert_eq!(audio.buffer_ms, None);
         assert!(json.get("device_id").is_none());
         audio.paused();
         assert_eq!(audio.stream, "stopped");

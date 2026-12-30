@@ -180,7 +180,11 @@ impl AudioProxyUtil {
         // Car SETUP succeeded; this is now a real negotiated output route,
         // but playback remains "starting" until AudioPlayerEvent::Start.
         if let Some(status) = audio_observer.as_ref() {
-            status.configured(pcm_format.sample_rate, pcm_format.channels_per_frame);
+            status.configured_target(
+                pcm_format.sample_rate,
+                pcm_format.channels_per_frame,
+                u32::try_from(pcm_latency.as_millis()).unwrap_or(0),
+            );
             status.configured_input(duplex);
         }
         info!(
