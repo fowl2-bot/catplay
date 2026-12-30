@@ -1,27 +1,88 @@
-/* Explicit, redacted client-side support export. This has no automatic
- * network activity, storage, backend write, raw log, or external upload. */
+/* Explicit client-side diagnostics export. This has no automatic network
+ * activity, storage, backend write, or external upload. */
 (function (root) {
   'use strict';
-  const { responseNow } = typeof module !== 'undefined' && module.exports
-    ? require('./device-response.js') : root.CatPlayDeviceResponse;
-  const STATUS_URL = '/api/v1/status';
-  const SYSTEM_URL = '/api/v1/diagnostics/system';
-  const HEADUNIT_URL = '/api/v1/diagnostics/headunit';
+  const node = typeof module !== 'undefined' && module.exports;
+  const { responseNow } = node ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const MAX_BYTES = 16384;
-  function makeReport(raw, now = Date.now(), apis = {
-    status: root.CatPlayStatus, diagnostics: root.CatPlayDiagnostics,
-  }, generatedAt = now) {
+  const MAX_LOG_BYTES = 1024 * 1024;
+  const MAX_LOG_LINES = 1024;
+  const MAX_LOG_LINE = 512;
+  function moduleApi(file, name) {
+    if (typeof module !== 'undefined' && module.exports) {
+      try { return require(file); } catch { return null; }
+    }
+    return root[name] || null;
+  }
+  const REQUESTS = [
+    ['status', '/api/v1/status', MAX_BYTES],
+    ['system', '/api/v1/diagnostics/system', MAX_BYTES],
+    ['headunit', '/api/v1/diagnostics/headunit', MAX_BYTES],
+    ['audio', '/api/v1/diagnostics/audio', MAX_BYTES],
+    ['audio_pipeline', '/api/v1/diagnostics/audio/pipeline', MAX_BYTES],
+    ['usb', '/api/v1/diagnostics/usb', MAX_BYTES],
+    ['health', '/api/v1/diagnostics/health', MAX_BYTES],
+    ['recovery', '/api/v1/diagnostics/recovery', MAX_BYTES],
+    ['phones', '/api/v1/phones', MAX_BYTES],
+    ['wifi', '/api/v1/diagnostics/wifi', MAX_BYTES],
+    ['firmware', '/api/v1/firmware', MAX_BYTES],
+    ['events', '/api/v1/events', MAX_BYTES],
+    ['logs', '/api/v1/diagnostics/logs', MAX_LOG_BYTES],
+    ['actions', '/api/v1/actions', 2048],
+  ];
+  const fail = () => { throw new Error('Invalid diagnostics response'); };
+  function parse(raw) {
+    if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > MAX_LOG_BYTES) fail();
+    try { return JSON.parse(raw); } catch { fail(); }
+  }
+  function shape(value, keys) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        Object.keys(value).length !== keys.length || keys.some((key) => !Object.hasOwn(value, key))) fail();
+  }
+  function timestamp(value, now, maxAge = 60000) {
+    if (typeof value !== 'string' || value.length > 35 ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) fail();
+    const at = Date.parse(value);
+    const age = now - at;
+    if (!Number.isFinite(at) || age < -5000 || age > maxAge) fail();
+    return at;
+  }
+  function validateLogs(raw, now) {
+    const d = parse(raw);
+    shape(d, ['schema_version', 'sampled_at', 'catplay', 'dmesg']);
+    if (d.schema_version !== 1) fail();
+    timestamp(d.sampled_at, now);
+    for (const name of ['catplay', 'dmesg']) {
+      const stream = d[name];
+      shape(stream, ['truncated', 'lines']);
+      if (typeof stream.truncated !== 'boolean' || !Array.isArray(stream.lines) ||
+          stream.lines.length > MAX_LOG_LINES) fail();
+      for (const line of stream.lines) {
+        if (typeof line !== 'string' || new TextEncoder().encode(line).length > MAX_LOG_LINE ||
+            !/^[\t\x20-\x7e]*$/.test(line)) fail();
+      }
+    }
+    return { sampled_at: d.sampled_at, catplay: d.catplay, dmesg: d.dmesg };
+  }
+  function makeReport(raw, now = Date.now(), apis = null, generatedAt = now) {
+    const statusApi = apis?.status || moduleApi('./viewer.js', 'CatPlayStatus');
+    const diagnostics = apis?.diagnostics || moduleApi('./diagnostics.js', 'CatPlayDiagnostics');
+    const deep = apis?.deepTools || moduleApi('./deep-tools.js', 'CatPlayDeepTools');
+    const features = apis?.deviceFeatures || moduleApi('./device-features.js', 'CatPlayDeviceFeatures');
+    const pipeline = apis?.audioPipeline || moduleApi('./audio-pipeline.js', 'CatPlayAudioPipeline');
+    const events = apis?.deviceEvents || moduleApi('./device-events.js', 'CatPlayEventFeed');
+    const actions = apis?.quickActions || moduleApi('./quick-actions.js', 'CatPlayQuickActions');
     const report = {
       report_version: 1,
       generated_at: new Date(generatedAt).toISOString(),
-      description: 'User-initiated, redacted CatPlay device diagnostics. Missing sections were unavailable or stale.',
-      status: null,
-      system: null,
-      headunit: null,
+      description: 'User-initiated CatPlay device diagnostics. Missing sections were unavailable or stale.',
+      status: null, system: null, headunit: null, audio: null, audio_pipeline: null,
+      usb: null, health: null, recovery: null, phones: null, wifi: null,
+      firmware: null, events: null, logs: null, actions: null,
     };
     try {
-      const d = apis.status.validateSnapshot(raw.status);
-      if (apis.status.buildModel(d, now).freshness === 'fresh') report.status = {
+      const d = statusApi.validateSnapshot(raw.status);
+      if (statusApi.buildModel(d, now).freshness === 'fresh') report.status = {
         captured_at: d.captured_at,
         engine: d.source.availability,
         links: { car_usb: d.links.car_usb, phone_session: d.links.phone_session, bluetooth: d.links.bluetooth, wifi: d.links.wifi },
@@ -32,7 +93,7 @@
       };
     } catch { /* Unavailable or invalid fields are omitted, never exported raw. */ }
     try {
-      const d = apis.diagnostics.validateSystem(raw.system);
+      const d = diagnostics.validateSystem(raw.system);
       const age = now - Date.parse(d.sampled_at);
       if (age >= -5000 && age <= 60000) report.system = {
         sampled_at: d.sampled_at,
@@ -44,19 +105,49 @@
       };
     } catch { /* Preserve explicit missing, not raw errors. */ }
     try {
-      const d = apis.diagnostics.validateHeadunit(raw.headunit);
+      const d = diagnostics.validateHeadunit(raw.headunit);
       const age = now - Date.parse(d.car_observed_at);
       if (age >= -5000 && age <= 60000) report.headunit = {
         observed_at: d.car_observed_at,
         hid_devices_count: d.hid_devices_count,
         displays_count: d.displays.length,
+        displays: d.displays,
         car_enabled: { ...d.car_enabled },
         phone_negotiated: d.phone_negotiated === null ? null : { ...d.phone_negotiated },
       };
     } catch { /* Some firmware images do not expose this endpoint. */ }
+    const include = (key, fn) => {
+      if (raw[key] === null || raw[key] === undefined) return;
+      try { report[key] = fn(raw[key]); } catch { report[key] = null; }
+    };
+    include('audio', (v) => {
+      const d = deep.validateAudio(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('audio_pipeline', (v) => pipeline.validate(v, now));
+    include('usb', (v) => {
+      const d = deep.validateUsb(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('health', (v) => {
+      const d = deep.validateHealth(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('recovery', (v) => {
+      const d = deep.validateRecovery(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('phones', (v) => {
+      const d = deep.validatePhones(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('wifi', (v) => {
+      const d = features.validateWifi(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('firmware', (v) => {
+      const d = features.validateFirmware(v); timestamp(d.sampled_at, now); return d;
+    });
+    include('events', (v) => events.validate(v));
+    include('logs', (v) => validateLogs(v, now));
+    include('actions', (v) => actions.validate(v));
     return report;
   }
-  async function get(url, transport, clock) {
+  async function get(url, transport, clock, maxBytes = MAX_BYTES) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
@@ -65,7 +156,7 @@
       });
       if (!response.ok) return null;
       const text = await response.text();
-      if (new TextEncoder().encode(text).length > MAX_BYTES) return null;
+      if (new TextEncoder().encode(text).length > maxBytes) return null;
       return { raw: text, now: responseNow(response, clock) };
     } catch { return null; }
     finally { clearTimeout(timeout); }
@@ -93,21 +184,20 @@
       button.disabled = true;
       message.textContent = 'Gathering available diagnostics…';
       try {
-        const [status, system, headunit] = await Promise.all([
-          get(STATUS_URL, transport, clock), get(SYSTEM_URL, transport, clock), get(HEADUNIT_URL, transport, clock),
-        ]);
-        const responses = [status, system, headunit].filter(Boolean);
+        const results = await Promise.all(REQUESTS.map(([, url, max]) => get(url, transport, clock, max)));
+        const raw = {};
+        const responses = [];
+        results.forEach((result, index) => {
+          raw[REQUESTS[index][0]] = result?.raw ?? null;
+          if (result) responses.push(result);
+        });
         const wallNow = clock();
         const deviceNow = responses.length ? responses[0].now : wallNow;
-        const report = makeReport({
-          status: status?.raw ?? null,
-          system: system?.raw ?? null,
-          headunit: headunit?.raw ?? null,
-        }, deviceNow, undefined, wallNow);
+        const report = makeReport(raw, deviceNow, null, wallNow);
         const json = JSON.stringify(report, null, 2) + '\n';
         const date = new Date(wallNow).toISOString().slice(0, 10);
         deliver(doc, json, `catplay-support-${date}.json`);
-        message.textContent = 'Redacted report downloaded. Review it before sharing.';
+        message.textContent = 'Diagnostics report downloaded. Review it before sharing.';
       } catch {
         message.textContent = 'Unable to export on this browser. No data was sent elsewhere.';
       } finally {
@@ -118,7 +208,7 @@
     button.addEventListener('click', () => { void exportReport(); });
     return { exportReport };
   }
-  const api = { makeReport, init };
+  const api = { makeReport, validateLogs, init };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlaySupport = api;
   if (typeof document !== 'undefined' && document.getElementById('downloadReport')) init(document);

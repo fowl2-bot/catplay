@@ -37,7 +37,7 @@ test('invalid or stale input never gets copied into export', () => {
   report = makeReport({ status: JSON.stringify(raw), system: null, headunit: null }, now, apis);
   assert.equal(report.status, null);
 });
-test('export is explicit and performs only three fixed same-origin GETs', async () => {
+test('export is explicit and performs only fixed same-origin diagnostic GETs', async () => {
   const listeners = new Map(), calls = [], downloaded = [];
   const button = { disabled: false, addEventListener: (event, callback) => listeners.set(event, callback) };
   const message = { textContent: '' };
@@ -48,12 +48,18 @@ test('export is explicit and performs only three fixed same-origin GETs', async 
   assert.equal(calls.length, 0, 'no background fetch or telemetry');
   await listeners.get('click')();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map(([url]) => url), ['/api/v1/status', '/api/v1/diagnostics/system', '/api/v1/diagnostics/headunit']);
+  assert.deepEqual(calls.map(([url]) => url), [
+    '/api/v1/status', '/api/v1/diagnostics/system', '/api/v1/diagnostics/headunit',
+    '/api/v1/diagnostics/audio', '/api/v1/diagnostics/audio/pipeline', '/api/v1/diagnostics/usb',
+    '/api/v1/diagnostics/health', '/api/v1/diagnostics/recovery', '/api/v1/phones',
+    '/api/v1/diagnostics/wifi', '/api/v1/firmware', '/api/v1/events',
+    '/api/v1/diagnostics/logs', '/api/v1/actions',
+  ]);
   assert.ok(calls.every(([, options]) => options.method === 'GET' && options.credentials === 'same-origin' && options.redirect === 'error'));
   assert.equal(downloaded.length, 1);
   assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');
   assert.equal(button.disabled, false);
-  assert.match(message.textContent, /Redacted report downloaded/);
+  assert.match(message.textContent, /Diagnostics report downloaded/);
 });
 
 test('epoch device timestamps stay fresh against response Date while report wall time stays the browser clock', async () => {
@@ -76,4 +82,98 @@ test('epoch device timestamps stay fresh against response Date while report wall
   assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');
   assert.notEqual(downloaded[0][0].status, null);
   assert.equal(downloaded[0][0].generated_at, '2026-11-23T08:00:05.000Z');
+});
+
+
+test('export includes validated diagnostics sections and bounded log tails', async () => {
+  const listeners = new Map(), downloaded = [], calls = [];
+  const button = { disabled: false, addEventListener: (event, callback) => listeners.set(event, callback) };
+  const message = { textContent: '' };
+  const doc = { getElementById: (id) => id === 'downloadReport' ? button : message };
+  const stamp = '2026-11-23T08:00:00Z';
+  const fixtures = {
+    '/api/v1/status': valid(),
+    '/api/v1/diagnostics/system': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, mem_total_bytes: 536870912,
+      mem_available_bytes: 268435456, swap_total_bytes: 0, swap_free_bytes: 0,
+      process_rss_bytes: 31457280, process_rss_peak_bytes: 33554432,
+      uptime_seconds: 180, load_1: 0.3, load_5: 0.5, load_15: 1.0,
+    }),
+    '/api/v1/diagnostics/headunit': JSON.stringify({
+      schema_version: 1, car_observed_at: stamp, displays: [], displays_truncated: false,
+      hid_devices_count: 3, hid_devices_truncated: false,
+      car_enabled: { alt_screen: false, hevc: false, view_areas: false,
+        corner_masks: false, vehicle_state_protocol: false, session_management: false },
+      phone_negotiated: { alt_screen: false, hevc: false, view_areas: false,
+        corner_masks: false, vehicle_state_protocol: false, session_management: false },
+    }),
+    '/api/v1/diagnostics/audio': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, stream: 'active', output_route: 'headunit',
+      input_route: 'headunit', ducking: 'inactive', sample_rate_hz: 48000, channels: 2,
+      buffer_ms: 32, underruns: 0, overruns: 0,
+    }),
+    '/api/v1/diagnostics/audio/pipeline': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, sample_rate_hz: 48000, channels: 2,
+      source_queued_ms: 0, output_queued_ms: 0, source_capacity_ms: 100,
+      output_capacity_ms: 100, source_overflow_samples: 0, output_overflow_samples: 0,
+      transferred_timeline_samples: 4096, transfer_ready: true,
+    }),
+    '/api/v1/diagnostics/usb': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, role: 'device', enumeration: 'configured',
+      speed: 'high', vbus_present: true, advertised_ma: 500, resets: 0,
+      disconnects: 0, protocol_errors: 0, last_failure: 'none',
+    }),
+    '/api/v1/diagnostics/health': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, uptime_seconds: 180,
+      soc_temp_mc: null, service_restarts: null, last_boot_reason: 'unknown',
+      watchdog: 'unknown', brownouts: null,
+    }),
+    '/api/v1/diagnostics/recovery': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, boot_medium: 'nand',
+      active_slot: 'unknown', fallback_slot: 'unknown', image_integrity: 'unknown',
+      recovery_tested: 'unknown', fallback_available: null, last_boot: 'unknown',
+    }),
+    '/api/v1/phones': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, session: 'connected',
+      slots: [{ slot: 1, state: 'connected', priority: null, can_select: false }],
+    }),
+    '/api/v1/diagnostics/wifi': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, state: 'connected', mode: 'ap', channel: 44,
+      frequency_mhz: 5220, signal_dbm: null, client_count: null, tx_retries: null, disconnects: null,
+    }),
+    '/api/v1/firmware': JSON.stringify({
+      schema_version: 1, sampled_at: stamp, firmware_version: 'c2a-1.0',
+      kernel_release: '7.2.13-c2a', rootfs_version: 'erofs-1.0', build_id: '1.0',
+      storage_total_bytes: 1000, storage_free_bytes: 500, update_state: 'unknown',
+    }),
+    '/api/v1/events': JSON.stringify({
+      schema_version: 1, truncated: false,
+      events: [{ seq: 1, uptime_ms: 1000, source: 'usb', state: 'connected', reason: 'none' }],
+    }),
+    '/api/v1/diagnostics/logs': JSON.stringify({
+      schema_version: 1, sampled_at: stamp,
+      catplay: { truncated: false, lines: ['[0.1s INFO audio negotiation: test]'] },
+      dmesg: { truncated: false, lines: ['Linux version 7.2.13-c2a'] },
+    }),
+    '/api/v1/actions': JSON.stringify({ schema_version: 1, available: [] }),
+  };
+  const network = async (url, options) => {
+    calls.push([url, options]);
+    const body = fixtures[url];
+    return body === undefined ? { ok: false, status: 404, text: async () => '' } :
+      { ok: true, status: 200, text: async () => body };
+  };
+  init(doc, network, async (_doc, text, filename) => downloaded.push([JSON.parse(text), filename]), () => now);
+  await listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(downloaded.length, 1);
+  const report = downloaded[0][0];
+  for (const key of ['status', 'system', 'headunit', 'audio', 'audio_pipeline', 'usb', 'health',
+    'recovery', 'phones', 'wifi', 'firmware', 'events', 'logs', 'actions']) {
+    assert.notEqual(report[key], null, key);
+  }
+  assert.equal(report.audio.sample_rate_hz, 48000);
+  assert.equal(report.logs.catplay.lines[0], '[0.1s INFO audio negotiation: test]');
+  assert.equal(report.logs.dmesg.lines[0], 'Linux version 7.2.13-c2a');
+  assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');
 });

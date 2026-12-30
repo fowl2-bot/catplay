@@ -494,7 +494,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert export["report_version"] == 1 and export["status"]["engine"] == "available"
         assert export["system"] is None and export["headunit"] is None
         assert all(key not in json.dumps(export) for key in ("board_id", "revisions", "secret_not_for_dom"))
-        page.locator("#supportMessage").get_by_text("Redacted report downloaded", exact=False).wait_for()
+        page.locator("#supportMessage").get_by_text("Diagnostics report downloaded", exact=False).wait_for()
         # Explicit settings demo. No write occurs on filtering or on a first
         # Reload click with unsaved edits. Only selecting Save issues one PUT.
         settings_mode[0] = "editable"
