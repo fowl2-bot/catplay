@@ -53,7 +53,7 @@ test('export is explicit and performs only fixed same-origin diagnostic GETs', a
     '/api/v1/diagnostics/audio', '/api/v1/diagnostics/audio/pipeline', '/api/v1/diagnostics/usb',
     '/api/v1/diagnostics/health', '/api/v1/diagnostics/recovery', '/api/v1/phones',
     '/api/v1/diagnostics/wifi', '/api/v1/firmware', '/api/v1/events',
-    '/api/v1/diagnostics/logs', '/api/v1/actions',
+    '/api/v1/diagnostics/logs',
   ]);
   assert.ok(calls.every(([, options]) => options.method === 'GET' && options.credentials === 'same-origin' && options.redirect === 'error'));
   assert.equal(downloaded.length, 1);
@@ -169,7 +169,7 @@ test('export includes validated diagnostics sections and bounded log tails', asy
   assert.equal(downloaded.length, 1);
   const report = downloaded[0][0];
   for (const key of ['status', 'system', 'headunit', 'audio', 'audio_pipeline', 'usb', 'health',
-    'recovery', 'phones', 'wifi', 'firmware', 'events', 'logs', 'actions']) {
+    'recovery', 'phones', 'wifi', 'firmware', 'events', 'logs']) {
     assert.notEqual(report[key], null, key);
   }
   assert.equal(report.audio.sample_rate_hz, 48000);

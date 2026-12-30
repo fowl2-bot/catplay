@@ -42,7 +42,6 @@ test('firmware and Wi-Fi always display actual status-v1 fields or Unknown',()=>
   const doc=fakeDoc();const data=JSON.parse(fs.readFileSync(path.join(__dirname,'sample-status-v1.json'),'utf8'));
   status(data,doc);
   assert.equal(doc.getElementById('firmwareEngine').textContent,data.revisions.engine || 'Unknown');
-  assert.equal(doc.getElementById('firmwareVersion').textContent,data.revisions.firmware || 'Unknown');
   assert.equal(doc.getElementById('wifiLinkState').textContent,data.links.wifi);
   status(null,doc);
   assert.equal(doc.getElementById('wifiLinkState').textContent,'Unknown');
@@ -56,10 +55,15 @@ test('optional Wi-Fi and firmware GETs render only fresh data and clear on failu
   assert.deepEqual(seen.map(x=>x[0]),['/api/v1/diagnostics/wifi','/api/v1/firmware']);
   assert.ok(seen.every(x=>x[1]==='GET'&&x[2]==='same-origin'&&x[3]==='error'));
   assert.match(doc.getElementById('wifiDetailsMessage').textContent,/Observed/);
+  assert.equal(doc.getElementById('wifiDetails').children.length,5);
   assert.equal(doc.getElementById('wifiDetails').children[2].children[1].textContent,'36');
-  assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/observed/);
+  assert.ok(!doc.getElementById('wifiDetails').children.some((row)=>row.children[0].textContent.includes('signal')));
+  assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/Observed device build and storage/);
+  assert.equal(doc.getElementById('firmwareDetails').children.length,4);
   assert.equal(doc.getElementById('firmwareDetails').children[1].children[1].textContent,'5.4.0');
   assert.equal(doc.getElementById('firmwareDetails').children[0].children[1].textContent,'v1.0');
+  assert.deepEqual(doc.getElementById('firmwareDetails').children.map((row)=>row.children[0].textContent),
+    ['Firmware version','Kernel','Storage capacity','Storage available']);
   for (const outcome of [404, 503, 'stale']) {
     mode=outcome==='stale'?200:outcome;
     if (outcome==='stale') current+=61000;

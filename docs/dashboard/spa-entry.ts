@@ -8,11 +8,9 @@ import "./device-response.js";
 import "./device-events.js";
 import "./device-features.js";
 import "./support.js";
-import "./quick-actions.js";
 
 import "./deep-tools.js";
 import "./wifi-history.js";
-import "./phone-identifiers.js";
 import "./audio-pipeline.js";
 import "./diagnostics.js";
 import "./admin.js";

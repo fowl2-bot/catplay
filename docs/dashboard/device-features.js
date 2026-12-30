@@ -64,7 +64,6 @@
   function status(snapshot, doc) {
     text(doc,'wifiLinkState', snapshot?.links.wifi || 'Unknown');
     text(doc,'firmwareEngine', snapshot?.revisions.engine || null);
-    text(doc,'firmwareVersion', snapshot?.revisions.firmware || null);
     text(doc,'firmwareSoc', snapshot?.platform.soc || null);
     text(doc,'firmwareRam', formatBytes(snapshot?.platform.ram_bytes));
   }
@@ -108,9 +107,7 @@
         const labels = [
           ['Mode', d.mode.toUpperCase()], ['Observed state', d.state],
           ['Channel', d.channel], ['Frequency', d.frequency_mhz === null ? null : `${d.frequency_mhz} MHz`],
-          ['Received signal (station only)', d.signal_dbm === null ? null : `${d.signal_dbm} dBm`],
-          ['Connected clients', d.client_count], ['TX retries (cumulative)', d.tx_retries],
-          ['Disconnects (cumulative)', d.disconnects],
+          ['Connected clients', d.client_count],
         ];
         area.replaceChildren();
         for (const [name, value] of labels) {
@@ -120,7 +117,7 @@
           row.append(label, field); area.append(row);
         }
         root.CatPlayRadioHistorySession?.record(d);
-        text(doc,'wifiDetailsMessage','Observed radio diagnostics; counters are cumulative, not interference measurements.');
+        text(doc,'wifiDetailsMessage','Observed radio diagnostics; client count comes from hostapd STATUS when available.');
         wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearWifi(unavailable('Detailed radio measurements', error));
@@ -136,11 +133,9 @@
         const sampledAt = timestamp(d.sampled_at);
         requireFresh(sampledAt, now);
         const items = [
-          ['Reported image version',d.firmware_version], ['Kernel',d.kernel_release],
-          ['Root filesystem',d.rootfs_version],['Build',d.build_id],
+          ['Firmware version',d.firmware_version],['Kernel',d.kernel_release],
           ['Storage capacity',formatBytes(d.storage_total_bytes)],
           ['Storage available',formatBytes(d.storage_free_bytes)],
-          ['Update state',d.update_state === 'unknown' ? null : d.update_state],
         ];
         area.replaceChildren();
         for (const [name, value] of items) {
@@ -149,8 +144,8 @@
           const field = doc.createElement('span');field.className = 'value';field.textContent = value === null ? 'Unknown' : value;
           row.append(label,field);area.append(row);
         }
-        text(doc,'firmwareDetailsMessage','Optional device build information observed.');
-        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build, storage and update details expired. Refresh to retry.'), 60000, now);
+        text(doc,'firmwareDetailsMessage','Observed device build and storage metadata.');
+        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build and storage details expired. Refresh to retry.'), 60000, now);
       } catch (error) {
         clearFirmware(unavailable('Build, storage and update details', error));
       } finally { busyFirmware = false; }

@@ -98,16 +98,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         diagnostics_mode = ["unavailable"]
         wifi_mode = ["unavailable"]
         firmware_mode = ["unavailable"]
-        actions_mode = ["unavailable"]
         events_mode = ["unavailable"]
         deep_mode = ["unavailable"]
-        deep_writes = []
-        identifier_mode = ['unavailable']
-        identifier_requests = []
         pipeline_mode=['unavailable']
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
-        action_writes = []
         writes = []
         ssh_setting = {"name": "ssh_enabled", "type": "bool", "value": "true"}
         demo_properties = [
@@ -132,34 +127,6 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.post_data in ("true", "false")
                 ssh_setting["value"] = request.post_data
                 route.fulfill(status=200, content_type="text/plain", body=ssh_setting["value"])
-            elif request.method == "POST" and path == "/api/v1/actions/reconnect-phone" and actions_mode[0] == "advertised":
-                assert request.headers.get('content-type') == 'application/json'
-                assert request.headers.get('x-catplay-action') == '1'
-                assert request.post_data == '{"confirm":true}'
-                action_writes.append(path)
-                route.fulfill(status=202, content_type='application/json', body='{"accepted":true}')
-            elif request.method == "POST" and path == "/api/v1/phones/identifiers":
-                assert request.headers.get('content-type') == 'application/json'
-                assert request.headers.get('x-catplay-action') == '1'
-                assert request.post_data == '{"confirm":true}'
-                identifier_requests.append(path)
-                if identifier_mode[0] == 'fresh':
-                    sample = {
-                        'schema_version':1,
-                        'sampled_at':datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z'),
-                        'phones':[{'slot':2,'name':'Sample <img src=x onerror=alert(1)>',
-                            'model':'Synthetic Test Phone','bluetooth_mac':'00:11:22:AA:bb:CC',
-                            'wifi_mac':None,'device_id':'synthetic-local.2'}],
-                    }
-                    route.fulfill(status=200,content_type='application/json',body=json.dumps(sample))
-                else:
-                    route.fulfill(status=503,content_type='application/json',body='{ "secret_failure":"never echo" }')
-            elif request.method == "POST" and path == "/api/v1/phones/select" and deep_mode[0] == "fresh":
-                assert request.headers.get('content-type') == 'application/json'
-                assert request.headers.get('x-catplay-action') == '1'
-                assert json.loads(request.post_data) == {"slot":2,"confirm":True}
-                deep_writes.append(path)
-                route.fulfill(status=202,content_type='application/json',body='{"accepted":true}')
             elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
@@ -224,18 +191,13 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='application/json',body='{"error":"unavailable"}')
-            elif path == "/api/v1/actions":
-                if actions_mode[0] == "advertised":
-                    route.fulfill(status=200, content_type='application/json', body='{"schema_version":1,"available":["reconnect-phone"]}')
-                else:
-                    route.fulfill(status=404, content_type='application/json', body='{"error":"unavailable"}')
             elif path == "/api/v1/diagnostics/wifi":
                 if wifi_mode[0] == "fresh":
                     timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
                     wifi_samples[0] += 1
                     data = {"schema_version":1,"sampled_at":timestamp,"state":"connected","mode":"ap",
                         "channel":36,"frequency_mhz":5180,"signal_dbm":None,"client_count":1,
-                        "tx_retries":10 + wifi_samples[0] * 3,"disconnects":0}
+                        "tx_retries":None,"disconnects":None}
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='text/plain',body='unavailable')
@@ -292,17 +254,13 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#systemDiagnosticsMessage')?.textContent.includes('System diagnostics unavailable (503)')", timeout=7000)
         page.wait_for_function("() => document.querySelector('#headunitDiagnosticsMessage')?.textContent.includes('unavailable')", timeout=7000)
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
-        assert identifier_requests == [], 'default page and status must never request phone identities'
-        assert page.locator('#phoneIdentifiersData').is_hidden()
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
+        assert page.locator('#actions').count() == 0, "unsupported quick actions section must be absent"
+        assert page.locator('#phoneIdentityDisclosure').count() == 0, "unsupported identifier disclosure must be absent"
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
         assert page.locator("#settingsLocked").is_visible(), "locked firmware must explain enrolment"
         assert not page.locator("#settingsEditor").is_visible(), "locked settings editor must be hidden"
-        # Routes absent in the current firmware must not invent signal data,
-        # build details or turn on potentially disruptive actions.
-        assert all(page.locator('#action-' + name).is_disabled() for name in
-            ['reconnect-phone','rescan-usb','restart-service','reboot-dongle'])
+        # Routes absent in the current firmware must not invent measurements.
         page.wait_for_function("() => document.querySelector('#wifiDetailsMessage')?.textContent.includes('unavailable')")
         page.wait_for_function("() => document.querySelector('#firmwareDetailsMessage')?.textContent.includes('unavailable')")
         page.wait_for_function("() => document.querySelector('#deviceEventsMessage')?.textContent.includes('unavailable')")
@@ -319,12 +277,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#wifiLinkState').inner_text().lower() in ('unknown','connected','disconnected','connecting','unavailable')
         # Refresh All must include the newer optional panels yet never send
         # an action or edit settings without an explicit user confirmation.
-        writes_before=(len(writes),len(action_writes),len(deep_writes))
+        writes_before=len(writes)
         usb_gets_before=sum(path == '/api/v1/diagnostics/usb' for _,path,_ in seen)
         with page.expect_response(lambda response: urlsplit(response.url).path == '/api/v1/diagnostics/usb'):
             page.locator('#refreshAll').click()
         assert sum(path == '/api/v1/diagnostics/usb' for _,path,_ in seen) > usb_gets_before
-        assert (len(writes),len(action_writes),len(deep_writes)) == writes_before
+        assert len(writes) == writes_before
         assert page.locator("#connectionTitle").inner_text() == "Display activity observed"
         assert page.locator("#stageDisplayValue").inner_text() == "Active observed"
         assert page.locator("#activityCount").inner_text() == "1 event"
@@ -367,7 +325,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         # empty/read-only states without inventing measurements or commands.
         deep_mode[0] = 'fresh'
         for kind, expected in [('usb','Configured'),('audio','48,000 Hz'),
-                               ('health','53.0 °C'),('recovery','Not Tested'),('phones','Phone slot 2')]:
+                               ('health','Power On'),('recovery','Not Tested'),('phones','Phone slot 2')]:
             endpoint={'usb':'/api/v1/diagnostics/usb','audio':'/api/v1/diagnostics/audio',
                       'health':'/api/v1/diagnostics/health','recovery':'/api/v1/diagnostics/recovery',
                       'phones':'/api/v1/phones'}[kind]
@@ -376,7 +334,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
             assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
             if kind in ('usb','audio','health','recovery'):
-                page.wait_for_function("k => document.querySelectorAll('#'+k+'DeepVisual .evidence-node').length === 4",arg=kind)
+                expected_nodes = {'usb':2,'audio':3,'health':2,'recovery':3}[kind]
+                page.wait_for_function("([k,n]) => document.querySelectorAll('#'+k+'DeepVisual .evidence-node').length === n",arg=[kind,expected_nodes])
                 assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
         assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
         assert 'Head unit' in page.locator('#audioDeepVisual').inner_text()
@@ -396,30 +355,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 0")
         assert page.locator('#audioPipelineStats .metric').count()==0
         assert 'unavailable' in page.locator('#audioPipelineMessage').inner_text()
-        assert '53.0 °C' in page.locator('#healthDeepVisual').inner_text()
+        assert 'Watchdog' in page.locator('#healthDeepVisual').inner_text()
         assert 'Not Tested' in page.locator('#recoveryDeepVisual').inner_text()
         assert not page.locator('#recoveryDeepVisual button').count(), 'recovery path is always read only'
-        # Two coherent USB and audio source samples render honest cumulative
-        # differences (not inferred rates). Missing source later clears them.
-        page.wait_for_timeout(12)
-        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/usb'):
-            page.locator('#reloadUsbDeep').click()
-        page.wait_for_function("() => document.querySelector('#usbDeepSummary')?.textContent.includes('+1 usb resets since previous sample')")
-        page.wait_for_timeout(12)
-        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio'):
-            page.locator('#reloadAudioDeep').click()
-        page.wait_for_function("() => document.querySelector('#audioDeepSummary')?.textContent.includes('+1 audio underruns since previous sample')")
+        assert 'USB Configured' in page.locator('#usbDeepSummary').inner_text()
+        assert 'audio stream' in page.locator('#audioDeepSummary').inner_text()
         assert page.locator('#recovery').get_by_text('Read-only',exact=True).count()==1
         assert page.locator('#phonesDeepData .phone-slot').count()==2
-        assert page.locator('#phonesDeepData .phone-slot').first.locator('button').is_disabled()
-        phone_button=page.locator('#phonesDeepData .phone-slot').nth(1).locator('button')
-        assert phone_button.is_enabled()
-        phone_button.click()
-        assert phone_button.inner_text()=='Confirm switch' and not deep_writes
-        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/phones/select'):
-            phone_button.click()
-        assert deep_writes == ['/api/v1/phones/select']
-        assert page.locator('#phonesDeepData .phone-slot').nth(1).locator('button').is_disabled()
+        assert page.locator('#phonesDeepData .phone-slot button').count()==0, 'phone panel must be read-only'
         deep_mode[0]='unavailable'
         for kind in ('usb','audio','health','recovery','phones'):
             endpoint={'usb':'/api/v1/diagnostics/usb','audio':'/api/v1/diagnostics/audio',
@@ -437,7 +380,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelector('#wifiDetails')?.textContent.includes('5180 MHz')")
-        assert 'Unknown' in page.locator('#wifiDetails').inner_text(), 'AP mode must not invent RSSI'
+        assert 'signal' not in page.locator('#wifiDetails').inner_text().lower(), 'unsupported signal row must be absent'
         # Manual refresh is NOT implicit history recording. Explicit capture
         # must start before sample history is populated; no background GETs.
         assert page.locator('#wifiClientsChart .graph-bar').count() == 0
@@ -448,11 +391,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelectorAll('#wifiClientsChart .graph-bar').length >= 2")
-        assert page.locator('#wifiRetriesChart').get_attribute('aria-label').startswith('TX retries per observed interval')
+        assert page.locator('#wifiRetriesChart').count() == 0, 'unsupported TX retry history must be absent'
         page.locator('#wifiSampleDetails summary').click()
         assert page.locator('#wifiSampleRows tr').count()>=2
         assert 'Z' in page.locator('#wifiSampleRows tr').first.locator('td').first.inner_text()
-        assert '+3' in page.locator('#wifiSampleRows').inner_text(), 'source retry increment must appear in accessible sample ledger'
         assert page.locator('#wifiSampleCount').inner_text().startswith('· 2')
         observed_bars=page.locator('#wifiClientsChart .graph-bar').count()
         page.locator('#wifiCaptureToggle').click()
@@ -464,20 +406,6 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
             page.locator('#reloadFirmware').click()
         page.wait_for_function("() => document.querySelector('#firmwareDetails')?.textContent.includes('5.4.0')")
-        actions_mode[0] = 'advertised'
-        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/actions'):
-            page.locator('#reloadActions').click()
-        page.locator('#action-reconnect-phone').wait_for(state='visible')
-        page.wait_for_function("() => !document.querySelector('#action-reconnect-phone')?.disabled")
-        assert page.locator('#action-reboot-dongle').is_disabled(), 'unadvertised reboot must stay disabled'
-        page.locator('#action-reconnect-phone').click()
-        assert page.locator('#action-reconnect-phone').inner_text().startswith('Confirm ')
-        assert not action_writes, 'first click must never issue a command'
-        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/actions/reconnect-phone'):
-            page.locator('#action-reconnect-phone').click()
-        assert action_writes == ['/api/v1/actions/reconnect-phone']
-        assert page.locator('#action-reconnect-phone').is_disabled(), 'accepted command must not retry'
-        actions_mode[0] = 'unavailable'
         wifi_mode[0] = 'unavailable'; firmware_mode[0] = 'unavailable'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
@@ -615,98 +543,22 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#activityList li').count() == 0
         assert page.locator('#activityExport').is_disabled()
         assert not errors, f"unexpected network routes or methods: {errors}"
-        # Identifiers are strictly opt-in and never coupled to anonymous slot
-        # availability. Backend source absent => nothing displayed, no leak.
-        assert not identifier_requests
-        page.locator('#phoneIdentityDisclosure summary').click()
-        assert all(page.locator('#'+button).evaluate('e => e.getBoundingClientRect().height')>=44
-            for button in ('showPhoneIdentifiersNow','showPhoneIdentifiersAlways','hidePhoneIdentifiers'))
-        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
-            page.locator('#showPhoneIdentifiersNow').click()
-        assert len(identifier_requests)==1
-        page.wait_for_function("() => document.querySelector('#phoneIdentifiersMessage')?.textContent.includes('unavailable')")
-        assert page.locator('#phoneIdentifiersData').is_hidden()
-        assert 'never echo' not in page.locator('body').inner_text()
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
-        identifier_mode[0]='fresh'
-        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
-            page.locator('#showPhoneIdentifiersNow').click()
-        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
-        assert 'Sample <img src=x onerror=alert(1)>' in page.locator('#phoneIdentifiersData').inner_text()
-        assert page.locator('#phoneIdentifiersData img').count()==0, 'identifier must be inert text'
-        assert '00:11:22:AA:bb:CC' in page.locator('#phoneIdentifiersData').inner_text()
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
-        page.locator('#hidePhoneIdentifiers').click()
-        assert page.locator('#phoneIdentifiersData').is_hidden()
-        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
-        # Explicit remember saves ONLY the string 'always', never source data.
-        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
-            page.locator('#showPhoneIdentifiersAlways').click()
-        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") == 'always'
-        prior_identifiers=len(identifier_requests)
-        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/v1/phones/identifiers'):
-            page.reload(wait_until='domcontentloaded')
-        page.wait_for_function("() => document.querySelector('#phoneIdentifiersData')?.children.length === 1")
-        assert len(identifier_requests)==prior_identifiers+1, 'remembered consent permits one request per new visit'
-        assert page.evaluate("Object.keys(localStorage)") == ['catplay.phone_identifiers.show_every_time.v1']
-        assert page.locator('#phoneIdentityDisclosure').evaluate('e => e.open'), 'remembered choice opens disclosure panel on each visit'
-        page.locator('#hidePhoneIdentifiers').click()
-        assert page.evaluate("localStorage.getItem('catplay.phone_identifiers.show_every_time.v1')") is None
-        previous=len(identifier_requests)
-        page.reload(wait_until='domcontentloaded')
-        page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')")
-        assert len(identifier_requests)==previous, 'Hide/reset must prevent future automatic disclosure'
-        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
-        # Real compiled JS race acceptance: an old, never-settling identity
-        # request must not strand Show controls on disconnect, and a late
-        # reply must not overtake the next explicit observation.
-        page.evaluate("""() => {
-          const race={calls:[],oldResult:null,newResult:null};
-          const transport=() => new Promise(resolve=>race.calls.push(resolve));
-          race.session=window.CatPlayPhoneIdentifiers.init(document,transport,window.localStorage,Date.now,window);
-          race.session.status({links:{phone_session:'connected'}});
-          race.old=race.session.reveal();
-          race.old.then(value=>{race.oldResult=value;});
-          race.reply=name=>({ok:true,status:200,text:async()=>JSON.stringify({
-            schema_version:1,sampled_at:new Date().toISOString(),
-            phones:[{slot:1,name,model:null,bluetooth_mac:null,wifi_mac:null,device_id:null}]
-          })});
-          window.__identityRace=race;
-        }""")
-        assert page.locator('#showPhoneIdentifiersNow').is_disabled()
-        page.evaluate("() => window.__identityRace.session.status(null)")
-        assert page.locator('#showPhoneIdentifiersNow').is_enabled(), 'canceled request must immediately restore Show now'
-        assert page.locator('#showPhoneIdentifiersAlways').is_enabled(), 'canceled request must immediately restore Show every time'
-        page.evaluate("""() => {
-          const r=window.__identityRace;
-          r.session.status({links:{phone_session:'connected'}});
-          r.newer=r.session.reveal();r.newer.then(value=>{r.newResult=value;});
-          r.calls[0](r.reply('Old stale observation'));
-        }""")
-        page.wait_for_function("() => window.__identityRace.oldResult===false")
-        assert page.locator('#showPhoneIdentifiersNow').is_disabled(), 'old finalizer cannot enable newer pending request'
-        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0, 'late abandoned identity must never render'
-        page.evaluate("() => window.__identityRace.calls[1](window.__identityRace.reply('New observed phone'))")
-        page.wait_for_function("() => window.__identityRace.newResult===true")
-        assert page.locator('#showPhoneIdentifiersNow').is_enabled()
-        assert 'New observed phone' in page.locator('#phoneIdentifiersData').inner_text()
-        assert 'Old stale observation' not in page.locator('#phoneIdentifiersData').inner_text()
-        page.locator('#hidePhoneIdentifiers').click()
-        assert page.locator('#phoneIdentifiersData .identity-slot').count()==0
+        # Removed unsupported management controls must not exist or issue writes.
+        assert page.locator('#phoneIdentityDisclosure').count() == 0
+        assert page.locator('#actions').count() == 0
+        assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps", "/prop/ssh_enabled",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
-            "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
-            "/api/v1/events", "/api/v1/actions/reconnect-phone",
+            "/api/v1/diagnostics/wifi", "/api/v1/firmware",
+            "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
             "/api/v1/diagnostics/audio/pipeline",
-            "/api/v1/phones", "/api/v1/phones/select", "/api/v1/phones/identifiers",
+            "/api/v1/phones",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 2, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == 2 + len(identifier_requests), seen
+        assert sum(method == 'POST' for method,_,_ in seen) == 0, seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 

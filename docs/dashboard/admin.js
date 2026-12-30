@@ -156,8 +156,8 @@
           message.textContent = 'Saved';
         } catch (error) {
           field.value = prop.value;
-          message.textContent = error?.httpStatus === 409 && prop.name === 'ssh_enabled'
-            ? 'SSH setting was not saved. Recovery mode cannot persist this change.'
+          message.textContent = error?.httpStatus === 409
+            ? 'Setting was not saved. Recovery mode cannot persist changes.'
             : 'Save unconfirmed; displayed value reverted. Reload to verify.';
         } finally {
           field.disabled = false;
@@ -267,7 +267,6 @@
         statusApi.render(snapshot, doc, now);
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
-        root.CatPlayPhoneIdentifiersSession?.status(snapshot);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
         if (recordActivity) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
@@ -275,7 +274,6 @@
         doc.getElementById('report').hidden = true;
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
         root.CatPlayDeepToolsSession?.status(null);
-        root.CatPlayPhoneIdentifiersSession?.status(null);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
         if (recordActivity) recordActivity(null);
         const badge = doc.getElementById('statusBadge');
@@ -304,7 +302,7 @@
       // The optional diagnostics modules own their own GET-only refreshes.
       for (const id of [
         'reloadSystemDiagnostics','reloadHeadunitDiagnostics',
-        'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
+        'reloadWifi','reloadFirmware','reloadDeviceEvents',
         'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
       ]) {
         const button = doc.getElementById(id);

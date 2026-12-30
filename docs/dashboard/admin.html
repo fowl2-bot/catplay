@@ -146,9 +146,7 @@
     progress::-webkit-progress-value { background:var(--mint); border-radius:99px; }
     progress::-moz-progress-bar { background:var(--mint); }
     .feature-tag { display:inline-flex; border-radius:999px; border:1px solid #4b716d; color:var(--mint-dim); font-size:12px; font-weight:750; padding:7px 11px; }
-    .action-grid, .firmware-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:16px 0; }
-    .action-button { display:flex; align-items:center; justify-content:center; min-height:66px; white-space:normal; text-align:center; overflow-wrap:anywhere; }
-    .action-button:disabled { color:#b2c6c3; opacity:.65; border-style:dashed; }
+    .firmware-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:16px 0; }
     .firmware-grid .summary-item strong { font-size:clamp(16px,4vw,23px); }
     .feature-highlight { display:block; align-items:center; gap:18px; justify-content:space-between; margin:16px 0; padding:17px; background:#18343a; border-radius:14px; border:1px solid #385d63; }
     .feature-highlight strong { display:block; font-size:24px; font-weight:800; text-transform:capitalize; }
@@ -269,7 +267,6 @@
       <a href="#recovery">Recovery</a>
       <a href="#phones">Phones</a>
       <a href="#recorder">Events</a>
-      <a href="#actions">Actions</a>
       <a href="#headunit">Head unit</a>
       <a href="#firmware">Firmware</a>
       <a href="#section-settings">Settings</a>
@@ -311,16 +308,16 @@
     <section id="usb" class="panel" aria-labelledby="usbDeepTitle">
       <div class="section-head"><div><span class="eyebrow">02 / Transport</span><h2 id="usbDeepTitle">USB microscope</h2></div><button id="reloadUsbDeep" type="button" class="ghost">Refresh USB</button></div>
       <div class="deep-headline"><span id="usbDeepFallback" class="feature-tag">Head-unit USB link: Unknown</span>
-        <p>Inspect the observed USB role, VBUS, enumeration, speed and cumulative resets. No control transfers are sent by this page.</p></div>
+        <p>Inspect the observed USB gadget enumeration state and link speed. No control transfers are sent by this page.</p></div>
       <p id="usbDeepMessage" class="message" role="status" aria-live="polite">Checking USB instrumentation…</p>
       <div id="usbDeepVisual" class="evidence-rail" role="group" aria-label="Current reported usb observations"></div>
       <p id="usbDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="usbDeepData" class="deep-rows"></div>
-      <p class="deep-footnote">Reset/error counters are only meaningful when reported by a real kernel or driver source. Unknown is not zero.</p>
+      <p class="deep-footnote">Only UDC state and current speed are read from the kernel; unavailable values stay Unknown.</p>
     </section>
     <section id="audio" class="panel" aria-labelledby="audioDeepTitle">
       <div class="section-head"><div><span class="eyebrow">03 / Media</span><h2 id="audioDeepTitle">Audio cockpit</h2></div><button id="reloadAudioDeep" type="button" class="ghost">Refresh audio</button></div>
-      <div class="deep-headline"><p>See playback and microphone routing, negotiated format, buffering and underrun/overrun counters.</p></div>
+      <div class="deep-headline"><p>See the observed stream state, playback and microphone routing, and negotiated PCM format.</p></div>
       <p id="audioDeepMessage" class="message" role="status" aria-live="polite">Checking audio stream…</p>
       <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>
       <p id="audioDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
@@ -329,70 +326,56 @@
       <p id="audioPipelineMessage" class="micro" role="status" aria-live="polite">Checking optional queue measurements…</p>
       <div id="audioPipelineQueues" class="pcm-queues"></div>
       <div id="audioPipelineStats" class="pcm-pipeline-stats"></div>
-      <p class="deep-footnote">Queue occupancy comes from actual PCM ring counters at the latest forwarding event. It is not speaker latency, measured audio dropouts, microphone capture or a guarantee of continuous playback. Current overflow backlog is not a cumulative underrun/overrun counter.</p>
+      <p class="deep-footnote">Queue occupancy comes from actual PCM ring counters at the latest forwarding event. It is not speaker latency, measured audio dropouts, microphone capture or a guarantee of continuous playback.</p>
       <p class="deep-footnote">No microphone capture, recording, playback or audio-control commands. Format fields are observed, not assumed from device capabilities.</p>
     </section>
     <section id="wifi" class="panel" aria-labelledby="wifiTitle">
       <div class="section-head"><div><span class="eyebrow">04 / Radio</span><h2 id="wifiTitle">Wi-Fi diagnostics</h2></div><button id="reloadWifi" type="button" class="ghost">Refresh radio</button></div>
-      <div class="feature-highlight"><div><span class="eyebrow">Reported Wi-Fi link</span><strong id="wifiLinkState">Unknown</strong></div><p>Link state is from status-v1. This does not establish radio signal strength or interference.</p></div>
+      <div class="feature-highlight"><div><span class="eyebrow">Reported Wi-Fi link</span><strong id="wifiLinkState">Unknown</strong></div><p>Link state is from status-v1. Detailed diagnostics show the current AP channel, frequency and connected client count.</p></div>
       <p id="wifiDetailsMessage" class="message" role="status" aria-live="polite">Checking for detailed radio measurements…</p>
       <div id="wifiDetails" class="feature-grid"></div>
-      <div class="section-head device-recorder-head"><h3>Radio performance history</h3><div class="feature-controls">
+      <div class="section-head device-recorder-head"><h3>Connected client history</h3><div class="feature-controls">
         <button id="wifiCaptureToggle" type="button" class="ghost">Start 15s capture</button>
         <button id="wifiCaptureClear" type="button" class="ghost">Clear</button>
       </div></div>
-      <p id="wifiCaptureMessage" class="micro" role="status">Only measured radio samples appear here. Sampling runs in this visible tab only when started.</p>
-      <div class="compact-grid"><article class="graph-wrap"><h3>Connected Wi-Fi clients</h3><div id="wifiClientsChart" class="graph-bars" role="img" aria-label="Observed client counts; no samples yet"><span class="graph-no-data">No samples</span></div></article>
-        <article class="graph-wrap"><h3>TX retries per sample interval</h3><div id="wifiRetriesChart" class="graph-bars" role="img" aria-label="Observed TX retry count changes; no samples yet"><span class="graph-no-data">No samples</span></div></article></div>
+      <p id="wifiCaptureMessage" class="micro" role="status">Only measured client-count samples appear here. Sampling runs in this visible tab only when started.</p>
+      <div class="compact-grid"><article class="graph-wrap"><h3>Connected Wi-Fi clients</h3><div id="wifiClientsChart" class="graph-bars" role="img" aria-label="Observed client counts; no samples yet"><span class="graph-no-data">No samples</span></div></article></div>
       <details class="technical-details" id="wifiSampleDetails">
         <summary class="details-label">Observed sample details <span id="wifiSampleCount" class="micro">· 0 samples</span></summary>
         <div class="sample-ledger">
           <table aria-label="Tab-local measured Wi-Fi sample history">
-            <thead><tr><th scope="col">Time UTC</th><th scope="col">Clients</th><th scope="col">TX retry change</th><th scope="col">Source note</th></tr></thead>
-            <tbody id="wifiSampleRows"><tr><td colspan="4">No observed samples yet.</td></tr></tbody>
+            <thead><tr><th scope="col">Time UTC</th><th scope="col">Clients</th><th scope="col">Source note</th></tr></thead>
+            <tbody id="wifiSampleRows"><tr><td colspan="3">No observed samples yet.</td></tr></tbody>
           </table>
         </div>
       </details>
-      <p class="deep-footnote">AP mode cannot report its own receive RSSI. Retry increases are per observed sample interval, not interference percentages. Counter resets and sampling gaps are excluded, not counted as zero.</p>
+      <p class="deep-footnote">Client count comes from hostapd STATUS when available; unavailable counts stay Unknown.</p>
     </section>
     <section id="health" class="panel" aria-labelledby="healthDeepTitle">
       <div class="section-head"><div><span class="eyebrow">05 / Reliability</span><h2 id="healthDeepTitle">Device health</h2></div><button id="reloadHealthDeep" type="button" class="ghost">Refresh health</button></div>
       <p class="micro" id="healthSystemFallback">System memory and load data appear in System diagnostics when available.</p>
-      <p id="healthDeepMessage" class="message" role="status" aria-live="polite">Checking thermal, restart and watchdog observations…</p>
+      <p id="healthDeepMessage" class="message" role="status" aria-live="polite">Checking watchdog and boot observations…</p>
       <div id="healthDeepVisual" class="evidence-rail" role="group" aria-label="Current reported health observations"></div>
       <p id="healthDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="healthDeepData" class="deep-rows"></div>
-      <p class="deep-footnote">Temperature and reboot cause are not inferred from CPU load or uptime. A healthy-looking status is not proof of reliable power.</p>
+      <p class="deep-footnote">Watchdog state and boot reason come only from watchdog sysfs; missing sources stay Unknown. A healthy-looking status is not proof of reliable power.</p>
     </section>
     <section id="recovery" class="panel" aria-labelledby="recoveryDeepTitle">
       <div class="section-head"><div><span class="eyebrow">06 / Boot safety</span><h2 id="recoveryDeepTitle">Firmware &amp; recovery</h2></div><span class="feature-tag">Read-only</span></div>
       <p class="hint">No flashing, boot-slot switching, rollback or recovery commands are available here. We cannot claim unbrickable recovery without a tested boot-ROM/FEL path.</p>
-      <div class="section-head"><p class="micro">Observed boot medium, slot, image integrity and recovery evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
+      <div class="section-head"><p class="micro">Observed boot medium, active/fallback slot and boot evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
       <p id="recoveryDeepMessage" class="message" role="status" aria-live="polite">Checking recovery evidence…</p>
       <div id="recoveryDeepVisual" class="evidence-rail" role="group" aria-label="Current reported recovery observations"></div>
       <p id="recoveryDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="recoveryDeepData" class="deep-rows"></div>
     </section>
     <section id="phones" class="panel" aria-labelledby="phonesDeepTitle">
-      <div class="section-head"><div><span class="eyebrow">07 / Connections</span><h2 id="phonesDeepTitle">Phone management</h2></div><button id="reloadPhonesDeep" type="button" class="ghost">Refresh phones</button></div>
+      <div class="section-head"><div><span class="eyebrow">07 / Connections</span><h2 id="phonesDeepTitle">Phone session</h2></div><button id="reloadPhonesDeep" type="button" class="ghost">Refresh phone</button></div>
       <div class="deep-headline"><span id="phoneDeepFallback" class="feature-tag">Phone session: Unknown</span>
-        <p>Inspect currently reported anonymous phone slots and their priority; paired inventory may be unavailable. Names and identifiers have a separate opt-in below.</p></div>
-      <p id="phonesDeepMessage" class="message" role="status" aria-live="polite">Checking available phone sessions…</p>
+        <p>Inspect the currently reported anonymous phone session. No saved phone inventory, names, MAC addresses or identifiers are exposed by this firmware.</p></div>
+      <p id="phonesDeepMessage" class="message" role="status" aria-live="polite">Checking the current phone session…</p>
       <div id="phonesDeepData"></div>
-      <details id="phoneIdentityDisclosure" class="technical-details">
-        <summary class="details-label">Phone names and identifiers (optional)</summary>
-        <p class="micro">This is separate from anonymous phone slots. No details are requested until you choose to show them. Identifiers may include phone names, model, MAC addresses and a device ID. No PINs, keys or tokens.</p>
-        <div class="identity-toolbar">
-          <button type="button" class="ghost" id="showPhoneIdentifiersNow">Show now</button>
-          <button type="button" class="ghost" id="showPhoneIdentifiersAlways">Show every time</button>
-          <button type="button" class="ghost" id="hidePhoneIdentifiers">Hide / reset</button>
-        </div>
-        <p id="phoneIdentifierPreference" class="micro">Identifiers are hidden by default.</p>
-        <p id="phoneIdentifiersMessage" class="message" role="status" aria-live="polite">No identifier request has been sent.</p>
-        <div id="phoneIdentifiersData" hidden></div>
-        <p class="micro">Show now is only for this visible tab. Show every time remembers only the display preference in this browser, not phone details. It may request identifiers again on later visits, after a phone reconnects, or when you return to this tab. Disconnects, stale responses and hidden tabs clear displayed identifiers. A display preference is not authentication or permission to switch phones.</p>
-      </details>
-      <p class="deep-footnote">Switching is disabled unless the firmware explicitly advertises it per slot. A permitted switch requires two deliberate taps and may interrupt CarPlay.</p>
+      <p class="deep-footnote">Pairing, phone switching and identity disclosure are not available on this firmware image, so no controls are shown.</p>
     </section>
     <section id="recorder" class="panel" aria-labelledby="recorderTitle">
       <div class="section-head"><div><span class="eyebrow">08 / Evidence</span><h2 id="recorderTitle">Connection flight recorder</h2></div><span class="feature-tag">Tab-local history</span></div>
@@ -413,37 +396,25 @@
       <ol id="deviceEventsList" class="activity-list"></ol>
       <p class="micro">When implemented by firmware, this shows a bounded RAM ring of events since boot. Event times are monotonic uptime, not clock times; no raw logs or identifiers.</p>
     </section>
-    <section id="actions" class="panel" aria-labelledby="actionsTitle">
-      <div class="section-head"><div><span class="eyebrow">09 / Controls</span><h2 id="actionsTitle">Quick actions</h2></div><button id="reloadActions" type="button" class="ghost">Check availability</button></div>
-      <p id="actionsMessage" class="message" role="status" aria-live="polite">Checking supported commands…</p>
-      <div class="action-grid">
-        <button type="button" class="action-button" id="action-reconnect-phone" disabled>Reconnect phone</button>
-        <button type="button" class="action-button" id="action-rescan-usb" disabled>Rescan USB</button>
-        <button type="button" class="action-button" id="action-restart-service" disabled>Restart CatPlay</button>
-        <button type="button" class="action-button" id="action-reboot-dongle" disabled>Reboot dongle</button>
-      </div>
-      <p class="micro">Commands are disabled unless this firmware explicitly advertises them. Only use disruptive commands when it is safe to interrupt projection. Select an available action twice to confirm; an accepted request does not prove it succeeded.</p>
-    </section>
     <section id="headunit" class="panel" aria-labelledby="headunitDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">10 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">09 / Capabilities</span><h2 id="headunitDiagnosticsTitle">Head-unit capabilities</h2></div><button id="reloadHeadunitDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="headunitDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading head-unit capabilities…</p>
       <div id="headunitDiagnostics" class="panels"></div>
       <p class="micro">Handshake capabilities are not live vehicle speed, GPS, motion, or safety information.</p>
     </section>
     <section id="firmware" class="panel" aria-labelledby="firmwareTitle">
-      <div class="section-head"><div><span class="eyebrow">11 / Device identity</span><h2 id="firmwareTitle">Firmware &amp; build</h2></div><button id="reloadFirmware" type="button" class="ghost">More details</button></div>
+      <div class="section-head"><div><span class="eyebrow">10 / Device identity</span><h2 id="firmwareTitle">Firmware &amp; build</h2></div><button id="reloadFirmware" type="button" class="ghost">Refresh firmware</button></div>
       <div class="firmware-grid">
-        <div class="summary-item"><span class="eyebrow">Firmware revision</span><strong id="firmwareVersion">Unknown</strong></div>
         <div class="summary-item"><span class="eyebrow">Engine revision</span><strong id="firmwareEngine">Unknown</strong></div>
         <div class="summary-item"><span class="eyebrow">Processor</span><strong id="firmwareSoc">Unknown</strong></div>
         <div class="summary-item"><span class="eyebrow">Memory reported</span><strong id="firmwareRam">Unknown</strong></div>
       </div>
       <p id="firmwareDetailsMessage" class="message" role="status" aria-live="polite">Checking for optional build information…</p>
       <div id="firmwareDetails" class="feature-grid"></div>
-      <p class="micro">Versions are reported by the device snapshot, not inferred from the build of this web page. Flash/update actions are not provided by this console.</p>
+      <p class="micro">Build marker, kernel and persist storage are reported by the device, not inferred from this page. Firmware flashing/update is not available on this firmware.</p>
     </section>
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
-      <div class="section-head"><div><span class="eyebrow">12 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
+      <div class="section-head"><div><span class="eyebrow">11 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
       <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
@@ -460,7 +431,7 @@
       </div>
     </section>
     <section id="system" class="panel" aria-labelledby="systemDiagnosticsTitle">
-      <div class="section-head"><div><span class="eyebrow">13 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
+      <div class="section-head"><div><span class="eyebrow">12 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
     </section>
