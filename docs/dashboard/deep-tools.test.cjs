@@ -49,7 +49,11 @@ test('USB rows expose only measured UDC enumeration and link speed', () => {
 });
 test('Audio rows expose stream, routes, sample rate and channels only', () => {
   assert.deepEqual(deep.rows('audio', audio()).map((x) => x[0]),
-    ['Stream', 'Playback route', 'Microphone route', 'Sample rate', 'Channels', 'Buffer target']);
+    ['Stream', 'Playback route', 'Microphone route', 'Sample rate', 'Channels', 'Buffer target', 'Underruns', 'Overruns']);
+  const cnt = (d, n) => deep.rows('audio', d).find((x) => x[0] === n)[1];
+  assert.equal(cnt(audio(), 'Underruns'), 'Unknown'); assert.equal(cnt(audio(), 'Overruns'), 'Unknown');
+  assert.equal(cnt({ ...audio(), underruns: 0, overruns: 0 }, 'Underruns'), '0');
+  assert.equal(cnt({ ...audio(), underruns: 7, overruns: 3 }, 'Overruns'), '3');
   assert.equal(deep.rows('audio', audio()).find((x) => x[0] === 'Buffer target')[1], '32 ms');
   assert.equal(deep.rows('audio', audio()).find((x) => x[0] === 'Sample rate')[1], '48,000 Hz');
   for (const mutate of [(d) => (d.sample_rate_hz = 441.1), (d) => (d.channels = 0), (d) => (d.stream = 'recording'),
@@ -68,7 +72,9 @@ test('Health rows expose uptime, boot reason and watchdog only', () => {
 });
 test('Recovery rows expose observed slot/boot evidence and keep impossible fields out of the UI', () => {
   assert.deepEqual(deep.rows('recovery', recovery()).map((x) => x[0]),
-    ['Boot medium', 'Active slot', 'Fallback slot', 'Image integrity', 'Recovery test evidence', 'Last boot']);
+    ['Boot medium', 'Active slot', 'Fallback slot', 'Fallback available', 'Image integrity', 'Recovery test evidence', 'Last boot']);
+  const fb = (v) => deep.rows('recovery', { ...recovery(), fallback_available: v }).find((x) => x[0] === 'Fallback available')[1];
+  assert.equal(fb(null), 'Unknown'); assert.equal(fb(false), 'No'); assert.equal(fb(true), 'Yes');
   assert.equal(deep.rows('recovery', recovery()).find((x) => x[0] === 'Recovery test evidence')[1], 'Unknown');
   for (const mutate of [(d) => (d.active_slot = 'b'), (d) => { d.fallback_available = true; d.fallback_slot = 'unknown'; },
     (d) => { d.recovery_tested = 'observed'; d.image_integrity = 'failed'; },
@@ -198,13 +204,13 @@ test('visual instrumentation panels show only real reported states and never imp
   const h = deep.visualRows('health', health());
   assert.deepEqual(h.map((x) => x[0]), ['Watchdog reported', 'Boot reason', 'Restart counter']);
   const rec = deep.visualRows('recovery', recovery());
-  assert.deepEqual(rec.map((x) => x[0]), ['Reported active slot', 'Reported fallback', 'Image integrity', 'Recovery test evidence']);
-  assert.equal(rec[3][1], 'Unknown');
+  assert.deepEqual(rec.map((x) => x[0]), ['Reported active slot', 'Reported fallback', 'Fallback available', 'Image integrity', 'Recovery test evidence']);
+  assert.equal(rec[2][1], 'Unknown'); assert.equal(rec[4][1], 'Unknown');
   assert.ok(rec.every(([name]) => !name.toLowerCase().includes('safe')));
   const doc = fakeDoc();
   deep.renderVisual(doc, 'recovery', recovery());
   const nodes = doc.getElementById('recoveryDeepVisual').children;
-  assert.equal(nodes.length, 4);
+  assert.equal(nodes.length, 5);
   assert.equal(nodes[0].children[1].textContent, 'A');
   assert.equal(nodes[1].children[1].textContent, 'B');
   assert.equal(doc.getElementById('recoveryDeepVisual').textContent, '');

@@ -2,7 +2,7 @@
 
 **24 November 2026 · Offline UI only.** The user explicitly permits phone
 names, model, Bluetooth/Wi-Fi MAC addresses and non-secret device IDs **after
-a choice to Show now or Show every time**. Anonymous status and phone-slot
+an explicit Show now action**. Anonymous status and phone-slot
 selection must remain separate. The firmware backend independently provides
 the **read-only** explicitly confirmed POST contract under ISSUE-190, but
 there is **no verified phone-identity producer or live V851SE activation**.
@@ -11,34 +11,24 @@ there is **no verified phone-identity producer or live V851SE activation**.
 
 - The existing anonymous `GET /api/v1/phones` never requests identities.
   On normal page load, status polling, radio capture and Refresh All,
-  **no request** is sent to the identifier endpoint unless this browser
-  previously saved a valid *Show every time* preference.
+  **no request** is sent to the identifier endpoint.
 - The collapsed **Phone names and identifiers (optional)** panel describes
-  the sensitivity and presents **Show now**, **Show every time** and
-  **Hide / reset**, with mobile-size controls. **Show now** makes one
-  explicit same-origin request only when the current validated status-v1
-  reports a connected phone and the tab is visible. No automatic refresh
-  and no browser storage.
-- **Show every time** performs the same single confirmed read and saves
-  only the literal preference string `always` under
-  `catplay.phone_identifiers.show_every_time.v1` in browser `localStorage`.
-  On later dashboard visits, after a phone reconnects, or when the tab
-  becomes visible again, that prior opt-in permits **one request per event**
-  when the current validated phone session is connected and the page is
-  visible. This is a remembered consent to read again, not just a preference
-  to display previously fetched data.
-  The results panel is expanded when valid details arrive. An error or
-  blocked storage cannot silently persist identifiers. No identifier
-  bytes, names, MACs, response payload or selected slot IDs are stored.
-- **Hide / reset** aborts an in-flight request, clears DOM details and
-  removes the preference. Disconnect, malformed/stale status, page hiding,
+  the sensitivity and presents **Show now** and **Hide**. **Show now**
+  makes one explicit same-origin `POST /api/v1/phones/identifiers` with
+  body `{"confirm":true}` only when the current validated status-v1
+  reports a connected phone and the tab is visible. No automatic refresh.
+- There is **no "Show every time"** option and no browser storage of any
+  kind (`localStorage`, `sessionStorage`, cookies, IndexedDB). Every reveal
+  needs a fresh click. No identifier bytes, names, MACs or response payload
+  enter storage, URLs, logs, support exports, activity or Wi-Fi history.
+- **Hide** aborts an in-flight request and clears DOM details. Disconnect, malformed/stale status, page hiding,
   failed response and expiration of a source observation also clear
   displayed details. Source observations expire **60 seconds** after their
   sampled timestamp, including while an otherwise healthy tab remains open.
   Expiration never triggers background polling or automatic retries.
   Late responses after Hide/disconnect/visibility change are rejected by
   a request generation fence and cannot repopulate identifiers. The Show
-  controls are re-enabled immediately on abort even if the canceled network
+  control is re-enabled immediately on abort even if the canceled network
   request never settles; an old finalizer cannot affect a newer request.
 - This read-only list **never joins with** the separate anonymous phone
   selection inventory. An identifier response cannot enable a Select
@@ -97,15 +87,14 @@ provided. A 503 displays “unavailable,” never its raw error body.
 
 - **96 Node tests** pass across the dashboard suite, including 13 dedicated
   disclosure tests: no default request, explicit Show now, remembered choice
-  across visits, Hide/reset, storage refusal, malformed or oversized JSON,
+  across visits, Hide, malformed or oversized JSON,
   invalid Unicode/MAC/device IDs, 60s expiry, disconnect/hidden tab,
   in-flight abort/race and inert rendering.
 - **2 Vitest** tests and Vite+ strict lint/type/format pass; five negative
   asset-integrity tests and precompressed SHA identity checks pass.
 - Compiled production Chromium at **320×694, 390×844 and 1280×800** passes
-  synthetic 503/200, inert HTML-like names, no default disclosure, local
-  preference-only persistence, explicit hide/reset, persisted consent on
-  reload, and no new unexpected external URLs or horizontal overflow.
+  synthetic 503/200, inert HTML-like names, no default disclosure, explicit
+  hide, and no new unexpected external URLs or horizontal overflow.
 - One static HTML plus hashed JS, **105,844 bytes raw / 26,225 Brotli-11 /
   30,161 gzip-9 bytes**. No framework, fonts, remote dependencies or
   browser persistence of identity payloads.

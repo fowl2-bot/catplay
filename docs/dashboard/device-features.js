@@ -108,6 +108,7 @@
           ['Mode', d.mode.toUpperCase()], ['Observed state', d.state],
           ['Channel', d.channel], ['Frequency', d.frequency_mhz === null ? null : `${d.frequency_mhz} MHz`],
           ['Connected clients', d.client_count],
+          ['Station TX retries', d.tx_retries], ['Station disconnects', d.disconnects],
         ];
         area.replaceChildren();
         for (const [name, value] of labels) {

@@ -5,6 +5,7 @@ import "./viewer.js";
 import "./overview.js";
 import "./activity.js";
 import "./device-response.js";
+import "./phone-identifiers.js";
 import "./device-events.js";
 import "./device-features.js";
 import "./support.js";

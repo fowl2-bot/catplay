@@ -145,6 +145,7 @@
         ['Stream',show(d.stream)],['Playback route',show(d.output_route)],['Microphone route',show(d.input_route)],
         ['Sample rate',number(d.sample_rate_hz,' Hz')],['Channels',number(d.channels,'')],
         ['Buffer target',number(d.buffer_ms,' ms')],
+        ['Underruns',number(d.underruns,'')],['Overruns',number(d.overruns,'')],
       ];
       case 'health': return [
         ['Uptime',number(d.uptime_seconds,' s')],['Last boot reason',show(d.last_boot_reason)],
@@ -152,7 +153,8 @@
       ];
       case 'recovery': return [
         ['Boot medium',show(d.boot_medium)],['Active slot',show(d.active_slot)],
-        ['Fallback slot',show(d.fallback_slot)],['Image integrity',show(d.image_integrity)],
+        ['Fallback slot',show(d.fallback_slot)],['Fallback available',show(d.fallback_available)],
+        ['Image integrity',show(d.image_integrity)],
         ['Recovery test evidence',show(d.recovery_tested)],['Last boot',show(d.last_boot)],
       ];
     }
@@ -182,6 +184,7 @@
       case 'recovery': return [
         ['Reported active slot',show(d.active_slot),'neutral'],
         ['Reported fallback',show(d.fallback_slot),'neutral'],
+        ['Fallback available',show(d.fallback_available),d.fallback_available===true?'good':'neutral'],
         ['Image integrity',show(d.image_integrity),d.image_integrity==='failed'?'bad':d.image_integrity==='verified'?'good':'neutral'],
         ['Recovery test evidence',show(d.recovery_tested),'neutral'],
       ];
@@ -332,7 +335,7 @@
             ? 'A fallback boot was observed from U-Boot boot markers. No flashing, switching or rollback controls are enabled.'
             : 'Recovery fallback was not observed on this boot. No flashing, switching or rollback controls are enabled.');
         } else if (kind==='phones') {
-          message('phones','Read-only phone session. This firmware exposes no saved inventory, identifiers or switching controls.');
+          message('phones','Read-only phone session. Names and identifiers are only shown after an explicit request below; there are no switching controls.');
         } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);
         scheduleExpiry(kind,data);
       } catch (error) {

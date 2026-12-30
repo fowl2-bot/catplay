@@ -55,7 +55,9 @@ test('optional Wi-Fi and firmware GETs render only fresh data and clear on failu
   assert.deepEqual(seen.map(x=>x[0]),['/api/v1/diagnostics/wifi','/api/v1/firmware']);
   assert.ok(seen.every(x=>x[1]==='GET'&&x[2]==='same-origin'&&x[3]==='error'));
   assert.match(doc.getElementById('wifiDetailsMessage').textContent,/Observed/);
-  assert.equal(doc.getElementById('wifiDetails').children.length,5);
+  assert.equal(doc.getElementById('wifiDetails').children.length,7);
+  const lab=(i)=>doc.getElementById('wifiDetails').children[i].children;
+  assert.deepEqual([lab(5)[0].textContent,lab(5)[1].textContent,lab(6)[0].textContent,lab(6)[1].textContent],['Station TX retries','12','Station disconnects','2']);
   assert.equal(doc.getElementById('wifiDetails').children[2].children[1].textContent,'36');
   assert.ok(!doc.getElementById('wifiDetails').children.some((row)=>row.children[0].textContent.includes('signal')));
   assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/Observed device build and storage/);
@@ -114,4 +116,15 @@ test('epoch Wi-Fi and firmware snapshots use response Date freshness', async () 
   await flush();
   assert.ok(doc.getElementById('wifiDetails').children.length > 0);
   assert.ok(doc.getElementById('firmwareDetails').children.length > 0);
+});
+
+test('Wi-Fi station counters distinguish zero from unknown',async()=>{
+  for (const [value,text] of [[0,'0'],[null,'Unknown']]) {
+    const doc=fakeDoc();
+    init(doc,async url=>({ok:true,text:async()=>JSON.stringify(url.includes('wifi')?{...wifi(),tx_retries:value,disconnects:value}:firmware())}),()=>now);
+    await flush();
+    const rows=doc.getElementById('wifiDetails').children;
+    assert.equal(rows[5].children[1].textContent,text);
+    assert.equal(rows[6].children[1].textContent,text);
+  }
 });

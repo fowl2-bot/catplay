@@ -329,7 +329,7 @@
       <p id="audioPipelineMessage" class="micro" role="status" aria-live="polite">Checking optional queue measurements…</p>
       <div id="audioPipelineQueues" class="pcm-queues"></div>
       <div id="audioPipelineStats" class="pcm-pipeline-stats"></div>
-      <p class="deep-footnote">Queue occupancy comes from actual PCM ring counters at the latest forwarding event. It is not speaker latency, measured audio dropouts, microphone capture or a guarantee of continuous playback.</p>
+      <p class="deep-footnote">Queue occupancy comes from actual PCM ring counters at the latest forwarding event. It is not speaker latency, microphone capture or a guarantee of continuous playback. Underrun and overrun counts appear in Audio details only when the device reports them; Unknown means not measured, 0 means measured zero.</p>
       <p class="deep-footnote">No microphone capture, recording, playback or audio-control commands. Format fields are observed, not assumed from device capabilities.</p>
     </section>
     <section id="wifi" class="panel" aria-labelledby="wifiTitle">
@@ -366,7 +366,7 @@
     <section id="recovery" class="panel" aria-labelledby="recoveryDeepTitle">
       <div class="section-head"><div><span class="eyebrow">06 / Boot safety</span><h2 id="recoveryDeepTitle">Firmware &amp; recovery</h2></div><span class="feature-tag">Read-only</span></div>
       <p class="hint">No flashing, boot-slot switching, rollback or recovery commands are available here. We cannot claim unbrickable recovery without a tested boot-ROM/FEL path.</p>
-      <div class="section-head"><p class="micro">Observed boot medium, active/fallback slot, FIT image verification and boot evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
+      <div class="section-head"><p class="micro">Observed boot medium, active/fallback slot, whether a fallback is reported available, FIT image verification and boot evidence only.</p><button id="reloadRecoveryDeep" type="button" class="ghost">Refresh boot info</button></div>
       <p id="recoveryDeepMessage" class="message" role="status" aria-live="polite">Checking recovery evidence…</p>
       <div id="recoveryDeepVisual" class="evidence-rail" role="group" aria-label="Current reported recovery observations"></div>
       <p id="recoveryDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
@@ -375,10 +375,22 @@
     <section id="phones" class="panel" aria-labelledby="phonesDeepTitle">
       <div class="section-head"><div><span class="eyebrow">07 / Connections</span><h2 id="phonesDeepTitle">Phone session</h2></div><button id="reloadPhonesDeep" type="button" class="ghost">Refresh phone</button></div>
       <div class="deep-headline"><span id="phoneDeepFallback" class="feature-tag">Phone session: Unknown</span>
-        <p>Inspect the currently reported anonymous phone session. No saved phone inventory, names, MAC addresses or identifiers are exposed by this firmware.</p></div>
+        <p>Inspect the currently reported anonymous phone session. Names and identifiers have a separate opt-in below. Phone selection is not available.</p></div>
       <p id="phonesDeepMessage" class="message" role="status" aria-live="polite">Checking the current phone session…</p>
       <div id="phonesDeepData"></div>
-      <p class="deep-footnote">Pairing, phone switching and identity disclosure are not available on this firmware image, so no controls are shown.</p>
+      <details id="phoneIdentityDisclosure" class="technical-details">
+        <summary class="details-label">Phone names and identifiers (optional)</summary>
+        <p class="micro">Separate from the anonymous session. Nothing is requested until you choose Show now. Identifiers may include the phone name, model, MAC addresses and a device ID. No PINs, keys or tokens.</p>
+        <div class="identity-toolbar">
+          <button type="button" class="ghost" id="showPhoneIdentifiersNow">Show now</button>
+          <button type="button" class="ghost" id="hidePhoneIdentifiers">Hide</button>
+        </div>
+        <p id="phoneIdentifierPreference" class="micro">Identifiers are hidden by default.</p>
+        <p id="phoneIdentifiersMessage" class="message" role="status" aria-live="polite">No identifier request has been sent.</p>
+        <div id="phoneIdentifiersData" hidden></div>
+        <p class="micro">Details stay on screen only for this visible tab. They are cleared on Hide, expiry, a changed or ended phone session, or when the tab is hidden, and are never saved, exported or added to history or logs.</p>
+      </details>
+      <p class="deep-footnote">Pairing and phone switching are not available, so no such controls are shown.</p>
     </section>
     <section id="recorder" class="panel" aria-labelledby="recorderTitle">
       <div class="section-head"><div><span class="eyebrow">08 / Evidence</span><h2 id="recorderTitle">Connection flight recorder</h2></div><span class="feature-tag">Tab-local history</span></div>
