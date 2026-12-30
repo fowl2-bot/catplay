@@ -144,6 +144,7 @@
       case 'audio': return [
         ['Stream',show(d.stream)],['Playback route',show(d.output_route)],['Microphone route',show(d.input_route)],
         ['Sample rate',number(d.sample_rate_hz,' Hz')],['Channels',number(d.channels,'')],
+        ['Buffer target',number(d.buffer_ms,' ms')],
       ];
       case 'health': return [
         ['Uptime',number(d.uptime_seconds,' s')],['Last boot reason',show(d.last_boot_reason)],

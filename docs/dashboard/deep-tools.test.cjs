@@ -9,7 +9,7 @@ const base = () => ({ schema_version: 1, sampled_at: stamp });
 const usb = () => ({ ...base(), role: 'device', enumeration: 'configured', speed: 'high', vbus_present: null,
   advertised_ma: null, resets: null, disconnects: null, protocol_errors: null, last_failure: null });
 const audio = () => ({ ...base(), stream: 'active', output_route: 'headunit', input_route: 'phone', sample_rate_hz: 48000,
-  channels: 2, buffer_ms: null, underruns: null, overruns: null, ducking: 'unknown' });
+  channels: 2, buffer_ms: 32, underruns: null, overruns: null, ducking: 'unknown' });
 const health = () => ({ ...base(), uptime_seconds: 500, soc_temp_mc: null, service_restarts: 2,
   last_boot_reason: 'watchdog', watchdog: 'armed', brownouts: null });
 const recovery = () => ({ ...base(), boot_medium: 'nand', active_slot: 'a', fallback_slot: 'b',
@@ -49,7 +49,8 @@ test('USB rows expose only measured UDC enumeration and link speed', () => {
 });
 test('Audio rows expose stream, routes, sample rate and channels only', () => {
   assert.deepEqual(deep.rows('audio', audio()).map((x) => x[0]),
-    ['Stream', 'Playback route', 'Microphone route', 'Sample rate', 'Channels']);
+    ['Stream', 'Playback route', 'Microphone route', 'Sample rate', 'Channels', 'Buffer target']);
+  assert.equal(deep.rows('audio', audio()).find((x) => x[0] === 'Buffer target')[1], '32 ms');
   assert.equal(deep.rows('audio', audio()).find((x) => x[0] === 'Sample rate')[1], '48,000 Hz');
   for (const mutate of [(d) => (d.sample_rate_hz = 441.1), (d) => (d.channels = 0), (d) => (d.stream = 'recording'),
     (d) => (d.mic_samples = [1, 2, 3]), (d) => (d.input_route = 'actual phone name'), (d) => (d.underruns = -5)]) {
