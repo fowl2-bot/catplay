@@ -155,7 +155,6 @@ test('export includes validated diagnostics sections and bounded log tails', asy
       catplay: { truncated: false, lines: ['[0.1s INFO audio negotiation: test]'] },
       dmesg: { truncated: false, lines: ['Linux version 7.2.13-c2a'] },
     }),
-    '/api/v1/actions': JSON.stringify({ schema_version: 1, available: [] }),
   };
   const network = async (url, options) => {
     calls.push([url, options]);

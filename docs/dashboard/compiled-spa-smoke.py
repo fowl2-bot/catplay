@@ -179,7 +179,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     else:
                         d.update({"session":"connected","slots":[
                             {"slot":1,"state":"connected","priority":1,"can_select":False},
-                            {"slot":2,"state":"paired","priority":2,"can_select":True},
+                            {"slot":2,"state":"paired","priority":2,"can_select":False},
                         ]})
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(d))
             elif path == "/api/v1/events":
