@@ -92,10 +92,18 @@ provided. A 503 displays “unavailable,” never its raw error body.
   of identifiers. There is no remembered choice across visits.
 - **2 Vitest** tests and Vite+ strict lint/type/format pass; five negative
   asset-integrity tests and precompressed SHA identity checks pass.
-- The compiled-browser smoke (Chromium) was not re-run for this revision
-  because Playwright is unavailable in the build environment.
-- Static HTML plus hashed JS, 114,294 bytes raw / 27,808 Brotli-11 /
-  32,186 gzip-9 bytes. No framework, fonts, remote dependencies or
+- `compiled-spa-smoke.py` passes in Chromium at 320, 390 and 1280 px. It
+  checks that no identity request is sent by default, that Show now sends
+  one POST with `{"confirm":true}` and `X-CatPlay-Action: 1`, that rows
+  render as inert text, and that Hide, expiry and a 503 clear the rows
+  without re-requesting. It also checks that identifiers stay out of
+  browser storage, the activity CSV and the support report.
+- The same smoke found that the bundled support export returned every
+  section as `null`, because the bundle's CommonJS shim made `support.js`
+  call `require()`. This bug was already present on the base commit.
+  `support.js` now uses the browser global first.
+- Static HTML plus hashed JS, 114,314 bytes raw / 27,832 Brotli-11 /
+  32,194 gzip-9 bytes. No framework, fonts, remote dependencies or
   browser persistence of identity payloads.
 
 The backend source owner must separately verify that any legitimate

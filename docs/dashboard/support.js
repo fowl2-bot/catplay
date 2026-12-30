@@ -9,6 +9,9 @@
   const MAX_LOG_LINES = 1024;
   const MAX_LOG_LINE = 512;
   function moduleApi(file, name) {
+    // Bundled builds wrap each file in a CommonJS shim, so prefer the
+    // browser global when present; Node tests fall back to require().
+    if (root[name]) return root[name];
     if (typeof module !== 'undefined' && module.exports) {
       try { return require(file); } catch { return null; }
     }

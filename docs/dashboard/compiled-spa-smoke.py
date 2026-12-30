@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,6 +105,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         writes = []
+        identity_posts = []
+        identity_mode = ["fresh"]
         ssh_setting = {"name": "ssh_enabled", "type": "bool", "value": "true"}
         demo_properties = [
             {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
@@ -127,6 +130,18 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.post_data in ("true", "false")
                 ssh_setting["value"] = request.post_data
                 route.fulfill(status=200, content_type="text/plain", body=ssh_setting["value"])
+            elif request.method == "POST" and path == "/api/v1/phones/identifiers":
+                identity_posts.append((request.headers.get("x-catplay-action"), request.post_data))
+                if identity_mode[0] in ("fresh", "aging") and request.headers.get("x-catplay-action") == "1" \
+                        and json.loads(request.post_data or "null") == {"confirm": True}:
+                    age = timedelta(seconds=59.4) if identity_mode[0] == "aging" else timedelta(0)
+                    stamp = (datetime.now(timezone.utc) - age).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    data = {"schema_version": 1, "sampled_at": stamp, "phones": [{
+                        "slot": 1, "name": "<img src=x onerror=window.__pwned=1>Pixel", "model": "Pixel 9",
+                        "bluetooth_mac": "AA:BB:CC:DD:EE:01", "wifi_mac": None, "device_id": "dev-ID_01"}]}
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+                else:
+                    route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
             elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
@@ -191,6 +206,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='application/json',body='{"error":"unavailable"}')
+            elif path == "/api/v1/diagnostics/logs":
+                route.fulfill(status=404, content_type="text/plain", body="not installed")
             elif path == "/api/v1/actions":
                 route.fulfill(status=200, content_type="application/json", body='{"schema_version":1,"available":[]}')
             elif path == "/api/v1/diagnostics/wifi":
@@ -199,7 +216,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     wifi_samples[0] += 1
                     data = {"schema_version":1,"sampled_at":timestamp,"state":"connected","mode":"ap",
                         "channel":36,"frequency_mhz":5180,"signal_dbm":None,"client_count":1,
-                        "tx_retries":None,"disconnects":None}
+                        "tx_retries":0,"disconnects":None}
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='text/plain',body='unavailable')
@@ -258,7 +275,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator("#report").is_visible(), "compiled JS did not render live status"
         assert page.locator('#actions').count() == 1, "implemented quick actions panel must exist"
         assert all(page.locator('#action-' + name).is_disabled() for name in ['reconnect-phone','rescan-usb','restart-service','reboot-dongle'])
-        assert page.locator('#phoneIdentityDisclosure').count() == 0, "unsupported identifier disclosure must be absent"
+        # Phone identity is opt-in: the panel exists, nothing is requested or shown by default.
+        assert page.locator('#phoneIdentityDisclosure').count() == 1
+        assert page.locator('#showPhoneIdentifiersNow').count() == 1 and page.locator('#hidePhoneIdentifiers').count() == 1
+        assert not identity_posts and page.locator('#phoneIdentifiersData').inner_text() == ''
+        assert not page.locator('#phoneIdentifiersData').is_visible()
+        assert 'displayed' not in page.locator('#phoneIdentifiersMessage').inner_text()
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"
         assert page.locator("#settingsLocked").is_visible(), "locked firmware must explain enrolment"
@@ -336,8 +358,13 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 page.locator('#reload'+kind.capitalize()+'Deep').click()
             page.wait_for_function("k => !document.getElementById(k+'DeepMessage')?.textContent.includes('unavailable')",arg=kind)
             assert expected in page.locator('#'+kind+'DeepData').inner_text(),(kind, page.locator('#'+kind+'DeepData').inner_text())
+            if kind == 'audio':
+                audio_text = page.locator('#audioDeepData').inner_text()
+                assert re.search(r'Underruns\s*\d', audio_text) and re.search(r'Overruns\s*0\b', audio_text), audio_text
+            if kind == 'recovery':
+                assert re.search(r'Fallback available\s*Unknown', page.locator('#recoveryDeepData').inner_text())
             if kind in ('usb','audio','health','recovery'):
-                expected_nodes = {'usb':3,'audio':3,'health':3,'recovery':4}[kind]
+                expected_nodes = {'usb':3,'audio':3,'health':3,'recovery':5}[kind]
                 page.wait_for_function("([k,n]) => document.querySelectorAll('#'+k+'DeepVisual .evidence-node').length === n",arg=[kind,expected_nodes])
                 assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
         assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
@@ -358,7 +385,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 0")
         assert page.locator('#audioPipelineStats .metric').count()==0
         assert 'unavailable' in page.locator('#audioPipelineMessage').inner_text()
-        assert 'Watchdog' in page.locator('#healthDeepVisual').inner_text()
+        assert 'watchdog' in page.locator('#healthDeepVisual').inner_text().lower()
         assert 'Not Tested' in page.locator('#recoveryDeepVisual').inner_text()
         assert not page.locator('#recoveryDeepVisual button').count(), 'recovery path is always read only'
         assert 'USB Configured' in page.locator('#usbDeepSummary').inner_text()
@@ -384,6 +411,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadWifi').click()
         page.wait_for_function("() => document.querySelector('#wifiDetails')?.textContent.includes('5180 MHz')")
         assert 'signal' not in page.locator('#wifiDetails').inner_text().lower(), 'unsupported signal row must be absent'
+        wifi_text = page.locator('#wifiDetails').inner_text()
+        assert re.search(r'Station TX retries\s*0\b', wifi_text), wifi_text
+        assert re.search(r'Station disconnects\s*Unknown', wifi_text), wifi_text
         # Manual refresh is NOT implicit history recording. Explicit capture
         # must start before sample history is populated; no background GETs.
         assert page.locator('#wifiClientsChart .graph-bar').count() == 0
@@ -416,8 +446,39 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadFirmware').click()
         page.wait_for_function("() => document.querySelector('#wifiDetails')?.children.length === 0")
         page.wait_for_function("() => document.querySelector('#firmwareDetails')?.children.length === 0")
+        # Phone identity: explicit, confirmed, inert, hideable, expiring, never stored.
+        assert not identity_posts
+        page.locator('#phoneIdentityDisclosure summary').click()
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersNow').click()
+        page.locator('#phoneIdentifiersData').wait_for(state='visible')
+        assert identity_posts == [('1', '{"confirm":true}')], identity_posts
+        identity_text = page.locator('#phoneIdentifiersData').inner_text()
+        assert 'AA:BB:CC:DD:EE:01' in identity_text and 'Pixel 9' in identity_text and 'dev-ID_01' in identity_text
+        assert '<img' in identity_text and page.locator('#phoneIdentifiersData img').count() == 0
+        assert page.evaluate("() => window.__pwned") is None
+        assert page.evaluate("() => localStorage.length + sessionStorage.length") == 0
+        page.locator('#hidePhoneIdentifiers').click()
+        assert page.locator('#phoneIdentifiersData').inner_text() == '' and not page.locator('#phoneIdentifiersData').is_visible()
+        assert len(identity_posts) == 1, 'Hide must not send a request'
+        identity_mode[0] = 'aging'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersNow').click()
+        page.locator('#phoneIdentifiersData').wait_for(state='visible')
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersMessage').textContent.includes('expired')", timeout=5000)
+        assert page.locator('#phoneIdentifiersData').inner_text() == ''
+        assert len(identity_posts) == 2, 'expiry must not re-request'
+        identity_mode[0] = 'unavailable'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/phones/identifiers'):
+            page.locator('#showPhoneIdentifiersNow').click()
+        page.wait_for_function("() => document.querySelector('#phoneIdentifiersMessage').textContent.includes('unavailable')", timeout=5000)
+        assert page.locator('#phoneIdentifiersData').inner_text() == '' and len(identity_posts) == 3
         # Export must work on plain HTTP without secure-context clipboard APIs.
         # The resulting local file contains only allowlisted, validated fields.
+        status_mode[0] = 'fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/status'):
+            page.locator('#reloadStatus').click()
+        page.wait_for_function("() => document.querySelector('#statusMessage')?.textContent.includes('Connected to status service')", timeout=7000)
         with page.expect_download(timeout=7000) as info:
             page.locator("#downloadReport").click()
         downloaded = info.value
@@ -546,8 +607,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#activityList li').count() == 0
         assert page.locator('#activityExport').is_disabled()
         assert not errors, f"unexpected network routes or methods: {errors}"
-        # Removed unsupported management controls must not exist or issue writes.
-        assert page.locator('#phoneIdentityDisclosure').count() == 0
+        # Identity stays opt-in and never leaks into exports; no storage is used.
+        assert page.locator('#phoneIdentityDisclosure').count() == 1
+        assert len(identity_posts) == 3, identity_posts
+        assert 'dev-ID_01' not in csv and 'AA:BB:CC' not in csv and 'Pixel' not in csv
+        assert 'AA:BB:CC' not in json.dumps(export) and 'dev-ID_01' not in json.dumps(export)
         assert page.locator('#actions').count() == 1
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
@@ -558,10 +622,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
             "/api/v1/diagnostics/audio/pipeline",
-            "/api/v1/phones",
+            "/api/v1/phones", "/api/v1/phones/identifiers",
+            "/api/v1/diagnostics/logs",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 2, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == 0, seen
+        assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) == 3, seen
+        assert all(path == '/api/v1/phones/identifiers' for method, path, _ in seen if method == 'POST'), seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
         context.close()
 
