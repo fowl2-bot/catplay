@@ -30,6 +30,7 @@ pub use prod_gadget::*;
 pub mod event_history;
 pub mod headunit_diagnostics;
 pub mod headunit_video_profile;
+pub mod input_tester;
 pub mod proxy_rpc;
 pub mod split_screen;
 pub mod status;
