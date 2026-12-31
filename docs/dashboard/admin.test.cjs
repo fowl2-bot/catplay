@@ -320,6 +320,77 @@ test('changed-only setting filter and two-step reload protect unsaved edits', as
   session.stop();
 });
 
+test('changes only follows saved non-defaults and unsaved edits across save, failed PUT, reset, reload and search', async () => {
+  const doc = document();
+  let failPut = false;
+  const data = [
+    { name: 'video_fps', type: 'int', value: '45', default: '30', min: 1, max: 60 },
+    { name: 'boot_enable', type: 'bool', value: 'true' }, // no default reported: never guessed
+    { name: 'theme', type: 'enum', value: 'dark', default: 'dark', values: ['dark', 'light'] },
+  ];
+  const fake = async (url, options) => {
+    if (url === '/props') return response(JSON.stringify(data));
+    if (options.method === 'PUT') return failPut ? response('x', false) : response(options.body);
+    return response('Unavailable', false);
+  };
+  const session = init(doc, fake, status, { setInterval: () => 1, clearInterval: () => {} });
+  await flush();
+  const forms = doc.getElementById('settings').children;
+  const changedOnly = doc.getElementById('changedOnly');
+  const filter = doc.getElementById('settingsFilter');
+  const summary = () => doc.getElementById('settingsDirtyCount').textContent;
+  const hidden = () => forms.map((f) => f.hidden);
+  const toggle = (on) => { changedOnly.checked = on; changedOnly.events.get('change')(); };
+  assert.match(summary(), /No unsaved changes; 1 saved value differs/);
+  toggle(true);
+  assert.deepEqual(hidden(), [false, true, true], 'saved non-default only');
+  assert.match(doc.getElementById('settingsMessage').textContent, /1 of 3 settings match \(1 changed setting in total\)/);
+  // Search composes with the filter and shows an empty state.
+  filter.value = 'theme'; filter.events.get('input')();
+  assert.deepEqual(hidden(), [true, true, true]);
+  assert.equal(doc.getElementById('settingsEmpty').hidden, false);
+  assert.match(doc.getElementById('settingsEmpty').textContent, /No changed settings match this search/);
+  filter.value = ''; filter.events.get('input')();
+  assert.equal(doc.getElementById('settingsEmpty').hidden, true);
+  // Unsaved edit on a settings without a default appears, and reverting hides it.
+  const bootField = forms[1].children[1];
+  bootField.value = 'false'; bootField.events.get('input')();
+  assert.deepEqual(hidden(), [false, false, true]);
+  assert.match(summary(), /1 unsaved change; 1 saved value differs/);
+  bootField.value = 'true'; bootField.events.get('input')();
+  assert.deepEqual(hidden(), [false, true, true]);
+  // Use default (reset) leaves an unsaved edit until saved.
+  const fpsForm = forms[0];
+  const restore = fpsForm.children.find((c) => c.className === 'ghost setting-restore');
+  restore.events.get('click')();
+  assert.match(summary(), /1 unsaved change; 0 saved values differ/);
+  assert.equal(fpsForm.hidden, false);
+  await fpsForm.events.get('submit')({ preventDefault() {} });
+  assert.deepEqual(hidden(), [true, true, true], 'saved back to default');
+  assert.equal(doc.getElementById('settingsEmpty').hidden, false);
+  assert.match(doc.getElementById('settingsEmpty').textContent, /No settings have unsaved edits/);
+  // Failed PUT keeps the edit out: value reverts and the row follows the saved value.
+  failPut = true;
+  const themeField = forms[2].children[1];
+  themeField.value = 'light'; themeField.events.get('input')();
+  assert.equal(forms[2].hidden, false);
+  await forms[2].events.get('submit')({ preventDefault() {} });
+  assert.equal(themeField.value, 'dark');
+  assert.equal(forms[2].hidden, true, 'failed save leaves nothing changed');
+  // Successful save of a non-default value shows it; reload re-evaluates from the device.
+  failPut = false;
+  themeField.value = 'light'; themeField.events.get('input')();
+  await forms[2].events.get('submit')({ preventDefault() {} });
+  assert.equal(forms[2].hidden, false);
+  assert.match(summary(), /No unsaved changes; 1 saved value differs/);
+  data[2].value = 'dark'; data[0].value = '30';
+  doc.getElementById('reloadSettings').events.get('click')();
+  await flush();
+  assert.match(summary(), /No unsaved changes; 0 saved values differ/);
+  assert.deepEqual(doc.getElementById('settings').children.map((f) => f.hidden), [true, true, true]);
+  session.stop();
+});
+
 test('single ssh_enabled property saves the canonical value and surfaces recovery conflict', async () => {
   const doc = document(), calls = [];
   let enabled = 'true', recovery = false;

@@ -111,7 +111,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         identity_mode = ["fresh"]
         ssh_setting = {"name": "ssh_enabled", "type": "bool", "value": "true"}
         demo_properties = [
-            {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
+            {"name": "video_fps", "type": "int", "value": "30", "default": "30", "min": 1, "max": 60},
             {"name": "boot_enable", "type": "bool", "value": "true"},
             {"name": "public_name", "type": "string", "value": "CatPlay", "min_len": 1, "max_len": 32},
         ]
@@ -555,6 +555,17 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator("#prop-video_fps").locator("..").get_by_role("button", name="Save change").click()
         assert writes == ["48"], f"expected one explicit canonical write: {writes}"
         page.get_by_text("Saved", exact=True).wait_for()
+        # After the #1139 export, Changes only must follow the saved non-default
+        # (48 vs reported default 30); settings with no reported default never count.
+        assert "1 saved value differs" in page.locator("#settingsDirtyCount").inner_text()
+        page.locator("#changedOnly").check()
+        assert page.locator("#settings form.setting:visible").count() == 1
+        page.locator("#settingsFilter").fill("boot")
+        assert page.locator("#settings form.setting:visible").count() == 0
+        assert page.locator("#settingsEmpty").is_visible()
+        page.locator("#settingsFilter").fill("")
+        page.locator("#changedOnly").uncheck()
+        assert not page.locator("#settingsEmpty").is_visible()
         settings_mode[0] = "ssh"
         page.locator("#reloadSettings").click()
         ssh = page.locator("#prop-ssh_enabled")
@@ -717,8 +728,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
-            "/api/v1/diagnostics/audio/pipeline",
-            "/api/v1/phones", "/api/v1/phones/identifiers",
+            "/api/v1/diagnostics/audio/pipeline", "/api/v1/diagnostics/audio/negotiation",
+            "/api/v1/phones", "/api/v1/phones/identifiers", "/api/v1/phones/control",
             "/api/v1/diagnostics/logs",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 5, seen

@@ -181,6 +181,8 @@
         form.append(restore);
       }
       area.append(form);
+      // Saved non-default needs a reported default; a missing default is never guessed.
+      form.isNonDefault = () => hasDefault && prop.value !== prop.default;
       const updateDirty = () => {
         const dirty = field.value !== prop.value;
         form.className = dirty ? 'setting is-dirty' : 'setting';
@@ -236,22 +238,33 @@
     let pendingWrites = 0;
     function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
     function dirtyCount() { return forms().filter((form) => form.className.includes('is-dirty')).length; }
+    const isChanged = (form) => form.className.includes('is-dirty') || Boolean(form.isNonDefault?.());
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
     function applyFilter() {
       if (knownProps === null) return;
       const term = String(filterInput.value || '').trim().toLowerCase();
+      const all = forms();
       let visible = 0;
-      for (const form of forms()) {
-        const name = form.propertyName.toLowerCase();
-        form.hidden = Boolean((term && !name.includes(term)) || (changedOnly.checked && !form.className.includes('is-dirty')));
+      for (const form of all) {
+        form.hidden = Boolean((term && !form.propertyName.toLowerCase().includes(term)) || (changedOnly.checked && !isChanged(form)));
         if (!form.hidden) visible++;
       }
+      const changed = all.filter(isChanged).length;
+      const empty = doc.getElementById('settingsEmpty');
+      empty.hidden = !(knownProps > 0 && visible === 0);
+      empty.textContent = changedOnly.checked
+        ? (term ? 'No changed settings match this search. Clear the search or turn off Changes only.'
+          : 'No settings have unsaved edits or saved values that differ from the reported default.')
+        : 'No settings match this search.';
       settingsMsg.textContent = term || changedOnly.checked
-        ? `${visible} of ${knownProps} settings match`
-        : `${knownProps} setting${knownProps === 1 ? '' : 's'} available`;
+        ? `${visible} of ${knownProps} settings match (${plural(changed, 'changed setting')} in total)`
+        : `${plural(knownProps, 'setting')} available`;
     }
     function updateChanges() {
-      const count = dirtyCount();
-      dirtySummary.textContent = count ? `${count} unsaved change${count === 1 ? '' : 's'}` : 'No unsaved changes';
+      const unsaved = dirtyCount();
+      const nonDefault = forms().filter((form) => !form.className.includes('is-dirty') && form.isNonDefault?.()).length;
+      dirtySummary.textContent = (unsaved ? `${plural(unsaved, 'unsaved change')}` : 'No unsaved changes') +
+        `; ${nonDefault} saved ${nonDefault === 1 ? 'value differs' : 'values differ'} from the reported default`;
       pendingDiscard = false;
       applyFilter();
     }
@@ -308,6 +321,7 @@
         filterInput.disabled = true;
         changedOnly.disabled = true;
         dirtySummary.textContent = 'No unsaved changes';
+        doc.getElementById('settingsEmpty').hidden = true;
         pendingDiscard = false;
         settingsMsg.textContent = error?.httpStatus === 403
           ? 'Settings unavailable (403). The device denied access to local properties.'

@@ -13,9 +13,13 @@ const files = {
   "latency-route-probe.js": "text/javascript; charset=utf-8",
 };
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+// Reviewed digests. Update a pin only after reviewing the diff of that file; the
+// last pin missed the reviewed UI-text change in 335a5719 (JS) and left the HTML
+// unpinned, so the HTML is pinned here too.
 const approved = {
+  "latency-route-probe.html": "a2ca507f00cbecfd1669c75609467b7ee93380fc5ff6af76972310e9b0280c9c",
   "latency-route-probe.css": "0d7ea9415717a24f99a3799e6752fc6406d3a7066518c278274be6b19f875dc7",
-  "latency-route-probe.js": "4658acf59483a35411cd87e52cabf54efcf807f72c9d24d670aa52d71135892e",
+  "latency-route-probe.js": "fa1d818450bf8e07f999f189433d43d80a4b55ee1c3e6b96a238850b7a162877",
 };
 const output = process.argv[2];
 if (!output || process.argv.length !== 3)

@@ -543,9 +543,11 @@
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
           <div class="setting-search"><label for="settingsFilter">Find a setting</label><input id="settingsFilter" type="search" placeholder="Search by property name" autocapitalize="off" autocomplete="off" spellcheck="false" disabled></div>
-          <label class="filter-toggle"><input id="changedOnly" type="checkbox" disabled> Changes only</label>
+          <label class="filter-toggle"><input id="changedOnly" type="checkbox" aria-describedby="changedOnlyHelp" disabled> Changes only</label>
         </div>
+        <p id="changedOnlyHelp" class="micro">Changes only lists settings with unsaved edits and settings whose saved value differs from the default the firmware reports. Settings without a reported default count only while edited.</p>
         <p id="settingsDirtyCount" class="dirty-summary" role="status">No unsaved changes</p>
+        <p id="settingsEmpty" class="hint" role="status" hidden></p>
         <div id="settings"></div>
         <p class="hint">Each setting is saved individually. A change is never sent until you select Save. Persistence and restart requirements depend on firmware.</p>
       </div>
