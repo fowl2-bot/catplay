@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     net::{SocketAddr, TcpStream},
     sync::{Arc, Mutex},
 };
@@ -19,13 +19,32 @@ use crate::{
 
 const MAX_PENDING_FEEDBACK: usize = 16;
 
+/// Unanswered `POST /feedback` requests, keyed by CSeq, kept so a non-200 response can repeat its request.
+#[derive(Default)]
+struct PendingFeedback {
+    by_cseq: BTreeMap<u32, String>,
+}
+
+impl PendingFeedback {
+    fn insert(&mut self, cseq: u32, request_dump: String) {
+        self.by_cseq.insert(cseq, request_dump);
+        if self.by_cseq.len() > MAX_PENDING_FEEDBACK {
+            self.by_cseq.pop_first();
+        }
+    }
+
+    fn take(&mut self, cseq: u32) -> Option<String> {
+        self.by_cseq.remove(&cseq)
+    }
+}
+
 pub struct RtspTransmitter<T: RtspTransmitterCallback> {
     rtsp_drain: RtspDrain,
     inner: Arc<Inner>,
 
     pending_init: Option<RtspTransmitterEvent>,
-    /// CSeqs of unanswered `POST /feedback` requests, to quiet their responses.
-    feedback_cseqs: BTreeSet<u32>,
+    /// Unanswered `POST /feedback` requests, to quiet their responses and repeat them on failure.
+    pending_feedback: PendingFeedback,
 
     callback: T,
 
@@ -97,7 +116,7 @@ impl<T: RtspTransmitterCallback> RtspTransmitter<T> {
 
             callback,
             pending_init: Some(RtspTransmitterEvent::Init { queue, handle }),
-            feedback_cseqs: BTreeSet::new(),
+            pending_feedback: PendingFeedback::default(),
             tracer: None,
             local_addr: None,
             peer_addr: None,
@@ -160,10 +179,7 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 && is_feedback(req)
                 && let Some(cseq) = req.cseq
             {
-                self.feedback_cseqs.insert(cseq);
-                if self.feedback_cseqs.len() > MAX_PENDING_FEEDBACK {
-                    self.feedback_cseqs.pop_first();
-                }
+                self.pending_feedback.insert(cseq, req.to_string());
             }
 
             match req {
@@ -202,10 +218,15 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Received response: \n{}", resp_for_trace);
             }
 
-            let feedback = resp
-                .cseq
-                .is_some_and(|cseq| self.feedback_cseqs.remove(&cseq));
-            log::log!(response_level(feedback, resp.status), "Received response: \n{resp}");
+            let feedback_request = resp.cseq.and_then(|cseq| self.pending_feedback.take(cseq));
+            let level = response_level(feedback_request.is_some(), resp.status);
+            log::log!(level, "Received response: \n{resp}");
+            // The request dump was quiet, so repeat it next to a failure.
+            if let Some(request_dump) = feedback_request
+                && level == log::Level::Warn
+            {
+                warn!("Failed request was: \n{request_dump}");
+            }
 
             self.rtsp_drain.feed(resp);
         }
@@ -260,4 +281,30 @@ impl<T: RtspTransmitterCallback> EventSleeper for RtspTransmitter<T> {
 
 impl<T: RtspTransmitterCallback> AsyncShutdown for RtspTransmitter<T> {
     async fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtsp_frame::HttpStatus;
+
+    #[test]
+    fn non_200_feedback_response_finds_its_request_and_eviction_is_bounded() {
+        let mut pending = PendingFeedback::default();
+        for cseq in 0..(MAX_PENDING_FEEDBACK as u32 + 1) {
+            pending.insert(cseq, format!("POST /feedback cseq={cseq}"));
+        }
+        assert_eq!(pending.by_cseq.len(), MAX_PENDING_FEEDBACK);
+
+        // The oldest entry (CSeq 0) is evicted; the newest remains.
+        assert_eq!(pending.take(0), None);
+        assert_eq!(pending.take(MAX_PENDING_FEEDBACK as u32).as_deref(), Some("POST /feedback cseq=16"));
+
+        // A matched entry is consumed once, and a non-200 match is logged at WARN.
+        let dump = pending.take(5).expect("CSeq 5 is still pending");
+        assert_eq!(dump, "POST /feedback cseq=5");
+        assert_eq!(pending.take(5), None);
+        assert_eq!(response_level(true, HttpStatus::BadRequest), log::Level::Warn);
+        assert_eq!(response_level(true, HttpStatus::Ok), log::Level::Trace);
+    }
 }
