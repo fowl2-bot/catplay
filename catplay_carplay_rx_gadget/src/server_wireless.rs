@@ -22,6 +22,40 @@ use macaddr::MacAddr6;
 
 use crate::{CarPlayServerSession, CarPlaySessionIdentity};
 
+/// Removes `peer` from the last-connect cache and the priority list. Both are
+/// always attempted; a missing file is not a failure. If both fail, the cache
+/// error is returned and the priority list error is logged.
+#[cfg(target_os = "linux")]
+fn remove_peer_records(cache: Option<&std::path::Path>, store: &PhonePriorityStore, peer: MacAddr6) -> Result<(), CarPlayWirelessGadgetError> {
+    let cache_result = cache.map_or(Ok(()), |file| {
+        let result = fs::read_to_string(file).and_then(|current| {
+            if current.trim().parse() == Ok(peer) {
+                fs::remove_file(file)
+            } else {
+                Ok(())
+            }
+        });
+        match result {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
+    });
+    let priority_result = match store.forget(peer) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    match (cache_result, priority_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(err)) => Err(CarPlayWirelessGadgetError::PhonePriority(ArcBox::new(err))),
+        (Err(cache_err), priority_result) => {
+            if let Err(err) = priority_result {
+                warn!("Failed to remove iPhone peer {peer} from the priority list: {err}");
+            }
+            Err(CarPlayWirelessGadgetError::LastConnectCache(ArcBox::new(cache_err)))
+        }
+    }
+}
+
 /// Outcome of the current peer-specific Bluetooth paging task.
 /// Neither an expired paging window nor successful paging establishes
 /// whether the phone is offline or CarPlay projection is connected.
@@ -188,6 +222,9 @@ pub enum CarPlayWirelessGadgetError {
 
     #[error("Phone priority list: {0}")]
     PhonePriority(ArcBox<io::Error>),
+
+    #[error("Bluetooth last-connect cache: {0}")]
+    LastConnectCache(ArcBox<io::Error>),
 
     #[error("MacAddressChanged: {prev} vs {current}")]
     MacAddressChanged { prev: MacAddr6, current: MacAddr6 },
@@ -501,7 +538,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
         self.last_bt_peer_task.take();
         if let Err(err) = self.drop_remembered_peer(peer) {
-            first_error = Some(LocalError::PhonePriority(ArcBox::new(err)));
+            first_error = Some(err);
         }
         if let Some(bt) = self.bluetooth.as_ref()
             && let Err(err) = bt.remove_bluez_device(peer).await
@@ -512,7 +549,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     }
 
     #[cfg(target_os = "linux")]
-    fn drop_remembered_peer(&mut self, peer: MacAddr6) -> io::Result<()> {
+    fn drop_remembered_peer(&mut self, peer: MacAddr6) -> Result<(), CarPlayWirelessGadgetError> {
         if let Some(bt) = self.bluetooth.as_mut() {
             bt.forget_last_connected(peer);
         }
@@ -520,12 +557,11 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         if self.last_bt_peer == Some(peer) {
             self.last_bt_peer = None;
         }
-        if let Some(file) = self.bt_last_connect_cache_file.as_ref()
-            && fs::read_to_string(file).is_ok_and(|current| current.trim().parse() == Ok(peer))
-        {
-            fs::remove_file(file)?;
-        }
-        PhonePriorityStore::default().forget(peer).map(drop)
+        remove_peer_records(
+            self.bt_last_connect_cache_file.as_ref().map(AsRef::as_ref),
+            &PhonePriorityStore::default(),
+            peer,
+        )
     }
 
     pub fn set_connection_admission(&mut self, admission: impl Fn() -> bool + Send + Sync + 'static) {
@@ -1357,5 +1393,46 @@ mod bound_set_recovery_tests {
         let probe: io::Result<BoundSnapshot> = Err(io::Error::from(io::ErrorKind::NotFound));
         let err = bound_snapshot_health("wlan0", &prev, probe).unwrap_err();
         assert!(matches!(err, CarPlayWirelessGadgetError::InterfaceGone(_)));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod forget_peer_records_tests {
+    use super::*;
+
+    #[test]
+    fn both_records_are_removed_independently() {
+        let peer = MacAddr6::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let dir = std::env::temp_dir().join(format!("catplay-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("last_connect");
+        let list = dir.join("priority");
+        let store = PhonePriorityStore::new(&list);
+
+        // Nothing to remove.
+        assert_eq!(remove_peer_records(Some(&cache), &store, peer), Ok(()));
+
+        // A failing cache (a directory) does not skip the priority list.
+        fs::create_dir(&cache).unwrap();
+        fs::write(&list, format!("{peer}\n")).unwrap();
+        assert!(matches!(
+            remove_peer_records(Some(&cache), &store, peer),
+            Err(CarPlayWirelessGadgetError::LastConnectCache(_))
+        ));
+        assert!(store.load().unwrap().is_empty());
+
+        // A failing priority list does not skip the cache.
+        fs::remove_dir(&cache).unwrap();
+        fs::write(&cache, format!("{peer}\n")).unwrap();
+        fs::remove_file(&list).unwrap();
+        fs::create_dir(&list).unwrap();
+        assert!(matches!(
+            remove_peer_records(Some(&cache), &store, peer),
+            Err(CarPlayWirelessGadgetError::PhonePriority(_))
+        ));
+        assert!(!cache.exists());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

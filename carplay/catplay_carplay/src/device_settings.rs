@@ -66,6 +66,8 @@ pub enum RadioSettingsError {
     Ssid,
     #[error("WPA2 passphrase must be 8..=63 printable ASCII characters")]
     Passphrase,
+    #[error("a network without WPA2 must not have a passphrase")]
+    UnexpectedPassphrase,
     #[error("unsupported Wi-Fi channel")]
     Channel,
     #[error("Bluetooth name must be 1..=32 bytes of printable text")]
@@ -85,6 +87,9 @@ pub fn validate_radio_settings(settings: &RadioSettings, recovery_override: bool
     let pass = &settings.passphrase;
     if settings.wpa2 && (!(8..=63).contains(&pass.len()) || !pass.bytes().all(|b| (0x20..=0x7E).contains(&b))) {
         return Err(RadioSettingsError::Passphrase);
+    }
+    if !settings.wpa2 && !pass.is_empty() {
+        return Err(RadioSettingsError::UnexpectedPassphrase);
     }
     if let Some(channel) = settings.channel {
         let supported = matches!(channel, 1..=14)
@@ -136,6 +141,15 @@ mod tests {
             bluetooth_name: "CatPlay".into(),
             ssh_enabled: false,
         }
+    }
+
+    #[test]
+    fn open_network_rejects_a_passphrase() {
+        let mut s = settings();
+        s.wpa2 = false;
+        assert_eq!(validate_radio_settings(&s, false), Err(RadioSettingsError::UnexpectedPassphrase));
+        s.passphrase.clear();
+        assert_eq!(validate_radio_settings(&s, false), Ok(()));
     }
 
     #[test]

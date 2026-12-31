@@ -9,8 +9,15 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[cfg(unix)]
+use std::{thread, time::Duration};
 
 pub(crate) const MAX_BYTES: u64 = 8 * 1024;
+/// Bound on waiting for another process's lock: 20 x 10 ms.
+#[cfg(unix)]
+const LOCK_ATTEMPTS: u32 = 20;
+#[cfg(unix)]
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -84,7 +91,8 @@ fn sibling(path: &Path, suffix: &str) -> io::Result<PathBuf> {
 }
 
 /// Serializes read-modify-write cycles between threads and, on Unix, between
-/// processes (for example the receiver and a settings UI).
+/// processes (for example the receiver and a settings UI). Fails with
+/// `WouldBlock` instead of stalling when another process keeps the file locked.
 pub(crate) struct Lock {
     _thread: MutexGuard<'static, ()>,
     #[cfg(unix)]
@@ -104,9 +112,18 @@ pub(crate) fn lock(path: &Path) -> io::Result<Lock> {
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(sibling(path, ".lock")?)?;
+        let mut attempt = 1;
         // SAFETY: the descriptor stays open for the lifetime of `Lock`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                return Err(err);
+            }
+            if attempt == LOCK_ATTEMPTS {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "timed out waiting for the file lock"));
+            }
+            attempt += 1;
+            thread::sleep(LOCK_RETRY_DELAY);
         }
         file
     };
@@ -123,4 +140,24 @@ pub(crate) fn test_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn contended_lock_times_out_and_recovers() {
+        let dir = test_dir("lock");
+        let path = dir.join("value");
+        // A separate open file description contends like another process.
+        let holder = File::create(dir.join("value.lock")).unwrap();
+        // SAFETY: `holder` owns the descriptor.
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert_eq!(lock(&path).err().map(|err| err.kind()), Some(io::ErrorKind::WouldBlock));
+        drop(holder);
+        assert!(lock(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
