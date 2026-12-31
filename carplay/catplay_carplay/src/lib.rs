@@ -7,6 +7,7 @@ pub mod events;
 pub mod keep_alive;
 pub mod modes;
 pub mod msg;
+pub mod now_playing;
 pub mod device_settings;
 pub mod pairing;
 mod persist_file;
