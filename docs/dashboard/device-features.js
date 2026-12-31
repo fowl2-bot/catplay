@@ -118,9 +118,11 @@
           row.append(label, field); area.append(row);
         }
         root.CatPlayRadioHistorySession?.record(d);
+        root.CatPlayGlitchTimelineSession?.wifi(d);
         text(doc,'wifiDetailsMessage','Observed radio diagnostics; client count comes from hostapd STATUS when available.');
         wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'), 60000, now);
       } catch (error) {
+        root.CatPlayGlitchTimelineSession?.wifiUnavailable();
         clearWifi(unavailable('Detailed radio measurements', error));
       } finally { busyWifi = false; }
     }

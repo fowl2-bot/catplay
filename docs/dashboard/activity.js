@@ -59,6 +59,7 @@
       const instant = new Date(now());
       events.unshift({ time: instant.toISOString(), type, text });
       if (events.length > settings().historyMax) events.length = settings().historyMax;
+      root.CatPlayGlitchTimelineSession?.session(events[0]);
       paint();
       return events;
     }
@@ -72,6 +73,7 @@
     if (clearButton?.addEventListener) clearButton.addEventListener('click', () => {
       events.length = 0;
       previous = undefined; // A subsequent read is a new baseline.
+      root.CatPlayGlitchTimelineSession?.clear('session');
       paint();
     });
     if (exportButton?.addEventListener) exportButton.addEventListener('click', () => {
