@@ -50,7 +50,8 @@ test('export is explicit and performs only fixed same-origin diagnostic GETs', a
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls.map(([url]) => url), [
     '/api/v1/status', '/api/v1/diagnostics/system', '/api/v1/diagnostics/headunit',
-    '/api/v1/diagnostics/audio', '/api/v1/diagnostics/audio/pipeline', '/api/v1/diagnostics/usb',
+    '/api/v1/diagnostics/audio', '/api/v1/diagnostics/audio/pipeline', '/api/v1/diagnostics/audio/negotiation',
+    '/api/v1/diagnostics/usb',
     '/api/v1/diagnostics/health', '/api/v1/diagnostics/recovery', '/api/v1/phones',
     '/api/v1/diagnostics/wifi', '/api/v1/firmware', '/api/v1/events',
     '/api/v1/diagnostics/logs', '/api/v1/actions',
@@ -176,4 +177,70 @@ test('export includes validated diagnostics sections and bounded log tails', asy
   assert.equal(report.logs.catplay.lines[0], '[0.1s INFO audio negotiation: test]');
   assert.equal(report.logs.dmesg.lines[0], 'Linux version 7.2.13-c2a');
   assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');
+});
+
+const NEGOTIATION_URL = '/api/v1/diagnostics/audio/negotiation';
+const negotiation = () => ({
+  schema_version: 1, sampled_at: '2026-11-23T08:00:00Z', realtime_codec: 'aac_eld', codec_profile: 'auto',
+  fallback_enabled: true, fallback_applied: false, buffer_ms_target: 40,
+  active_stream: { stream_type: 'main_audio', audio_type: 'media', negotiated_format: 'PCM:0x8000',
+    duplex: false, playing: true, recorder_ready: false },
+  car_raw_formats: [{ stream_type: 'main_audio', audio_type: 'media', input: null, output: '0x8000' }],
+  filtered_formats: [], issues: [],
+  recent_events: [{ at: '2026-11-23T07:59:59Z', event: 'playing' }],
+});
+/* Runs one export where status succeeds and the negotiation endpoint answers with `reply`. */
+async function exportWith(reply, prefs) {
+  const out = [];
+  const button = { disabled: false, addEventListener() {} };
+  const message = { textContent: '' };
+  const doc = { getElementById: (id) => id === 'downloadReport' ? button : message };
+  const network = async (url) => {
+    if (url === NEGOTIATION_URL) return reply();
+    return url === '/api/v1/status' ? { ok: true, status: 200, text: async () => valid() }
+      : { ok: false, status: 404, text: async () => '' };
+  };
+  await init(doc, network, (_doc, text) => out.push(JSON.parse(text)), () => now, prefs).exportReport();
+  assert.equal(out.length, 1);
+  assert.match(message.textContent, /Diagnostics report downloaded/);
+  assert.equal(button.disabled, false);
+  return out[0];
+}
+const ok = (body) => () => ({ ok: true, status: 200, text: async () => body });
+
+test('export includes the validated audio negotiation payload unchanged', async () => {
+  const report = await exportWith(ok(JSON.stringify(negotiation())));
+  assert.deepEqual(report.audio_negotiation, negotiation());
+  assert.equal(report.audio, null);
+  assert.equal(report.audio_pipeline, null);
+});
+
+test('allow_log_export=false does not gate audio negotiation', async () => {
+  const report = await exportWith(ok(JSON.stringify(negotiation())), { allowed: (name) => name !== 'log_export' });
+  assert.deepEqual(report.audio_negotiation, negotiation());
+  assert.equal(report.logs, null);
+});
+
+test('unavailable or invalid audio negotiation is null and the rest of the export survives', async () => {
+  const replies = {
+    '404': () => ({ ok: false, status: 404, text: async () => JSON.stringify(negotiation()) }),
+    '503': () => ({ ok: false, status: 503, text: async () => JSON.stringify(negotiation()) }),
+    'network error': () => { throw new TypeError('offline'); },
+    'body read error': () => ({ ok: true, status: 200, text: async () => { throw new TypeError('reset'); } }),
+    'invalid JSON': ok('{"schema_version":1,'),
+    'oversized': ok(JSON.stringify(negotiation()) + ' '.repeat(8192)),
+    'unknown field': ok(JSON.stringify({ ...negotiation(), private_note: 'SECRET' })),
+    'stale': ok(JSON.stringify({ ...negotiation(), sampled_at: '2026-11-23T07:00:00Z' })),
+  };
+  for (const [name, reply] of Object.entries(replies)) {
+    const report = await exportWith(reply);
+    assert.equal(report.audio_negotiation, null, name);
+    assert.equal(report.status.engine, 'available', name);
+    assert.doesNotMatch(JSON.stringify(report), /SECRET/, name);
+  }
+});
+
+test('support export adds no browser storage or HTML sinks', () => {
+  const source = fs.readFileSync(path.join(__dirname, 'support.js'), 'utf8');
+  assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|document\.cookie|innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
 });
