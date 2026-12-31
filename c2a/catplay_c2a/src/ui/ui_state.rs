@@ -1,5 +1,6 @@
 use super::native_dashboard::presentation::{Tone, View};
-use catplay_fb::{Anchor, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
+use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
+use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
 
 const ASSET_LOGO: &[u8] = include_bytes!("../../assets/logo.jpg");
@@ -166,7 +167,8 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
     if !dpi.is_finite() || dpi <= 0.0 {
         return ops;
     }
-    ops.push(ASSET_OPS[1].clone());
+    ops.extend_from_slice(&ASSET_OPS);
+    let type_scale = TypeScale::new(width, height);
     for line in view.lines.iter().flatten() {
         let Some((x, y, w, h)) = geometry.pixels(line.bounds) else {
             continue;
@@ -203,14 +205,39 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
             w: w.saturating_sub(2 * pad),
             h,
         };
-        if line.value.is_empty() {
+        if line.tone == Tone::Title {
+            // Compact logo badge at the right end of the header; the title keeps the rest.
+            let side = h.min(w / 4);
+            ops.push(logo_op(DirtyRect {
+                x: x + w - side,
+                y: y + (h - side) / 2,
+                w: side,
+                h: side,
+            }));
+            push_text(
+                &mut ops,
+                line.label,
+                DirtyRect {
+                    w: content.w.saturating_sub(side),
+                    ..content
+                },
+                dpi,
+                color,
+                type_scale.title,
+                TextAlign::Left,
+            );
+        } else if line.value.is_empty() {
             push_text(
                 &mut ops,
                 line.label,
                 content,
                 dpi,
                 color,
-                if line.tone == Tone::Title { 0.65 } else { 0.46 },
+                if line.tone == Tone::Muted {
+                    type_scale.caption
+                } else {
+                    type_scale.label
+                },
                 TextAlign::Left,
             );
         } else {
@@ -223,7 +250,7 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
                 DirtyRect { w: label_w, ..content },
                 dpi,
                 color,
-                0.46,
+                type_scale.label,
                 TextAlign::Left,
             );
             push_text(
@@ -236,29 +263,72 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
                 },
                 dpi,
                 if focused { 0xB5F5ECFF } else { 0xA6B3C2FF },
-                0.36,
+                type_scale.secondary,
                 TextAlign::Right,
             );
         }
     }
+    // The logo stays cached: releasing it would decode the JPEG on every focus move.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
 }
 
-fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, color: u32, scale: f32, align: TextAlign) {
-    let size_px = (rect.h as f32 * scale).min(rect.w as f32 / text.chars().count().max(1) as f32);
+/// Font sizes in pixels, shared by the dashboard and pairing screens. They follow
+/// the screen height (limited by width on narrow screens), never the text length.
+struct TypeScale {
+    pin: f32,
+    title: f32,
+    label: f32,
+    secondary: f32,
+    caption: f32,
+}
+
+impl TypeScale {
+    fn new(width: i32, height: i32) -> Self {
+        let base = (height as f32).min(width as f32 * 0.75);
+        Self {
+            pin: base * 0.11,
+            title: base * 0.095,
+            label: base * 0.07,
+            secondary: base * 0.056,
+            caption: base * 0.048,
+        }
+    }
+}
+
+fn text_width(text: &str, size_px: u32) -> Option<f32> {
+    thread_local! {
+        static METRICS: RefCell<AssetCache> = RefCell::new(AssetCache::new());
+    }
+    METRICS.with_borrow_mut(|cache| {
+        cache.load_font("font".into(), ASSET_FONT.to_vec()).ok()?;
+        let font = cache.load_font_scale("font".into(), size_px).ok()?;
+        Some(font.measure_text_width(text))
+    })
+}
+
+/// Draws one line vertically centered in `rect`, shrinking it only if its measured
+/// width at `size_px` would not fit.
+fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, color: u32, size_px: f32, align: TextAlign) {
+    let mut size_px = size_px.min(rect.h as f32).floor();
+    while size_px >= 1.0 && text_width(text, size_px as u32).is_some_and(|w| w > rect.w as f32) {
+        size_px -= 1.0;
+    }
     if size_px < 1.0 {
         return;
     }
-    // FontRenderer adds ascent to its supplied y coordinate. Account for
-    // that offset when centering glyphs within the row, rather than placing
-    // the nominal baseline below the midpoint.
-    let x = if align == TextAlign::Right { rect.x + rect.w } else { rect.x };
+    let x = match align {
+        TextAlign::Left => rect.x as f32,
+        TextAlign::Center => rect.x as f32 + rect.w as f32 / 2.0,
+        TextAlign::Right => (rect.x + rect.w) as f32,
+    };
     ops.push(RenderOp::DrawText {
         text: text.to_owned(),
         rect: UiRect {
-            x: Unit::Px(x as f32),
-            y: Unit::Px(rect.y as f32 + rect.h as f32 * 0.5 - size_px * 0.4),
+            x: Unit::Px(x),
+            // FontRenderer adds the ascent to this y coordinate, so half the size
+            // above the midpoint centers the glyphs in the row.
+            y: Unit::Px(rect.y as f32 + (rect.h as f32 - size_px) * 0.5),
             w: Unit::Px(0.0),
             h: Unit::Px(0.0),
             anchor: Anchor::BaselineLeft,
@@ -272,53 +342,57 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
     });
 }
 
+fn logo_op(rect: DirtyRect) -> RenderOp {
+    RenderOp::BlitAsset {
+        id: "logo".into(),
+        rect: UiRect {
+            x: Unit::Px(rect.x as f32),
+            y: Unit::Px(rect.y as f32),
+            w: Unit::Px(rect.w as f32),
+            h: Unit::Px(rect.h as f32),
+            anchor: Anchor::TopLeft,
+        },
+    }
+}
+
 fn pairing_ops(device: &str, pin: &str, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     let mut ops = ASSET_OPS.to_vec();
     ops.push(RenderOp::SetBackground { rgba: BG_COLOR });
     if !dpi.is_finite() || dpi <= 0.0 || width <= 0 || height <= 0 {
         return ops;
     }
-    let (w, h) = (width as f32, height as f32);
-    let logo = (h * 0.38).min(w * 0.38);
-    ops.push(RenderOp::BlitAsset {
-        id: "logo".into(),
-        rect: UiRect {
-            x: Unit::Px(w * 0.5),
-            y: Unit::Px(h * 0.29),
-            w: Unit::Px(logo),
-            h: Unit::Px(logo),
-            anchor: Anchor::Center,
-        },
-    });
+    let (w, h) = (width as u32, height as u32);
+    let at = |permille: u32| h * permille / 1000;
+    let logo = at(400).min(w * 2 / 5);
+    ops.push(logo_op(DirtyRect {
+        x: (w - logo) / 2,
+        y: at(70),
+        w: logo,
+        h: logo,
+    }));
 
     let pin_line = if !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit()) {
         format!("PIN: {pin}")
     } else {
         pin.to_owned()
     };
-    let lines = ["Press any key to pair:", device, pin_line.as_str()];
-    let px = (h * 0.074).clamp(12.0, 64.0);
-    let font_size_pt = px * 72.0 / dpi;
-    let line_step = h * 0.108;
-    let first_y = h * 0.63;
-    for (index, text) in lines.into_iter().enumerate() {
+    let type_scale = TypeScale::new(width, height);
+    let lines = [
+        ("Press any key to pair:", at(510), at(80), type_scale.secondary),
+        (device, at(600), at(100), type_scale.label),
+        (pin_line.as_str(), at(720), at(150), type_scale.pin),
+    ];
+    for (text, y, line_h, size_px) in lines {
         if text.is_empty() {
             continue;
         }
-        ops.push(RenderOp::DrawText {
-            text: text.to_owned(),
-            rect: UiRect {
-                x: Unit::Px(w * 0.5),
-                y: Unit::Px(first_y + line_step * index as f32),
-                w: Unit::Px(w * 0.9),
-                h: Unit::Px(0.0),
-                anchor: Anchor::BaselineCenter,
-            },
-            align: TextAlign::Center,
-            font_id: "font".into(),
-            font_size_pt,
-            color: 0xFFFFFFFF,
-        });
+        let rect = DirtyRect {
+            x: w / 20,
+            y,
+            w: w - 2 * (w / 20),
+            h: line_h,
+        };
+        push_text(&mut ops, text, rect, dpi, 0xFFFFFFFF, size_px, TextAlign::Center);
     }
     ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
@@ -359,26 +433,60 @@ fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, d
             "> Accept this pairing request".to_owned(),
         )
     };
+    let type_scale = TypeScale::new(width, height);
+    let code_size = if pin.is_some() { type_scale.pin } else { type_scale.secondary };
     let lines = [
         (
-            Rect { x: 60, y: 60, w: 880, h: 150 },
+            Rect {
+                x: 60,
+                y: 290,
+                w: 880,
+                h: 120,
+            },
             title,
             0xF5F8FCFF,
+            type_scale.title,
         ),
         (
-            Rect { x: 60, y: 230, w: 880, h: 150 },
+            Rect {
+                x: 60,
+                y: 420,
+                w: 880,
+                h: 80,
+            },
             format!("Device: {}", if name.is_empty() { "Unknown" } else { &name }),
-            0xE0E7EFFF,
+            0xA6B3C2FF,
+            type_scale.secondary,
         ),
         (
-            Rect { x: 60, y: 400, w: 880, h: 180 },
+            Rect {
+                x: 60,
+                y: 510,
+                w: 880,
+                h: 140,
+            },
             detail,
             0xF5F8FCFF,
+            code_size,
         ),
-        (PAIR_CONFIRM, action, 0x80E3D5FF),
+        (PAIR_CONFIRM, action, 0x80E3D5FF, type_scale.label),
     ];
-    ops.push(ASSET_OPS[1].clone());
-    for (bounds, text, color) in lines {
+    ops.extend_from_slice(&ASSET_OPS);
+    if let Some((x, y, w, h)) = geometry.pixels(Rect {
+        x: 60,
+        y: 40,
+        w: 880,
+        h: 230,
+    }) {
+        let side = h.min(w);
+        ops.push(logo_op(DirtyRect {
+            x: x + (w - side) / 2,
+            y,
+            w: side,
+            h: side,
+        }));
+    }
+    for (bounds, text, color, size_px) in lines {
         let Some((x, y, w, h)) = geometry.pixels(bounds) else {
             continue;
         };
@@ -404,10 +512,11 @@ fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, d
             },
             dpi,
             color,
-            0.5,
-            TextAlign::Left,
+            size_px,
+            TextAlign::Center,
         );
     }
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
 }
@@ -475,7 +584,10 @@ mod native_dashboard_visual_tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(texts, ["Press any key to pair:", "iPhone van Bas with a long device name", "PIN: 459608"]);
+            assert_eq!(
+                texts,
+                ["Press any key to pair:", "iPhone van Bas with a long device name", "PIN: 459608"]
+            );
 
             let mut renderer = Renderer::new(w, h, dpi);
             renderer.execute(&ops).unwrap();
@@ -510,6 +622,97 @@ mod native_dashboard_visual_tests {
                 assert_eq!(at(x, y + rh / 2), &color);
                 assert_eq!(at(x + rw, y + rh / 2), &[0x10, 0x19, 0x23, 0xFF]);
             }
+        }
+    }
+
+    const SIZES: [(i32, i32); 4] = [(320, 240), (800, 480), (1280, 720), (1920, 720)];
+
+    /// Pixel bounds `(left, top, right, bottom)` of one logo or text op drawn alone.
+    fn ink(op: &RenderOp, w: i32, h: i32) -> (usize, usize, usize, usize) {
+        let mut ops = ASSET_OPS.to_vec();
+        ops.push(RenderOp::SetBackground { rgba: 0x101923FF });
+        let mut r = Renderer::new(w, h, 160.0);
+        r.execute(&ops).unwrap();
+        let before = r.framebuffer().rgba_u32().to_vec();
+        r.execute(std::slice::from_ref(op)).unwrap();
+        let (mut l, mut t, mut right, mut b) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, (old, new)) in before.iter().zip(r.framebuffer().rgba_u32()).enumerate() {
+            if old != new {
+                let (x, y) = (i % w as usize, i / w as usize);
+                (l, t, right, b) = (l.min(x), t.min(y), right.max(x + 1), b.max(y + 1));
+            }
+        }
+        assert!(right > l, "op drew nothing on {w}x{h}: {op:?}");
+        (l, t, right, b)
+    }
+
+    /// Every logo and text op stays inside the screen and overlaps no other one.
+    fn assert_layout(state: &UiState, w: i32, h: i32) {
+        let boxes: Vec<_> = state
+            .as_ops(w, h, 160.0)
+            .iter()
+            .filter(|op| matches!(op, RenderOp::BlitAsset { .. } | RenderOp::DrawText { .. }))
+            .map(|op| ink(op, w, h))
+            .collect();
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(
+                a.0 > 0 && a.1 > 0 && a.2 < w as usize && a.3 < h as usize,
+                "{state:?} {w}x{h}: clipped {a:?}"
+            );
+            for b in &boxes[i + 1..] {
+                assert!(
+                    a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1,
+                    "{state:?} {w}x{h}: overlap {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    fn logo_count(ops: &[RenderOp]) -> usize {
+        ops.iter()
+            .filter(|op| matches!(op, RenderOp::BlitAsset { id, .. } if id == "logo"))
+            .count()
+    }
+
+    #[test]
+    fn native_pairing_shows_logo_within_bounds() {
+        for (w, h) in SIZES {
+            for pin in [Some(123456), None] {
+                for device in ["Demo phone", &"W".repeat(64), ""] {
+                    let state = UiState::NativePairing {
+                        token: 1,
+                        device: device.into(),
+                        pin,
+                    };
+                    assert_eq!(logo_count(&state.as_ops(w, h, 160.0)), 1);
+                    assert_layout(&state, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_and_pairing_layouts_stay_within_bounds() {
+        use super::super::native_dashboard::presentation::{Availability, PhoneState};
+        let status = Status {
+            phone: PhoneState::Disconnected,
+            bluetooth: Availability::Unavailable,
+            wifi: Availability::Unavailable,
+            projection: Availability::Unavailable,
+            vehicle_data: Availability::Unavailable,
+            kernel_pairing_window: Some(true),
+        };
+        for (w, h) in SIZES {
+            for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {
+                let state = UiState::NativeDashboard(View::new(page, 1, status));
+                assert_eq!(logo_count(&state.as_ops(w, h, 160.0)), 1);
+                assert_layout(&state, w, h);
+            }
+            let state = UiState::Pairing {
+                device: "iPhone van Bas with a long device name".into(),
+                pin: "459608".into(),
+            };
+            assert_layout(&state, w, h);
         }
     }
 }
