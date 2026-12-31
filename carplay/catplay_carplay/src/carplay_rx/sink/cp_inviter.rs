@@ -6,7 +6,10 @@ use log::debug;
 use macaddr::MacAddr6;
 use tokio::select;
 
-use crate::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlClient};
+use crate::{
+    ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlClient},
+    phone_priority::PhonePriorityStore,
+};
 
 /// Unauthenticated DNS-SD evidence on the scoped receiver interface.
 /// Absence is not proof that a phone is offline, and a matching ID is not
@@ -97,7 +100,12 @@ impl CarPlayInviter {
 
         'discover: loop {
             let b = recv.borrow_and_update().clone();
-            let phone = select_peer(b.iter(), target_peer, |phone| phone.1.entry.data.id.as_str());
+            // Re-read so that edits apply without a restart. A pinned target ignores the list.
+            let priority = match target_peer {
+                None => PhonePriorityStore::default().load().unwrap_or_default(),
+                Some(_) => Vec::new(),
+            };
+            let phone = select_peer(b.iter(), target_peer, &priority, |phone| phone.1.entry.data.id.as_str());
 
             if let Some(phone) = phone {
                 // For some reason, iPhone often loses or discards our initial Bonjour advertisement
@@ -157,14 +165,21 @@ impl Drop for CarPlayInviter {
     }
 }
 
-// Preserve existing unpinned discovery, but never fall back to another peer
+// Unpinned discovery prefers the listed order, then any phone. Never fall back to another peer
 // for a pinned receiver. Multiple entries claiming the same ID are ambiguous.
 fn select_peer<'a, T: 'a>(
-    mut entries: impl Iterator<Item = T>,
+    entries: impl Iterator<Item = T>,
     target: Option<MacAddr6>,
+    priority: &[MacAddr6],
     id: impl Fn(&T) -> &'a str,
 ) -> Option<T> {
-    let Some(target) = target else { return entries.next(); };
+    let Some(target) = target else {
+        let rank = |entry: &T| {
+            let mac = id(entry).parse::<MacAddr6>().ok();
+            priority.iter().position(|p| Some(*p) == mac).unwrap_or(priority.len())
+        };
+        return entries.min_by_key(rank);
+    };
     let mut matches = entries.filter(|entry| id(entry).parse::<MacAddr6>().ok() == Some(target));
     let first = matches.next()?;
     if matches.next().is_some() { return None; }
@@ -187,11 +202,22 @@ mod tests {
     #[test]
     fn selected_peer_never_falls_back_or_accepts_ambiguous_id() {
         let target: MacAddr6 = "02:11:22:33:44:55".parse().unwrap();
-        let choose = |entries: &[&'static str], target| select_peer(entries.iter().copied(), target, |id| *id);
+        let choose = |entries: &[&'static str], target| select_peer(entries.iter().copied(), target, &[], |id| *id);
         assert_eq!(choose(&["02:11:22:33:44:66","02:11:22:33:44:55"], Some(target)), Some("02:11:22:33:44:55"));
         assert_eq!(choose(&["invalid","02:11:22:33:44:66"], Some(target)), None);
         assert_eq!(choose(&["02:11:22:33:44:55","02:11:22:33:44:55"], Some(target)), None);
         assert_eq!(choose(&["02:11:22:33:44:66","02:11:22:33:44:55"], None), Some("02:11:22:33:44:66"));
         assert_eq!(choose(&[], Some(target)), None);
+    }
+
+    #[test]
+    fn unpinned_selection_follows_priority_then_discovery_order() {
+        let first: MacAddr6 = "02:11:22:33:44:01".parse().unwrap();
+        let second: MacAddr6 = "02:11:22:33:44:02".parse().unwrap();
+        let choose = |entries: &[&'static str]| select_peer(entries.iter().copied(), None, &[first, second], |id| *id);
+        assert_eq!(choose(&["02:11:22:33:44:03", "02:11:22:33:44:02", "02:11:22:33:44:01"]), Some("02:11:22:33:44:01"));
+        assert_eq!(choose(&["02:11:22:33:44:03", "02:11:22:33:44:02"]), Some("02:11:22:33:44:02"));
+        assert_eq!(choose(&["invalid", "02:11:22:33:44:03"]), Some("invalid"));
+        assert_eq!(choose(&[]), None);
     }
 }

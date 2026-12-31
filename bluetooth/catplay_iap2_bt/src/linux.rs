@@ -327,6 +327,15 @@ impl BluetoothManager {
         *self.last_connect.lock().unwrap()
     }
 
+    /// Drops the last-connected record for `peer`, so a forgotten phone is not
+    /// paged again until it connects anew.
+    pub fn forget_last_connected(&mut self, peer: MacAddr6) {
+        let mut last = self.last_connect.lock().unwrap();
+        if *last == Some(peer) {
+            *last = None;
+        }
+    }
+
     pub fn iap2_pager(&self) -> Option<BluetoothPager> {
         if let Some(owner) = &self.kernel {
             return Some(BluetoothPager::Kernel {
