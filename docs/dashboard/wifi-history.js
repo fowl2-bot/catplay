@@ -101,7 +101,8 @@
       // the existing fixed GET.
       last = null;
       running = timers.setInterval(() => {
-        if (doc.hidden !== true) doc.getElementById('reloadWifi').click();
+        if (root.CatPlayPrefs?.isPaused?.() === true) { last = null; paint(); } // dashboard pause also pauses this opt-in capture
+        else if (doc.hidden !== true) doc.getElementById('reloadWifi').click();
         else { last = null; paint(); } // do not bridge hidden-tab gaps
       }, 15000);
       btn.textContent = 'Stop capture';

@@ -40,6 +40,7 @@
     let state = DEFAULTS;
     let device = null; // null: /props unavailable or not read. Otherwise name -> 'true'|'false'.
     let storageOk = true;
+    let settled = false; // true once a /props read has finished, successfully or not
     const listeners = new Set();
     try { state = clean(JSON.parse(storage.getItem(STORAGE_KEY))); } catch { state = clean(null); }
     const emit = () => { for (const fn of Array.from(listeners)) { try { fn(state); } catch { /* one listener must not block others */ } } };
@@ -57,8 +58,14 @@
       /* props: validated array from GET /props, or null when unavailable. */
       setDevice(props) {
         device = props === null ? null : Object.fromEntries(props.filter((p) => p.type === 'bool').map((p) => [p.name, p.value]));
+        settled = true;
         emit();
       },
+      /* A /props reload failed. Values confirmed earlier are kept, so a transient
+       * error cannot re-enable a feature the device said is off. With no earlier
+       * confirmation nothing is known and nothing is blocked. */
+      keepDevice() { settled = true; emit(); },
+      isSettled: () => settled,
       deviceValue: (name) => (device !== null && Object.hasOwn(device, name) ? device[name] : null),
       offered: (feature) => device !== null && Object.hasOwn(device, FEATURES[feature].prop),
       allowed(feature) { return !(device !== null && device[FEATURES[feature].prop] === 'false'); },
@@ -135,11 +142,12 @@
         mk('h3', { textContent: 'This browser' }),
         mk('p', { className: 'micro', textContent: 'These choices are saved only in this browser and change nothing on the device. No phone or device identifiers are stored.' }),
         mk('h4', { textContent: 'Auto refresh' }), row([paused, pausedLabel, mk('label', { htmlFor: 'pref-cadence', textContent: 'Every' }), cadence]),
-        mk('p', { className: 'micro', textContent: 'Applies to live status and system diagnostics. Manual refresh always works, and a paused snapshot still expires and is shown as stale.' }),
+        mk('p', { className: 'micro', textContent: 'Applies to live status, system diagnostics and a Wi-Fi capture you started. Manual refresh always works. Pause does not keep old data: a status report expires on its own timer and is then shown as stale.' }),
         mk('h4', { textContent: 'Tab activity history' }), row([history, historyLabel, historyMax]),
         mk('p', { className: 'micro', textContent: 'Applies to the recent activity list in this tab only. Turning it off clears the list.' }),
         mk('h4', { textContent: 'Visible panels' }), widgets,
         mk('p', { className: 'micro', textContent: 'Overview, recovery, settings and navigation always stay available. Hidden panels return when you restore defaults.' }),
+        mk('p', { className: 'micro', textContent: 'Device limits (allow_phone_identifiers, allow_log_export, allow_quick_actions) come from the device settings. Firmware that does not offer a limit leaves that feature available, and if settings cannot be read, limits confirmed earlier stay in force.' }),
         row([restore]),
       );
     }

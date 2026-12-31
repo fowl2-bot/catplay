@@ -589,3 +589,20 @@ identifiers) control refresh cadence (3, 6, 15, 30 or 60 s), pause, history
 size (32, 64 or 128) and which optional panels are shown. Overview, recovery,
 settings and navigation always stay available. A guided check on the Overview
 walks through the live state and suggests the next step.
+
+Revision notes (ISSUE-1115 rev/2):
+
+- Status expiry: the status report, the guided check and phone state that
+  depends on it expire on a timer set from the device clock (response `Date`
+  minus `captured_at`, 60 s limit). The timer runs without polling, so pause or
+  a long cadence cannot keep old data. Returning to a hidden tab expires an
+  overdue report at once, and a newer report or a failed fetch replaces the
+  timer. Pause also stops diagnostic polling and a Wi-Fi capture the user
+  started. Manual refresh always works.
+- Quick actions: the first `GET /api/v1/actions` waits until the first `/props`
+  read has finished, so a device with `allow_quick_actions` off sees no request.
+- If a `/props` reload fails, limits confirmed earlier stay in force. With no
+  earlier confirmation nothing is blocked.
+- Older firmware: a firmware that does not offer an `allow_*` key leaves that
+  feature available, and the dashboard shows no switch for it. Firmware that
+  omits `default` shows "Default not reported by this firmware."

@@ -70,6 +70,8 @@ def sample_status(mode: str = "fresh") -> bytes:
         when -= timedelta(minutes=2)
     elif mode == "future":
         when += timedelta(minutes=2)
+    elif mode == "aging":
+        when -= timedelta(seconds=57)
     now = when.isoformat(timespec="seconds").replace("+00:00", "Z")
     data["captured_at"] = now
     data["source"]["last_transition_at"] = now
@@ -639,6 +641,18 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             assert page.locator("#report").is_visible() == healthy, (mode, healthy)
 
         refresh_status("unavailable", False)
+        refresh_status("fresh", True)
+        # Pause auto refresh, load a report that is 57 s old, and require the
+        # expiry timer (not a poll) to remove it and the guide's dependent state.
+        page.locator("#pref-paused").check()
+        refresh_status("aging", True)
+        status_hits = [0]
+        page.on("request", lambda r: status_hits.__setitem__(0, status_hits[0] + (urlsplit(r.url).path == "/api/v1/status")))
+        page.wait_for_function("() => document.querySelector('#statusBadge')?.textContent === 'Status stale'", timeout=9000)
+        assert page.locator("#report").is_hidden()
+        assert status_hits[0] == 0, "expiry must not need a poll while paused"
+        assert page.locator("#pref-paused").is_checked()
+        page.locator("#pref-paused").uncheck()
         refresh_status("fresh", True)
         # Unknown capabilities must not be guessed or presented as connected.
         refresh_status("unknown", True)

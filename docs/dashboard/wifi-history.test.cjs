@@ -89,3 +89,19 @@ test('accessible client sample ledger exposes bounded measured UTC values',()=>{
   assert.equal(rowBody.children.length,1);
   assert.match(document.getElementById('wifiSampleCount').textContent,/0 measured samples/);
 });
+
+test('dashboard pause also stops an opt-in Wi-Fi capture tick without fetching',()=>{
+  const document=doc(), jobs=new Map(); let n=0;
+  const timers={setInterval(fn){jobs.set(++n,fn);return n;},clearInterval(id){jobs.delete(id);}};
+  const session=createHistory(document,timers);
+  let clicks=0;
+  document.getElementById('reloadWifi').events.set('click',()=>{clicks++;});
+  document.getElementById('wifiCaptureToggle').click();
+  assert.equal(clicks,1);
+  globalThis.CatPlayPrefs={isPaused:()=>true};
+  try { for (const fn of jobs.values()) fn(); } finally { delete globalThis.CatPlayPrefs; }
+  assert.equal(clicks,1,'no fetch while paused');
+  for (const fn of jobs.values()) fn();
+  assert.equal(clicks,2,'resumes when not paused');
+  session.stop();
+});

@@ -186,3 +186,45 @@ test('tab history preference: off clears and stops recording, size trims', () =>
   update(d);
   assert.equal(doc.getElementById('activityList').children.length, 1);
 });
+
+function actionsDoc() {
+  const els = new Map();
+  return { getElementById(id) { if (!els.has(id)) els.set(id, { disabled: false, textContent: '', events: new Map(), addEventListener(n, f) { this.events.set(n, f); } }); return els.get(id); } };
+}
+const actionsFetch = (calls) => async (url) => { calls.push(url); return { ok: true, text: async () => JSON.stringify({ schema_version: 1, available: ['restart-service'] }) }; };
+
+test('quick actions: first list GET waits for /props; disabled means no request at all', async () => {
+  const prefs = prefsApi.create(mem());
+  const doc = actionsDoc(), calls = [];
+  quick.init(doc, actionsFetch(calls), () => 1, prefs);
+  await flush();
+  assert.equal(calls.length, 0, 'no GET before /props settles');
+  assert.match(doc.getElementById('actionsMessage').textContent, /Waiting for device settings/);
+  prefs.setDevice([bool('allow_quick_actions', 'false')]);
+  await flush();
+  assert.equal(calls.length, 0, 'disabled: never fetched');
+  const doc2 = actionsDoc(), calls2 = [];
+  const p2 = prefsApi.create(mem());
+  quick.init(doc2, actionsFetch(calls2), () => 1, p2);
+  p2.setDevice([bool('video_fps', 'true')]);
+  await flush();
+  assert.equal(calls2.length, 1, 'allowed or absent: fetched once settled');
+  const doc3 = actionsDoc(), calls3 = [];
+  const p3 = prefsApi.create(mem());
+  quick.init(doc3, actionsFetch(calls3), () => 1, p3);
+  p3.keepDevice(); // /props failed on first read: nothing known, nothing blocked
+  await flush();
+  assert.equal(calls3.length, 1);
+});
+
+test('a failed /props reload keeps confirmed limits; with none confirmed nothing is blocked', () => {
+  const s = prefsApi.create(mem());
+  s.keepDevice();
+  assert.equal(s.allowed('quick_actions'), true);
+  s.setDevice([bool('allow_quick_actions', 'false'), bool('allow_log_export', 'true')]);
+  s.keepDevice();
+  assert.equal(s.allowed('quick_actions'), false, 'transient failure must not re-enable');
+  assert.equal(s.allowed('log_export'), true);
+  s.setDevice([bool('allow_quick_actions', 'true')]);
+  assert.equal(s.allowed('quick_actions'), true, 'a successful read replaces earlier values');
+});

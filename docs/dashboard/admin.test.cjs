@@ -379,3 +379,87 @@ test('status freshness uses response Date when the device clock is epoch', async
   assert.equal(doc.getElementById('age').textContent, '0s since capture');
   session.stop();
 });
+
+function expiryHarness(ageMs = 0) {
+  const doc = document();
+  const listeners = new Map();
+  doc.addEventListener = (name, cb) => listeners.set(name, cb);
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
+  const base = Date.parse('2026-12-31T00:00:00Z');
+  const state = { now: base, statusOk: true, calls: 0, captured: base - ageMs, jobs: new Map(), n: 0 };
+  const network = async (url) => {
+    if (url === '/props') return response(JSON.stringify(props()));
+    if (url !== '/api/v1/status') return response('unknown', false);
+    state.calls++;
+    if (!state.statusOk) return response('down', false);
+    const body = { ...fixture, captured_at: new Date(state.captured).toISOString() };
+    return { ok: true, text: async () => JSON.stringify(body), headers: { get: () => new Date(state.now).toUTCString() } };
+  };
+  const clocks = {
+    now: () => state.now,
+    setInterval: () => 1, clearInterval() {},
+    setTimeout(fn, ms) { const id = ++state.n; state.jobs.set(id, { fn, at: state.now + ms }); return id; },
+    clearTimeout(id) { state.jobs.delete(id); },
+  };
+  return { doc, listeners, state, session: init(doc, network, status, clocks) };
+}
+const advance = (state, ms) => { state.now += ms; for (const [id, job] of state.jobs) if (job.at <= state.now) { state.jobs.delete(id); job.fn(); } };
+
+test('report expires on a device-relative timer without any further poll', async () => {
+  const { doc, state, session } = expiryHarness();
+  await flush();
+  assert.equal(doc.getElementById('report').hidden, false);
+  const calls = state.calls;
+  advance(state, 59000);
+  assert.equal(doc.getElementById('report').hidden, false, 'still fresh before the limit');
+  advance(state, 1500);
+  assert.equal(doc.getElementById('report').hidden, true);
+  assert.equal(doc.getElementById('statusBadge').textContent, 'Status stale');
+  assert.match(doc.getElementById('statusMessage').textContent, /stale/);
+  assert.equal(state.calls, calls, 'expiry itself makes no request');
+  session.stop();
+});
+
+test('expiry counts from the device capture time, not from receipt', async () => {
+  const { doc, state, session } = expiryHarness(50000); // already 50 s old on arrival
+  await flush();
+  assert.equal(doc.getElementById('report').hidden, false);
+  advance(state, 9000);
+  assert.equal(doc.getElementById('report').hidden, false);
+  advance(state, 1100);
+  assert.equal(doc.getElementById('report').hidden, true);
+  session.stop();
+});
+
+test('a newer report supersedes the old timer and a failure clears at once', async () => {
+  const { doc, state, session } = expiryHarness();
+  await flush();
+  advance(state, 40000);
+  state.captured = state.now;
+  await session.loadStatus();
+  assert.equal(state.jobs.size, 1, 'one live expiry timer');
+  advance(state, 30000); // past the first deadline, inside the second
+  assert.equal(doc.getElementById('report').hidden, false);
+  state.statusOk = false;
+  await session.loadStatus();
+  assert.equal(doc.getElementById('report').hidden, true);
+  assert.equal(state.jobs.size, 0, 'failure cancels the timer');
+  assert.equal(doc.getElementById('statusBadge').textContent, 'Status unavailable');
+  session.stop();
+});
+
+test('returning to a visible tab expires an overdue report even if the timer was throttled', async () => {
+  const { doc, listeners, state, session } = expiryHarness();
+  await flush();
+  doc.hidden = true;
+  state.jobs.clear(); // a throttled hidden tab never ran its timer
+  state.now += 120000;
+  state.statusOk = false;
+  doc.hidden = false;
+  const calls = state.calls;
+  listeners.get('visibilitychange')();
+  assert.equal(doc.getElementById('report').hidden, true, 'overdue report removed immediately');
+  await flush();
+  assert.equal(state.calls, calls + 1, 'refresh is attempted when not paused');
+  session.stop();
+});

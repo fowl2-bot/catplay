@@ -102,7 +102,16 @@
     doc.getElementById('reloadActions').addEventListener('click', () => {void refresh();});
     let wasBlocked = blocked() !== null;
     prefs?.onChange?.(() => { const now = blocked() !== null; if (now !== wasBlocked) { wasBlocked = now; void refresh(); } });
-    reset(); void refresh();
+    reset();
+    // The first list GET waits until /props has settled, so a device that turned
+    // quick actions off never sees a request. Without a preferences store, or if
+    // the first /props read already finished, load now.
+    if (!prefs?.isSettled || prefs.isSettled()) void refresh();
+    else {
+      message.textContent = 'Waiting for device settings before listing quick actions…';
+      let off = () => {};
+      off = prefs.onChange(() => { if (prefs.isSettled()) { off(); void refresh(); } }) || off;
+    }
     return { refresh, run };
   }
   const api = { ACTIONS, validate, init };
