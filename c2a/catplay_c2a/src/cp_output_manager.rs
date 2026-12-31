@@ -3,6 +3,7 @@ use std::{error::Error, path::PathBuf};
 use log::info;
 
 use crate::{AppConfig, HomeKitManager, MfiManager, ProdGadget, ProdGadgetConfig};
+use catplay_carplay::device_settings::{DEVICE_NAME_FILE_NAME, load_device_name};
 use catplay_util::{EventReconciler, EventSleeper, Reconciler};
 
 #[derive(EventSleeper, EventReconciler)]
@@ -54,13 +55,18 @@ impl CarPlayOutputManager {
                 )
             })?
             .join("catplay_last_connect.txt");
+        // A user-chosen name takes effect here, at the next start.
+        let bt_name = match persist_dir.as_ref() {
+            Some(dir) => load_device_name(&dir.join(DEVICE_NAME_FILE_NAME), &config.bluetooth.name),
+            None => config.bluetooth.name,
+        };
         let cfg = ProdGadgetConfig {
             homekit_rx: homekit.homekit_rx.clone().unwrap(),
             homekit_tx: homekit.homekit_tx.clone().unwrap(),
             mfi: Some(_mfi.get_device()),
             udc_tx: config.gadget.udc_car,
             udc_rx: config.gadget.udc_extra,
-            bt_name: config.bluetooth.name,
+            bt_name,
             hci: config.bluetooth.device,
             iface: config.wifi.device,
             wpa: config.wifi_network.wpa,

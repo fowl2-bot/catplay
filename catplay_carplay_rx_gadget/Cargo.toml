@@ -20,7 +20,7 @@ catplay_desktop = { path = "../experiments/catplay_desktop", optional = true, fe
 catplay_desktop_receiver = { path = "../experiments/catplay_desktop_receiver", optional = true }
 
 async-trait = "0.1.89"
-tokio = { version = "1.48.0", features = ["rt", "signal"] }
+tokio = { version = "1.48.0", features = ["rt", "signal", "time"] }
 
 log = "0.4.28"
 macaddr = "1.0.1"
