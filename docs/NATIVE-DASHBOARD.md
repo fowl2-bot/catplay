@@ -50,8 +50,11 @@ activation and fake-peer handoff tests.
 ## Experimental runtime entry point
 Set CATPLAY_NATIVE_DASHBOARD=1 in a controlled future test to opt in; it is off
 by default. CarManager admits only one main display, full-screen geometry,
-and one unambiguous supported negotiated HID device. All other cases use the
-existing welcome policy. Controller activation requires no phone, owned screen
+and one unambiguous supported negotiated HID device. Candidates are bound to the
+main display, have a unique UUID and use a supported descriptor. A sole candidate
+is selected; several are narrowed by the display's primary input, or by its
+touch/knob features when that is absent or unknown, and exactly one must remain.
+All other cases use the existing welcome policy and log the failed check. Controller activation requires no phone, owned screen
 and an established screen sink. Reports must have a fresh local-clock NTP
 timestamp, correct UUID, and a neutral report after activation. The first
 successfully submitted native frame establishes the input epoch; subsequent

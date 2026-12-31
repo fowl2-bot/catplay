@@ -1,12 +1,17 @@
 // Session-scoped admission and input routing. Experimental: full main display,
 // one unambiguous supported HID device, and timestamped input only.
+//
+// Device selection: a candidate is bound to the main display, has a UUID unique
+// among all HID devices and has a supported descriptor. A sole candidate wins.
+// Several candidates are narrowed to the display's declared input kind (touch or
+// knob), and exactly one must remain. Names and list order never break a tie.
 use super::{
     hid::Decoder,
     layout::{Geometry, Rect},
     menu::{Context, Event, Input, Menu, Owner},
     presentation::{PhoneState, Status, View},
 };
-use catplay_carplay::msg::{Display, HidDevice, StreamType};
+use catplay_carplay::msg::{Display, DisplayFeature, HidDevice, PrimaryInputDevice, StreamType};
 use std::time::{Duration, Instant};
 
 pub const PAIR_CONFIRM: Rect = Rect {
@@ -15,6 +20,52 @@ pub const PAIR_CONFIRM: Rect = Rect {
     w: 880,
     h: 210,
 };
+
+/// Why negotiation failed. Carries only counts and fixed strings so that it is
+/// safe to log: no UUIDs, names, serials or descriptor bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    Display(&'static str),
+    TooManyHidDevices { total: usize },
+    NoSupportedHid(HidCounts),
+    AmbiguousHid { counts: HidCounts, preferred: Option<InputKind> },
+}
+
+/// Each count is a subset of the one before; `touch + knob` are the candidates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidCounts {
+    pub total: usize,
+    pub on_display: usize,
+    pub unique_uuid: usize,
+    pub touch: usize,
+    pub knob: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    Touch,
+    Knob,
+}
+
+/// `primary_input_device` wins when it names a kind. Legacy head units omit it
+/// or report unknown, so fall back to the features if they name only one kind.
+fn preferred_input(display: &Display) -> Option<InputKind> {
+    match display.primary_input_device {
+        Some(PrimaryInputDevice::TouchScreen) => Some(InputKind::Touch),
+        Some(PrimaryInputDevice::Knob) => Some(InputKind::Knob),
+        Some(PrimaryInputDevice::Touchpad) => None,
+        Some(PrimaryInputDevice::Unknown) | None => {
+            let touch = display
+                .features
+                .intersects(DisplayFeature::HIGHFI_TOUCH | DisplayFeature::LOWFI_TOUCH);
+            match (touch, display.features.contains(DisplayFeature::KNOBS)) {
+                (true, false) => Some(InputKind::Touch),
+                (false, true) => Some(InputKind::Knob),
+                _ => None,
+            }
+        }
+    }
+}
 
 pub struct Controller {
     device: HidDevice,
@@ -39,40 +90,71 @@ struct Active {
 }
 
 impl Controller {
-    pub fn negotiate(display: &Display, devices: &[HidDevice]) -> Option<Self> {
+    pub fn negotiate(display: &Display, devices: &[HidDevice]) -> Result<Self, Rejection> {
         let (w, h) = (display.width_pixels, display.height_pixels);
         // The current UI renderer uses full-screen bounds. Never pretend a
         // dynamic/inset/secondary display has that geometry.
-        if !matches!(display.stream_type, None | Some(StreamType::Screen))
-            || display.view_areas.is_some()
-            || display.initial_view_area.is_some()
-            || display.uuid.is_empty()
-            || display.uuid.len() > 128
-            || w < 320
-            || h < 240
-            || w > 4096
-            || h > 2160
-            || devices.len() > 64
-        {
-            return None;
+        if !matches!(display.stream_type, None | Some(StreamType::Screen)) {
+            return Err(Rejection::Display("not the main screen stream"));
         }
-        let geometry = Geometry::new(w, h, 0, 0, w, h)?;
+        if display.view_areas.is_some() || display.initial_view_area.is_some() {
+            return Err(Rejection::Display("view areas declared"));
+        }
+        if display.uuid.is_empty() || display.uuid.len() > 128 {
+            return Err(Rejection::Display("invalid display identifier"));
+        }
+        if w < 320 || h < 240 || w > 4096 || h > 2160 {
+            return Err(Rejection::Display("unsupported resolution"));
+        }
+        if devices.len() > 64 {
+            return Err(Rejection::TooManyHidDevices { total: devices.len() });
+        }
+        let geometry = Geometry::new(w, h, 0, 0, w, h).ok_or(Rejection::Display("unsupported geometry"))?;
         let context = Context {
             owner: Owner::Dashboard,
             epoch: 0,
             display: 0,
             device: 0,
         };
-        let mut matches = devices.iter().filter(|d| {
-            d.display_uuid == display.uuid
-                && devices.iter().filter(|other| other.uuid == d.uuid).count() == 1
-                && Decoder::new(context, &d.uuid, &d.display_uuid, d.hid_descriptor.as_ref(), w, h, geometry).is_some()
-        });
-        let device = matches.next()?.clone();
-        if matches.next().is_some() {
-            return None;
+        let mut counts = HidCounts {
+            total: devices.len(),
+            ..HidCounts::default()
+        };
+        let mut candidates = Vec::new();
+        for d in devices {
+            if d.display_uuid != display.uuid {
+                continue;
+            }
+            counts.on_display += 1;
+            if devices.iter().filter(|other| other.uuid == d.uuid).count() != 1 {
+                continue;
+            }
+            counts.unique_uuid += 1;
+            let Some(decoder) = Decoder::new(context, &d.uuid, &d.display_uuid, d.hid_descriptor.as_ref(), w, h, geometry) else {
+                continue;
+            };
+            let kind = if decoder.is_touch() {
+                counts.touch += 1;
+                InputKind::Touch
+            } else {
+                counts.knob += 1;
+                InputKind::Knob
+            };
+            candidates.push((kind, d));
         }
-        Some(Self {
+        let device = match candidates.as_slice() {
+            [] => return Err(Rejection::NoSupportedHid(counts)),
+            [(_, only)] => (*only).clone(),
+            several => {
+                let preferred = preferred_input(display);
+                let mut narrowed = several.iter().filter(|(kind, _)| Some(*kind) == preferred);
+                match (narrowed.next(), narrowed.next()) {
+                    (Some((_, d)), None) => (*d).clone(),
+                    _ => return Err(Rejection::AmbiguousHid { counts, preferred }),
+                }
+            }
+        };
+        Ok(Self {
             device,
             width: w,
             height: h,
@@ -328,6 +410,132 @@ mod tests {
             },
         )
     }
+    fn hid(uuid: &str, descriptor: &[u8]) -> HidDevice {
+        HidDevice {
+            uuid: uuid.into(),
+            display_uuid: "main".into(),
+            hid_descriptor: descriptor.to_vec().into(),
+            ..Default::default()
+        }
+    }
+    fn touch(uuid: &str) -> HidDevice {
+        hid(uuid, &catplay_hid::TouchScreenSingleReport::descriptor(799, 479))
+    }
+    fn knob(uuid: &str) -> HidDevice {
+        hid(uuid, &catplay_hid::KnobMinimalReport::descriptor())
+    }
+    fn unsupported(uuid: &str) -> HidDevice {
+        hid(uuid, &[0x05, 0x0C, 0x09, 0x01])
+    }
+    fn selected(display: &Display, devices: &[HidDevice]) -> String {
+        Controller::negotiate(display, devices).unwrap().device.uuid
+    }
+    fn rejected(display: &Display, devices: &[HidDevice]) -> Rejection {
+        Controller::negotiate(display, devices).err().unwrap()
+    }
+    fn counts(total: usize, touch: usize, knob: usize) -> HidCounts {
+        HidCounts {
+            total,
+            on_display: touch + knob,
+            unique_uuid: touch + knob,
+            touch,
+            knob,
+        }
+    }
+
+    #[test]
+    fn single_supported_hid_is_selected_whatever_the_display_declares() {
+        let (mut display, _) = fixture();
+        assert_eq!(selected(&display, &[touch("t")]), "t");
+        display.primary_input_device = Some(PrimaryInputDevice::Knob);
+        assert_eq!(selected(&display, &[touch("t")]), "t");
+    }
+
+    #[test]
+    fn one_supported_hid_among_three_is_selected() {
+        let (display, _) = fixture();
+        let mut elsewhere = touch("elsewhere");
+        elsewhere.display_uuid = "other".into();
+        assert_eq!(selected(&display, &[unsupported("media"), elsewhere, touch("t")]), "t");
+    }
+
+    #[test]
+    fn declared_input_kind_breaks_a_tie_in_any_order() {
+        let (mut display, _) = fixture();
+        display.features = DisplayFeature::HIGHFI_TOUCH;
+        for devices in [
+            [knob("k"), touch("t"), unsupported("media")],
+            [unsupported("media"), touch("t"), knob("k")],
+        ] {
+            for primary in [None, Some(PrimaryInputDevice::Unknown)] {
+                display.primary_input_device = primary;
+                assert_eq!(selected(&display, &devices), "t");
+            }
+        }
+        // An explicit primary input outranks the feature flags.
+        display.primary_input_device = Some(PrimaryInputDevice::Knob);
+        assert_eq!(selected(&display, &[touch("t"), knob("k")]), "k");
+        display.features = DisplayFeature::HIGHFI_TOUCH | DisplayFeature::KNOBS;
+        display.primary_input_device = Some(PrimaryInputDevice::TouchScreen);
+        assert_eq!(selected(&display, &[knob("k"), touch("t")]), "t");
+    }
+
+    #[test]
+    fn multiple_matching_touch_devices_stay_ambiguous() {
+        let (mut display, _) = fixture();
+        display.features = DisplayFeature::HIGHFI_TOUCH;
+        display.primary_input_device = Some(PrimaryInputDevice::TouchScreen);
+        assert_eq!(
+            rejected(&display, &[touch("a"), touch("b"), knob("k")]),
+            Rejection::AmbiguousHid {
+                counts: counts(3, 2, 1),
+                preferred: Some(InputKind::Touch)
+            }
+        );
+    }
+
+    #[test]
+    fn tie_without_a_single_declared_kind_stays_ambiguous() {
+        let (mut display, _) = fixture();
+        let devices = [touch("t"), knob("k")];
+        let ambiguous = Rejection::AmbiguousHid {
+            counts: counts(2, 1, 1),
+            preferred: None,
+        };
+        for features in [DisplayFeature::empty(), DisplayFeature::HIGHFI_TOUCH | DisplayFeature::KNOBS] {
+            display.features = features;
+            assert_eq!(rejected(&display, &devices), ambiguous);
+        }
+        display.features = DisplayFeature::HIGHFI_TOUCH;
+        display.primary_input_device = Some(PrimaryInputDevice::Touchpad);
+        assert_eq!(rejected(&display, &devices), ambiguous);
+    }
+
+    #[test]
+    fn zero_matching_hid_devices_are_rejected_with_counts() {
+        let (display, _) = fixture();
+        assert_eq!(rejected(&display, &[]), Rejection::NoSupportedHid(counts(0, 0, 0)));
+        let mut elsewhere = touch("elsewhere");
+        elsewhere.display_uuid = "other".into();
+        assert_eq!(
+            rejected(&display, &[elsewhere, unsupported("media"), touch("dup"), touch("dup")]),
+            Rejection::NoSupportedHid(HidCounts {
+                total: 4,
+                on_display: 3,
+                unique_uuid: 1,
+                touch: 0,
+                knob: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn display_rejection_is_reported_separately_from_hid() {
+        let (mut display, device) = fixture();
+        display.initial_view_area = Some(0);
+        assert_eq!(rejected(&display, &[device]), Rejection::Display("view areas declared"));
+    }
+
     #[test]
     fn kernel_pairing_action_requires_visible_enabled_connections_page() {
         let (display, device) = fixture();
@@ -359,13 +567,13 @@ mod tests {
     #[test]
     fn negotiated_display_and_device_are_unambiguous() {
         let (mut display, device) = fixture();
-        assert!(Controller::negotiate(&display, &[device.clone()]).is_some());
-        assert!(Controller::negotiate(&display, &[device.clone(), device.clone()]).is_none());
+        assert!(Controller::negotiate(&display, &[device.clone()]).is_ok());
+        assert!(Controller::negotiate(&display, &[device.clone(), device.clone()]).is_err());
         let mut second = device.clone();
         second.uuid = "second".into();
-        assert!(Controller::negotiate(&display, &[device.clone(), second]).is_none());
+        assert!(Controller::negotiate(&display, &[device.clone(), second]).is_err());
         display.stream_type = Some(StreamType::AltScreen);
-        assert!(Controller::negotiate(&display, &[device]).is_none());
+        assert!(Controller::negotiate(&display, &[device]).is_err());
     }
     #[test]
     fn fake_peer_handoff_and_visible_frame_gate() {
