@@ -348,6 +348,11 @@ impl SplitLayout {
         self.reason
     }
 
+    /// The viewport to negotiate CarPlay video at.
+    ///
+    /// In [`LayoutMode::Fullscreen`] this is the display size exactly as given,
+    /// so it may be odd, zero or above [`MAX_DIMENSION`]. Only split
+    /// rectangles are guaranteed even-aligned for NV12.
     pub fn carplay_rect(&self) -> SplitRect {
         self.carplay
     }
@@ -359,6 +364,13 @@ impl SplitLayout {
 
     pub fn widget_rects(&self) -> &[WidgetRect] {
         &self.widgets[..self.widget_count]
+    }
+
+    fn widget_rect(&self, id: WidgetId) -> Option<SplitRect> {
+        self.widget_rects()
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.rect)
     }
 
     pub fn hit(&self, x: u32, y: u32) -> Hit {
@@ -416,7 +428,8 @@ enum Contact {
 ///
 /// A contact belongs to whatever it first landed on until it lifts; dragging
 /// past that rectangle clamps to its edge. Methods that change the layout return
-/// the release the caller must deliver for a held contact, if any.
+/// the release the caller must deliver if the held contact's own rectangle
+/// moved or disappeared.
 #[derive(Debug, Clone)]
 pub struct SplitScreen {
     config: SplitConfig,
@@ -479,21 +492,19 @@ impl SplitScreen {
         } else {
             SplitLayout::compute(&self.config, self.width, self.height)
         };
-        let moved = next.carplay != self.layout.carplay || next.widget_rects() != self.layout.widget_rects();
-        self.layout = next;
-        if !moved {
-            return None;
-        }
+        let previous = core::mem::replace(&mut self.layout, next);
+        // Only a change to the rectangle that owns the contact ends it, so
+        // reconfiguring widgets does not lift a finger off an unmoved viewport.
         let release = match self.contact {
-            Contact::Up | Contact::Dead => return None,
-            Contact::CarPlay { x, y } => Touch::CarPlay { x, y, pressed: false },
-            Contact::Widget { id, x, y } => Touch::Widget {
+            Contact::CarPlay { x, y } if previous.carplay != self.layout.carplay => Touch::CarPlay { x, y, pressed: false },
+            Contact::Widget { id, x, y } if previous.widget_rect(id) != self.layout.widget_rect(id) => Touch::Widget {
                 id,
                 x,
                 y,
                 pressed: false,
                 cancelled: true,
             },
+            _ => return None,
         };
         self.contact = Contact::Dead;
         Some(release)
