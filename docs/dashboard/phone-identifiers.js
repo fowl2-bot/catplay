@@ -79,7 +79,7 @@
     for(const part of parts){data.set(part,offset);offset+=part.length;}
     try{return new TextDecoder('utf-8',{fatal:true}).decode(data);}catch{fail();}
   }
-  function init(doc,transport=root.fetch,clock=Date.now,timers=root) {
+  function init(doc,transport=root.fetch,clock=Date.now,timers=root,prefs=root.CatPlayPrefs) {
     const now=doc.getElementById('showPhoneIdentifiersNow');
     const hide=doc.getElementById('hidePhoneIdentifiers');
     const msg=doc.getElementById('phoneIdentifiersMessage');
@@ -103,7 +103,15 @@
       // Restore controls now, even if its fetch never settles after abort.
       disableButtons(false);
     }
-    function disableButtons(on){now.disabled=on;}
+    const blockedText=()=>prefs?.blockedMessage?.('phone_identifiers')||null;
+    function disableButtons(on){now.disabled=on||blockedText()!==null;}
+    // The device preference allow_phone_identifiers=false removes any visible
+    // identifiers at once. It limits this local feature; it is not authentication.
+    function enforce() {
+      const text=blockedText();
+      if(text!==null){cancel();msg.textContent=text;}
+      else if(now.disabled&&!fetching){disableButtons(false);msg.textContent='Identifiers are available again. Choose Show now to request them.';}
+    }
     function render(phones) {
       clear();
       if(!phones.length) {
@@ -127,6 +135,8 @@
       container.hidden=false;
     }
     async function reveal() {
+      const blocked=blockedText();
+      if(blocked!==null){cancel();msg.textContent=blocked;return false;}
       if(!connected || doc.hidden===true || fetching) {
         if(!connected)msg.textContent='Connect a phone before requesting identifiers.';
         return false;
@@ -191,7 +201,8 @@
     doc.addEventListener?.('visibilitychange',()=>{
       if(doc.hidden===true){cancel();msg.textContent='Identifiers hidden while this tab is not visible.';}
     });
-    preference();clear();
+    prefs?.onChange?.(enforce);
+    preference();clear();enforce();
     return {reveal,status,hide:()=>hide.click()};
   }
   const api={URL,LIMIT,validate,readBounded,init};

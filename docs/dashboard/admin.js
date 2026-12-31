@@ -5,6 +5,8 @@
   'use strict';
   const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
+  const catalog = typeof module !== 'undefined' && module.exports
+    ? require('./settings-catalog.js') : root.CatPlaySettingsCatalog;
   const MAX_PROPS = 64;
   const MAX_PROPS_JSON = 32768;
   const MAX_STATUS_JSON = 16384;
@@ -14,9 +16,11 @@
   const INT = /^[+-]?[0-9]+$/;
   const utf8Length = (s) => new TextEncoder().encode(s).length;
   const fail = () => { throw new Error('Invalid property response'); };
+  // `default` is an optional, additive field: older firmware omits it.
   function fields(obj, keys) {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj) ||
-        Object.keys(obj).length !== keys.length || Object.keys(obj).some((key) => !keys.includes(key))) fail();
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) fail();
+    const own = Object.keys(obj).filter((key) => key !== 'default');
+    if (own.length !== keys.length || own.some((key) => !keys.includes(key))) fail();
   }
   function bound(n, min, max) { return Number.isSafeInteger(n) && n >= min && n <= max; }
   function checkValue(prop, value) {
@@ -59,7 +63,11 @@
         fields(p, ['name', 'value', 'type', 'min_len', 'max_len']);
         if (!bound(p.min_len, 0, 256) || !bound(p.max_len, p.min_len, 256)) fail();
       } else fail();
-      try { return { ...p, value: checkValue(p, p.value) }; } catch { fail(); }
+      try {
+        const checked = { ...p, value: checkValue(p, p.value) };
+        if (Object.hasOwn(p, 'default')) checked.default = checkValue(p, p.default);
+        return checked;
+      } catch { fail(); }
     });
   }
   function endpoint(name) {
@@ -98,7 +106,8 @@
     return key.split(/[._-]+/).map((part) => (Object.hasOwn(acronyms, part.toLowerCase()) ? acronyms[part.toLowerCase()] : null) ||
       part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
   }
-  function renderProps(props, doc, save, onChange) {
+  const boolWord = (prop, value) => (prop.type === 'bool' ? (value === 'true' ? 'Enabled' : 'Disabled') : value);
+  function renderProps(props, doc, save, onChange, onSaved) {
     const area = doc.getElementById('settings');
     area.replaceChildren();
     if (props.length === 0) {
@@ -107,7 +116,23 @@
       area.append(empty);
       return;
     }
-    for (const prop of props) {
+    const grouped = props.some((p) => catalog.known(p.name));
+    let lastGroup = null;
+    for (const prop of grouped ? catalog.arrange(props) : props) {
+      const meta = catalog.known(prop.name) ? catalog.KEYS[prop.name] : null;
+      if (grouped && catalog.groupOf(prop.name) !== lastGroup) {
+        lastGroup = catalog.groupOf(prop.name);
+        const group = catalog.GROUPS.find((g) => g.id === lastGroup);
+        const head = doc.createElement('div');
+        head.className = 'group-head';
+        const title = doc.createElement('h3');
+        title.textContent = group.title;
+        const note = doc.createElement('p');
+        note.className = 'micro';
+        note.textContent = group.note;
+        head.append(title, note);
+        area.append(head);
+      }
       const form = doc.createElement('form');
       form.className = 'setting';
       form.propertyName = prop.name;
@@ -115,7 +140,7 @@
       name.className = 'setting-name';
       const friendly = doc.createElement('span');
       friendly.className = 'setting-friendly';
-      friendly.textContent = displayName(prop.name);
+      friendly.textContent = meta ? meta.label : displayName(prop.name);
       const key = doc.createElement('small');
       key.className = 'setting-key';
       key.textContent = prop.name;
@@ -130,6 +155,31 @@
       message.className = 'setting-result';
       message.setAttribute('role', 'status');
       form.append(name, field, button, message);
+      // Extra explanation goes after the four core elements so they keep their positions.
+      if (meta) {
+        const help = doc.createElement('p');
+        help.className = 'setting-help micro';
+        help.textContent = `${meta.help} ${meta.when}`;
+        form.append(help);
+      }
+      const hasDefault = Object.hasOwn(prop, 'default');
+      const defaults = doc.createElement('p');
+      defaults.className = 'setting-default micro';
+      defaults.textContent = hasDefault ? `Device default: ${boolWord(prop, prop.default)}` : 'Default not reported by this firmware.';
+      form.append(defaults);
+      if (hasDefault) {
+        const restore = doc.createElement('button');
+        restore.type = 'button';
+        restore.className = 'ghost setting-restore';
+        restore.textContent = 'Use default';
+        restore.addEventListener('click', () => {
+          if (field.disabled) return;
+          field.value = prop.default;
+          updateDirty(); // Still needs Save: nothing is written from here.
+          message.textContent = 'Default selected. Select Save to apply it.';
+        });
+        form.append(restore);
+      }
       area.append(form);
       const updateDirty = () => {
         const dirty = field.value !== prop.value;
@@ -154,6 +204,7 @@
           field.value = actual;
           prop.value = actual;
           message.textContent = 'Saved';
+          if (onSaved) onSaved();
         } catch (error) {
           field.value = prop.value;
           message.textContent = error?.httpStatus === 409
@@ -175,7 +226,12 @@
     const filterInput = doc.getElementById('settingsFilter');
     const changedOnly = doc.getElementById('changedOnly');
     const dirtySummary = doc.getElementById('settingsDirtyCount');
+    const prefs = root.CatPlayPrefs;
     let knownProps = null;
+    let currentProps = null;
+    let lastSnapshot = null;
+    const shareProps = () => { if (prefs) prefs.setDevice(currentProps); };
+    const guide = () => root.CatPlayTroubleshoot?.render(lastSnapshot, doc, prefs ? prefs.deviceValue : undefined);
     let pendingDiscard = false;
     let pendingWrites = 0;
     function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
@@ -236,13 +292,16 @@
         knownProps = props.length;
         editor.hidden = false;
         doc.getElementById('settingsLocked').hidden = true;
-        renderProps(props, doc, save, updateChanges);
+        currentProps = props;
+        renderProps(props, doc, save, updateChanges, () => { shareProps(); guide(); });
+        shareProps(); guide();
         filterInput.disabled = props.length === 0;
         changedOnly.disabled = props.length === 0;
         updateChanges();
       } catch (error) {
         doc.getElementById('settings').replaceChildren();
         knownProps = null;
+        currentProps = null; shareProps(); guide(); // Unreadable props: feature limits unknown, never assumed.
         editor.hidden = true;
         doc.getElementById('settingsLocked').hidden = error?.httpStatus !== 403;
         filterInput.disabled = true;
@@ -265,6 +324,7 @@
         const snapshot = statusApi.validateSnapshot(raw);
         requireFresh(Date.parse(snapshot.captured_at), now);
         statusApi.render(snapshot, doc, now);
+        lastSnapshot = snapshot; guide();
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
         root.CatPlayPhoneIdentifiersSession?.status(snapshot);
@@ -273,6 +333,7 @@
         statusMsg.textContent = 'Connected to status service';
       } catch (error) {
         doc.getElementById('report').hidden = true;
+        lastSnapshot = null; guide();
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
         root.CatPlayDeepToolsSession?.status(null);
         root.CatPlayPhoneIdentifiersSession?.status(null);
@@ -313,8 +374,17 @@
     });
     void loadSettings();
     void loadStatus();
-    const timer = clocks.setInterval(() => { if (doc.hidden !== true) void loadStatus(); }, 6000);
-    return { loadSettings, loadStatus, save, stop: () => clocks.clearInterval(timer) };
+    // Cadence and pause come from browser-local preferences; manual refresh is unaffected.
+    let timer = null;
+    const tick = () => { if (doc.hidden !== true) void loadStatus(); };
+    function schedule() {
+      if (timer !== null) clocks.clearInterval(timer);
+      const every = prefs ? prefs.refreshMs() : 6000;
+      timer = every === null ? null : clocks.setInterval(tick, every);
+    }
+    schedule();
+    const unsubscribe = prefs ? prefs.onChange(schedule) : () => {};
+    return { loadSettings, loadStatus, save, stop: () => { unsubscribe(); if (timer !== null) clocks.clearInterval(timer); timer = null; } };
   }
   const api = { validateProps, checkValue, endpoint, makeControl, renderProps, init };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

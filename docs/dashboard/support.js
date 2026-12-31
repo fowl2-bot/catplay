@@ -177,17 +177,25 @@
       link.remove();
     } finally { setTimeout(() => URL.revokeObjectURL(url), 2000); }
   }
-  function init(doc, transport = root.fetch, deliver = download, clock = Date.now) {
+  function init(doc, transport = root.fetch, deliver = download, clock = Date.now, prefs = root.CatPlayPrefs) {
     const button = doc.getElementById('downloadReport');
     const message = doc.getElementById('supportMessage');
     let pending = false;
+    const logsOff = () => prefs?.allowed?.('log_export') === false;
+    const actionsOff = () => prefs?.allowed?.('quick_actions') === false;
+    const idle = () => (logsOff()
+      ? 'Downloads a JSON diagnostics report without device logs (allow_log_export is off). It is not admin authentication.'
+      : 'Downloads a JSON diagnostics report, only when selected.');
+    // allow_log_export limits only /api/v1/diagnostics/logs; the rest of the report stays available.
+    prefs?.onChange?.(() => { if (!pending) message.textContent = idle(); });
     async function exportReport() {
       if (pending) return;
       pending = true;
       button.disabled = true;
       message.textContent = 'Gathering available diagnostics…';
       try {
-        const results = await Promise.all(REQUESTS.map(([, url, max]) => get(url, transport, clock, max)));
+        const skip = (name) => (name === 'logs' && logsOff()) || (name === 'actions' && actionsOff());
+        const results = await Promise.all(REQUESTS.map(([name, url, max]) => (skip(name) ? Promise.resolve(null) : get(url, transport, clock, max))));
         const raw = {};
         const responses = [];
         results.forEach((result, index) => {
@@ -200,7 +208,7 @@
         const json = JSON.stringify(report, null, 2) + '\n';
         const date = new Date(wallNow).toISOString().slice(0, 10);
         deliver(doc, json, `catplay-support-${date}.json`);
-        message.textContent = 'Diagnostics report downloaded. Review it before sharing.';
+        message.textContent = 'Diagnostics report downloaded. Review it before sharing.' + (logsOff() ? ' Device logs were left out because allow_log_export is off.' : '');
       } catch {
         message.textContent = 'Unable to export on this browser. No data was sent elsewhere.';
       } finally {
@@ -209,6 +217,7 @@
       }
     }
     button.addEventListener('click', () => { void exportReport(); });
+    message.textContent = idle();
     return { exportReport };
   }
   const api = { makeReport, validateLogs, init };

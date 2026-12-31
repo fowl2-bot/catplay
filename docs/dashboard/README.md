@@ -547,3 +547,45 @@ bridge** and still requires target-side reviewed wiring. The current firmware
 bundle also needs repinning to the reviewed dashboard SHA. Run
 `./docs/dashboard/run-real-backend-e2e.sh` from repository root. Detailed
 limits and SHA/test results: [REAL-BACKEND-E2E-2026-11-25.md](REAL-BACKEND-E2E-2026-11-25.md).
+
+## Runtime controls, grouped settings and guided check (ISSUE-1115)
+
+The Settings panel groups the firmware `/props` entries by scope. A key that
+the firmware does not report is not shown. Unknown keys still appear under
+their raw name, so a newer firmware is never hidden.
+
+| Key | Scope and timing |
+| --- | --- |
+| `native_dashboard` | Idle waiting screen only. |
+| `force_avc` | Applies at the next head-unit negotiation. |
+| `pause_auto_connect` | New phone connections only. Existing sessions stay. |
+| `unify_device_names` | Next boot. Defaults become `CatPlay_AP`, `CatPlay_P2P` and `Bluetooth CatPlay`. Explicit config values win. |
+| `ssh_enabled` | Immediate, and reapplied on each boot. |
+| `allow_phone_identifiers` | Gates `POST /api/v1/phones/identifiers`. |
+| `allow_log_export` | Gates only `GET /api/v1/diagnostics/logs`. |
+| `allow_quick_actions` | Gates `GET /api/v1/actions` and `POST /api/v1/actions/*`. |
+
+The three `allow_*` keys are booleans that default to allowed. They are
+labelled only when present in `/props`. If a key is absent, or `/props` cannot
+be read, the dashboard treats the feature as allowed and never blocks it. They
+limit local features. They are not admin authentication.
+
+Each `/props` entry may carry an optional additive `default` field. When
+present the UI shows it. When absent the UI says "Default not reported by this
+firmware." and never invents a value.
+
+Effects when a key is off:
+
+- Identifiers: visible identifiers are cleared, the reveal button is disabled
+  and an unavailable message is shown.
+- Quick actions: buttons are disabled, the actions fetch is skipped and the
+  support report omits the actions section.
+- Log access: the sanitized support report stays usable and omits only the
+  logs section, and says so. The flight recorder (activity CSV) and the device
+  event list are separate and keep working.
+
+Browser preferences (localStorage `catplay.dashboard.prefs.v1`, no
+identifiers) control refresh cadence (3, 6, 15, 30 or 60 s), pause, history
+size (32, 64 or 128) and which optional panels are shown. Overview, recovery,
+settings and navigation always stay available. A guided check on the Overview
+walks through the live state and suggests the next step.

@@ -8,8 +8,11 @@ test("build entry remains a framework-free static SPA", () => {
   const entry = readFileSync(resolve(root, "spa-entry.ts"), "utf8");
   const imports = [...entry.matchAll(/import ['"](\.\/[^'"]+)['"];?/g)].map((match) => match[1]);
   expect(imports).toEqual([
+    "./settings-catalog.js",
+    "./preferences.js",
     "./viewer.js",
     "./overview.js",
+    "./troubleshoot.js",
     "./activity.js",
     "./device-response.js",
     "./phone-identifiers.js",

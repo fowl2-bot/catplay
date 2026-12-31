@@ -337,9 +337,12 @@ test('single ssh_enabled property saves the canonical value and surfaces recover
   await flush();
   assert.equal(doc.getElementById('settingsMessage').textContent, '1 setting available');
   assert.match(doc.getElementById('statusMessage').textContent, /503.*no current status snapshot/);
-  const [form] = doc.getElementById('settings').children;
+  const kids = doc.getElementById('settings').children;
+  assert.equal(kids[0].className, 'group-head', 'a catalog-known key gets a group heading');
+  const form = kids.find((c) => c.events?.has?.('submit'));
   const [label, field, , result] = form.children;
-  assert.equal(label.children[0].textContent, 'SSH Enabled');
+  assert.equal(label.children[0].textContent, 'SSH access');
+  assert.equal(label.children[1].textContent, 'ssh_enabled', 'raw name stays visible');
   assert.equal(field.value, 'true');
   field.value = 'false';
   await form.events.get('submit')({ preventDefault() {} });

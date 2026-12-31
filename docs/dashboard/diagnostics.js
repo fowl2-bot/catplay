@@ -265,7 +265,7 @@
     doc.getElementById('reloadHeadunitDiagnostics').addEventListener('click', () => { void headunit(); });
     void system();
     void headunit();
-    const timer = clocks.setInterval(() => { if (doc.hidden !== true) { void system(); void headunit(); } }, 15000);
+    const timer = clocks.setInterval(() => { if (doc.hidden !== true && root.CatPlayPrefs?.isPaused?.() !== true) { void system(); void headunit(); } }, 15000);
     return { system, headunit, stop() { clocks.clearInterval(timer); systemExpiry.cancel(); headunitExpiry.cancel(); } };
   }
   const api = { validateSystem, validateHeadunit, renderSystem, renderHeadunit, init, MAX_RESPONSE };

@@ -36,21 +36,26 @@
       return validate(raw);
     } finally {clearTimeout(timeout);}
   }
-  function init(doc, fetcher = root.fetch, clock = Date.now) {
+  function init(doc, fetcher = root.fetch, clock = Date.now, prefs = root.CatPlayPrefs) {
     let ready = new Set();
     let pending = null;
     let busy = false;
     let refreshing = false;
     const message = doc.getElementById('actionsMessage');
     const buttons = ACTIONS.map((action) => ({ action, button: doc.getElementById('action-' + action.id) }));
+    // allow_quick_actions=false limits this local feature; it is not authentication.
+    const blocked = () => prefs?.blockedMessage?.('quick_actions') || null;
     function reset() {
+      const off = blocked() !== null;
       for (const {action,button} of buttons) {
         button.textContent = action.label;
-        button.disabled = busy || !ready.has(action.id);
+        button.disabled = off || busy || !ready.has(action.id);
       }
     }
     async function refresh() {
       if (busy || refreshing) return;
+      const off = blocked();
+      if (off !== null) { ready = new Set(); pending = null; reset(); message.textContent = off; return; }
       refreshing = true;
       ready = new Set(); pending = null; reset();
       try {
@@ -61,6 +66,7 @@
       } finally { refreshing = false; reset(); }
     }
     async function run(id) {
+      if (blocked() !== null) { pending = null; ready = new Set(); reset(); message.textContent = blocked(); return; }
       if (busy || !ready.has(id) || !ACTIONS.some((action) => action.id === id)) return;
       const action = ACTIONS.find((a) => a.id === id);
       if (!pending || pending.id !== id || clock() > pending.until) {
@@ -94,6 +100,8 @@
     }
     for (const {action,button} of buttons) button.addEventListener('click', () => { void run(action.id); });
     doc.getElementById('reloadActions').addEventListener('click', () => {void refresh();});
+    let wasBlocked = blocked() !== null;
+    prefs?.onChange?.(() => { const now = blocked() !== null; if (now !== wasBlocked) { wasBlocked = now; void refresh(); } });
     reset(); void refresh();
     return { refresh, run };
   }

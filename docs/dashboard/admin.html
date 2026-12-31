@@ -123,6 +123,10 @@
     .setting-friendly { color:#e9f8f4; font:750 14px/1.3 system-ui,-apple-system,sans-serif; }
     .setting-key { color:#8caaa8; font:11px/1.35 ui-monospace,Menlo,Consolas,monospace; }
     .setting-result { min-height:1em; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+    .group-head { margin:18px 0 4px; font-size:1.05rem; color:var(--mint-dim); }
+    .setting-help, .setting-default { margin:2px 0; font-size:.9rem; color:var(--muted, #9fb5b8); }
+    .guided-check { margin:12px 0; } .guided-list { padding-left:1.3rem; } .guided-list li { margin:6px 0; }
+    .dashboard-prefs { margin:10px 0; } .dashboard-prefs h4 { margin:12px 0 4px; }
     .settings-tools { display:flex; align-items:end; gap:14px; flex-wrap:wrap; margin:16px 0 8px; }
     .filter-toggle { display:flex; align-items:center; gap:9px; white-space:nowrap; color:#c6d9d6; font-size:13px; font-weight:700; min-height:44px; }
     .filter-toggle input { width:19px; height:19px; min-height:19px; accent-color:var(--mint); cursor:pointer; }
@@ -292,9 +296,13 @@
       </div>
       <div class="quick-actions">
         <button id="refreshAll" class="primary" type="button">Refresh all</button>
+        <span id="refreshState" class="micro" role="status"></span>
         <button id="downloadReport" type="button">Export report</button>
         <span id="supportMessage" class="micro" role="status" aria-live="polite">Downloads a JSON diagnostics report, only when selected.</span>
       </div>
+      <details id="guidedCheck" class="guided-check"><summary>Guided troubleshooting <span id="guidedCheckSummary" class="micro"></span></summary>
+        <ol id="guidedCheckList" class="guided-list"></ol>
+      </details>
       <div id="report" hidden>
         <div class="summary">
           <div class="summary-item"><div class="eyebrow">Runtime source</div><strong id="availability">Unknown</strong><div class="micro">Reported engine availability</div></div>
@@ -442,6 +450,10 @@
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
       <div class="section-head"><div><span class="eyebrow">12 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>
       <p id="settingsMessage" class="message" role="status" aria-live="polite">Loading settings…</p>
+      <details id="dashboardPrefsBox" class="dashboard-prefs"><summary>Dashboard preferences (this browser only)</summary>
+        <div id="dashboardPrefs"></div>
+        <p id="dashboardPrefsMessage" class="micro" role="status" aria-live="polite"></p>
+      </details>
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
           <div class="setting-search"><label for="settingsFilter">Find a setting</label><input id="settingsFilter" type="search" placeholder="Search by property name" autocapitalize="off" autocomplete="off" spellcheck="false" disabled></div>

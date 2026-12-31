@@ -114,6 +114,15 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             {"name": "public_name", "type": "string", "value": "CatPlay", "min_len": 1, "max_len": 32},
         ]
 
+        allow_props = [
+            {"name": "allow_phone_identifiers", "type": "bool", "value": "true"},
+            {"name": "allow_log_export", "type": "bool", "value": "true"},
+            {"name": "allow_quick_actions", "type": "bool", "value": "true"},
+            {"name": "ssh_enabled", "type": "bool", "value": "true"},
+            {"name": "video_fps", "type": "int", "value": "30", "min": 1, "max": 60},
+        ]
+        log_fetches = [0]
+
         def serve(route):
             request = route.request
             url = urlsplit(request.url)
@@ -130,6 +139,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.post_data in ("true", "false")
                 ssh_setting["value"] = request.post_data
                 route.fulfill(status=200, content_type="text/plain", body=ssh_setting["value"])
+            elif request.method == "PUT" and path.startswith("/prop/allow_") and settings_mode[0] == "prefs":
+                for item in allow_props:
+                    if "/prop/" + item["name"] == path:
+                        item["value"] = request.post_data
+                route.fulfill(status=200, content_type="text/plain", body=request.post_data or "")
             elif request.method == "POST" and path == "/api/v1/phones/identifiers":
                 identity_posts.append((request.headers.get("x-catplay-action"), request.post_data))
                 if identity_mode[0] in ("fresh", "aging") and request.headers.get("x-catplay-action") == "1" \
@@ -234,6 +248,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(demo_properties).encode("utf8"))
                 elif settings_mode[0] == "ssh":
                     route.fulfill(status=200, content_type="application/json", body=json.dumps([ssh_setting]))
+                elif settings_mode[0] == "prefs":
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(allow_props))
                 else:
                     route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
             elif path in ("/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit"):
@@ -529,6 +545,52 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator("#settings form").get_by_role("button", name="Save change").click()
         page.get_by_text("Saved", exact=True).wait_for()
         assert ssh.input_value() == "false"
+        # Firmware-supplied settings are named, grouped and explain scope/timing;
+        # allow_* preferences limit local features and are not authentication.
+        settings_mode[0] = "prefs"
+        page.locator("#reloadSettings").click()
+        page.locator("#prop-allow_log_export").wait_for(state="visible")
+        settings_text = page.locator("#settings").inner_text()
+        assert "Allow device log access" in settings_text and "not admin authentication" in settings_text
+        assert "Default not reported by this firmware" in settings_text, "client must not invent defaults"
+        assert page.locator("#settings .group-head").count() >= 2
+        assert page.locator("#prop-video_fps").is_visible(), "unknown keys still render"
+        # Turning log access off keeps the report usable and omits only the logs.
+        page.locator("#prop-allow_log_export").select_option("false")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/allow_log_export"):
+            page.locator("#prop-allow_log_export").locator("..").get_by_role("button", name="Save change").click()
+        page.get_by_text("Saved", exact=True).first.wait_for()
+        page.wait_for_function("() => document.querySelector('#supportMessage').textContent.includes('without device logs')", timeout=3000)
+        assert not page.locator("#downloadReport").is_disabled(), "report must stay usable without logs"
+        # Quick actions off: the buttons are disabled with an explanation.
+        page.locator("#prop-allow_quick_actions").select_option("false")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/allow_quick_actions"):
+            page.locator("#prop-allow_quick_actions").locator("..").get_by_role("button", name="Save change").click()
+        page.wait_for_function("() => document.querySelector('#actionsMessage').textContent.includes('allow_quick_actions')", timeout=3000)
+        assert page.locator("#action-restart-service").is_disabled()
+        # Phone identifiers off: nothing visible and the control is unavailable.
+        page.locator("#prop-allow_phone_identifiers").select_option("false")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/prop/allow_phone_identifiers"):
+            page.locator("#prop-allow_phone_identifiers").locator("..").get_by_role("button", name="Save change").click()
+        page.wait_for_function("() => document.querySelector('#showPhoneIdentifiersNow').disabled", timeout=3000)
+        assert page.locator("#phoneIdentifiersData").evaluate("e => e.children.length") == 0
+        # Dashboard preferences: panel hiding with restore, pause and cadence.
+        page.locator("#dashboardPrefsBox summary").click()
+        page.locator("#pref-panel-usb").uncheck()
+        assert not page.locator("#usb").is_visible()
+        assert page.locator('.section-nav a[href="#usb"]').is_hidden()
+        assert page.locator("#status").is_visible() and page.locator("#section-settings").is_visible()
+        page.locator("#pref-paused").check()
+        assert "paused" in page.locator("#refreshState").inner_text().lower()
+        page.reload()
+        page.locator("#dashboardPrefsBox summary").click()
+        assert not page.locator("#usb").is_visible(), "panel choice must persist"
+        assert page.locator("#pref-paused").is_checked(), "pause must persist"
+        page.locator("#pref-restore").click()
+        assert page.locator("#usb").is_visible()
+        assert not page.locator("#pref-paused").is_checked()
+        assert "dashboard defaults restored" in page.locator("#dashboardPrefsMessage").inner_text().lower()
+        assert not any("catplay.dashboard.prefs" in str(v) and ("mac" in str(v).lower()) for v in [page.evaluate("() => localStorage.getItem('catplay.dashboard.prefs.v1')")])
         settings_mode[0] = "locked"
         with page.expect_response(lambda r: urlsplit(r.url).path == "/props"):
             page.locator("#reloadSettings").click()
@@ -616,6 +678,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert not errors, f"unexpected network routes or methods: {errors}"
         assert {path for _, path, _ in seen} == {
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps", "/prop/ssh_enabled",
+            "/prop/allow_log_export", "/prop/allow_quick_actions", "/prop/allow_phone_identifiers",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
             "/api/v1/events",
@@ -625,7 +688,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/phones", "/api/v1/phones/identifiers",
             "/api/v1/diagnostics/logs",
         }, seen
-        assert sum(method == "PUT" for method, _, _ in seen) == 2, seen
+        assert sum(method == "PUT" for method, _, _ in seen) == 5, seen
         assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) == 3, seen
         assert all(path == '/api/v1/phones/identifiers' for method, path, _ in seen if method == 'POST'), seen
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")

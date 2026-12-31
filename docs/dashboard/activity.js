@@ -13,8 +13,9 @@
     return 'Time,Type,Observation\r\n' + events.map((e) =>
       [e.time, e.type, e.text].map(csvCell).join(',')).join('\r\n') + '\r\n';
   }
-  function createHistory(doc, now = Date.now, download = null) {
+  function createHistory(doc, now = Date.now, download = null, prefs = root.CatPlayPrefs) {
     let previous;
+    const settings = () => prefs?.get?.() || { history: true, historyMax: MAX_EVENTS };
     const events = [];
     const area = doc.getElementById('activityList');
     const count = doc.getElementById('activityCount');
@@ -37,6 +38,7 @@
       if (exportButton) exportButton.disabled = events.length === 0;
     };
     function update(snapshot) {
+      if (settings().history === false) return events;
       const stages = snapshot ? root.CatPlayOverview.plan(snapshot).stages.map((item) => item.label) : null;
       const key = stages ? stages.join('|') : 'unavailable';
       if (previous?.key === key) return events;
@@ -56,10 +58,16 @@
       if (!text) return events;
       const instant = new Date(now());
       events.unshift({ time: instant.toISOString(), type, text });
-      if (events.length > MAX_EVENTS) events.length = MAX_EVENTS;
+      if (events.length > settings().historyMax) events.length = settings().historyMax;
       paint();
       return events;
     }
+    // Tab history preferences: off clears the list and the baseline; a smaller size trims it.
+    prefs?.onChange?.(() => {
+      const s = settings();
+      if (s.history === false) { events.length = 0; previous = undefined; paint(); }
+      else if (events.length > s.historyMax) { events.length = s.historyMax; paint(); }
+    });
     if (filter?.addEventListener) filter.addEventListener('change', paint);
     if (clearButton?.addEventListener) clearButton.addEventListener('click', () => {
       events.length = 0;
