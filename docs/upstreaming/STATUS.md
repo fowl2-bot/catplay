@@ -1,18 +1,61 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-23 from Orch workspace `ws-2990-57m2tb`
-(checkout `chk-2957-wwhtk7`), branch `orch/ws-2990-57m2tb`, based on `main` =
-`3dd1c76c4835208c0829b20e110c5afe8d0c06c5` (local hub `dawnha`). Tracking
-issue: Orch #1064 (continues #1050).
+Snapshot refreshed 2026-12-31 from Orch issue #1128 (checkout `chk-3192-9rz9zj`,
+branch `orch/ws-3227-qywa8j`), based on `origin/main` =
+`a75c8c5d451a346035b75ea790d228b8f52e52de`. The 2026-12-23 snapshot was based
+on `main` = `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` (local hub `dawnha`).
+Tracking issue: Orch #1064 (continues #1050); this refresh is tracked on #1128.
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
-push/submission, no hardware/live actions, no network fetch in this slice.
+push/submission, no hardware/live actions. The 2026-12-31 refresh read
+`origin` only and did not fetch the upstream `catplay-labs/catplay` remote.
+
+## Current state (2026-12-31)
+
+- **`main`:** `a75c8c5d451a346035b75ea790d228b8f52e52de` (origin default
+  branch). It replaces `3dd1c76c` as the main SHA for this snapshot.
+- **PR #963 (merged, merge commit `37368f69`):** integrates #1117 (WebUI audio
+  cockpit, aligned with the #1116 contract), #1118 (preferred iPhone order,
+  deliberate disconnect and forget, device name, radio validation) and #1119
+  (`no_std` single-phone split-screen layout and touch state engine).
+- **PR #966 (merged, merge commit `6b464ae5`):** integrates #1122 (file-based
+  `phone_control` IPC with 16-id replay protection and radio validation) and
+  #1123 (`SplitScreenRuntime`, `compose_split_nv12`, and the #1119 review
+  fixes).
+- **PR #968 (merged, `a75c8c5d`):** adds the fork status board and a 4-wave
+  upstreaming index to `README.md`.
+- **Upstream HEAD note:** `catplay-labs/catplay` HEAD is recorded as
+  `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
+  `bcbc40e1d76dd493d4c9472a28f20911f4b95c46`: `f41a6522` (g_iphone accepts
+  undeclared HID output reports), `be01b572` (Ford Fiesta SYNC 3 compatibility
+  matrix) and `e1cf6b04` (merge of PR #87). The fork already contains
+  `e1cf6b04` through merge `5ffe3fec`. This note comes from the fork history,
+  not from a fresh fetch of the upstream remote.
+
+## Upstreaming plan (4 waves)
+
+- **Wave 1 (tiny fixes):** `audio-discontinuity-reset`, `iap2-packet-length`,
+  `iap2-ident-retry`, `iap2-client-shutdown`, `hap-pairing-revocation`,
+  `iap2-transport-tests`, `annexb`, `hid-multi`, `ncm-ntb`, `nv12-compose`.
+- **Wave 2 (opt-in portability):** `netif`, `mfi`, `tracing-portable`,
+  `ring-portable`, `hap-aes-portable`, `tokio-tcp-portable`, `udp-windows`,
+  and `bonjour-portable` followed by `windows-dnssd`.
+- **Wave 3 (runtime knobs, phone UX, split-screen core):** phone priority and
+  control IPC (upstream PR #88, `phone_control.txt`), audio A/B switches with
+  the negotiation snapshot, and `catplay_raster::split_screen`.
+- **Wave 4 (large port):** V851SE BSP port, about 33 files and about 2.5k
+  lines. It starts only after car acceptance. The optional WebUI is tracked
+  here too.
+
+No wave goes upstream without explicit approval (see Hard gates).
 
 ## Refs and exact SHAs (verified locally)
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and local) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
+| `refs/heads/main` (origin, 2026-12-31) | commit | `a75c8c5d451a346035b75ea790d228b8f52e52de` |
+| upstream `catplay-labs/catplay` HEAD note | commit | `e1cf6b04bc2ffba7033274e017ecca68106352ae` (3 past v0.40.0) |
+| `refs/heads/main` (hub and local, 2026-12-23) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
 | `refs/research/upstream/catplay-v0.40.0` | commit | `bcbc40e1d76dd493d4c9472a28f20911f4b95c46` (upstream v0.40.0) |
 | upstream v0.38.0 = v0.39.0 | commit | `f348f3d1ef6976896cff1c09c80de96c2dcc1cbb` |
 | `upstreaming/v0.36.0` | commit | `8002187a10d76c108433983531c3213991e90ea8` |
@@ -58,7 +101,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
 - #869 is contained in `main` through `34ac1614`'s first parent. `46455a9e`
   is already an ancestor of `main`, so merging #869 now would be a no-op; it
   must not be merged independently.
-- Current `main` (`3dd1c76c`) is the tip after Orch PR #908 rev1 merged
+- As of the 2026-12-23 snapshot, `main` (`3dd1c76c`) was the tip after Orch PR #908 rev1 merged
   (STATUS refresh recording the iap2-client-shutdown ref; review waived,
   see the ref notes); it follows PR #907 (`545f63eb`,
   audio-discontinuity-reset ref), PR #906 (`294becdd`, iap2-transport-tests
@@ -75,8 +118,7 @@ push/submission, no hardware/live actions, no network fetch in this slice.
   `090f9319`, PR #893 (`9d16d622`), PR #892 (`f9723d52`), PR #891
   (`b8c47927`), PR #887 (`c23adb08`), the STATUS refresh `538b52bc`,
   PR #883 (`b7b8b9bc`) and PR #879 rev1 (`1c022790`).
-- The only remote is `dawnha -> /data/workspace/git-remotes/catplay.git`
-  (local hub). No `upstream` remote is configured.
+- At the 2026-12-23 snapshot, the only remote was `dawnha -> /data/workspace/git-remotes/catplay.git` (local hub). As of 2026-12-31 the checkout remote is `origin` at the same path. No `upstream` remote is configured.
 - Research refs exist for v0.35.0..v0.37.0 and v0.40.0; there are no
   v0.38.0/v0.39.0/v0.40.0 tags.
 
