@@ -501,6 +501,11 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         self.user_disconnected
     }
 
+    /// Whether the Bluetooth manager exists, so that a forget can reach BlueZ.
+    pub fn is_bluetooth_started(&self) -> bool {
+        self.bluetooth.is_some()
+    }
+
     /// Lifts a deliberate disconnect. The next reconcile pages and invites again.
     pub fn resume_phone_connections(&mut self) {
         self.user_disconnected = false;

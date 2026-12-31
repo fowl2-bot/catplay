@@ -23,6 +23,7 @@ use catplay_util::{
 use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::phone_control::PhoneControlRunner;
 use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp, WeakPhoneSession};
 
 pub struct ProdGadgetConfig {
@@ -60,6 +61,7 @@ pub struct ProdGadget {
     last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
     manager_task: Option<AbortOnDropHandle<()>>,
     burst_wakeups: bool,
+    phone_control: Option<PhoneControlRunner>,
 }
 
 #[derive(Clone, PartialEq, Debug, thiserror::Error)]
@@ -138,8 +140,10 @@ impl ProdGadget {
     }
 
     pub(crate) fn new_with_status(cfg: ProdGadgetConfig, status: Option<crate::status::StatusPublisher>) -> Reconciler<Self> {
+        let phone_control = cfg.persist_dir.as_deref().map(PhoneControlRunner::new);
         Reconciler::new(
             Self {
+                phone_control,
                 cfg,
                 status,
                 // rx_usb: None,
@@ -302,6 +306,10 @@ impl Reconcilable for ProdGadget {
     async fn render(&mut self, prev: LocalStatus, update: Instant) -> LocalStatus {
         // Reconcile physical TX health before any wireless work.
         let _ = self.tx.reconcile().await;
+        // Phone commands are served in every state, including error backoff.
+        if let Some(control) = self.phone_control.as_mut() {
+            control.tick(self.rx.as_mut().map(|rx| rx.child_mut())).await;
+        }
         let Ok(_status) = prev.as_ref() else {
             let err = prev.err().unwrap();
 

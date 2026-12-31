@@ -5,6 +5,7 @@ mod cp_output_manager;
 mod homekit_manager;
 mod main_init;
 mod mfi_manager;
+mod phone_control;
 mod prod_gadget;
 pub mod proxy;
 mod ui;

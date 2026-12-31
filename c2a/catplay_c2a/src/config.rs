@@ -1,3 +1,4 @@
+use catplay_carplay::device_settings::{RadioSettings, RadioSettingsError, validate_radio_settings};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -92,6 +93,27 @@ impl AppConfig {
     }
 }
 
+/// Checks the radio settings of a candidate configuration before it is saved.
+/// Deliberately not part of [`AppConfig::parse`]: an existing or packaged
+/// configuration must keep loading. SSH state is not in `AppConfig`, so the
+/// caller supplies it for the lockout rule.
+pub fn validate_radio_config(config: &AppConfig, ssh_enabled: bool, recovery_override: bool) -> Result<(), RadioSettingsError> {
+    let network = &config.wifi_network;
+    validate_radio_settings(
+        &RadioSettings {
+            wifi_enabled: config.wifi.enabled,
+            ssid: network.ssid.clone(),
+            passphrase: network.password.clone(),
+            wpa2: network.wpa,
+            channel: network.channel,
+            bluetooth_enabled: config.bluetooth.enabled,
+            bluetooth_name: config.bluetooth.name.clone(),
+            ssh_enabled,
+        },
+        recovery_override,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +160,18 @@ udc_car = "udc"
 
     fn parse_packaged(conf: &str) -> AppConfig {
         toml::from_str(conf).expect("packaged catplay.conf must parse into AppConfig")
+    }
+
+    #[test]
+    fn candidate_radio_config_is_validated_only_on_request() {
+        let mut config = parse_packaged(PACKAGED_CATPLAY_CONF);
+        assert_eq!(validate_radio_config(&config, true, false), Err(RadioSettingsError::Passphrase));
+
+        config.wifi_network.password = "long enough".into();
+        assert_eq!(validate_radio_config(&config, true, false), Ok(()));
+        // The packaged sample has Wi-Fi off, so SSH must stay reachable.
+        assert_eq!(validate_radio_config(&config, false, false), Err(RadioSettingsError::Lockout));
+        assert_eq!(validate_radio_config(&config, false, true), Ok(()));
     }
 
     #[test]

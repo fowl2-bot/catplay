@@ -10,6 +10,7 @@ pub mod msg;
 pub mod device_settings;
 pub mod pairing;
 mod persist_file;
+pub mod phone_control;
 pub mod phone_priority;
 pub mod rtp;
 pub mod rtsp_frame;

@@ -98,4 +98,40 @@ the previous last-connected behavior applies.
 ```
 
 `/persist/device_name.txt` (first line, at most 32 bytes) overrides the configured Bluetooth
-name at the next start.
+name at the next start. It does not change the Wi-Fi SSID; to align hostapd, call
+`catplay_carplay::device_settings::load_device_name(persist_dir/device_name.txt, <default>)`.
+
+`catplay_c2a::validate_radio_config` checks a candidate configuration before it is saved. It
+does not run when a configuration is loaded.
+
+### Phone commands
+
+With the gadget enabled, the receiver polls `<persist_dir>/phone_control.txt` every 500 ms.
+Write a temporary file and rename it over this path. Every line ends with a newline.
+
+```
+v1
+id=<1..32 of A-Z a-z 0-9 _ ->
+command=disconnect_phone | forget_phone | resume_phone_connections | set_phone_priority
+mac=XX:XX:XX:XX:XX:XX
+```
+
+`forget_phone` takes one `mac`. `set_phone_priority` takes up to 16 in priority order, and none
+clears the list. The other commands take no `mac`. Each new request needs a new `id`; the last
+handled `id` is not run again, also after a restart.
+
+`<persist_dir>/phone_control_status.txt` is rewritten when it changes:
+
+```
+v1
+id=<last handled id>
+result=none | ok | error
+error=<empty | malformed | unsupported_version | unknown_command | invalid_address | no_receiver | failed>
+user_disconnected=0 | 1
+priority_count=<number | unknown>
+```
+
+The receiver exists only while the car session is live. Without it, `disconnect_phone` and
+`forget_phone` answer `no_receiver` (`forget_phone` also needs Bluetooth to be up), and a
+disconnect hold ends with the car session. Symlinked or oversized (over 8 KiB) request files
+are ignored without a status change. The priority list is always `/persist/phone_priority.txt`.
