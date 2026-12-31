@@ -4,6 +4,7 @@ mod canvas;
 mod dirty_rect;
 mod pixel_ops;
 mod raster;
+pub mod split_screen;
 
 pub use canvas::Canvas;
 pub use dirty_rect::DirtyRect;
