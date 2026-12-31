@@ -1,18 +1,18 @@
 /* Audio negotiation learning layer: what the head unit offered, what CatPlay
  * kept, and what the phone stream reports. Read-only GET; nothing is inferred.
  *
- * Wire contract (provisional until the firmware producer, issue #1116, ships).
- * Every key is required; unobserved scalars are null, never 0 or false:
+ * Wire contract (negotiation v2, issue #1116). Every key is required:
  *   { schema_version:1, sampled_at:RFC3339,
- *     realtime_codec:'aac_eld'|'opus'|null, codec_profile:token|null,
- *     fallback_enabled:bool|null, fallback_applied:bool|null, buffer_ms_target:int|null,
- *     active_stream: null | {stream_type, audio_type, negotiated_format:mask|null,
- *                            duplex:bool|null, playing:bool|null, recorder_ready:bool|null},
- *     car_raw_formats:[{stream_type, audio_type, input_mask:mask|null, output_mask:mask|null}],
+ *     realtime_codec:'none'|'aac_eld'|'opus', codec_profile:'auto'|'pcm_only'|'aac_eld',
+ *     fallback_enabled:bool, fallback_applied:bool, buffer_ms_target:0..2000,
+ *     active_stream: null | {stream_type, audio_type, negotiated_format:'label:mask',
+ *                            duplex:bool, playing:bool, recorder_ready:bool},
+ *     car_raw_formats:[{stream_type, audio_type, input:mask|null, output:mask|null}] (max 12),
  *     filtered_formats: same shape,
- *     issues:[{stream_type, audio_type, missing:'pcm'|'realtime_compressed'|'media_aac_lc'}],
- *     recent_events:[{at:RFC3339, event:token}] (max 8) }
- * A mask is an AudioFormat bit set as "0x" hex (128-bit). */
+ *     issues:[{stream_type, audio_type, missing:'pcm'|'realtime_compressed'|'media_aac_lc'}] (max 16),
+ *     recent_events:[{at:RFC3339, event}] (max 8, oldest first) }
+ * A mask is an AudioFormat bit set as "0x" hex (128-bit). fallback_* refers to
+ * PCM layout substitution, not to switching codecs. */
 (function (root) {
   'use strict';
   const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
@@ -22,11 +22,14 @@
   const MAX_BYTES = 8192;
   const FIELDS = ['schema_version', 'sampled_at', 'realtime_codec', 'codec_profile', 'fallback_enabled',
     'fallback_applied', 'buffer_ms_target', 'active_stream', 'car_raw_formats', 'filtered_formats', 'issues', 'recent_events'];
-  const STREAM_TYPES = ['any', 'invalid', 'general_audio', 'main_audio', 'alt_audio', 'main_high_audio', 'buffered_audio', 'screen', 'alt_screen'];
+  const STREAM_TYPES = ['invalid', 'general_audio', 'main_audio', 'alt_audio', 'main_high_audio', 'buffered_audio', 'screen', 'alt_screen'];
   const AUDIO_TYPES = ['any', 'default', 'alert', 'media', 'telephony', 'speech_recognition', 'compatibility'];
   const MISSING = ['pcm', 'realtime_compressed', 'media_aac_lc'];
-  const TOKEN = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
-  const MASK = /^0x[0-9a-f]{1,32}$/;
+  const CODECS = ['none', 'aac_eld', 'opus'];
+  const PROFILES = ['auto', 'pcm_only', 'aac_eld'];
+  const EVENTS = ['negotiated', 'stream_setup', 'playing', 'paused', 'stream_stopped'];
+  const MASK = /^0x[0-9a-fA-F]{1,32}$/;
+  const NEGOTIATED = /^[A-Za-z0-9\-/_]{1,32}:0x[0-9a-fA-F]{1,32}$/;
 
   /* Bit positions from AudioFormat in carplay/catplay_carplay/src/msg/streams.rs. */
   const FORMATS = (() => {
@@ -68,9 +71,9 @@
   };
   const nullable = (v, ok) => { if (v !== null && !ok(v)) fail(); };
   const bool = (v) => typeof v === 'boolean';
-  const token = (v) => typeof v === 'string' && TOKEN.test(v);
   const mask = (v) => typeof v === 'string' && MASK.test(v);
   const list = (v, max, item) => { if (!Array.isArray(v) || v.length > max) fail(); v.forEach(item); };
+  const oneOf = (v, allowed) => { if (!allowed.includes(v)) fail(); };
   const roles = (o) => { if (!STREAM_TYPES.includes(o.stream_type) || !AUDIO_TYPES.includes(o.audio_type)) fail(); };
   function timestamp(v) {
     if (typeof v !== 'string' || v.length > 35 ||
@@ -82,8 +85,8 @@
     return t;
   }
   const formatRow = (row) => {
-    exact(row, ['stream_type', 'audio_type', 'input_mask', 'output_mask']);
-    roles(row); nullable(row.input_mask, mask); nullable(row.output_mask, mask);
+    exact(row, ['stream_type', 'audio_type', 'input', 'output']);
+    roles(row); nullable(row.input, mask); nullable(row.output, mask);
   };
   function validate(raw, now = Date.now()) {
     if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > MAX_BYTES) fail();
@@ -92,43 +95,44 @@
     exact(d, FIELDS);
     if (d.schema_version !== 1) fail();
     const t = timestamp(d.sampled_at);
-    nullable(d.realtime_codec, (v) => v === 'aac_eld' || v === 'opus');
-    nullable(d.codec_profile, token);
-    nullable(d.fallback_enabled, bool);
-    nullable(d.fallback_applied, bool);
-    nullable(d.buffer_ms_target, (v) => Number.isSafeInteger(v) && v >= 0 && v <= 20000);
+    oneOf(d.realtime_codec, CODECS);
+    oneOf(d.codec_profile, PROFILES);
+    if (!bool(d.fallback_enabled) || !bool(d.fallback_applied)) fail();
+    if (!Number.isSafeInteger(d.buffer_ms_target) || d.buffer_ms_target < 0 || d.buffer_ms_target > 2000) fail();
     if (d.active_stream !== null) {
       const s = d.active_stream;
       exact(s, ['stream_type', 'audio_type', 'negotiated_format', 'duplex', 'playing', 'recorder_ready']);
-      roles(s); nullable(s.negotiated_format, mask);
-      for (const k of ['duplex', 'playing', 'recorder_ready']) nullable(s[k], bool);
+      roles(s);
+      if (typeof s.negotiated_format !== 'string' || !NEGOTIATED.test(s.negotiated_format)) fail();
+      for (const k of ['duplex', 'playing', 'recorder_ready']) if (!bool(s[k])) fail();
     }
     list(d.car_raw_formats, 12, formatRow);
     list(d.filtered_formats, 12, formatRow);
     list(d.issues, 16, (i) => { exact(i, ['stream_type', 'audio_type', 'missing']); roles(i); if (!MISSING.includes(i.missing)) fail(); });
-    list(d.recent_events, 8, (e) => { exact(e, ['at', 'event']); timestamp(e.at); if (!token(e.event)) fail(); });
+    list(d.recent_events, 8, (e) => { exact(e, ['at', 'event']); timestamp(e.at); oneOf(e.event, EVENTS); });
     requireFresh(t, now, MAX_AGE);
     return d;
   }
 
   const words = (v) => (v === null || v === undefined ? 'Unknown' : String(v).replaceAll('_', ' '));
   const yesNo = (v) => (v === null || v === undefined ? 'Unknown' : v ? 'Yes' : 'No');
-  const codecName = (v) => (v === 'aac_eld' ? 'AAC-ELD' : v === 'opus' ? 'Opus' : 'Unknown');
+  const codecName = (v) => (v === 'aac_eld' ? 'AAC-ELD' : v === 'opus' ? 'Opus' : v === 'none' ? 'None' : 'Unknown');
   const chipsText = (value) => {
     const chips = decodeAudioFormatMask(value);
     return chips === null ? 'Unknown' : chips.length ? chips.join(', ') : 'None';
   };
+  /* negotiated_format is "label:mask"; the chips come from the mask. */
+  const negotiatedText = (value) => chipsText(value?.slice(value.indexOf(':') + 1));
   function explainIssue(issue) {
     const role = `${words(issue.stream_type)} / ${words(issue.audio_type)}`;
-    if (issue.missing === 'pcm') return `${role}: no usable PCM format survived filtering. CatPlay keeps only 16-bit mono or stereo PCM, because it does not resample or remix.`;
+    if (issue.missing === 'pcm') return `${role}: no usable PCM format. CatPlay offers the phone only 16-bit mono or stereo PCM that the car advertised, never 24-bit, float or surround. A two-way role needs the same layout for input and output.`;
     if (issue.missing === 'realtime_compressed') return `${role}: no compressed realtime format matches the car's PCM sample rate and channel count with the chosen codec.`;
     return `${role}: no AAC-LC format matches the car's media PCM shape.`;
   }
   function explainFallback(d) {
-    if (d.fallback_enabled === false) return 'Codec fallback is turned off on the device.';
-    if (d.fallback_applied === null) return 'The device did not report whether a codec fallback was applied.';
-    if (!d.fallback_applied) return 'No codec fallback was applied.';
-    return `A codec fallback was applied; realtime codec: ${codecName(d.realtime_codec)}. The first-choice codec could not be used for this negotiation. All realtime roles must share one codec.`;
+    if (!d.fallback_enabled) return 'PCM layout fallback is turned off on the device.';
+    if (!d.fallback_applied) return 'No PCM layout fallback was applied.';
+    return 'PCM layout fallback was applied: a role had no strict format match, so CatPlay offered it one PCM layout the car advertised for the same stream.';
   }
   /* Six hops. Only observed report and status-v1 fields annotate them. */
   function hops(d, status) {
@@ -137,7 +141,7 @@
     return [
       ['iPhone RTP / AirPlay', `Stream: ${s ? `${words(s.stream_type)} / ${words(s.audio_type)}` : 'Unknown'}`],
       ['Wi-Fi / USB', `Phone session: ${link('phone_session')} · Wi-Fi: ${link('wifi')}`],
-      ['catplay_carplay RX (decode + ring)', `Format: ${chipsText(s?.negotiated_format)} · Realtime codec: ${codecName(d?.realtime_codec)}`],
+      ['catplay_carplay RX (decode + ring)', `Format: ${negotiatedText(s?.negotiated_format)} · Realtime codec: ${codecName(d?.realtime_codec)}`],
       ['PcmProxy (buffer_ms)', `Target: ${d && d.buffer_ms_target !== null ? `${d.buffer_ms_target} ms` : 'Unknown'} · Playing: ${yesNo(s?.playing)} · Recorder ready: ${yesNo(s?.recorder_ready)}`],
       ['catplay_c2a TX (USB NCM)', `Duplex: ${yesNo(s?.duplex)}`],
       ['Head unit', `Car USB link: ${link('car_usb')}`],
@@ -164,7 +168,7 @@
     };
     const rows = (formats) => (formats.length
       ? formats.map((r) => card(`${words(r.stream_type)} / ${words(r.audio_type)}`,
-        [`Out: ${chipsText(r.output_mask)}`, `In: ${chipsText(r.input_mask)}`]))
+        [`Out: ${chipsText(r.output)}`, `In: ${chipsText(r.input)}`]))
       : [create('p', 'No formats reported.', 'micro')]);
     function renderHops() {
       el('audioHops').replaceChildren(...hops(report, status).map(([title, note]) => {
@@ -185,7 +189,7 @@
       el('audioFiltered').replaceChildren(...rows(d.filtered_formats));
       const s = d.active_stream;
       el('audioActive').replaceChildren(s
-        ? card(`${words(s.stream_type)} / ${words(s.audio_type)}`, [`Format: ${chipsText(s.negotiated_format)}`,
+        ? card(`${words(s.stream_type)} / ${words(s.audio_type)}`, [`Format: ${negotiatedText(s.negotiated_format)}`,
           `Playing: ${yesNo(s.playing)}`, `Duplex: ${yesNo(s.duplex)}`, `Recorder ready: ${yesNo(s.recorder_ready)}`])
         : create('p', 'No active stream reported.', 'micro'));
       el('audioWhy').replaceChildren(

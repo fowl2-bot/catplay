@@ -7,17 +7,11 @@ require('./deep-tools.js');
 const negotiation = require('./audio-negotiation.js');
 const { decodeAudioFormatMask: decode, validate, hops, explainFallback, explainIssue, init } = negotiation;
 
-const NOW = Date.parse('2026-12-01T00:00:00Z');
+const NOW = Date.parse('2026-11-24T07:10:00Z');
 const hex = (...bits) => '0x' + bits.reduce((m, b) => m | (1n << BigInt(b)), 0n).toString(16);
-const sample = () => ({
-  schema_version: 1, sampled_at: '2026-12-01T00:00:00Z', realtime_codec: 'opus', codec_profile: 'auto',
-  fallback_enabled: true, fallback_applied: true, buffer_ms_target: 0,
-  active_stream: { stream_type: 'main_audio', audio_type: 'telephony', negotiated_format: hex(28), duplex: true, playing: false, recorder_ready: null },
-  car_raw_formats: [{ stream_type: 'main_audio', audio_type: 'any', input_mask: null, output_mask: hex(4, 11) }],
-  filtered_formats: [{ stream_type: 'main_audio', audio_type: 'telephony', input_mask: '0x0', output_mask: hex(4) }],
-  issues: [{ stream_type: 'main_high_audio', audio_type: 'media', missing: 'media_aac_lc' }],
-  recent_events: [{ at: '2026-12-01T00:00:00Z', event: 'setup' }],
-});
+/* Verbatim report from the #1116 validator tests (carlinkit-otalib web/tools/deep.rs). */
+const FIXTURE = '{"schema_version":1,"sampled_at":"2026-11-24T07:10:00Z","realtime_codec":"aac_eld","codec_profile":"auto","fallback_enabled":true,"fallback_applied":false,"buffer_ms_target":75,"active_stream":{"stream_type":"main_high_audio","audio_type":"media","negotiated_format":"AAC-LC/48000/2:0x800000","duplex":false,"playing":true,"recorder_ready":false},"car_raw_formats":[{"stream_type":"main_audio","audio_type":"default","input":null,"output":"0x8000"}],"filtered_formats":[],"issues":[{"stream_type":"main_audio","audio_type":"telephony","missing":"pcm"}],"recent_events":[{"at":"2026-11-24T07:10:00Z","event":"negotiated"}]}';
+const sample = () => JSON.parse(FIXTURE);
 const check = (d, now = NOW) => validate(JSON.stringify(d), now);
 
 test('masks decode to verified AudioFormat chips; unknown is distinct from empty', () => {
@@ -36,34 +30,54 @@ test('chip table matches the bit constants in the Rust source', () => {
   for (const [, family, bit] of bits) assert.ok(negotiation.FORMATS[bit].startsWith(prefix[family]), `bit ${bit}`);
 });
 
-test('validation is strict, keeps null and 0 apart, and rejects stale reports', () => {
-  assert.equal(check(sample()).buffer_ms_target, 0);
-  const nulls = { ...sample(), realtime_codec: null, codec_profile: null, fallback_enabled: null, fallback_applied: null, buffer_ms_target: null, active_stream: null };
-  assert.equal(check(nulls).active_stream, null);
+test('the #1116 report validates byte for byte, including its other legal values', () => {
+  assert.deepEqual(validate(FIXTURE, NOW), sample());
+  assert.equal(validate(FIXTURE + ' '.repeat(8192 - FIXTURE.length), NOW).schema_version, 1);
+  const d = { ...sample(), realtime_codec: 'none', codec_profile: 'pcm_only', buffer_ms_target: 2000, active_stream: null };
+  d.car_raw_formats[0].audio_type = 'any';
+  d.car_raw_formats[0].output = '0x8A00';
+  d.recent_events = ['negotiated', 'stream_setup', 'playing', 'paused', 'stream_stopped']
+    .map((event) => ({ at: d.sampled_at, event }));
+  assert.equal(check(d).active_stream, null);
+});
+
+test('validation rejects anything outside the contract and stale reports', () => {
   const corruptions = [
     (d) => { d.schema_version = 2; }, (d) => { delete d.issues; }, (d) => { d.device_id = 'x'; },
-    (d) => { d.realtime_codec = 'mp3'; }, (d) => { d.buffer_ms_target = -1; }, (d) => { d.fallback_applied = 'no'; },
-    (d) => { d.active_stream.extra = 1; }, (d) => { d.active_stream.negotiated_format = 16; },
-    (d) => { d.car_raw_formats[0].stream_type = '<img>'; }, (d) => { d.issues[0].missing = 'other'; },
+    (d) => { d.realtime_codec = null; }, (d) => { d.realtime_codec = 'mp3'; }, (d) => { d.codec_profile = 'opus'; },
+    (d) => { d.codec_profile = null; }, (d) => { d.fallback_enabled = null; }, (d) => { d.fallback_applied = 'no'; },
+    (d) => { d.buffer_ms_target = null; }, (d) => { d.buffer_ms_target = -1; }, (d) => { d.buffer_ms_target = 2001; },
+    (d) => { d.active_stream.extra = 1; }, (d) => { d.active_stream.negotiated_format = null; },
+    (d) => { d.active_stream.negotiated_format = '0x800000'; },
+    (d) => { d.active_stream.negotiated_format = 'a b:0x1'; },
+    (d) => { d.active_stream.negotiated_format = 'x'.repeat(33) + ':0x1'; },
+    (d) => { d.active_stream.playing = null; }, (d) => { d.active_stream.stream_type = 'any'; },
+    (d) => { d.car_raw_formats[0] = { stream_type: 'main_audio', audio_type: 'default', input_mask: null, output_mask: '0x1' }; },
+    (d) => { delete d.car_raw_formats[0].input; }, (d) => { d.issues[0].missing = 'other'; },
+    (d) => { d.recent_events[0].event = 'setup'; },
+    (d) => { d.car_raw_formats = Array(13).fill(d.car_raw_formats[0]); },
+    (d) => { d.filtered_formats = Array(13).fill(d.car_raw_formats[0]); },
+    (d) => { d.issues = Array(17).fill(d.issues[0]); },
     (d) => { d.recent_events = Array(9).fill(d.recent_events[0]); },
-    (d) => { d.filtered_formats = Array(13).fill(d.filtered_formats[0]); },
     (d) => { d.sampled_at = '2026-02-30T00:00:00Z'; },
   ];
   for (const corrupt of corruptions) {
     const d = sample(); corrupt(d);
     assert.throws(() => check(d), /Invalid/, corrupt.toString());
   }
-  assert.throws(() => validate(' '.repeat(9000), NOW), /Invalid/);
-  assert.throws(() => check(sample(), NOW + 61000), (e) => e.freshness === 'stale');
+  assert.throws(() => validate(FIXTURE + ' '.repeat(8193 - FIXTURE.length), NOW), /Invalid/);
+  assert.throws(() => validate(FIXTURE, NOW + 61000), (e) => e.freshness === 'stale');
 });
 
 test('hops and explanations never invent values', () => {
   for (const [, note] of hops(null, null)) assert.match(note, /Unknown/);
   for (const [, note] of hops(null, null)) assert.doesNotMatch(note, /\b0\b|Yes|No\b/);
-  assert.match(hops(sample(), null)[3][1], /Target: 0 ms · Playing: No · Recorder ready: Unknown/);
-  assert.match(explainFallback({ ...sample(), fallback_applied: null }), /did not report/);
-  assert.match(explainFallback(sample()), /Opus/);
-  assert.match(explainIssue(sample().issues[0]), /AAC-LC/);
+  assert.match(hops(sample(), null)[2][1], /Format: AAC-LC 48k stereo · Realtime codec: AAC-ELD/);
+  assert.match(hops(sample(), null)[3][1], /Target: 75 ms · Playing: Yes · Recorder ready: No/);
+  assert.match(explainFallback(sample()), /^No PCM layout fallback/);
+  assert.match(explainFallback({ ...sample(), fallback_enabled: false }), /turned off/);
+  assert.match(explainFallback({ ...sample(), fallback_applied: true }), /PCM layout the car advertised/);
+  assert.match(explainIssue(sample().issues[0]), /16-bit mono or stereo PCM that the car advertised/);
 });
 
 function page() {
@@ -80,11 +94,11 @@ const reply = (status, body) => ({ ok: status === 200, status, headers: { get: (
 
 test('a good report renders, then expires to Unknown', async () => {
   const { doc, text } = page(), t = timers(), calls = [];
-  init(doc, async (url, o) => { calls.push([url, o.method]); return reply(200, JSON.stringify(sample())); }, () => NOW, t);
+  init(doc, async (url, o) => { calls.push([url, o.method]); return reply(200, FIXTURE); }, () => NOW, t);
   await flush(); await flush();
   assert.deepEqual(calls, [[negotiation.URL, 'GET']]);
-  assert.match(text('audioCarOffered'), /PCM 16k mono, PCM 44\.1k stereo/);
-  assert.match(text('audioActive'), /Opus 16k mono/);
+  assert.match(text('audioCarOffered'), /Out: PCM 48k stereo\s+In: Unknown/);
+  assert.match(text('audioActive'), /AAC-LC 48k stereo/);
   t.fns.at(-1)();
   assert.match(text('audioNegotiationMessage'), /stale/);
   assert.doesNotMatch(text('audioCarOffered'), /PCM/);
