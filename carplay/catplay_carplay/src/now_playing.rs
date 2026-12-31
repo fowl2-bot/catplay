@@ -170,6 +170,12 @@ impl State {
             }
         }
 
+        // A position belongs to the track it was reported for. Without a new
+        // one, the previous track's position must not carry over.
+        if track_changed {
+            snapshot.elapsed_ms = None;
+        }
+
         let mut elapsed_reported = false;
         if let Some(playback) = &update.playback_attributes {
             if let Some(status) = playback.playback_status {
@@ -382,6 +388,35 @@ mod tests {
         state.apply(&update, now, 4);
         let s = state.snapshot(now);
         assert_eq!((s.title(), s.duration_ms()), (None, None));
+    }
+
+    #[test]
+    fn track_change_without_elapsed_time_clears_position() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.apply(&track("Song A", "Band", "Record"), now, 1);
+        state.apply(&playback(Some(PlaybackStatus::Playing), Some(5_000)), now, 2);
+        assert_eq!(state.snapshot(now).elapsed_ms(), Some(5_000));
+
+        // The next track arrives without a position, so none may be carried over.
+        state.apply(&track("Song B", "Band", "Record"), now, 3);
+        let s = state.snapshot(now);
+        assert_eq!(s.title(), Some("Song B"));
+        assert_eq!((s.elapsed_ms(), s.sampled_at()), (None, None));
+    }
+
+    #[test]
+    fn track_change_with_elapsed_time_uses_the_new_position() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.apply(&track("Song A", "Band", "Record"), now, 1);
+        state.apply(&playback(Some(PlaybackStatus::Playing), Some(5_000)), now, 2);
+
+        let mut next = track("Song B", "Band", "Record");
+        next.playback_attributes = playback(None, Some(1_000)).playback_attributes;
+        state.apply(&next, now, 3);
+        let s = state.snapshot(now);
+        assert_eq!((s.elapsed_ms(), s.sampled_at()), (Some(1_000), Some(3)));
     }
 
     #[test]
