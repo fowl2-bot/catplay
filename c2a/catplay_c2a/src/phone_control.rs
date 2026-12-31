@@ -145,7 +145,14 @@ mod tests {
     }
 
     fn status(id: &str, result: &str, error: &str, held: u8, count: usize) -> String {
-        format!("v1\nid={id}\nresult={result}\nerror={error}\nuser_disconnected={held}\npriority_count={count}\n")
+        // The test numbers its requests consecutively from 1.
+        let recent: Vec<String> = (1..=id.parse::<u32>().unwrap())
+            .map(|id| id.to_string())
+            .collect();
+        format!(
+            "v1\nid={id}\nresult={result}\nerror={error}\nuser_disconnected={held}\npriority_count={count}\nrecent_ids={}\n",
+            recent.join(",")
+        )
     }
 
     #[tokio::test]

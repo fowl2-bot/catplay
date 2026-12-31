@@ -117,8 +117,8 @@ mac=XX:XX:XX:XX:XX:XX
 ```
 
 `forget_phone` takes one `mac`. `set_phone_priority` takes up to 16 in priority order, and none
-clears the list. The other commands take no `mac`. Each new request needs a new `id`; the last
-handled `id` is not run again, also after a restart.
+clears the list. The other commands take no `mac`. Each new request needs a new `id`; the ids of
+the last 16 handled requests, run or rejected, are not handled again.
 
 `<persist_dir>/phone_control_status.txt` is rewritten when it changes:
 
@@ -129,7 +129,16 @@ result=none | ok | error
 error=<empty | malformed | unsupported_version | unknown_command | invalid_address | no_receiver | failed>
 user_disconnected=0 | 1
 priority_count=<number | unknown>
+recent_ids=<up to 16 handled ids, comma-separated, oldest first>
 ```
+
+A request without a readable `id` is logged and leaves the status describing the last identified
+request.
+
+Replay protection across restarts comes from this file, which is written after the command runs.
+A crash between the two, or a missing or unreadable status file, may run the request still in
+`phone_control.txt` again. A status file with no valid `recent_ids=` line (such as one without
+the line at all) protects only its `id=`.
 
 The receiver exists only while the car session is live. Without it, `disconnect_phone` and
 `forget_phone` answer `no_receiver` (`forget_phone` also needs Bluetooth to be up), and a
