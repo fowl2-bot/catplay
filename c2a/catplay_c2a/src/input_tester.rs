@@ -134,15 +134,15 @@ impl InputTester {
     /// Record a test event. A touch is routed through the preview split screen,
     /// with the same drag clamping and contact ownership as the live one.
     pub fn inject_synthetic(&mut self, timestamp_ms: u64, event: InputEvent) -> Result<u32, InputError> {
-        // Validate first: a rejected event must not move the preview contact.
         let seq = self.admit(timestamp_ms, event)?;
+        // Route on a copy and commit it only after the target validates, so a
+        // rejected touch never moves the preview contact.
+        let mut preview = self.preview.clone();
         let target = match event {
-            InputEvent::Touch { x, y, pressed } => {
-                let routed = self.preview.touch(x, y, pressed);
-                Some(self.target(event, routed)?)
-            }
+            InputEvent::Touch { x, y, pressed } => Some(self.target(event, preview.touch(x, y, pressed))?),
             InputEvent::Rotary { .. } | InputEvent::Button { .. } => None,
         };
+        self.preview = preview;
         self.push(seq, timestamp_ms, true, event, target);
         Ok(seq)
     }
@@ -180,6 +180,11 @@ impl InputTester {
         self.next_seq.ok_or(InputError::SequenceExhausted)
     }
 
+    /// Turn a routed touch into a target. Routed coordinates are relative to the
+    /// CarPlay viewport or the widget rect, which the split screen has already
+    /// clamped. The check here only confirms they fit inside the display, a
+    /// sanity bound. It does not check the viewport or widget rect itself,
+    /// because the live layout is not available to the tester.
     fn target(&self, event: InputEvent, routed: Touch) -> Result<InputTarget, InputError> {
         let InputEvent::Touch { pressed, .. } = event else {
             return Err(InputError::InvalidTarget);
