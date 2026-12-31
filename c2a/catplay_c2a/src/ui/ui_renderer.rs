@@ -487,6 +487,10 @@ fn native_dashboard_export_preview() {
     renderer
         .export_img_to_disk(out.join("pairing.png"))
         .unwrap();
+    renderer.update(UiState::WaitingForConnection).unwrap();
+    renderer
+        .export_img_to_disk(out.join("waiting.png"))
+        .unwrap();
 }
 
 #[test]
