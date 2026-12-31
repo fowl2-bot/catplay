@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { plan, render } = require('./overview.js');
+const { plan, render, sessionStep } = require('./overview.js');
 const sample = () => JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
 const document = () => {
   const map = new Map();
@@ -47,4 +47,15 @@ test('absent snapshot clears every previous success state', () => {
     assert.equal(doc.getElementById(id).textContent, 'Unknown');
   }
   assert.match(doc.getElementById('statusBadge').className, /tone-unknown/);
+});
+test('session strip marks only steps status-v1 can actually show', () => {
+  const d = sample();
+  assert.equal(sessionStep(d), 'active');
+  d.links.phone_session = 'paired';
+  assert.equal(sessionStep(d), 'pair');
+  d.links.phone_session = 'connecting';
+  assert.equal(sessionStep(d), null);
+  d.links.phone_session = 'disconnected';
+  assert.equal(sessionStep(d), null, 'a disconnect does not prove a teardown was observed');
+  assert.equal(sessionStep(null), null);
 });

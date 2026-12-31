@@ -170,6 +170,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
+            elif path == "/api/v1/diagnostics/audio/negotiation":
+                route.fulfill(status=404, content_type="application/json", body='{"error":"not installed"}')
             elif path == "/api/v1/diagnostics/audio/pipeline":
                 if pipeline_mode[0] == 'fresh':
                     stamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')

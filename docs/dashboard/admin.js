@@ -334,6 +334,7 @@
       lastSnapshot = null; guide();
       if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
       root.CatPlayDeepToolsSession?.status(null);
+      root.CatPlayAudioNegotiationSession?.status(null);
       root.CatPlayPhoneIdentifiersSession?.status(null);
       if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
       if (recordActivity) recordActivity(null);
@@ -361,6 +362,7 @@
         lastSnapshot = snapshot; guide();
         if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
         root.CatPlayDeepToolsSession?.status(snapshot);
+        root.CatPlayAudioNegotiationSession?.status(snapshot);
         root.CatPlayPhoneIdentifiersSession?.status(snapshot);
         if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
         if (recordActivity) recordActivity(snapshot);

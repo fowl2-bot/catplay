@@ -1,0 +1,268 @@
+/* Audio negotiation learning layer: what the head unit offered, what CatPlay
+ * kept, and what the phone stream reports. Read-only GET; nothing is inferred.
+ *
+ * Wire contract (provisional until the firmware producer, issue #1116, ships).
+ * Every key is required; unobserved scalars are null, never 0 or false:
+ *   { schema_version:1, sampled_at:RFC3339,
+ *     realtime_codec:'aac_eld'|'opus'|null, codec_profile:token|null,
+ *     fallback_enabled:bool|null, fallback_applied:bool|null, buffer_ms_target:int|null,
+ *     active_stream: null | {stream_type, audio_type, negotiated_format:mask|null,
+ *                            duplex:bool|null, playing:bool|null, recorder_ready:bool|null},
+ *     car_raw_formats:[{stream_type, audio_type, input_mask:mask|null, output_mask:mask|null}],
+ *     filtered_formats: same shape,
+ *     issues:[{stream_type, audio_type, missing:'pcm'|'realtime_compressed'|'media_aac_lc'}],
+ *     recent_events:[{at:RFC3339, event:token}] (max 8) }
+ * A mask is an AudioFormat bit set as "0x" hex (128-bit). */
+(function (root) {
+  'use strict';
+  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+    ? require('./device-response.js') : root.CatPlayDeviceResponse;
+  const URL = '/api/v1/diagnostics/audio/negotiation';
+  const MAX_AGE = 60000;
+  const MAX_BYTES = 8192;
+  const FIELDS = ['schema_version', 'sampled_at', 'realtime_codec', 'codec_profile', 'fallback_enabled',
+    'fallback_applied', 'buffer_ms_target', 'active_stream', 'car_raw_formats', 'filtered_formats', 'issues', 'recent_events'];
+  const STREAM_TYPES = ['any', 'invalid', 'general_audio', 'main_audio', 'alt_audio', 'main_high_audio', 'buffered_audio', 'screen', 'alt_screen'];
+  const AUDIO_TYPES = ['any', 'default', 'alert', 'media', 'telephony', 'speech_recognition', 'compatibility'];
+  const MISSING = ['pcm', 'realtime_compressed', 'media_aac_lc'];
+  const TOKEN = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+  const MASK = /^0x[0-9a-f]{1,32}$/;
+
+  /* Bit positions from AudioFormat in carplay/catplay_carplay/src/msg/streams.rs. */
+  const FORMATS = (() => {
+    const table = {};
+    const add = (bit, codec, rate, channels, depth) => { table[bit] = [codec, rate, depth, channels].filter(Boolean).join(' '); };
+    const ms = (bit, codec, rate, depth) => { add(bit, codec, rate, 'mono', depth); add(bit + 1, codec, rate, 'stereo', depth); };
+    ['8k', '16k', '24k', '32k', '44.1k'].forEach((rate, i) => ms(2 + i * 2, 'PCM', rate));
+    ms(12, 'PCM', '44.1k', '24-bit'); ms(14, 'PCM', '48k'); ms(16, 'PCM', '48k', '24-bit');
+    const list = `18 ALAC 44.1k stereo|19 ALAC 44.1k stereo 24-bit|20 ALAC 48k stereo|21 ALAC 48k stereo 24-bit
+22 AAC-LC 44.1k stereo|23 AAC-LC 48k stereo|24 AAC-ELD 44.1k stereo|25 AAC-ELD 48k stereo|26 AAC-ELD 16k mono
+27 AAC-ELD 24k mono|28 Opus 16k mono|29 Opus 24k mono|30 Opus 48k mono|31 AAC-ELD 44.1k mono|32 AAC-ELD 48k mono
+33 QC3 48k 5.1.2|34 QC3 48k 7.1.4|35 QC3 48k 9.1.6|38 PCM 48k 5.1.2|39 AAC-LC 5.1|40 AAC-LC 5.1.2|41 AAC-ELD 5.1
+42 AAC-ELD 5.1.2|43 AAC-ELD 32k mono|44 PCM 5.1|45 PCM float mono|46 PCM float stereo|47 PCM float 5.1
+48 PCM float 5.1.2|49 DD+ stereo|50 DD+ 5.1|51 DD+ 5.1.2|52 DD+ 7.1.4|53 DD+ 9.1.6|54 QAAC stereo|55 QAAC 5.1
+56 QAAC 5.1.2|57 QAAC-HE stereo|58 QAAC-HE 5.1|60 QAAC-HE 5.1.2|61 QLAC 48k 24-bit stereo|62 QC3 stereo|63 QC3 5.1
+64 APAC stereo|65 APAC 5.1|66 APAC 5.1.2|67 APAC 7.1|68 APAC 7.1.4|69 PCM float 7.1.4|70 QAAC 44.1k
+71 QAAC-HE 44.1k|72 QAAC-HEv2 44.1k|73 QLAC 44.1k 24-bit|74 MP3 44.1k|75 MP3 48k|76 APAC 5.1.4|77 APAC 7.1.2
+78 PCM 7.1|79 PCM float 7.1|80 PCM 5.1.4|81 PCM float 5.1.4|82 PCM 7.1.2|83 PCM float 7.1.2|84 PCM 7.1.4
+85 ALAC 44.1k 20-bit|86 ALAC 48k 20-bit|87 AC-3 (QAC3) 5.1|88 E-AC-3 (QEC3) 7.1|89 PAAC 44.1k|90 AAC-LC 7.1
+91 E-AC-3 5.1|92 APAC 9.1.6|93 PCM 9.1.6|94 PCM float 9.1.6`;
+    for (const entry of list.split(/[|\n]/)) table[Number(entry.split(' ')[0])] = entry.slice(entry.indexOf(' ') + 1);
+    return Object.freeze(table);
+  })();
+  /* null: unknown (not reported or malformed). []: measured empty set. */
+  function decodeAudioFormatMask(hex) {
+    if (typeof hex !== 'string' || !MASK.test(hex)) return null;
+    let bits = BigInt(hex);
+    const chips = [];
+    for (let bit = 0; bits; bit++, bits >>= 1n) {
+      if (bits & 1n) chips.push(Object.hasOwn(FORMATS, bit) ? FORMATS[bit] : `Unknown format (bit ${bit})`);
+    }
+    return chips;
+  }
+
+  const fail = () => { throw new Error('Invalid audio negotiation report'); };
+  const exact = (o, keys) => {
+    if (!o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).length !== keys.length ||
+        keys.some((k) => !Object.hasOwn(o, k))) fail();
+  };
+  const nullable = (v, ok) => { if (v !== null && !ok(v)) fail(); };
+  const bool = (v) => typeof v === 'boolean';
+  const token = (v) => typeof v === 'string' && TOKEN.test(v);
+  const mask = (v) => typeof v === 'string' && MASK.test(v);
+  const list = (v, max, item) => { if (!Array.isArray(v) || v.length > max) fail(); v.forEach(item); };
+  const roles = (o) => { if (!STREAM_TYPES.includes(o.stream_type) || !AUDIO_TYPES.includes(o.audio_type)) fail(); };
+  function timestamp(v) {
+    if (typeof v !== 'string' || v.length > 35 ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(v)) fail();
+    const t = Date.parse(v);
+    const [y, m, day] = v.slice(0, 10).split('-').map(Number);
+    if (!Number.isFinite(t) || y < 1970 || y > 2200 || m < 1 || m > 12 || day < 1 ||
+        day > new Date(Date.UTC(y, m, 0)).getUTCDate()) fail();
+    return t;
+  }
+  const formatRow = (row) => {
+    exact(row, ['stream_type', 'audio_type', 'input_mask', 'output_mask']);
+    roles(row); nullable(row.input_mask, mask); nullable(row.output_mask, mask);
+  };
+  function validate(raw, now = Date.now()) {
+    if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > MAX_BYTES) fail();
+    let d;
+    try { d = JSON.parse(raw); } catch { fail(); }
+    exact(d, FIELDS);
+    if (d.schema_version !== 1) fail();
+    const t = timestamp(d.sampled_at);
+    nullable(d.realtime_codec, (v) => v === 'aac_eld' || v === 'opus');
+    nullable(d.codec_profile, token);
+    nullable(d.fallback_enabled, bool);
+    nullable(d.fallback_applied, bool);
+    nullable(d.buffer_ms_target, (v) => Number.isSafeInteger(v) && v >= 0 && v <= 20000);
+    if (d.active_stream !== null) {
+      const s = d.active_stream;
+      exact(s, ['stream_type', 'audio_type', 'negotiated_format', 'duplex', 'playing', 'recorder_ready']);
+      roles(s); nullable(s.negotiated_format, mask);
+      for (const k of ['duplex', 'playing', 'recorder_ready']) nullable(s[k], bool);
+    }
+    list(d.car_raw_formats, 12, formatRow);
+    list(d.filtered_formats, 12, formatRow);
+    list(d.issues, 16, (i) => { exact(i, ['stream_type', 'audio_type', 'missing']); roles(i); if (!MISSING.includes(i.missing)) fail(); });
+    list(d.recent_events, 8, (e) => { exact(e, ['at', 'event']); timestamp(e.at); if (!token(e.event)) fail(); });
+    requireFresh(t, now, MAX_AGE);
+    return d;
+  }
+
+  const words = (v) => (v === null || v === undefined ? 'Unknown' : String(v).replaceAll('_', ' '));
+  const yesNo = (v) => (v === null || v === undefined ? 'Unknown' : v ? 'Yes' : 'No');
+  const codecName = (v) => (v === 'aac_eld' ? 'AAC-ELD' : v === 'opus' ? 'Opus' : 'Unknown');
+  const chipsText = (value) => {
+    const chips = decodeAudioFormatMask(value);
+    return chips === null ? 'Unknown' : chips.length ? chips.join(', ') : 'None';
+  };
+  function explainIssue(issue) {
+    const role = `${words(issue.stream_type)} / ${words(issue.audio_type)}`;
+    if (issue.missing === 'pcm') return `${role}: no usable PCM format survived filtering. CatPlay keeps only 16-bit mono or stereo PCM, because it does not resample or remix.`;
+    if (issue.missing === 'realtime_compressed') return `${role}: no compressed realtime format matches the car's PCM sample rate and channel count with the chosen codec.`;
+    return `${role}: no AAC-LC format matches the car's media PCM shape.`;
+  }
+  function explainFallback(d) {
+    if (d.fallback_enabled === false) return 'Codec fallback is turned off on the device.';
+    if (d.fallback_applied === null) return 'The device did not report whether a codec fallback was applied.';
+    if (!d.fallback_applied) return 'No codec fallback was applied.';
+    return `A codec fallback was applied; realtime codec: ${codecName(d.realtime_codec)}. The first-choice codec could not be used for this negotiation. All realtime roles must share one codec.`;
+  }
+  /* Six hops. Only observed report and status-v1 fields annotate them. */
+  function hops(d, status) {
+    const s = d?.active_stream ?? null;
+    const link = (name) => words(status?.links?.[name] === 'unknown' ? null : status?.links?.[name]);
+    return [
+      ['iPhone RTP / AirPlay', `Stream: ${s ? `${words(s.stream_type)} / ${words(s.audio_type)}` : 'Unknown'}`],
+      ['Wi-Fi / USB', `Phone session: ${link('phone_session')} · Wi-Fi: ${link('wifi')}`],
+      ['catplay_carplay RX (decode + ring)', `Format: ${chipsText(s?.negotiated_format)} · Realtime codec: ${codecName(d?.realtime_codec)}`],
+      ['PcmProxy (buffer_ms)', `Target: ${d && d.buffer_ms_target !== null ? `${d.buffer_ms_target} ms` : 'Unknown'} · Playing: ${yesNo(s?.playing)} · Recorder ready: ${yesNo(s?.recorder_ready)}`],
+      ['catplay_c2a TX (USB NCM)', `Duplex: ${yesNo(s?.duplex)}`],
+      ['Head unit', `Car USB link: ${link('car_usb')}`],
+    ];
+  }
+
+  function init(doc, fetcher = root.fetch, clock = Date.now, timers = root) {
+    const el = (id) => doc.getElementById(id);
+    const message = el('audioNegotiationMessage');
+    let report = null;
+    let status = null;
+    let pending = null;
+    let expiry = null;
+    const create = (tag, text = '', className = '') => {
+      const node = doc.createElement(tag);
+      node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    };
+    const card = (title, lines) => {
+      const node = create('article', '', 'audio-card');
+      node.append(create('strong', title), ...lines.map((line) => create('span', line)));
+      return node;
+    };
+    const rows = (formats) => (formats.length
+      ? formats.map((r) => card(`${words(r.stream_type)} / ${words(r.audio_type)}`,
+        [`Out: ${chipsText(r.output_mask)}`, `In: ${chipsText(r.input_mask)}`]))
+      : [create('p', 'No formats reported.', 'micro')]);
+    function renderHops() {
+      el('audioHops').replaceChildren(...hops(report, status).map(([title, note]) => {
+        const node = create('li', '', 'audio-card');
+        node.append(create('strong', title), create('span', note));
+        return node;
+      }));
+    }
+    function renderReport() {
+      renderHops();
+      const d = report;
+      if (!d) {
+        for (const id of ['audioCarOffered', 'audioFiltered', 'audioActive']) el(id).replaceChildren(create('p', 'Unknown', 'micro'));
+        for (const id of ['audioWhy', 'audioEvents']) el(id).replaceChildren();
+        return;
+      }
+      el('audioCarOffered').replaceChildren(...rows(d.car_raw_formats));
+      el('audioFiltered').replaceChildren(...rows(d.filtered_formats));
+      const s = d.active_stream;
+      el('audioActive').replaceChildren(s
+        ? card(`${words(s.stream_type)} / ${words(s.audio_type)}`, [`Format: ${chipsText(s.negotiated_format)}`,
+          `Playing: ${yesNo(s.playing)}`, `Duplex: ${yesNo(s.duplex)}`, `Recorder ready: ${yesNo(s.recorder_ready)}`])
+        : create('p', 'No active stream reported.', 'micro'));
+      el('audioWhy').replaceChildren(
+        create('li', `Codec profile: ${words(d.codec_profile)} · Fallback enabled: ${yesNo(d.fallback_enabled)}`),
+        create('li', explainFallback(d)),
+        ...(d.issues.length ? d.issues.map((i) => create('li', explainIssue(i))) : [create('li', 'No negotiation issues reported.')]));
+      el('audioEvents').replaceChildren(...d.recent_events.map((e) => create('li', `${e.at} · ${words(e.event)}`)));
+    }
+    function cancelExpiry() {
+      if (expiry !== null) timers.clearTimeout(expiry);
+      expiry = null;
+    }
+    function clear(text) {
+      cancelExpiry();
+      report = null;
+      renderReport();
+      message.textContent = text;
+    }
+    async function refresh() {
+      if (pending || doc.hidden === true) return;
+      const controller = new AbortController();
+      const request = { controller, timeout: null };
+      pending = request;
+      request.timeout = timers.setTimeout(() => {
+        controller.abort();
+        if (pending === request) {
+          pending = null;
+          clear('Audio negotiation report unavailable. Request timed out. Refresh to retry.');
+        }
+      }, 4000);
+      try {
+        const reply = await fetcher(URL, { method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
+        if (pending !== request || controller.signal.aborted) return;
+        requireOk(reply);
+        if (reply.status !== 200) fail();
+        const bounded = root.CatPlayDeepTools?.readBounded;
+        if (!bounded) fail();
+        const raw = await bounded(reply);
+        if (pending !== request || controller.signal.aborted || doc.hidden === true) return;
+        const now = responseNow(reply, clock);
+        const d = validate(raw, now);
+        cancelExpiry();
+        report = d;
+        renderReport();
+        message.textContent = `Audio negotiation observed at ${d.sampled_at}`;
+        const remaining = Math.max(0, Math.min(MAX_AGE, MAX_AGE - (now - Date.parse(d.sampled_at))));
+        expiry = timers.setTimeout(() => {
+          expiry = null;
+          clear('Audio negotiation report is stale. Refresh for a current report.');
+        }, remaining);
+      } catch (error) {
+        if (pending === request) clear(unavailable('Audio negotiation report', error,
+          'No current negotiation report. Refresh after a phone session starts.'));
+      } finally {
+        timers.clearTimeout(request.timeout);
+        if (pending === request) pending = null;
+      }
+    }
+    for (const id of ['reloadAudioNegotiation', 'reloadAudioDeep']) el(id).addEventListener('click', () => { void refresh(); });
+    doc.addEventListener?.('visibilitychange', () => {
+      if (doc.hidden === true) {
+        if (pending) {
+          timers.clearTimeout(pending.timeout);
+          pending.controller.abort();
+          pending = null;
+        }
+        clear('Audio negotiation report hidden while the tab is not visible.');
+      } else clear('Audio negotiation report cleared. Refresh for a current report.');
+    });
+    renderReport();
+    void refresh();
+    return { refresh, clear, status(snapshot) { status = snapshot; renderHops(); } };
+  }
+  const api = { URL, FORMATS, decodeAudioFormatMask, validate, explainIssue, explainFallback, hops, init };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.CatPlayAudioNegotiation = api;
+  if (typeof document !== 'undefined' && document.getElementById('audioHops')) {
+    root.CatPlayAudioNegotiationSession = init(document);
+  }
+})(typeof window === 'undefined' ? globalThis : window);

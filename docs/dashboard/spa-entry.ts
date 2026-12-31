@@ -17,5 +17,6 @@ import "./quick-actions.js";
 import "./deep-tools.js";
 import "./wifi-history.js";
 import "./audio-pipeline.js";
+import "./audio-negotiation.js";
 import "./diagnostics.js";
 import "./admin.js";

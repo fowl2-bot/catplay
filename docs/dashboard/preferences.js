@@ -19,7 +19,7 @@
   ]);
   const CADENCES = Object.freeze([3, 6, 15, 30, 60]);
   const HISTORY_SIZES = Object.freeze([32, 64, 128]);
-  const DEFAULTS = Object.freeze({ hidden: [], paused: false, refreshSeconds: 6, history: true, historyMax: 128 });
+  const DEFAULTS = Object.freeze({ hidden: [], paused: false, refreshSeconds: 6, history: true, historyMax: 128, show_protocol_notes: true });
   const FEATURES = Object.freeze({
     phone_identifiers: { prop: 'allow_phone_identifiers', label: 'Phone identifiers' },
     log_export: { prop: 'allow_log_export', label: 'Device log access' },
@@ -34,6 +34,7 @@
     if (CADENCES.includes(raw.refreshSeconds)) out.refreshSeconds = raw.refreshSeconds;
     if (typeof raw.history === 'boolean') out.history = raw.history;
     if (HISTORY_SIZES.includes(raw.historyMax)) out.historyMax = raw.historyMax;
+    if (typeof raw.show_protocol_notes === 'boolean') out.show_protocol_notes = raw.show_protocol_notes;
     return out;
   }
   function create(storage) {
@@ -102,6 +103,7 @@
     function sync() {
       const s = store.get();
       applyPanels(); describe();
+      for (const note of doc.querySelectorAll?.('.protocol-note') ?? []) note.hidden = !s.show_protocol_notes;
       if (!host) return;
       controls.paused.checked = s.paused;
       controls.cadence.value = String(s.refreshSeconds);
@@ -109,6 +111,7 @@
       controls.history.checked = s.history;
       controls.historyMax.value = String(s.historyMax);
       controls.historyMax.disabled = !s.history;
+      controls.notes.checked = s.show_protocol_notes;
       for (const id of panelIds) controls['panel-' + id].checked = !s.hidden.includes(id);
       if (!store.persisted()) msg.textContent = 'This browser would not save preferences. Changes last until the page closes.';
     }
@@ -119,7 +122,9 @@
       const cadence = mk('select', { id: 'pref-cadence' }, CADENCES.map((n) => mk('option', { value: String(n), textContent: `${n} s` })));
       const [history, historyLabel] = check('pref-history', 'Record tab activity');
       const historyMax = mk('select', { id: 'pref-history-max' }, HISTORY_SIZES.map((n) => mk('option', { value: String(n), textContent: `${n} events` })));
-      Object.assign(controls, { paused, cadence, history, historyMax });
+      const [notes, notesLabel] = check('pref-protocol-notes', 'Show protocol notes');
+      Object.assign(controls, { paused, cadence, history, historyMax, notes });
+      notes.addEventListener('change', () => { store.set({ show_protocol_notes: notes.checked }); msg.textContent = `Protocol notes ${notes.checked ? 'shown' : 'hidden'}.`; });
       paused.addEventListener('change', () => { store.set({ paused: paused.checked }); msg.textContent = paused.checked ? 'Auto refresh paused.' : 'Auto refresh resumed.'; });
       cadence.addEventListener('change', () => { store.set({ refreshSeconds: Number(cadence.value) }); msg.textContent = `Auto refresh every ${cadence.value} s.`; });
       history.addEventListener('change', () => { store.set({ history: history.checked }); msg.textContent = history.checked ? 'Tab activity is recorded.' : 'Tab activity recording is off and the list was cleared.'; });
@@ -145,6 +150,7 @@
         mk('p', { className: 'micro', textContent: 'Applies to live status, system diagnostics and a Wi-Fi capture you started. Manual refresh always works. Pause does not keep old data: a status report expires on its own timer and is then shown as stale.' }),
         mk('h4', { textContent: 'Tab activity history' }), row([history, historyLabel, historyMax]),
         mk('p', { className: 'micro', textContent: 'Applies to the recent activity list in this tab only. Turning it off clears the list.' }),
+        mk('h4', { textContent: 'Learning' }), row([notes, notesLabel]),
         mk('h4', { textContent: 'Visible panels' }), widgets,
         mk('p', { className: 'micro', textContent: 'Overview, recovery, settings and navigation always stay available. Hidden panels return when you restore defaults.' }),
         mk('p', { className: 'micro', textContent: 'Device limits (allow_phone_identifiers, allow_log_export, allow_quick_actions) come from the device settings. Firmware that does not offer a limit leaves that feature available, and if settings cannot be read, limits confirmed earlier stay in force.' }),

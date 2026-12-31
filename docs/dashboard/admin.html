@@ -194,6 +194,13 @@
     .evidence-node.tone-bad { border-color:#9e6569; }
     .evidence-node.tone-warning { border-color:#987747; }
     .evidence-rail:empty { display:none; }
+    .session-strip,.audio-hops { list-style:none; padding:0; margin:10px 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    .session-strip .step.tone-good { border-color:var(--mint); }
+    .audio-hops { grid-template-columns:minmax(0,1fr); }
+    .audio-columns { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
+    .audio-card { min-width:0; display:grid; gap:4px; border:1px solid #43656b; border-radius:11px; padding:10px 12px; margin-bottom:8px; background:#1b363d; font-size:13px; overflow-wrap:anywhere; }
+    .audio-why { padding-left:18px; font-size:13px; overflow-wrap:anywhere; }
+    @media(min-width:700px) { .session-strip { grid-template-columns:repeat(4,minmax(0,1fr)); } .audio-hops,.audio-columns { grid-template-columns:repeat(3,minmax(0,1fr)); } }
     .pcm-queues { display:grid; grid-template-columns:1fr; gap:12px; margin:14px 0; }
     .pcm-queue { min-width:0; border:1px solid #43656b; border-radius:11px; padding:12px; background:#1b363d; }
     .pcm-queue-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; font-size:13px; }
@@ -294,6 +301,17 @@
           <div id="stageDisplay" class="step tone-unknown"><span class="step-number">04</span><span class="step-copy"><strong>Display</strong><small id="stageDisplayValue">Unknown</small></span></div>
         </div>
       </div>
+      <h3>Session steps</h3>
+      <ol class="session-strip" aria-label="Observed session steps">
+          <li id="session-invite" class="step tone-unknown"><span class="step-copy"><strong>USB/iAP2 invite</strong><small id="session-invite-value">Unknown</small></span></li>
+          <li id="session-info" class="step tone-unknown"><span class="step-copy"><strong>RTSP /info</strong><small id="session-info-value">Unknown</small></span></li>
+          <li id="session-pair" class="step tone-unknown"><span class="step-copy"><strong>Pair</strong><small id="session-pair-value">Unknown</small></span></li>
+          <li id="session-setup" class="step tone-unknown"><span class="step-copy"><strong>SETUP</strong><small id="session-setup-value">Unknown</small></span></li>
+          <li id="session-record" class="step tone-unknown"><span class="step-copy"><strong>RECORD</strong><small id="session-record-value">Unknown</small></span></li>
+          <li id="session-active" class="step tone-unknown"><span class="step-copy"><strong>Active</strong><small id="session-active-value">Unknown</small></span></li>
+          <li id="session-teardown" class="step tone-unknown"><span class="step-copy"><strong>Teardown</strong><small id="session-teardown-value">Unknown</small></span></li>
+      </ol>
+      <p class="micro">Derived from status-v1 only. It can show Pair and Active; the other steps are not reported, so they are never assumed.</p>
       <div class="quick-actions">
         <button id="refreshAll" class="primary" type="button">Refresh all</button>
         <span id="refreshState" class="micro" role="status"></span>
@@ -333,6 +351,30 @@
       <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>
       <p id="audioDeepSummary" class="diagnostic-insight" role="status" aria-live="polite">No fresh measurements available.</p>
       <div id="audioDeepData" class="deep-rows"></div>
+      <div class="section-head device-recorder-head"><h3>Format negotiation</h3><button id="reloadAudioNegotiation" class="ghost" type="button">Refresh negotiation</button></div>
+      <p id="audioNegotiationMessage" class="micro" role="status" aria-live="polite">Checking optional negotiation report…</p>
+      <h4>Audio path</h4>
+      <ol id="audioHops" class="audio-hops" aria-label="Audio path from iPhone to head unit"></ol>
+      <h4>Why this format won</h4>
+      <div class="audio-columns">
+        <div><h5>Car /info offered</h5><div id="audioCarOffered"></div></div>
+        <div><h5>After CatPlay filter</h5><div id="audioFiltered"></div></div>
+        <div><h5>Phone / Active stream</h5><div id="audioActive"></div></div>
+      </div>
+      <ul id="audioWhy" class="audio-why"></ul>
+      <ul id="audioEvents" class="audio-why micro" aria-label="Recent negotiation events"></ul>
+      <details class="technical-details protocol-note"><summary class="details-label">Why a codec or AVC change waits for the next session</summary>
+        <p class="micro">audio_codec_profile decides which formats are offered in /info, and force_avc restricts video negotiation. Both are agreed when a session is set up, so a running session keeps its formats. Reconnect to apply a change.</p>
+      </details>
+      <details class="technical-details protocol-note"><summary class="details-label">Why buffer_ms is not speaker latency</summary>
+        <p class="micro">buffer_ms is the target requested at stream SETUP. It leaves out the network, decoding, queues further along and the head unit’s own processing.</p>
+      </details>
+      <details class="technical-details protocol-note"><summary class="details-label">Why Unknown is not 0</summary>
+        <p class="micro">Unknown means nothing measured or reported the value. 0 means it was measured and the result was zero.</p>
+      </details>
+      <details class="technical-details protocol-note"><summary class="details-label">Why CarPlay audio uses RTP over USB NCM, not the UAC1 stub</summary>
+        <p class="micro">CarPlay negotiates audio per stream and sends it as RTP over an IP network, which toward the head unit is the USB NCM link. The UAC1 audio gadget is a stub and does not carry CarPlay audio.</p>
+      </details>
       <div class="section-head device-recorder-head"><h3>PCM forwarding queues</h3><button id="reloadAudioPipeline" class="ghost" type="button">Refresh queues</button></div>
       <p id="audioPipelineMessage" class="micro" role="status" aria-live="polite">Checking optional queue measurements…</p>
       <div id="audioPipelineQueues" class="pcm-queues"></div>

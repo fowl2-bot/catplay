@@ -36,7 +36,7 @@ test('preferences persist, round-trip and restore defaults', () => {
   const a = prefsApi.create(storage);
   a.set({ paused: true, refreshSeconds: 30, hidden: ['usb', 'audio'], history: false, historyMax: 32 });
   const b = prefsApi.create(storage);
-  assert.deepEqual(b.get(), { hidden: ['usb', 'audio'], paused: true, refreshSeconds: 30, history: false, historyMax: 32 });
+  assert.deepEqual(b.get(), { hidden: ['usb', 'audio'], paused: true, refreshSeconds: 30, history: false, historyMax: 32, show_protocol_notes: true });
   assert.equal(b.refreshMs(), null);
   b.reset();
   assert.deepEqual(prefsApi.create(storage).get(), prefsApi.DEFAULTS);
@@ -227,4 +227,17 @@ test('a failed /props reload keeps confirmed limits; with none confirmed nothing
   assert.equal(s.allowed('log_export'), true);
   s.setDevice([bool('allow_quick_actions', 'true')]);
   assert.equal(s.allowed('quick_actions'), true, 'a successful read replaces earlier values');
+});
+
+test('protocol notes preference persists in the one prefs key and hides the notes', () => {
+  const storage = mem();
+  const prefs = prefsApi.create(storage);
+  const notes = [{ hidden: false }];
+  prefsApi.bind(prefs, { getElementById: () => null, querySelectorAll: () => notes });
+  assert.equal(prefs.get().show_protocol_notes, true);
+  prefs.set({ show_protocol_notes: false });
+  assert.equal(notes[0].hidden, true);
+  assert.deepEqual([...storage.m.keys()], [prefsApi.STORAGE_KEY]);
+  assert.equal(prefsApi.create(storage).get().show_protocol_notes, false);
+  assert.equal(prefsApi.create(mem('{"v":1,"show_protocol_notes":"no"}')).get().show_protocol_notes, true);
 });

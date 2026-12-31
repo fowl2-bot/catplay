@@ -63,9 +63,31 @@
       item.className = 'step tone-' + stage.tone;
       doc.getElementById(['stageEngineValue', 'stageUsbValue', 'stagePhoneValue', 'stageDisplayValue'][i]).textContent = stage.label;
     }
+    renderSession(snapshot, doc);
     return result;
   }
-  const api = { state, plan, render };
+  /* status-v1 has no RTSP or SETUP fields, so only Pair and Active can ever be
+   * marked. Every other step stays "not reported". */
+  const SESSION_STEPS = Object.freeze(['invite', 'info', 'pair', 'setup', 'record', 'active', 'teardown']);
+  function sessionStep(snapshot) {
+    if (!snapshot) return null;
+    const { phone_session: phone } = snapshot.links;
+    if (phone === 'paired') return 'pair';
+    if (phone === 'connected' && [snapshot.displays.main, snapshot.displays.alternate].includes('active')) return 'active';
+    return null;
+  }
+  function renderSession(snapshot, doc) {
+    const current = sessionStep(snapshot);
+    for (const step of SESSION_STEPS) {
+      const item = doc.getElementById('session-' + step);
+      const value = doc.getElementById('session-' + step + '-value');
+      if (!item || !value) continue;
+      item.className = 'step tone-' + (step === current ? 'good' : 'unknown');
+      value.textContent = step === current ? 'Observed now'
+        : !snapshot || step === 'pair' || step === 'active' ? 'Unknown' : 'Not reported';
+    }
+  }
+  const api = { state, plan, render, sessionStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayOverview = api;
   if (typeof document !== 'undefined' && document.querySelectorAll) {

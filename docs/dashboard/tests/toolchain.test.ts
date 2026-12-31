@@ -23,6 +23,7 @@ test("build entry remains a framework-free static SPA", () => {
     "./deep-tools.js",
     "./wifi-history.js",
     "./audio-pipeline.js",
+    "./audio-negotiation.js",
     "./diagnostics.js",
     "./admin.js",
   ]);
