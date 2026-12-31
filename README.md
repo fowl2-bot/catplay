@@ -1,5 +1,23 @@
 <img src="./c2a/catplay_c2a/assets/logo_hires.png" width="300">
 
+> **Fork Status Board (`fowl2-bot/catplay`, default branch `main`)**
+>
+> Upstream `master` (`catplay-labs/catplay` mirror) is kept untouched for clean syncs. Active fork work lives on **`main`**. Companion firmware repo: [`fowl2-bot/catplay-firmware` (`port/v851se-i2c`)](https://github.com/fowl2-bot/catplay-firmware).
+>
+> | Area | Status | Notes |
+> | --- | --- | --- |
+> | **Upstream base** | `v0.40.0` (`bcbc40e1`) merged | Upstream HEAD is 3 commits ahead (`e1cf6b04`) |
+> | **Audio negotiation v2 & knobs** | Integrated in firmware `e4b7f222` | Upstream v2 patch (`#84`/`#77`), PR #44 (75 ms `MainHighAudio`), PR #86 (RTP PLC clamp), runtime switches `audio_codec_profile` / `audio_fallback` / `audio_buffer_ms` |
+> | **WebUI Audio Cockpit** | Merged on `main` (`37368f69`) | Live hop diagram, bitmask decoder for `/api/v1/diagnostics/audio/negotiation`, collapsible `<details>` protocol notes, session strip, settings catalog |
+> | **Phone priority & control IPC** | Merged on `main` (`6b464ae5`) | Upstream PR #88 (`/persist/phone_priority.txt`), disconnect/forget/resume file IPC (`phone_control.txt`, 16-id replay protection), `device_name.txt`, anti-lockout radio validator |
+> | **Single-phone split screen** | Merged on `main` (`6b464ae5`) | `no_std` `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12` (no dual phone, no safe areas; live video proxy wiring pending) |
+>
+> **Upstreaming Index (4-wave plan, see [`docs/upstreaming/STATUS.md`](docs/upstreaming/STATUS.md))**
+> - **Wave 1 (tiny fixes):** `audio-discontinuity-reset`, `iap2-packet-length`, `iap2-ident-retry`, `iap2-client-shutdown`, `hap-pairing-revocation`, `iap2-transport-tests`, `annexb`, `hid-multi`, `ncm-ntb`, `nv12-compose`, plus test results for upstream audio v2 (`#84`/`#77`) and PR #44/#86
+> - **Wave 2 (opt-in portability):** `netif`, `mfi`, `tracing-portable`, `ring-portable`, `hap-aes-portable`, `tokio-tcp-portable`, `udp-windows`, `bonjour-portable` → `windows-dnssd`
+> - **Wave 3 (runtime knobs & UX):** phone priority/control (`#88` + `phone_control.txt`), audio A/B switches + negotiation snapshot, `catplay_raster::split_screen`
+> - **Wave 4 (large ports):** V851SE firmware port (`catplay-firmware`, after vehicle acceptance) and optional WebUI
+
 ## CatPlay
 
 CatPlay is a complete implementation of CarPlay protocol, dual-role(transmitter/receiver) with both USB and WiFi/Bluetooth support.
