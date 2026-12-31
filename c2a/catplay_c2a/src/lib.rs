@@ -30,6 +30,7 @@ pub use prod_gadget::*;
 pub mod event_history;
 pub mod headunit_diagnostics;
 pub mod headunit_video_profile;
+pub mod input_tester;
 /// Source model for the split-screen media card; no producer is wired yet.
 pub use catplay_carplay::now_playing;
 pub mod proxy_rpc;
