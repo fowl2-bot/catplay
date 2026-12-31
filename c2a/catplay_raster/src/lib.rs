@@ -1,6 +1,7 @@
 #![no_std]
 
 mod canvas;
+pub mod demoscene;
 mod dirty_rect;
 mod pixel_ops;
 mod raster;
