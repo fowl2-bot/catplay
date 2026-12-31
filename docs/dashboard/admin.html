@@ -98,7 +98,10 @@
     .activity-list { max-height:440px; overflow:auto; }
     .activity-list li { grid-template-columns:144px minmax(0,1fr); }
     .feature-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
-    .feature-controls select { flex:1 1 120px; min-width:0; }
+    .feature-controls select, .feature-controls input { flex:1 1 120px; min-width:0; }
+    textarea { width:100%; min-width:0; border-radius:9px; border:1px solid #607c7f; background:#091e25; color:inherit; font:inherit; font-size:16px; padding:10px; resize:vertical; }
+    .control-status { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 12px; font-size:13px; }
+    .control-status dt { color:var(--muted); } .control-status dd { margin:0; overflow-wrap:anywhere; }
     .feature-controls label { font-weight:700; font-size:12px; color:var(--muted); }
     .activity-list span { color:#cbdedb; overflow-wrap:anywhere; }
     .locked-help { background:#18323a; border-radius:13px; padding:18px; border:1px solid #456168; }
@@ -143,7 +146,7 @@
     button:active:not(:disabled) { transform:translateY(1px); }
     button:disabled { opacity:.48; cursor:not-allowed; }
     .setting button { min-width:80px; width:auto; }
-    :is(button,input,select,a,summary):focus-visible { outline:3px solid #a0f9de; outline-offset:3px; }
+    :is(button,input,select,textarea,a,summary):focus-visible { outline:3px solid #a0f9de; outline-offset:3px; }
     .resource-gauge { display:grid; gap:7px; margin-top:12px; padding:12px 0 1px; font-size:12px; color:var(--muted); }
     progress { appearance:none; display:block; width:100%; height:9px; border:0; border-radius:99px; overflow:hidden; background:#26434a; }
     progress::-webkit-progress-bar { background:#26434a; }
@@ -196,6 +199,7 @@
     .evidence-rail:empty { display:none; }
     .session-strip,.audio-hops { list-style:none; padding:0; margin:10px 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
     .session-strip .step.tone-good { border-color:var(--mint); }
+    .session-strip .step.tone-muted { border-style:dashed; }
     .audio-hops { grid-template-columns:minmax(0,1fr); }
     .audio-columns { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
     .audio-card { min-width:0; display:grid; gap:4px; border:1px solid #43656b; border-radius:11px; padding:10px 12px; margin-bottom:8px; background:#1b363d; font-size:13px; overflow-wrap:anywhere; }
@@ -440,7 +444,30 @@
         <div id="phoneIdentifiersData" hidden></div>
         <p class="micro">Details stay on screen only for this visible tab. They are cleared on Hide, expiry, a changed or ended phone session, or when the tab is hidden, and are never saved, exported or added to history or logs.</p>
       </details>
-      <p class="deep-footnote">Pairing and phone switching are not available, so no such controls are shown.</p>
+      <div class="section-head device-recorder-head"><h3>Phone control</h3><button id="reloadPhoneControl" type="button" class="ghost">Refresh phone control</button></div>
+      <p id="phoneControlMessage" class="message" role="status" aria-live="polite">Checking phone control…</p>
+      <dl class="control-status">
+        <dt>Auto-connect</dt><dd id="phoneControlAuto">Unknown</dd>
+        <dt>Priority addresses</dt><dd id="phoneControlPriority">Unknown</dd>
+        <dt>Last request id</dt><dd id="phoneControlId">Unknown</dd>
+        <dt>Last result</dt><dd id="phoneControlResult">Unknown</dd>
+        <dt>Last error</dt><dd id="phoneControlError">Unknown</dd>
+        <dt>Recent ids</dt><dd id="phoneControlRecent">Unknown</dd>
+      </dl>
+      <div class="action-grid">
+        <button type="button" class="action-button" id="phoneDisconnect" disabled>Disconnect phone</button>
+        <button type="button" class="action-button" id="phoneResume" disabled>Resume auto-connect</button>
+      </div>
+      <label for="phoneForgetMac">Phone Bluetooth address to forget</label>
+      <div class="feature-controls">
+        <input id="phoneForgetMac" type="text" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <button type="button" class="ghost" id="phoneForget" disabled>Forget phone</button>
+      </div>
+      <label for="phonePriorityList">Priority order, highest first (one address per line, up to 16)</label>
+      <textarea id="phonePriorityList" rows="4" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+      <div class="feature-controls"><button type="button" class="ghost" id="phonePrioritySave" disabled>Save priority order</button></div>
+      <p class="micro">The device reports only how many priority addresses are saved, not the list. Saving replaces the whole order; saving an empty list clears it.</p>
+      <p class="deep-footnote">Pairing and choosing a specific phone to connect are not available, so no such controls are shown.</p>
     </section>
     <section id="recorder" class="panel" aria-labelledby="recorderTitle">
       <div class="section-head"><div><span class="eyebrow">08 / Evidence</span><h2 id="recorderTitle">Connection flight recorder</h2></div><span class="feature-tag">Tab-local history</span></div>
@@ -496,6 +523,14 @@
         <div id="dashboardPrefs"></div>
         <p id="dashboardPrefsMessage" class="micro" role="status" aria-live="polite"></p>
       </details>
+      <div class="device-name">
+        <label for="deviceName">Custom device name</label>
+        <div class="feature-controls">
+          <input id="deviceName" type="text" maxlength="32" autocomplete="off" spellcheck="false">
+          <button type="button" class="ghost" id="deviceNameSave">Save name</button>
+        </div>
+        <p id="deviceNameMessage" class="message" role="status" aria-live="polite">Up to 32 bytes. Applies to the Bluetooth name at the next boot.</p>
+      </div>
       <div id="settingsEditor" hidden>
         <div class="settings-tools">
           <div class="setting-search"><label for="settingsFilter">Find a setting</label><input id="settingsFilter" type="search" placeholder="Search by property name" autocapitalize="off" autocomplete="off" spellcheck="false" disabled></div>

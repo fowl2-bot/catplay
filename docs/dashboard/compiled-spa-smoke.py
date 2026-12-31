@@ -226,6 +226,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=404,content_type='application/json',body='{"error":"unavailable"}')
             elif path == "/api/v1/diagnostics/logs":
                 route.fulfill(status=404, content_type="text/plain", body="not installed")
+            elif path == "/api/v1/phones/control":
+                route.fulfill(status=404, content_type="application/json", body='{"error":"not installed"}')
             elif path == "/api/v1/actions":
                 route.fulfill(status=200, content_type="application/json", body='{"schema_version":1,"available":[]}')
             elif path == "/api/v1/diagnostics/wifi":

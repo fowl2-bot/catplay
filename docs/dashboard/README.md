@@ -563,7 +563,7 @@ their raw name, so a newer firmware is never hidden.
 | `ssh_enabled` | Immediate, and reapplied on each boot. |
 | `allow_phone_identifiers` | Gates `POST /api/v1/phones/identifiers`. |
 | `allow_log_export` | Gates only `GET /api/v1/diagnostics/logs`. |
-| `allow_quick_actions` | Gates `GET /api/v1/actions` and `POST /api/v1/actions/*`. |
+| `allow_quick_actions` | Gates `GET /api/v1/actions`, `POST /api/v1/actions/*` and `POST /api/v1/phones/control`. |
 
 The three `allow_*` keys are booleans that default to allowed. They are
 labelled only when present in `/props`. If a key is absent, or `/props` cannot
@@ -606,3 +606,21 @@ Revision notes (ISSUE-1115 rev/2):
 - Older firmware: a firmware that does not offer an `allow_*` key leaves that
   feature available, and the dashboard shows no switch for it. Firmware that
   omits `default` shows "Default not reported by this firmware."
+
+## Phone control and device name (ISSUE-1127)
+
+The `07 / Connections` panel reads `GET /api/v1/phones/control` and can queue
+`disconnect_phone`, `resume_phone_connections`, `forget_phone` and
+`set_phone_priority` with `POST /api/v1/phones/control`. A `202` only means the
+request was queued. The page then reads the status up to five times, one second
+apart, until its request id appears. Disconnect, forget and saving an empty
+priority list need a second click within 10 seconds. The buttons stay disabled
+until a status has been read, so firmware without the route (404) or without a
+published status (503) shows Unknown and sends nothing.
+
+`12 / Configuration` saves a custom name with `PUT /api/v1/device/name`. The
+name applies to Bluetooth at the next boot. Older firmware reports the route as
+unavailable.
+
+Once the phone session is connected, the Pair step reads "Inferred (session
+connected)" because status-v1 does not report pairing at that stage.

@@ -59,3 +59,17 @@ test('session strip marks only steps status-v1 can actually show', () => {
   assert.equal(sessionStep(d), null, 'a disconnect does not prove a teardown was observed');
   assert.equal(sessionStep(null), null);
 });
+test('a connected session shows Pair as inferred rather than Unknown or observed', () => {
+  const doc = document();
+  const d = sample();
+  for (const display of ['active', 'inactive']) {
+    d.displays.main = display; d.displays.alternate = display;
+    d.links.phone_session = 'connected';
+    render(d, doc);
+    assert.equal(doc.getElementById('session-pair-value').textContent, 'Inferred (session connected)');
+    assert.equal(doc.getElementById('session-pair').className, 'step tone-muted');
+  }
+  d.links.phone_session = 'disconnected';
+  render(d, doc);
+  assert.equal(doc.getElementById('session-pair-value').textContent, 'Unknown');
+});

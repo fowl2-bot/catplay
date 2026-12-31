@@ -44,7 +44,7 @@
       help: 'Permit the device log tails (/api/v1/diagnostics/logs). When off, the support report omits logs and stays usable. The flight recorder and device event list are separate and unaffected.',
       when: 'Applies immediately. ' + LIMIT },
     allow_quick_actions: { group: 'privacy', label: 'Allow quick actions',
-      help: 'Permit listing and running the quick action commands (/api/v1/actions). Turning it off disables the buttons.',
+      help: 'Permit listing and running the quick action commands (/api/v1/actions) and phone control commands (/api/v1/phones/control). Turning it off disables the buttons.',
       when: 'Applies immediately. ' + LIMIT },
   });
   const known = (name) => Object.hasOwn(KEYS, name);

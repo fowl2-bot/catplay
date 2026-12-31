@@ -67,7 +67,8 @@
     return result;
   }
   /* status-v1 has no RTSP or SETUP fields, so only Pair and Active can ever be
-   * marked. Every other step stays "not reported". */
+   * observed. A connected session marks Pair as inferred; every other step stays
+ * "not reported". */
   const SESSION_STEPS = Object.freeze(['invite', 'info', 'pair', 'setup', 'record', 'active', 'teardown']);
   function sessionStep(snapshot) {
     if (!snapshot) return null;
@@ -82,8 +83,11 @@
       const item = doc.getElementById('session-' + step);
       const value = doc.getElementById('session-' + step + '-value');
       if (!item || !value) continue;
-      item.className = 'step tone-' + (step === current ? 'good' : 'unknown');
+      // A connected session implies pairing happened, but Pair was not observed.
+      const inferred = step === 'pair' && snapshot?.links.phone_session === 'connected';
+      item.className = 'step tone-' + (step === current ? 'good' : inferred ? 'muted' : 'unknown');
       value.textContent = step === current ? 'Observed now'
+        : inferred ? 'Inferred (session connected)'
         : !snapshot || step === 'pair' || step === 'active' ? 'Unknown' : 'Not reported';
     }
   }
