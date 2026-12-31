@@ -3,9 +3,9 @@ use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderOp, TextAlign, 
 use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
 
-const ASSET_LOGO: &[u8] = include_bytes!("../../assets/logo.jpg");
+const ASSET_LOGO: &[u8] = include_bytes!("../../assets/logo.png");
 const ASSET_FONT: &[u8] = include_bytes!("../../assets/Exo2-Light.otf");
-const CACHE_VERSION: &str = "ui-v1";
+const CACHE_VERSION: &str = "ui-v2";
 
 const ASSET_OPS: [RenderOp; 2] = [
     RenderOp::LoadAssetConst {
@@ -20,8 +20,13 @@ const ASSET_OPS: [RenderOp; 2] = [
     },
 ];
 
+/// Dark charcoal `#0E1112` (RRGGBBAA). The background pixels of `logo.png` are
+/// exactly this color, so the logo blends in without a visible box.
+const THEME_BG: u32 = 0x0E1112FF;
+const CARD_COLOR: u32 = 0x1A1F21FF;
+
 #[cfg(not(debug_assertions))]
-const BG_COLOR: u32 = 0x000055FF;
+const BG_COLOR: u32 = THEME_BG;
 #[cfg(debug_assertions)]
 const BG_COLOR: u32 = 0xFF0000FF;
 
@@ -57,74 +62,49 @@ impl UiState {
         if let Self::Pairing { device, pin } = self {
             return pairing_ops(device, pin, width, height, dpi);
         }
-        let mut ops = ASSET_OPS.to_vec();
-        ops.extend_from_slice(&match self {
-            UiState::Hidden => vec![],
+        match self {
+            UiState::Hidden => ASSET_OPS.to_vec(),
             UiState::NativeDashboard(_) | UiState::NativePairing { .. } | UiState::Pairing { .. } => {
                 unreachable!("handled above")
             }
-            UiState::WaitingForConnection => vec![
-                RenderOp::SetBackground { rgba: BG_COLOR },
-                RenderOp::BlitAsset {
-                    id: "logo".into(),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.5),
-                        w: Unit::Dp(300.0),
-                        h: Unit::Dp(300.0),
-                        anchor: Anchor::Center,
-                    },
-                },
-                RenderOp::DrawText {
-                    text: format!("Waiting for connection..."),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.8),
-                        w: Unit::Dp(700.0),
-                        h: Unit::Dp(0.0),
-                        anchor: Anchor::BaselineCenter,
-                    },
-                    align: TextAlign::Center,
-                    font_id: "font".into(),
-                    font_size_pt: 30.0,
-                    color: 0xFFFFFFFF,
-                },
-                RenderOp::ReleaseAsset { id: "logo".into() },
-                RenderOp::ReleaseFont { id: "font".into() },
-            ],
-
-            UiState::Connecting { device, ticks } => vec![
-                RenderOp::SetBackground { rgba: BG_COLOR },
-                RenderOp::BlitAsset {
-                    id: "logo".into(),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.5),
-                        w: Unit::Dp(300.0),
-                        h: Unit::Dp(300.0),
-                        anchor: Anchor::Center,
-                    },
-                },
-                RenderOp::DrawText {
-                    text: format!("Connecting to device: {device}{}", ".".repeat(ticks % 3 + 1)),
-                    rect: UiRect {
-                        x: Unit::Percent(0.5),
-                        y: Unit::Percent(0.8),
-                        w: Unit::Dp(700.0),
-                        h: Unit::Dp(0.0),
-                        anchor: Anchor::BaselineCenter,
-                    },
-                    align: TextAlign::Center,
-                    font_id: "font".into(),
-                    font_size_pt: 30.0,
-                    color: 0xFFFFFFFF,
-                },
-                RenderOp::ReleaseAsset { id: "logo".into() },
-                RenderOp::ReleaseFont { id: "font".into() },
-            ],
-        });
-        ops
+            UiState::WaitingForConnection => status_ops("Waiting for connection...", width, height, dpi),
+            UiState::Connecting { device, ticks } => status_ops(
+                &format!("Connecting to device: {device}{}", ".".repeat(ticks % 3 + 1)),
+                width,
+                height,
+                dpi,
+            ),
+        }
     }
+}
+
+/// Centered logo with one status line below it (waiting and connecting screens).
+fn status_ops(status: &str, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    let mut ops = ASSET_OPS.to_vec();
+    ops.push(RenderOp::SetBackground { rgba: BG_COLOR });
+    if !dpi.is_finite() || dpi <= 0.0 || width <= 0 || height <= 0 {
+        return ops;
+    }
+    let (w, h) = (width as u32, height as u32);
+    let at = |permille: u32| h * permille / 1000;
+    let logo = at(620).min(w * 3 / 4);
+    ops.push(logo_op(DirtyRect {
+        x: (w - logo) / 2,
+        y: at(130),
+        w: logo,
+        h: logo,
+    }));
+    let rect = DirtyRect {
+        x: w / 20,
+        y: at(770),
+        w: w - 2 * (w / 20),
+        h: at(100),
+    };
+    let size_px = TypeScale::new(width, height).label;
+    push_text(&mut ops, status, rect, dpi, 0xFFFFFFFF, size_px, TextAlign::Center);
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
 }
 
 impl std::fmt::Debug for UiState {
@@ -157,7 +137,7 @@ impl Display for UiState {
 // supply the negotiated stable area before enabling physical input.
 fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::layout::Geometry;
-    let mut ops = vec![RenderOp::SetBackground { rgba: 0x101923FF }];
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
         return ops;
     };
@@ -180,7 +160,7 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
         if card {
             ops.push(RenderOp::FillRect {
                 rect,
-                rgba: if focused { 0x214B4BFF } else { 0x1C2937FF },
+                rgba: if focused { 0x214B4BFF } else { CARD_COLOR },
             });
             if focused {
                 ops.push(RenderOp::FillRect {
@@ -268,7 +248,7 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
             );
         }
     }
-    // The logo stays cached: releasing it would decode the JPEG on every focus move.
+    // The logo stays cached: releasing it would decode the PNG on every focus move.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
 }
@@ -404,7 +384,7 @@ fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, d
         controller::PAIR_CONFIRM,
         layout::{Geometry, Rect},
     };
-    let mut ops = vec![RenderOp::SetBackground { rgba: 0x101923FF }];
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
         return ops;
     };
@@ -617,10 +597,10 @@ mod native_dashboard_visual_tests {
                 let color = if i == 1 {
                     [0x80, 0xE3, 0xD5, 0xFF]
                 } else {
-                    [0x1C, 0x29, 0x37, 0xFF]
+                    CARD_COLOR.to_be_bytes()
                 };
                 assert_eq!(at(x, y + rh / 2), &color);
-                assert_eq!(at(x + rw, y + rh / 2), &[0x10, 0x19, 0x23, 0xFF]);
+                assert_eq!(at(x + rw, y + rh / 2), &THEME_BG.to_be_bytes());
             }
         }
     }
@@ -630,7 +610,7 @@ mod native_dashboard_visual_tests {
     /// Pixel bounds `(left, top, right, bottom)` of one logo or text op drawn alone.
     fn ink(op: &RenderOp, w: i32, h: i32) -> (usize, usize, usize, usize) {
         let mut ops = ASSET_OPS.to_vec();
-        ops.push(RenderOp::SetBackground { rgba: 0x101923FF });
+        ops.push(RenderOp::SetBackground { rgba: THEME_BG });
         let mut r = Renderer::new(w, h, 160.0);
         r.execute(&ops).unwrap();
         let before = r.framebuffer().rgba_u32().to_vec();
@@ -713,6 +693,71 @@ mod native_dashboard_visual_tests {
                 pin: "459608".into(),
             };
             assert_layout(&state, w, h);
+        }
+    }
+
+    #[test]
+    fn theme_is_dark_charcoal() {
+        assert_eq!(THEME_BG.to_be_bytes(), [0x0E, 0x11, 0x12, 0xFF]);
+        // Debug builds keep their red marker; release builds use the theme.
+        #[cfg(not(debug_assertions))]
+        assert_eq!(BG_COLOR, THEME_BG);
+    }
+
+    #[test]
+    fn logo_border_matches_theme_background() {
+        let mut ops = ASSET_OPS.to_vec();
+        ops.push(logo_op(DirtyRect {
+            x: 0,
+            y: 0,
+            w: 512,
+            h: 512,
+        }));
+        let mut r = Renderer::new(512, 512, 160.0);
+        r.execute(&ops).unwrap();
+        let pixels = r.framebuffer().rgba();
+        for y in 0..512 {
+            for x in 0..512 {
+                if x < 16 || y < 16 || x >= 496 || y >= 496 {
+                    let i = (y * 512 + x) * 4;
+                    assert_eq!(pixels[i..i + 4], THEME_BG.to_be_bytes(), "logo box visible at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_and_connecting_layouts_do_not_clip_or_overlap() {
+        let states = [
+            UiState::WaitingForConnection,
+            UiState::Connecting {
+                device: "W".repeat(64),
+                ticks: 2,
+            },
+        ];
+        for (w, h) in SIZES {
+            for state in &states {
+                let ops = state.as_ops(w, h, 160.0);
+                assert_eq!(logo_count(&ops), 1);
+                assert_layout(state, w, h);
+                // The logo's whole box, not just its ink, stays clear of the text.
+                let logo = ops.iter().find_map(|op| match op {
+                    RenderOp::BlitAsset {
+                        rect:
+                            UiRect {
+                                y: Unit::Px(y),
+                                h: Unit::Px(side),
+                                ..
+                            },
+                        ..
+                    } => Some(y + side),
+                    _ => None,
+                });
+                let text = ops
+                    .iter()
+                    .find(|op| matches!(op, RenderOp::DrawText { .. }));
+                assert!(ink(text.unwrap(), w, h).1 as f32 >= logo.unwrap(), "{state:?} {w}x{h}");
+            }
         }
     }
 }
