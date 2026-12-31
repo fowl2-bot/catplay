@@ -228,3 +228,18 @@ fn layout_changes_and_faults_release_held_contacts() {
     );
     assert_eq!(screen.config().mode, SplitMode::Off);
 }
+
+#[test]
+fn widget_only_changes_keep_a_carplay_contact() {
+    let mut screen = SplitScreen::new(all("side"), 800, 480);
+    screen.touch(10, 20, true);
+    assert_eq!(screen.set_config(SplitConfig::parse("side", "audio")), None);
+    assert_eq!(
+        screen.touch(30, 40, false),
+        Touch::CarPlay {
+            x: 30,
+            y: 40,
+            pressed: false
+        }
+    );
+}

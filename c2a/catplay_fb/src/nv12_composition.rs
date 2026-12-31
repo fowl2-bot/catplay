@@ -1,6 +1,8 @@
 //! Allocation-free, CPU-mapped linear NV12 copies. No scaling or color conversion.
 //! Callers own DMA-BUF synchronization, surface lifetimes and color compatibility.
 
+use catplay_raster::split_screen::{SplitLayout, SplitRect};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Nv12Layout {
     pub width: usize,
@@ -136,9 +138,65 @@ pub fn compose_nv12(destination: &mut [u8], layout: Nv12Layout, blits: &[Nv12Bli
     Ok(())
 }
 
+/// A whole borrowed NV12 image. Coded-height padding belongs in
+/// [`Nv12Layout::uv_offset`], not in `height`.
+#[derive(Clone, Copy)]
+pub struct Nv12Surface<'a> {
+    pub data: &'a [u8],
+    pub layout: Nv12Layout,
+}
+
+impl<'a> Nv12Surface<'a> {
+    /// Blit the whole surface into `target`, which it must match in size.
+    fn blit_to(self, target: SplitRect) -> Result<Nv12Blit<'a>, Nv12ComposeError> {
+        let (width, height) = (target.width as usize, target.height as usize);
+        if (self.layout.width, self.layout.height) != (width, height) {
+            return Err(Nv12ComposeError::Region);
+        }
+        Ok(Nv12Blit {
+            source: self.data,
+            layout: self.layout,
+            source_rect: Nv12Rect { x: 0, y: 0, width, height },
+            dest_x: target.x as usize,
+            dest_y: target.y as usize,
+        })
+    }
+}
+
+/// Compose a split-screen frame with [`compose_nv12`], without scaling.
+///
+/// `destination` must be the display size, `carplay` the size of
+/// [`SplitLayout::carplay_rect`] and `strip` the size of
+/// [`SplitLayout::strip_rect`]. A split layout requires `strip`; a fullscreen
+/// layout ignores it, so a stale strip is harmless after a fallback. Invalid
+/// input leaves the destination unchanged.
+pub fn compose_split_nv12(
+    destination: &mut [u8],
+    layout: Nv12Layout,
+    split: &SplitLayout,
+    carplay: Nv12Surface<'_>,
+    strip: Option<Nv12Surface<'_>>,
+) -> Result<(), Nv12ComposeError> {
+    let viewport = split.carplay_rect();
+    // The strip reaches the far corner of the display.
+    let corner = split.strip_rect().unwrap_or(viewport);
+    if (layout.width, layout.height) != ((corner.x + corner.width) as usize, (corner.y + corner.height) as usize) {
+        return Err(Nv12ComposeError::Region);
+    }
+    let carplay = carplay.blit_to(viewport)?;
+    match split.strip_rect() {
+        Some(target) => {
+            let strip = strip.ok_or(Nv12ComposeError::RegionCount)?;
+            compose_nv12(destination, layout, &[carplay, strip.blit_to(target)?])
+        }
+        None => compose_nv12(destination, layout, &[carplay]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catplay_raster::split_screen::SplitConfig;
 
     fn layout(w: usize, h: usize, ys: usize, uvs: usize, offset: usize) -> Nv12Layout {
         Nv12Layout {
@@ -297,5 +355,93 @@ mod tests {
         );
         assert_eq!(compose_nv12(&mut out, l, &[]), Err(Nv12ComposeError::RegionCount));
         assert_eq!(out, [0xaa; 24]);
+    }
+
+    fn split(mode: &str, width: u32, height: u32) -> SplitLayout {
+        SplitLayout::compute(&SplitConfig::parse(mode, "clock"), width, height)
+    }
+
+    fn solid(w: usize, h: usize, luma: u8, chroma: u8) -> (Vec<u8>, Nv12Layout) {
+        let mut data = vec![luma; w * h];
+        data.resize(w * h * 3 / 2, chroma);
+        (data, layout(w, h, w, w, w * h))
+    }
+
+    fn surface(image: &(Vec<u8>, Nv12Layout)) -> Nv12Surface<'_> {
+        Nv12Surface {
+            data: &image.0,
+            layout: image.1,
+        }
+    }
+
+    #[test]
+    fn split_surfaces_fill_the_display_exactly() {
+        for (mode, width, height) in [
+            ("side", 800, 480),
+            ("bottom", 800, 480),
+            ("side", 1280, 720),
+            ("bottom", 1280, 720),
+            ("side", 1920, 720),
+        ] {
+            let split = split(mode, width, height);
+            let (car_rect, strip_rect) = (split.carplay_rect(), split.strip_rect().unwrap());
+            let car = solid(car_rect.width as usize, car_rect.height as usize, 1, 2);
+            let widgets = solid(strip_rect.width as usize, strip_rect.height as usize, 3, 4);
+            let mut out = solid(width as usize, height as usize, 0, 0);
+            compose_split_nv12(&mut out.0, out.1, &split, surface(&car), Some(surface(&widgets))).unwrap();
+
+            let (w, h) = (width as usize, height as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let in_strip = strip_rect.contains(x as u32, y as u32);
+                    assert_eq!(out.0[y * w + x], if in_strip { 3 } else { 1 }, "{mode} {w}x{h} luma {x},{y}");
+                    if y % 2 == 0 {
+                        assert_eq!(
+                            out.0[w * h + y / 2 * w + x],
+                            if in_strip { 4 } else { 2 },
+                            "{mode} {w}x{h} chroma {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_fallback_uses_only_carplay() {
+        let split = split("side", 320, 240);
+        assert_eq!(split.strip_rect(), None);
+        let car = solid(320, 240, 1, 2);
+        let stale = solid(160, 240, 3, 4);
+        let mut out = solid(320, 240, 0, 0);
+        compose_split_nv12(&mut out.0, out.1, &split, surface(&car), Some(surface(&stale))).unwrap();
+        assert_eq!(out.0, car.0);
+    }
+
+    #[test]
+    fn split_rejects_missing_or_mis_sized_surfaces_untouched() {
+        let split = split("side", 800, 480);
+        let car = solid(600, 480, 1, 2);
+        let full = solid(800, 480, 1, 2);
+        let strip = solid(200, 480, 3, 4);
+        let short = solid(200, 478, 3, 4);
+        let mut out = solid(800, 480, 0, 0);
+        let clean = out.0.clone();
+        for (car, strip, error) in [
+            (&car, None, Nv12ComposeError::RegionCount),
+            (&full, Some(&strip), Nv12ComposeError::Region),
+            (&car, Some(&short), Nv12ComposeError::Region),
+        ] {
+            assert_eq!(
+                compose_split_nv12(&mut out.0, out.1, &split, surface(car), strip.map(surface)),
+                Err(error)
+            );
+        }
+        let small = layout(600, 480, 800, 800, 800 * 480);
+        assert_eq!(
+            compose_split_nv12(&mut out.0, small, &split, surface(&car), Some(surface(&strip))),
+            Err(Nv12ComposeError::Region)
+        );
+        assert_eq!(out.0, clean);
     }
 }

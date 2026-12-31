@@ -7,6 +7,10 @@ pub struct AppConfig {
     pub persist_dir: Option<String>,
     #[serde(default)]
     pub headunit_video_profiles: crate::headunit_video_profile::HeadUnitVideoProfiles,
+    /// Raw `[split_screen]` table, read by [`crate::split_screen::config_from`].
+    /// Untyped so that a bad value disables the split instead of failing startup.
+    #[serde(default)]
+    pub split_screen: Option<toml::Value>,
 
     pub mfi: MfiConfig,
     pub bluetooth: BluetoothConfig,
