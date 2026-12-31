@@ -373,6 +373,11 @@
       <details class="technical-details protocol-note"><summary class="details-label">Why buffer_ms is not speaker latency</summary>
         <p class="micro">buffer_ms is the target requested at stream SETUP. It leaves out the network, decoding, queues further along and the head unit’s own processing.</p>
       </details>
+      <details class="technical-details protocol-note"><summary class="details-label">Low-latency music: buffer, queue and delay are different</summary>
+        <p class="micro">Three numbers are easy to confuse. The audio buffer target (audio_buffer_ms) is what CatPlay asks the car to hold at stream SETUP. The output queue is PCM waiting inside CatPlay to be sent to the car. End-to-end delay is everything from the phone to the speaker, including the network, decoding and the head unit, and CatPlay cannot measure it.</p>
+        <p class="micro">Low-latency music (music_low_latency) only shortens the output queue, and only for music. Voice and microphone audio are never trimmed. It takes effect at the next stream SETUP. Trimming starts when the queue stays above target + max(50 ms, half the target) for a sustained 1 second; a short burst does not count. It then drops whole packets with a short crossfade, so you may hear a brief skip.</p>
+        <p class="micro">Example with the default 150 ms target: the threshold is 150 + max(50, 75) = 225 ms. A queue that peaks at 300 ms for 200 ms is left alone. A queue that sits at 260 ms for a full second is trimmed back toward 150 ms, and “Music samples trimmed” rises. The speaker delay you hear is still larger than the queue.</p>
+      </details>
       <details class="technical-details protocol-note"><summary class="details-label">Why Unknown is not 0</summary>
         <p class="micro">Unknown means nothing measured or reported the value. 0 means it was measured and the result was zero.</p>
       </details>

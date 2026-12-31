@@ -161,3 +161,22 @@ test('epoch device timestamps accept response Date and schedule expiry from it',
   assert.match(doc.getElementById('audioPipelineMessage').textContent, /event-driven; not speaker latency/);
   assert.equal(doc.getElementById('audioPipelineQueues').children[0].children[1].attributes['aria-valuenow'], '61');
 });
+
+test('optional trimmed_samples accepts old payload, validates new field, rejects other extras',()=>{
+  assert.deepEqual(pipeline.validate(JSON.stringify(sample()),clock),sample());
+  const withTrim={...sample(),trimmed_samples:960};
+  assert.deepEqual(pipeline.validate(JSON.stringify(withTrim),clock),withTrim);
+  assert.equal(pipeline.validate(JSON.stringify({...sample(),trimmed_samples:0}),clock).trimmed_samples,0);
+  for(const bad of [-1,1.5,'1',null,Number.MAX_SAFE_INTEGER,2**60]){
+    assert.throws(()=>pipeline.validate(JSON.stringify({...sample(),trimmed_samples:bad}),clock),/Invalid/);}
+  assert.throws(()=>pipeline.validate(JSON.stringify({...withTrim,extra:1}),clock),/Invalid/);
+});
+test('Audio Cockpit shows trimmed samples only when reported',async()=>{
+  for(const [value,expected] of [[sample(),false],[{...sample(),trimmed_samples:1920},true]]){
+    const doc=dom();const timers=fakeTimers();
+    global.CatPlayDeepTools={readBounded:r=>r.text()};
+    pipeline.init(doc,async()=>response(value),()=>clock,timers);await flush();
+    const labels=doc.getElementById('audioPipelineStats').children.map(c=>c.children[0].textContent);
+    assert.equal(labels.includes('Music samples trimmed'),expected);
+  }
+});

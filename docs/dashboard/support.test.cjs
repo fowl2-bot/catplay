@@ -117,7 +117,7 @@ test('export includes validated diagnostics sections and bounded log tails', asy
       schema_version: 1, sampled_at: stamp, sample_rate_hz: 48000, channels: 2,
       source_queued_ms: 0, output_queued_ms: 0, source_capacity_ms: 100,
       output_capacity_ms: 100, source_overflow_samples: 0, output_overflow_samples: 0,
-      transferred_timeline_samples: 4096, transfer_ready: true,
+      transferred_timeline_samples: 4096, transfer_ready: true, trimmed_samples: 1920,
     }),
     '/api/v1/diagnostics/usb': JSON.stringify({
       schema_version: 1, sampled_at: stamp, role: 'device', enumeration: 'configured',
@@ -174,6 +174,7 @@ test('export includes validated diagnostics sections and bounded log tails', asy
     assert.notEqual(report[key], null, key);
   }
   assert.equal(report.audio.sample_rate_hz, 48000);
+  assert.equal(report.audio_pipeline.trimmed_samples, 1920);
   assert.equal(report.logs.catplay.lines[0], '[0.1s INFO audio negotiation: test]');
   assert.equal(report.logs.dmesg.lines[0], 'Linux version 7.2.13-c2a');
   assert.equal(downloaded[0][1], 'catplay-support-2026-11-23.json');

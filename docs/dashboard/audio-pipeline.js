@@ -9,12 +9,14 @@
   const FIELDS=['schema_version','sampled_at','sample_rate_hz','channels','source_queued_ms',
     'output_queued_ms','source_capacity_ms','output_capacity_ms','source_overflow_samples',
     'output_overflow_samples','transferred_timeline_samples','transfer_ready'];
+  // Newer firmware (#1142) may add this one counter; older payloads omit it.
+  const OPTIONAL=['trimmed_samples'];
   const fail=()=>{throw new Error('Invalid audio queue sample');};
   function validate(raw,now=Date.now()) {
     if(typeof raw!=='string'||new TextEncoder().encode(raw).length>4096) fail();
     let d;try{d=JSON.parse(raw);}catch{fail();}
-    if(!d||typeof d!=='object'||Array.isArray(d)||Object.keys(d).length!==FIELDS.length ||
-       FIELDS.some(key=>!Object.hasOwn(d,key)))fail();
+    if(!d||typeof d!=='object'||Array.isArray(d)||FIELDS.some(key=>!Object.hasOwn(d,key)) ||
+       Object.keys(d).some(key=>!FIELDS.includes(key)&&!OPTIONAL.includes(key)))fail();
     if(d.schema_version!==1)fail();
     if(typeof d.sampled_at!=='string'||d.sampled_at.length>35||
        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(d.sampled_at))fail();
@@ -28,6 +30,8 @@
       'transferred_timeline_samples']) {
       if(!Number.isSafeInteger(d[field])||d[field]<0)fail();
     }
+    if(Object.hasOwn(d,'trimmed_samples')&&
+       (!Number.isSafeInteger(d.trimmed_samples)||d.trimmed_samples<0||d.trimmed_samples>1000000000000))fail();
     if(d.sample_rate_hz<8000||d.sample_rate_hz>192000||d.channels<1||d.channels>8 ||
        ['source_queued_ms','output_queued_ms','source_capacity_ms','output_capacity_ms'].some(k=>d[k]>20000)||
        d.source_overflow_samples>1000000000||d.output_overflow_samples>1000000000||
@@ -80,6 +84,7 @@
         ['Source overflow backlog',`${d.source_overflow_samples.toLocaleString('en-AU')} samples`],
         ['Output overflow backlog',`${d.output_overflow_samples.toLocaleString('en-AU')} samples`],
         ['Timeline positions advanced',d.transferred_timeline_samples.toLocaleString('en-AU')],
+        ...(Object.hasOwn(d,'trimmed_samples')?[['Music samples trimmed',`${d.trimmed_samples.toLocaleString('en-AU')} samples`]]:[]),
       ]) {
         const card=create('div','','metric');
         card.append(create('span',name,'metric-label'),create('span',value,'value'));
