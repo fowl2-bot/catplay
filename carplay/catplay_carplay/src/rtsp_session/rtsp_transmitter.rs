@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     net::{SocketAddr, TcpStream},
     sync::{Arc, Mutex},
 };
@@ -9,17 +10,22 @@ use catplay_tracing::{strace, tracer::SessionTracer};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken, event_select, notify::Notify};
 use log::{debug, warn};
 
+use super::exchange_log::{is_feedback, request_level, response_level};
 use crate::{
     cipher::AirPlayCipherSaltType,
     rtsp_frame::{RtspDrain, RtspError, RtspQueue, RtspResult},
     rtsp_transport::{AirPlayTransportCodec, RtspFrame},
 };
 
+const MAX_PENDING_FEEDBACK: usize = 16;
+
 pub struct RtspTransmitter<T: RtspTransmitterCallback> {
     rtsp_drain: RtspDrain,
     inner: Arc<Inner>,
 
     pending_init: Option<RtspTransmitterEvent>,
+    /// CSeqs of unanswered `POST /feedback` requests, to quiet their responses.
+    feedback_cseqs: BTreeSet<u32>,
 
     callback: T,
 
@@ -91,6 +97,7 @@ impl<T: RtspTransmitterCallback> RtspTransmitter<T> {
 
             callback,
             pending_init: Some(RtspTransmitterEvent::Init { queue, handle }),
+            feedback_cseqs: BTreeSet::new(),
             tracer: None,
             local_addr: None,
             peer_addr: None,
@@ -149,7 +156,20 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Sending request: \n{}", req_for_trace);
             }
 
-            warn!("Sending request: \n{req}");
+            if let RtspFrame::Request(req) = req
+                && is_feedback(req)
+                && let Some(cseq) = req.cseq
+            {
+                self.feedback_cseqs.insert(cseq);
+                if self.feedback_cseqs.len() > MAX_PENDING_FEEDBACK {
+                    self.feedback_cseqs.pop_first();
+                }
+            }
+
+            match req {
+                RtspFrame::Request(inner) => log::log!(request_level(inner), "Sending request: \n{req}"),
+                _ => warn!("Sending request: \n{req}"),
+            }
         }
 
         sink.write(out)?;
@@ -182,7 +202,10 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Received response: \n{}", resp_for_trace);
             }
 
-            warn!("Received response: \n{resp}");
+            let feedback = resp
+                .cseq
+                .is_some_and(|cseq| self.feedback_cseqs.remove(&cseq));
+            log::log!(response_level(feedback, resp.status), "Received response: \n{resp}");
 
             self.rtsp_drain.feed(resp);
         }

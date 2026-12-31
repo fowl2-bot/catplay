@@ -10,6 +10,7 @@ use catplay_tracing::{strace, tracer::SessionTracer};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken};
 use log::{debug, warn};
 
+use super::exchange_log::{is_feedback, request_level, response_level};
 use crate::{
     cipher::AirPlayCipherSaltType,
     rtsp_frame::{HttpStatus, RtspError, RtspRequest, RtspResponse, RtspResult},
@@ -159,7 +160,7 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             let start = Instant::now();
 
             if !self.callback.strict_control() {
-                warn!("Received request: \n{req}");
+                log::log!(request_level(&req), "Received request: \n{req}");
             }
 
             #[cfg(feature = "tracing")]
@@ -203,7 +204,10 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
                 None => response,
                 Some(Ok(resp)) => {
                     if !self.callback.strict_control() {
-                        warn!("Returning generated response in {took:?} to {req}\n\n{resp}");
+                        log::log!(
+                            response_level(is_feedback(&req), resp.status),
+                            "Returning generated response in {took:?} to {req}\n\n{resp}"
+                        );
                     }
                     resp
                 }
@@ -224,7 +228,12 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             }
 
             if !self.callback.strict_control() {
-                warn!("Sending response: \n{resp_to_send}");
+                let level = response_level(is_feedback(&req), resp_to_send.status);
+                log::log!(level, "Sending response: \n{resp_to_send}");
+                // The request dump was quiet, so repeat it next to a failure.
+                if is_feedback(&req) && level == log::Level::Warn {
+                    warn!("Failed request was: \n{req}");
+                }
             }
             if resp.encrypt_after_response.is_some() {
                 sink.codec_mut().check_control_transition()?;
