@@ -741,7 +741,7 @@ impl AirPlayTransmitterImpl {
 
     fn send_feedback(&mut self) {
         if self.feedback_due(Instant::now()) {
-            debug!("Sending /feedback");
+            log::trace!("Sending /feedback");
             self.streams.client.as_ref().unwrap().feedback_throwaway();
         }
     }

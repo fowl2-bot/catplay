@@ -87,9 +87,9 @@ impl RtspDrain {
         if let Some(cseq) = resp.cseq {
             if let Some(sender) = { self.inner.pending_response.lock().unwrap().remove(&cseq) } {
                 let _ = sender.send(Ok(resp));
-                debug!("RTSP: fullfilling promise for cseq={cseq}");
+                log::trace!("RTSP: fullfilling promise for cseq={cseq}");
             } else {
-                debug!("RTSP: unexpected response with cseq={cseq} (future was dropped?)");
+                log::trace!("RTSP: unexpected response with cseq={cseq} (future was dropped?)");
             }
         } else {
             debug!("RTSP: unexpected response without cseq");
@@ -272,7 +272,7 @@ impl Drop for RtspFuture {
         } else {
             let mut pending = self.parent.pending_response.lock().unwrap();
             if pending.remove(&self.cseq).is_some() {
-                debug!("RTSP: future for cseq={} dropped, cleaning up", self.cseq);
+                log::trace!("RTSP: future for cseq={} dropped, cleaning up", self.cseq);
             }
         }
     }

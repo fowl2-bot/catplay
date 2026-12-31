@@ -574,6 +574,11 @@ Each `/props` entry may carry an optional additive `default` field. When
 present the UI shows it. When absent the UI says "Default not reported by this
 firmware." and never invents a value.
 
+The support report's `audio_negotiation` section is the validated
+`GET /api/v1/diagnostics/audio/negotiation` payload (at most 8 KiB, at most 60 s
+old). It is `null` when the endpoint is unavailable or the reply fails
+validation. No `allow_*` key gates it.
+
 Effects when a key is off:
 
 - Identifiers: visible identifiers are cleared, the reveal button is disabled

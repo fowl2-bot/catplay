@@ -93,6 +93,10 @@ impl Decoder {
         })
     }
 
+    pub(super) fn is_touch(&self) -> bool {
+        matches!(self.profile, Profile::Touch { .. })
+    }
+
     pub(super) fn cancel(&mut self) -> Input {
         self.armed = false;
         self.pressed = false;

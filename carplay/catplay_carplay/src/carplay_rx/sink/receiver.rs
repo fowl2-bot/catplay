@@ -717,7 +717,7 @@ impl AirPlayReceiver {
         // drive audio PTS scheduling on this path.
         match req.get_plist::<StreamFeedback>() {
             Ok(feedback) => {
-                debug!(
+                log::trace!(
                     "Accepted /feedback for {:?} stream_id={}: sample_time={:?} timestamp={:?} timestamp_raw_ns={:?} sr={:?}",
                     feedback.stream_type,
                     feedback.stream_connection_id,
@@ -728,7 +728,7 @@ impl AirPlayReceiver {
                 );
             }
             Err(err) => {
-                debug!("Accepted /feedback without parseable StreamFeedback payload: {err:?}");
+                log::trace!("Accepted /feedback without parseable StreamFeedback payload: {err:?}");
             }
         }
         Ok(())

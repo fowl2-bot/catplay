@@ -23,6 +23,7 @@
     ['headunit', '/api/v1/diagnostics/headunit', MAX_BYTES],
     ['audio', '/api/v1/diagnostics/audio', MAX_BYTES],
     ['audio_pipeline', '/api/v1/diagnostics/audio/pipeline', MAX_BYTES],
+    ['audio_negotiation', '/api/v1/diagnostics/audio/negotiation', 8192],
     ['usb', '/api/v1/diagnostics/usb', MAX_BYTES],
     ['health', '/api/v1/diagnostics/health', MAX_BYTES],
     ['recovery', '/api/v1/diagnostics/recovery', MAX_BYTES],
@@ -73,6 +74,7 @@
     const deep = apis?.deepTools || moduleApi('./deep-tools.js', 'CatPlayDeepTools');
     const features = apis?.deviceFeatures || moduleApi('./device-features.js', 'CatPlayDeviceFeatures');
     const pipeline = apis?.audioPipeline || moduleApi('./audio-pipeline.js', 'CatPlayAudioPipeline');
+    const negotiation = apis?.audioNegotiation || moduleApi('./audio-negotiation.js', 'CatPlayAudioNegotiation');
     const events = apis?.deviceEvents || moduleApi('./device-events.js', 'CatPlayEventFeed');
     const actions = apis?.quickActions || moduleApi('./quick-actions.js', 'CatPlayQuickActions');
     const report = {
@@ -80,6 +82,7 @@
       generated_at: new Date(generatedAt).toISOString(),
       description: 'User-initiated CatPlay device diagnostics. Missing sections were unavailable or stale.',
       status: null, system: null, headunit: null, audio: null, audio_pipeline: null,
+      audio_negotiation: null,
       usb: null, health: null, recovery: null, phones: null, wifi: null,
       firmware: null, events: null, logs: null, actions: null,
     };
@@ -127,6 +130,7 @@
       const d = deep.validateAudio(v); timestamp(d.sampled_at, now); return d;
     });
     include('audio_pipeline', (v) => pipeline.validate(v, now));
+    include('audio_negotiation', (v) => negotiation.validate(v, now));
     include('usb', (v) => {
       const d = deep.validateUsb(v); timestamp(d.sampled_at, now); return d;
     });

@@ -521,6 +521,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         export = json.loads(Path(downloaded.path()).read_text())
         assert export["report_version"] == 1 and export["status"]["engine"] == "available"
         assert export["system"] is None and export["headunit"] is None
+        assert export["audio_negotiation"] is None, "404 endpoint must be exported as null"
         assert all(key not in json.dumps(export) for key in ("board_id", "revisions", "secret_not_for_dom"))
         page.locator("#supportMessage").get_by_text("Diagnostics report downloaded", exact=False).wait_for()
         # Explicit settings demo. No write occurs on filtering or on a first

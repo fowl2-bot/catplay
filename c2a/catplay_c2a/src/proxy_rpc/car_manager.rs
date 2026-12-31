@@ -425,10 +425,9 @@ impl CarManager {
         let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
         if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
             let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
-            if dashboard.is_some() {
-                overlay.set_dashboard(dashboard);
-            } else {
-                warn!("Native dashboard unavailable: unsupported display or HID descriptor");
+            match dashboard {
+                Ok(dashboard) => overlay.set_dashboard(Some(dashboard)),
+                Err(reason) => warn!("Native dashboard unavailable: {reason:?}; using the waiting screen"),
             }
         }
 
