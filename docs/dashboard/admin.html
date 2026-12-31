@@ -456,6 +456,15 @@
         </div>
         <ol id="activityList" class="activity-list"></ol>
       </details>
+      <div class="section-head device-recorder-head"><h3>Glitch timeline</h3><span id="glitchCount" class="micro">0 events</span></div>
+      <p class="micro">Session changes, Wi-Fi disconnects and PCM underruns or overruns observed by this tab, newest first. Times are when this browser saw each change. Counters need two readings, so select Refresh all again to compare.</p>
+      <div class="feature-controls">
+        <label for="glitchFilter">Category</label>
+        <select id="glitchFilter"><option value="all">All categories</option><option value="session">Session</option><option value="wifi">Wi-Fi</option><option value="audio">Audio</option></select>
+        <button type="button" id="glitchClear" class="ghost">Clear timeline</button>
+      </div>
+      <p id="glitchEmpty" class="micro">No observed events yet.</p>
+      <ol id="glitchList" class="activity-list"></ol>
       <div class="section-head device-recorder-head"><h3>Dongle flight recorder</h3><div class="feature-controls"><button id="reloadDeviceEvents" type="button" class="ghost">Refresh log</button><button id="exportDeviceEvents" type="button" class="ghost" disabled>Export device CSV</button></div></div>
       <p id="deviceEventsMessage" class="micro" role="status" aria-live="polite">Checking for device-side event history…</p>
       <ol id="deviceEventsList" class="activity-list"></ol>

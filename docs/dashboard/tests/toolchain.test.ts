@@ -14,6 +14,7 @@ test("build entry remains a framework-free static SPA", () => {
     "./overview.js",
     "./troubleshoot.js",
     "./activity.js",
+    "./glitch-timeline.js",
     "./device-response.js",
     "./phone-identifiers.js",
     "./device-events.js",

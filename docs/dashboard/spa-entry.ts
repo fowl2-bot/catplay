@@ -7,6 +7,7 @@ import "./viewer.js";
 import "./overview.js";
 import "./troubleshoot.js";
 import "./activity.js";
+import "./glitch-timeline.js";
 import "./device-response.js";
 import "./phone-identifiers.js";
 import "./device-events.js";

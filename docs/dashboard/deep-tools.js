@@ -315,12 +315,14 @@
       request.timeout=timers.setTimeout(()=>{
         if(active.get(kind)!==request)return;
         active.delete(kind);request.controller.abort();
+        if (kind==='audio') root.CatPlayGlitchTimelineSession?.audioUnavailable();
         clear(kind);
         message(kind,`${friendly(kind)} diagnostics unavailable. Request timed out. Refresh to retry.`);
       },4000);
       try {
         const data=await get(kind,request);
         if(active.get(kind)!==request||doc.hidden===true)return;
+        if (kind==='audio') root.CatPlayGlitchTimelineSession?.audio(data);
         if (kind==='phones') renderPhones(data);
         else {
           drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
@@ -340,6 +342,7 @@
         scheduleExpiry(kind,data);
       } catch (error) {
         if(active.get(kind)===request) {
+          if (kind==='audio') root.CatPlayGlitchTimelineSession?.audioUnavailable();
           clear(kind);
           message(kind,unavailable(`${friendly(kind)} diagnostics`,error));
         }

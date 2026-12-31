@@ -281,7 +281,7 @@ test('identifiers are never persisted, logged or exported by any dashboard modul
   const own=fs.readFileSync(require.resolve('./phone-identifiers.js'),'utf8');
   assert.doesNotMatch(own,/localStorage|sessionStorage|indexedDB|document\.cookie|console\.|Blob|download/,
     'identity module must not persist, log or export');
-  for(const name of ['support.js','wifi-history.js','activity.js','device-events.js','diagnostics.js']){
+  for(const name of ['support.js','wifi-history.js','activity.js','glitch-timeline.js','device-events.js','diagnostics.js']){
     const src=fs.readFileSync(require.resolve('./'+name),'utf8');
     assert.doesNotMatch(src,/phones\/identifiers|CatPlayPhoneIdentifiers|phoneIdentifiersData/,name);
   }

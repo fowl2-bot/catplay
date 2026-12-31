@@ -331,6 +331,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator("#connectionTitle").inner_text() == "Display activity observed"
         assert page.locator("#stageDisplayValue").inner_text() == "Active observed"
         assert page.locator("#activityCount").inner_text() == "1 event"
+        # The timeline holds only the observed session event so far.
+        assert page.locator("#glitchList li").count() == 1
+        page.locator("#glitchFilter").select_option("audio")
+        assert page.locator("#glitchList li").count() == 0
+        assert page.locator("#glitchEmpty").is_visible()
+        page.locator("#glitchFilter").select_option("all")
         assert not page.locator("#technicalDetails").evaluate("e => e.open"), "advanced observations should be collapsed on mobile"
         assert "must not echo" not in page.locator("body").inner_text(), "untrusted backend error leaked"
         metrics = page.evaluate("""() => ({
@@ -389,6 +395,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert page.locator('#'+kind+'DeepVisual').get_attribute('role')=='group'
         assert 'Configured' in page.locator('#usbDeepVisual').inner_text()
         assert 'Head unit' in page.locator('#audioDeepVisual').inner_text()
+        # A second observed counter reading produces the only audio delta.
+        page.locator('#glitchFilter').select_option('audio')
+        assert page.locator('#glitchList li').count() == 0
+        page.wait_for_timeout(12)
+        page.locator('#reloadAudioDeep').click()
+        page.wait_for_function("() => document.querySelectorAll('#glitchList li').length === 1")
+        assert '1 more PCM underrun' in page.locator('#glitchList li').inner_text()
+        page.locator('#glitchFilter').select_option('all')
         pipeline_mode[0]='fresh'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio/pipeline'):
             page.locator('#reloadAudioPipeline').click()
