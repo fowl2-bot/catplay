@@ -1,8 +1,8 @@
-use std::{net::SocketAddr, num::NonZero, time::Duration};
+use std::{net::SocketAddr, num::NonZero, time::{Duration, Instant}};
 
 use catplay_tokio::{UdpSession, UdpSocketPeer};
 use catplay_util::{Deadline, EventSleeper, notify::Notify};
-use log::{debug, warn};
+use log::{debug, info, warn};
 
 use crate::{
     audio::{AudioCodec, AudioRecorderBox, AudioRecorderControl, AudioRecorderEvent, codec::AudioEncoder},
@@ -91,7 +91,13 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
     fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
-            self.control.pause();
+            // A stopped session never transmits again. Publish the consumer's
+            // written boundary so a discard-on-pause source is not failed by
+            // an unbounded pause; generic sources ignore the boundary.
+            match self.recorder.as_mut() {
+                Some(recorder) => self.control.pause_at_boundary(recorder.written_boundary()),
+                None => self.control.pause(),
+            }
             self.transmit_deadline = Deadline::Never;
             if let Some(sink) = self.recorder_sink.as_mut() {
                 sink.on_event(AudioRecorderEvent::Stop);
@@ -113,7 +119,9 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             // Apply/acknowledge only the exact snapshot under the control lock.
             // Sink events happen after unlock and can trigger a new generation.
             let consumed = recorder.total_consumed();
+            let now = Instant::now();
             let applied = self.control.reconcile_snapshot(snapshot, || {
+                recorder.configure_backlog_trim(snapshot.backlog_trim);
                 if snapshot.running || snapshot.discard_on_pause {
                     let delta = snapshot.paused_total.saturating_sub(self.applied_pause);
                     if !delta.is_zero() {
@@ -131,9 +139,26 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
                         recorder.finish_pause_discard();
                     }
                 }
+                if snapshot.running {
+                    recorder.trim_backlog(now)
+                } else {
+                    recorder.reset_trim_state();
+                    None
+                }
             });
-            if applied.is_none() {
+            let Some(trimmed) = applied else {
                 return Ok(());
+            };
+            if let Some(report) = trimmed {
+                self.control.add_trimmed_samples(report.trimmed);
+                info!(
+                    "RTP music backlog trim: trimmed_ms={} standing_ms={} target_ms={} total_trimmed_samples={} trims={}",
+                    recorder.samples_to_ms(report.trimmed),
+                    recorder.samples_to_ms(report.standing),
+                    snapshot.backlog_trim.map(|trim| trim.target.as_millis()).unwrap_or(0),
+                    report.total_trimmed,
+                    report.events
+                );
             }
             if recorder.total_consumed() != consumed {
                 if let Some(sink) = self.recorder_sink.as_mut() {

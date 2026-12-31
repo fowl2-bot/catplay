@@ -1,12 +1,12 @@
 use std::{
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
 use catplay_util::notify::Notify;
 
 use crate::{
-    audio::{AudioStreamBasicDescription, RingProducer, Zeroable},
+    audio::{AudioStreamBasicDescription, BacklogTrim, RingProducer, Zeroable},
     rtsp_frame::RtspResult,
 };
 
@@ -29,6 +29,7 @@ struct RecorderState {
     paused_total: Duration,
     discard_queued_on_pause: bool,
     pause_discard_boundary: Option<usize>,
+    backlog_trim: Option<BacklogTrim>,
     generation: u64,
 }
 
@@ -40,6 +41,7 @@ pub(crate) struct RecorderSnapshot {
     pub paused_total: Duration,
     pub discard_on_pause: bool,
     pub pause_boundary: Option<usize>,
+    pub backlog_trim: Option<BacklogTrim>,
     pub generation: u64,
 }
 
@@ -49,6 +51,7 @@ pub(crate) struct RecorderSnapshot {
 pub struct AudioRecorderControl {
     state: Arc<Mutex<RecorderState>>,
     failed: Arc<AtomicBool>,
+    trimmed_samples: Arc<AtomicU64>,
     pub(crate) notify: Notify,
 }
 
@@ -152,6 +155,38 @@ impl AudioRecorderControl {
         self.notify.notify();
     }
 
+    /// Opt into the consumer-side music backlog trim (see [`BacklogTrim`]).
+    /// Never enable for voice or microphone streams. Configure before the
+    /// first start; changing policy mid-session fails closed.
+    pub fn set_backlog_trim(&self, trim: Option<BacklogTrim>) {
+        let mut state = self.state.lock().unwrap();
+        if state.backlog_trim != trim {
+            if state.has_started {
+                self.failed.store(true, Ordering::Release);
+                state.running = false;
+            } else {
+                state.backlog_trim = trim;
+            }
+            state.generation = state.generation.wrapping_add(1);
+        }
+        drop(state);
+        self.notify.notify();
+    }
+
+    pub fn backlog_trim(&self) -> Option<BacklogTrim> {
+        self.state.lock().unwrap().backlog_trim
+    }
+
+    /// Interleaved samples dropped by the backlog trim. Counted separately
+    /// from ring overflow, gap skips and pause/stop discards.
+    pub fn trimmed_samples(&self) -> u64 {
+        self.trimmed_samples.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_trimmed_samples(&self, samples: usize) {
+        self.trimmed_samples.fetch_add(samples as u64, Ordering::Relaxed);
+    }
+
     pub fn discard_queued_on_pause(&self) -> bool {
         self.state.lock().unwrap().discard_queued_on_pause
     }
@@ -198,6 +233,7 @@ impl AudioRecorderControl {
             paused_total: state.paused_total,
             discard_on_pause: state.discard_queued_on_pause,
             pause_boundary: state.pause_discard_boundary,
+            backlog_trim: state.backlog_trim,
             generation: state.generation,
         }
     }

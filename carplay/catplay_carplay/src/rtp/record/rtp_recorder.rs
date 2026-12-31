@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::VecDeque,
     error::Error,
     num::{NonZeroU32, NonZeroUsize},
@@ -11,7 +12,7 @@ use catplay_util::ModSeq;
 use log::{trace, warn};
 
 use crate::{
-    audio::{AudioRecorderControl, RingBuffer, RingConsumer, RingProducer, codec::AudioEncoder},
+    audio::{AudioRecorderControl, BacklogTrim, RingBuffer, RingConsumer, RingProducer, codec::AudioEncoder},
     msg::StreamType,
     rtp::{RTP_HEADER_SIZE, RTP_PACKET_OVERHEAD_CHACHA, RtpChaChaBuffer, RtpCipher, RtpHeader},
     rtsp_frame::RtspError,
@@ -47,6 +48,30 @@ pub struct RtpRecorder<T: AudioEncoder> {
     empty_buffers: VecDeque<Box<RtpChaChaBuffer>>,
     pending_transmit: VecDeque<EncodedPacket>,
     pause_discard_up_to: Option<usize>,
+
+    /// Interleaved samples per second, for backlog durations.
+    samples_per_sec: u64,
+    /// Encoded packets allowed ahead of the pacer. Bounded in low-latency
+    /// mode so the backlog stays in the PCM ring, where it can be trimmed.
+    max_pending: usize,
+    backlog_trim: Option<BacklogTrim>,
+    /// Start and minimum queued samples of the current observation window.
+    trim_window: Option<(Instant, usize)>,
+    /// Old-timeline packet immediately following the last encoded packet,
+    /// crossfaded into the first packet encoded after a trim.
+    fade_scratch: Vec<T::Sample>,
+    crossfade_pending: bool,
+    trimmed_samples: u64,
+    trim_events: u64,
+}
+
+/// One consumer-side backlog trim, reported outside the control lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BacklogTrimReport {
+    pub trimmed: usize,
+    pub standing: usize,
+    pub total_trimmed: u64,
+    pub events: u64,
 }
 
 enum EncodeStep {
@@ -77,6 +102,8 @@ pub enum RtpRecorderError<T: Error> {
 impl<T: AudioEncoder> RtpRecorder<T> {
     const UDP_QUEUE_SIZE: usize = 16;
     const PACKETS_RING_MULTIPLIER: usize = 50;
+    /// Encode-ahead bound in low-latency mode (at least two packets).
+    const LOW_LATENCY_ENCODE_AHEAD: Duration = Duration::from_millis(20);
 
     pub fn new(
         encoder: T,
@@ -123,6 +150,14 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 empty_buffers,
                 pending_transmit: VecDeque::with_capacity(Self::UDP_QUEUE_SIZE),
                 pause_discard_up_to: None,
+                samples_per_sec: sample_rate.get() as u64 * frame_size_in_samples.get() as u64,
+                max_pending: Self::UDP_QUEUE_SIZE,
+                backlog_trim: None,
+                trim_window: None,
+                fade_scratch: vec![T::Sample::default(); samples_per_packet.get()],
+                crossfade_pending: false,
+                trimmed_samples: 0,
+                trim_events: 0,
             },
             producer,
         )
@@ -154,6 +189,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
             None => {
                 self.pause_discard_up_to = Some(boundary);
                 self.needs_codec_reset |= self.encoder_used;
+                self.reset_trim_state();
                 while let Some(packet) = self.pending_transmit.pop_front() {
                     self.empty_buffers.push_back(packet.buffer);
                 }
@@ -181,6 +217,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         let stat = self.ring.stat();
         let boundary = boundary.max(stat.consumed);
         self.needs_codec_reset |= self.encoder_used;
+        self.reset_trim_state();
         match self.pause_discard_up_to {
             None => {
                 self.pause_discard_up_to = Some(boundary);
@@ -215,6 +252,103 @@ impl<T: AudioEncoder> RtpRecorder<T> {
 
     pub fn latency_ms(&self) -> u64 {
         self.latency_ms
+    }
+
+    /// Ring timeline position written by the producer so far.
+    pub(crate) fn written_boundary(&mut self) -> usize {
+        self.ring.stat().written
+    }
+
+    /// Apply the owner's low-latency policy. The control only accepts it
+    /// before the first start, so this changes at most once per session.
+    pub(crate) fn configure_backlog_trim(&mut self, trim: Option<BacklogTrim>) {
+        if self.backlog_trim == trim {
+            return;
+        }
+        self.backlog_trim = trim;
+        self.max_pending = match trim {
+            None => Self::UDP_QUEUE_SIZE,
+            Some(_) => {
+                let packet_ns = self.samples_per_packet.get() as u128 * 1_000_000_000 / self.samples_per_sec as u128;
+                let ahead = (Self::LOW_LATENCY_ENCODE_AHEAD.as_nanos().div_ceil(packet_ns.max(1))) as usize;
+                ahead.clamp(2, Self::UDP_QUEUE_SIZE)
+            }
+        };
+        self.reset_trim_state();
+    }
+
+    /// Forget the observation window and any pending splice. Called when not
+    /// running and at every pause/stop discard (a discontinuity anyway).
+    pub(crate) fn reset_trim_state(&mut self) {
+        self.trim_window = None;
+        self.crossfade_pending = false;
+    }
+
+    fn duration_samples(&self, duration: Duration) -> usize {
+        let samples = duration.as_nanos() * self.samples_per_sec as u128 / 1_000_000_000;
+        samples.min(usize::MAX as u128) as usize
+    }
+
+    /// Consumer-side music backlog trim on the output ring; never touches the
+    /// producer. Drops the oldest whole packets still in the PCM ring once the
+    /// standing backlog (window minimum of PCM ring plus encoded packets)
+    /// exceeded `high` for a whole `sustain` window, leaving `target`.
+    ///
+    /// The RTP timestamp and pacer schedule are *not* advanced for dropped
+    /// audio: the receiver sees a continuous, real-time paced timeline whose
+    /// content is spliced, so its playout latency falls by the trimmed amount.
+    /// Trims are whole packets (hence whole stereo frames). The first packet
+    /// after the splice is crossfaded from the dropped head packet, so the
+    /// transition is one packet long and the codec needs no reset.
+    pub(crate) fn trim_backlog(&mut self, now: Instant) -> Option<BacklogTrimReport> {
+        let trim = self.backlog_trim?;
+        let packet = self.samples_per_packet.get();
+        let readable = self.ring.stat().readable;
+        let queued = readable + self.pending_transmit.len() * packet;
+        let (start, min) = match self.trim_window {
+            None => {
+                self.trim_window = Some((now, queued));
+                return None;
+            }
+            Some((start, min)) => (start, min.min(queued)),
+        };
+        if now.saturating_duration_since(start) < trim.sustain {
+            self.trim_window = Some((start, min));
+            return None;
+        }
+        self.trim_window = Some((now, queued));
+        if min <= self.duration_samples(trim.high) {
+            return None;
+        }
+        // Keep at least one packet queued so the splice never underruns.
+        let excess = min.saturating_sub(self.duration_samples(trim.target));
+        let dropped = excess.min(readable.saturating_sub(packet)) / packet * packet;
+        if dropped == 0 {
+            return None;
+        }
+        if !self.crossfade_pending {
+            let mut segments = self.ring.iter_segments(packet, false);
+            if let Some(RingSegment::Data(frames)) = segments.next() {
+                if frames.len() == packet {
+                    self.fade_scratch.copy_from_slice(frames);
+                    self.crossfade_pending = true;
+                }
+            }
+            segments.drop_without_commit();
+        }
+        self.ring.read_commit(dropped);
+        self.trimmed_samples += dropped as u64;
+        self.trim_events += 1;
+        Some(BacklogTrimReport {
+            trimmed: dropped,
+            standing: min,
+            total_trimmed: self.trimmed_samples,
+            events: self.trim_events,
+        })
+    }
+
+    pub(crate) fn samples_to_ms(&self, samples: usize) -> u64 {
+        samples as u64 * 1000 / self.samples_per_sec.max(1)
     }
 
     pub fn encode_into(encoder: &mut T, frames: &[T::Sample], payload: &mut [u8]) -> Result<(usize, usize), RtpRecorderError<T::Error>> {
@@ -307,7 +441,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     /// ring atomically with respect to pause/start, but do not run codec, cipher,
     /// logging or sink callbacks under that lock.
     fn reserve_one(&mut self, live_capture: bool) -> EncodeStep {
-        if self.empty_buffers.is_empty() {
+        if self.empty_buffers.is_empty() || self.pending_transmit.len() >= self.max_pending {
             return EncodeStep::Empty;
         }
         let packet_samples = self.samples_per_packet.get();
@@ -385,6 +519,9 @@ impl<T: AudioEncoder> RtpRecorder<T> {
             EncodeStep::Packet => {}
         }
         let ts_jump = (self.samples_per_packet.get() / self.frame_size_in_samples.get()) as u64;
+        if std::mem::take(&mut self.crossfade_pending) {
+            crossfade(&mut self.pcm_scratch, &self.fade_scratch, self.frame_size_in_samples.get());
+        }
         let buffer = self.empty_buffers.front_mut().unwrap();
         self.encoder_used = true;
         let result = Self::prepare_packet(
@@ -513,6 +650,24 @@ impl<T: AudioEncoder> RtpRecorder<T> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Linear per-frame crossfade from `from` into `to`, one weight per frame so
+/// channels stay aligned. Sample formats without a mix rule splice directly.
+fn crossfade<S: 'static>(to: &mut Vec<S>, from: &Vec<S>, frame: usize) {
+    let frames = to.len() / frame.max(1);
+    let den = frames as i64 + 1;
+    if let (Some(to), Some(from)) = ((to as &mut dyn Any).downcast_mut::<Vec<i16>>(), (from as &dyn Any).downcast_ref::<Vec<i16>>()) {
+        for (index, (to, from)) in to.iter_mut().zip(from).enumerate() {
+            let w = (index / frame) as i64 + 1;
+            *to = ((*from as i64 * (den - w) + *to as i64 * w) / den) as i16;
+        }
+    } else if let (Some(to), Some(from)) = ((to as &mut dyn Any).downcast_mut::<Vec<f32>>(), (from as &dyn Any).downcast_ref::<Vec<f32>>()) {
+        for (index, (to, from)) in to.iter_mut().zip(from).enumerate() {
+            let w = ((index / frame) as i64 + 1) as f32 / den as f32;
+            *to = *from * (1.0 - w) + *to * w;
+        }
     }
 }
 
@@ -804,5 +959,168 @@ pub(super) mod tests {
                 .is_none()
         );
         assert_eq!(recorder.pacer.last_end_ts(), Some(previous + 960));
+    }
+
+    // Test recorder: 48 kHz stereo, 960-sample (10 ms) packets, so
+    // 96 samples per ms. Default trim: target 150 ms, high 225 ms, 1 s window.
+    const MS: usize = 96;
+
+    fn trimmed_recorder() -> (RtpRecorder<TestEncoder>, RingProducer<i16>) {
+        let (mut recorder, producer) = recorder();
+        recorder.configure_backlog_trim(Some(BacklogTrim::with_target(Duration::from_millis(150))));
+        (recorder, producer)
+    }
+
+    #[test]
+    fn backlog_trim_is_off_when_disabled_or_below_high() {
+        let start = Instant::now();
+        let (mut recorder, mut producer) = recorder();
+        producer.write(&vec![0; 400 * MS]);
+        for second in 0..4 {
+            assert_eq!(recorder.trim_backlog(start + Duration::from_secs(second)), None);
+        }
+        assert_eq!(recorder.ring.stat().readable, 400 * MS);
+
+        let (mut recorder, mut producer) = trimmed_recorder();
+        producer.write(&vec![0; 220 * MS]);
+        for second in 0..4 {
+            assert_eq!(recorder.trim_backlog(start + Duration::from_secs(second)), None);
+        }
+        assert_eq!(recorder.ring.stat().readable, 220 * MS);
+    }
+
+    #[test]
+    fn backlog_trim_needs_a_sustained_window_not_a_burst() {
+        let start = Instant::now();
+        let (mut recorder, mut producer) = trimmed_recorder();
+        producer.write(&vec![0; 400 * MS]);
+        assert_eq!(recorder.trim_backlog(start), None);
+        // The queue dips below high inside the window: no trim at its end.
+        recorder.ring.read_commit(300 * MS);
+        assert_eq!(recorder.trim_backlog(start + Duration::from_millis(500)), None);
+        producer.write(&vec![0; 300 * MS]);
+        assert_eq!(recorder.trim_backlog(start + Duration::from_secs(1)), None);
+        assert_eq!(recorder.ring.stat().readable, 400 * MS);
+    }
+
+    #[test]
+    fn sustained_backlog_trims_oldest_whole_packets_to_target_once() {
+        let start = Instant::now();
+        let (mut recorder, mut producer) = trimmed_recorder();
+        producer.write(&vec![0; 400 * MS]);
+        assert_eq!(recorder.trim_backlog(start), None);
+        assert_eq!(recorder.trim_backlog(start + Duration::from_millis(500)), None);
+        let report = recorder.trim_backlog(start + Duration::from_secs(1)).unwrap();
+        assert_eq!(report.trimmed, 250 * MS);
+        assert_eq!(report.standing, 400 * MS);
+        assert_eq!((report.total_trimmed, report.events), (250 * MS as u64, 1));
+        // Whole packets, hence whole stereo frames; oldest PCM dropped first.
+        assert_eq!(report.trimmed % 960, 0);
+        assert_eq!(report.trimmed % 2, 0);
+        assert_eq!(recorder.ring.stat().consumed, 250 * MS);
+        assert_eq!(recorder.ring.stat().readable, 150 * MS);
+        // RTP time and sequence are untouched by the splice.
+        assert_eq!(recorder.ts, 0);
+        assert_eq!(recorder.seq, ModSeq(0));
+
+        // Steady state: producer and consumer at the same pace around target.
+        // The standing backlog stays below high, so it never trims again.
+        for tick in 1..=500u64 {
+            producer.write(&vec![0; 960]);
+            recorder.ring.read_commit(960);
+            let now = start + Duration::from_secs(1) + Duration::from_millis(10 * tick);
+            assert_eq!(recorder.trim_backlog(now), None);
+        }
+        assert_eq!(recorder.trim_events, 1);
+    }
+
+    #[test]
+    fn trim_keeps_one_packet_and_bounds_encode_ahead() {
+        let start = Instant::now();
+        let mut trim = BacklogTrim::with_target(Duration::from_millis(20));
+        trim.sustain = Duration::ZERO;
+        let (mut recorder, mut producer) = recorder();
+        recorder.configure_backlog_trim(Some(trim));
+        producer.write(&vec![0; 400 * MS]);
+        recorder.encode_all().unwrap();
+        // Low-latency mode encodes only ~20 ms ahead, so the backlog stays
+        // in the trimmable PCM ring rather than in encoded packets.
+        assert_eq!(recorder.pending_transmit.len(), 2);
+        assert_eq!(recorder.trim_backlog(start), None);
+        let report = recorder.trim_backlog(start).unwrap();
+        // Standing = 380 ms ring + 20 ms encoded; leaves 20 ms (encoded) and
+        // at least one PCM packet.
+        assert_eq!(report.standing, 400 * MS);
+        assert_eq!(recorder.ring.stat().readable, 10 * MS);
+
+        let (mut recorder, mut producer) = super::tests::recorder();
+        producer.write(&vec![0; 400 * MS]);
+        recorder.encode_all().unwrap();
+        assert_eq!(recorder.pending_transmit.len(), 16, "default encode-ahead unchanged");
+    }
+
+    #[test]
+    fn trim_crossfades_one_packet_with_aligned_frames() {
+        let start = Instant::now();
+        let mut trim = BacklogTrim::with_target(Duration::from_millis(20));
+        trim.sustain = Duration::ZERO;
+        let (mut recorder, mut producer) = recorder();
+        recorder.configure_backlog_trim(Some(trim));
+        // Dropped head (+1000) and the kept tail (-1000), 2 kept packets.
+        producer.write(&vec![1000; 38 * 960]);
+        producer.write(&vec![-1000; 2 * 960]);
+        assert_eq!(recorder.trim_backlog(start), None);
+        assert_eq!(recorder.trim_backlog(start).unwrap().trimmed, 38 * 960);
+
+        recorder.encode_all().unwrap();
+        assert_eq!(recorder.pending_transmit.len(), 2);
+        assert_eq!(recorder.pending_transmit[0].meta.first_ts, 0);
+        assert_eq!(recorder.pending_transmit[1].meta.first_ts, 480);
+        // pcm_scratch now holds the second (unfaded) packet.
+        assert!(recorder.pcm_scratch.iter().all(|&sample| sample == -1000));
+
+        let (mut recorder, mut producer) = super::tests::recorder();
+        recorder.configure_backlog_trim(Some(trim));
+        producer.write(&vec![1000; 38 * 960]);
+        producer.write(&vec![-1000; 2 * 960]);
+        recorder.trim_backlog(start);
+        recorder.trim_backlog(start).unwrap();
+        recorder.max_pending = 1;
+        recorder.encode_all().unwrap();
+        let faded = &recorder.pcm_scratch;
+        assert!(faded[0] > 990 && faded[959] < -990, "{} .. {}", faded[0], faded[959]);
+        for frame in faded.chunks(2) {
+            assert_eq!(frame[0], frame[1], "stereo channels share one weight");
+        }
+        assert!(faded.windows(2).all(|pair| pair[1] <= pair[0]), "monotonic fade");
+        assert!(!recorder.crossfade_pending);
+    }
+
+    #[test]
+    fn pause_discard_resets_trim_window_and_pending_crossfade() {
+        let start = Instant::now();
+        let mut trim = BacklogTrim::with_target(Duration::from_millis(20));
+        trim.sustain = Duration::ZERO;
+        let (mut recorder, mut producer) = recorder();
+        recorder.configure_backlog_trim(Some(trim));
+        producer.write(&vec![1; 40 * 960]);
+        recorder.trim_backlog(start);
+        recorder.trim_backlog(start).unwrap();
+        assert!(recorder.crossfade_pending);
+        recorder.discard_paused_queued_audio(true);
+        assert!(!recorder.crossfade_pending);
+        assert!(recorder.trim_window.is_none());
+        assert_eq!(recorder.ring.stat().readable, 0);
+    }
+
+    #[test]
+    fn crossfade_handles_f32_and_leaves_other_formats_spliced() {
+        let mut to = vec![0.0f32; 8];
+        crossfade(&mut to, &vec![1.0f32; 8], 2);
+        assert!((to[0] - 0.8).abs() < 1e-6 && to[0] == to[1]);
+        assert!((to[7] - 0.2).abs() < 1e-6);
+        let mut to = vec![0i32; 4];
+        crossfade(&mut to, &vec![9i32; 4], 2);
+        assert_eq!(to, [0; 4]);
     }
 }

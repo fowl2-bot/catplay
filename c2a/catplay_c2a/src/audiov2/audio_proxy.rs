@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use catplay_carplay::{
-    audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
+    audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription, BacklogTrim},
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef},
     msg::{AudioFormat, AudioType, StreamType},
     rtsp_frame::{RtspError, RtspResult},
@@ -30,6 +30,15 @@ fn rtsp_error_category(err: &RtspError) -> &'static str {
         RtspError::Crypto(_) => "crypto",
         _ => "other",
     }
+}
+
+/// Music-only opt-in: a non-duplex media stream on a main stream
+/// (MainAudio or MainHighAudio). Telephony, speech recognition, alerts,
+/// microphone and alt audio are never trimmed. The environment is read per
+/// stream setup.
+fn music_backlog_trim(stream_type: StreamType, audio_type: AudioType, duplex: bool, trim: Option<BacklogTrim>) -> Option<BacklogTrim> {
+    let main = matches!(stream_type, StreamType::MainAudio | StreamType::MainHighAudio);
+    (main && audio_type == AudioType::Media && !duplex).then_some(trim).flatten()
 }
 
 pub struct AudioProxyUtil;
@@ -136,6 +145,14 @@ impl AudioProxyUtil {
         if stream_type == StreamType::MainHighAudio {
             pcm_latency = Duration::from_millis(75);
         }
+        let backlog_trim = music_backlog_trim(stream_type, audio_type, duplex, BacklogTrim::from_env());
+        info!(
+            "Audio proxy music low latency: stream_type={} audio_type={} enabled={} target_ms={}",
+            stream_type_label(stream_type),
+            audio_type_label(audio_type),
+            backlog_trim.is_some(),
+            backlog_trim.map(|trim| trim.target.as_millis()).unwrap_or(0)
+        );
 
         let guard_fut = car.setup_audio(
             pcm_latency,
@@ -143,7 +160,7 @@ impl AudioProxyUtil {
             pcm_audio_format,
             audio_type,
             mic_player,
-            Box::new(audio_pair.1),
+            Box::new(audio_pair.1.with_backlog_trim(backlog_trim)),
         );
 
         let guard = guard_fut.await.map_err(|err| {
@@ -197,5 +214,23 @@ impl AudioProxyUtil {
             if pending_mic.is_some() { "pending" } else { "none" }
         );
         Ok((Box::new(audio_pair.0), pending_mic))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backlog_trim_is_music_only() {
+        let trim = Some(BacklogTrim::with_target(Duration::from_millis(150)));
+        assert_eq!(music_backlog_trim(StreamType::MainAudio, AudioType::Media, false, trim), trim);
+        assert_eq!(music_backlog_trim(StreamType::MainHighAudio, AudioType::Media, false, trim), trim);
+        assert_eq!(music_backlog_trim(StreamType::MainAudio, AudioType::Media, false, None), None);
+        assert_eq!(music_backlog_trim(StreamType::MainAudio, AudioType::Media, true, trim), None);
+        for voice in [AudioType::Telephony, AudioType::SpeechRecognition, AudioType::Alert, AudioType::Default] {
+            assert_eq!(music_backlog_trim(StreamType::MainAudio, voice, false, trim), None);
+        }
+        assert_eq!(music_backlog_trim(StreamType::AltAudio, AudioType::Media, false, trim), None);
     }
 }

@@ -6,8 +6,8 @@ use std::{
 use crate::audio_pipeline::QueueObservation;
 use catplay_carplay::{
     audio::{
-        AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingConsumer,
-        RingProducer,
+        AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, BacklogTrim,
+        RingConsumer, RingProducer,
     },
     carplay_tx::TeardownGuard,
     msg::StreamType,
@@ -24,6 +24,11 @@ struct ProxyState {
     playing: bool,
     recorder_ready: bool,
     stopped: bool,
+    /// Set once the worker has started the RTP consumer. Before that, queued
+    /// source PCM is the initial prefill and is never treated as stale.
+    recorder_started: bool,
+    /// Unread source PCM discarded at explicit pauses (telemetry/tests).
+    stale_source_discarded: u64,
     timeline_transferred: u64,
     last_telemetry_at: Option<Instant>,
     last_telemetry_ready: Option<bool>,
@@ -36,14 +41,41 @@ struct ProxyShared {
     audio_observer: Option<crate::status::AudioStatusHandle>,
 }
 
+impl ProxyState {
+    /// Pause the RTP consumer at the exact producer boundary. The worker only
+    /// commits to `destination` under this lock, so every queued sample up to
+    /// `written` is stale: the consumer discards it and its encoded packets,
+    /// and keeps only PCM committed after a later resume.
+    ///
+    /// Unread `source` PCM is just as old (typically left behind while the
+    /// output was blocked). Without discarding it here, a resume would
+    /// transfer it past the destination boundary where it looks fresh. Only
+    /// what is readable now is dropped, under the lock, so PCM the player
+    /// writes after this pause (fresh resume data) is kept. Before the first
+    /// start nothing is discarded, so the initial prefill survives.
+    fn pause_recorder(&mut self) {
+        if !self.recorder_started {
+            if let Some(control) = self.control.as_ref() {
+                control.pause();
+            }
+            return;
+        }
+        if let Some(source) = self.source.as_mut() {
+            let stale = source.stat().readable;
+            source.read_commit(stale);
+            self.stale_source_discarded += stale as u64;
+        }
+        let (Some(control), Some(destination)) = (self.control.as_ref(), self.destination.as_mut()) else { return; };
+        control.pause_at_boundary(destination.stat().written);
+    }
+}
+
 impl ProxyShared {
     fn stop(&self, reason: &'static str) {
         let mut state = self.state.lock().unwrap();
         if state.stopped { return; }
         state.stopped = true;
-        if let Some(control) = state.control.as_ref() {
-            control.pause();
-        }
+        state.pause_recorder();
         state.source = None;
         state.destination = None;
         drop(state);
@@ -56,8 +88,10 @@ impl ProxyShared {
         self.wake.notify_one();
     }
 
-    /// No user callbacks run under this lock. The worker exclusively accesses
-    /// both ring endpoints; lifecycle callbacks only update state and wake it.
+    /// No user callbacks run under this lock. Ring endpoints are only touched
+    /// under it: the worker transfers, and explicit pauses discard stale PCM
+    /// (see `pause_recorder`); otherwise lifecycle callbacks only update state
+    /// and wake the worker.
     fn synchronize(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -70,6 +104,7 @@ impl ProxyShared {
                 control,
                 playing,
                 recorder_ready,
+                recorder_started,
                 ..
             } = &mut *state;
             let mut observation = None;
@@ -83,12 +118,15 @@ impl ProxyShared {
                 // Read only atomic queue head/capacity values. No media bytes.
                 let before = source.stat();
                 if ready {
+                    // Start before committing: a discard-on-pause consumer
+                    // treats PCM queued while paused as stale.
+                    if !control.is_running() {
+                        control.start();
+                        *recorder_started = true;
+                    }
                     transferred = destination.transfer_from(source);
                     if transferred > 0 {
                         control.added_data_to_ring();
-                    }
-                    if !control.is_running() {
-                        control.start();
                     }
                 }
                 let from = source.stat();
@@ -226,6 +264,7 @@ impl PcmProxyPlayer {
             PcmProxyRecorder {
                 shared,
                 guard: Default::default(),
+                backlog_trim: None,
             },
         )
     }
@@ -259,9 +298,7 @@ impl AudioPlayer for PcmProxyPlayer {
             AudioPlayerEvent::Start => state.playing = true,
             AudioPlayerEvent::Pause => {
                 state.playing = false;
-                if let Some(control) = state.control.as_ref() {
-                    control.pause();
-                }
+                state.pause_recorder();
             }
             AudioPlayerEvent::Anchor | AudioPlayerEvent::AddedDataToRing => {}
             AudioPlayerEvent::Stop => unreachable!(),
@@ -295,6 +332,16 @@ impl Drop for PcmProxyPlayer {
 pub struct PcmProxyRecorder {
     shared: Arc<ProxyShared>,
     pub guard: Arc<Mutex<Option<TeardownGuard<StreamType>>>>,
+    backlog_trim: Option<BacklogTrim>,
+}
+
+impl PcmProxyRecorder {
+    /// Opt this output into the RTP consumer's music backlog trim. Only for
+    /// music; never for voice or microphone pairs.
+    pub(crate) fn with_backlog_trim(mut self, trim: Option<BacklogTrim>) -> Self {
+        self.backlog_trim = trim;
+        self
+    }
 }
 
 impl AudioRecorder for PcmProxyRecorder {
@@ -305,6 +352,10 @@ impl AudioRecorder for PcmProxyRecorder {
         if state.stopped || state.destination.is_some() {
             return Err(RtspError::DisconnectNow);
         }
+        // Configure before the worker can start the control: flush, revoke
+        // and stop discard queued PCM at the consumer (see pause_recorder).
+        control.set_discard_queued_on_pause(true);
+        control.set_backlog_trim(self.backlog_trim);
         state.destination = Some(ring);
         state.control = Some(control);
         drop(state);
@@ -329,9 +380,7 @@ impl AudioRecorder for PcmProxyRecorder {
             AudioRecorderEvent::Pause => {
                 info!("audio recorder event: recorder_ready=false reason=recorder_pause");
                 state.recorder_ready = false;
-                if let Some(control) = state.control.as_ref() {
-                    control.pause();
-                }
+                state.pause_recorder();
             }
             AudioRecorderEvent::DrainedDataFromRing => {}
             AudioRecorderEvent::Stop => unreachable!(),
@@ -524,13 +573,65 @@ mod tests {
         assert_eq!(input.stat().consumed, total);
     }
 
+    fn drain(output: &mut RingConsumer<i16>) -> Vec<i16> {
+        let mut data = vec![0; output.stat().readable];
+        output.read(&mut data).unwrap();
+        data
+    }
+
     #[tokio::test]
-    async fn pause_retains_rings_resume_refills_and_stop_is_terminal() {
+    async fn pause_discards_stale_source_resume_keeps_fresh_pcm_and_stop_is_terminal() {
         let (mut player, mut recorder) = PcmProxyPlayer::pair();
         let (mut input, source) = RingBuffer::spsc(8192);
         let (mut destination, mut output) = RingBuffer::spsc(8);
         let capacity = destination.capacity();
+        // The output is blocked: one destination of old PCM, one more unread
+        // in the source.
         input.write(&vec![1; capacity * 2]);
+        let control = AudioRecorderControl::default();
+        player.init(source, format()).unwrap();
+        recorder
+            .init(destination, format(), control.clone())
+            .unwrap();
+        assert!(control.discard_queued_on_pause());
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+        wait_for(|| input.stat().consumed == capacity).await;
+
+        player.on_event(AudioPlayerEvent::Pause);
+        assert!(!control.is_running());
+        // Old unread source PCM is dropped at the pause, not kept for resume.
+        assert_eq!(input.stat().consumed, capacity * 2);
+        assert_eq!(input.stat().readable, 0);
+        assert_eq!(player.shared.state.lock().unwrap().stale_source_discarded, capacity as u64);
+        // The RTP consumer discards the destination up to the pause boundary.
+        assert_eq!(drain(&mut output), vec![1; capacity]);
+        recorder.on_event(AudioRecorderEvent::DrainedDataFromRing);
+        // Fresh PCM written after the pause (resume prefill) is preserved.
+        input.write(&vec![2; capacity]);
+        assert!(player.shared.synchronize());
+        assert_eq!(input.stat().consumed, capacity * 2, "paused proxy must not transfer");
+        player.on_event(AudioPlayerEvent::Start);
+        wait_for(|| input.stat().consumed == capacity * 3 && control.is_running()).await;
+        assert_eq!(drain(&mut output), vec![2; capacity]);
+
+        player.on_event(AudioPlayerEvent::Stop);
+        assert!(!control.is_running());
+        assert!(!control.is_failed(), "boundary pause must not fail a discard-enabled control");
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+        assert!(!player.shared.synchronize());
+        assert!(!control.is_running());
+        assert_eq!(output.stat().readable, 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_output_pause_leaves_no_stale_source() {
+        let (mut player, mut recorder) = PcmProxyPlayer::pair();
+        let (mut input, source) = RingBuffer::spsc(8192);
+        let (mut destination, mut output) = RingBuffer::spsc(8);
+        let capacity = destination.capacity();
+        input.write(&vec![1; capacity * 3]);
         let control = AudioRecorderControl::default();
         player.init(source, format()).unwrap();
         recorder
@@ -540,22 +641,44 @@ mod tests {
         recorder.on_event(AudioRecorderEvent::Start);
         wait_for(|| input.stat().consumed == capacity).await;
 
+        // The car side pauses its recorder while the output is still full.
+        recorder.on_event(AudioRecorderEvent::Pause);
+        assert!(!control.is_running());
+        assert_eq!(input.stat().readable, 0);
+        assert_eq!(drain(&mut output), vec![1; capacity]);
+        // The player keeps producing while the output is blocked; that PCM
+        // is newer than the pause and is what the resumed stream carries.
+        input.write(&vec![3; capacity]);
+        recorder.on_event(AudioRecorderEvent::Start);
+        wait_for(|| input.stat().consumed == capacity * 4 && control.is_running()).await;
+        assert_eq!(drain(&mut output), vec![3; capacity]);
+        assert!(!control.is_failed());
+    }
+
+    #[tokio::test]
+    async fn initial_prefill_is_not_treated_as_stale() {
+        let (mut player, mut recorder) = PcmProxyPlayer::pair();
+        let (mut input, source) = RingBuffer::spsc(8192);
+        let (mut destination, mut output) = RingBuffer::spsc(8);
+        let capacity = destination.capacity();
+        input.write(&vec![5; capacity]);
+        let control = AudioRecorderControl::default();
+        player.init(source, format()).unwrap();
+        recorder
+            .init(destination, format(), control.clone())
+            .unwrap();
+        // Pauses before the first start (setup ordering) keep the prefill.
         player.on_event(AudioPlayerEvent::Pause);
-        assert!(!control.is_running());
-        output.read_commit(capacity);
-        recorder.on_event(AudioRecorderEvent::DrainedDataFromRing);
-        // Explicitly process the same state to verify pause independently of scheduling.
+        recorder.on_event(AudioRecorderEvent::Pause);
         assert!(player.shared.synchronize());
-        assert_eq!(input.stat().consumed, capacity);
-        player.on_event(AudioPlayerEvent::Start);
-        wait_for(|| input.stat().consumed == capacity * 2 && control.is_running()).await;
-        player.on_event(AudioPlayerEvent::Stop);
-        assert!(!control.is_running());
+        assert_eq!(input.stat().readable, capacity);
+        assert_eq!(output.stat().readable, 0, "nothing is committed before start");
         player.on_event(AudioPlayerEvent::Start);
         recorder.on_event(AudioRecorderEvent::Start);
-        assert!(!player.shared.synchronize());
-        assert!(!control.is_running());
-        assert_eq!(output.stat().readable, capacity);
+        wait_for(|| input.stat().consumed == capacity && control.is_running()).await;
+        assert_eq!(drain(&mut output), vec![5; capacity]);
+        assert_eq!(player.shared.state.lock().unwrap().stale_source_discarded, 0);
+        assert!(!control.is_failed());
     }
 }
 
