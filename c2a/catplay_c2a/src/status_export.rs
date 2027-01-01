@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use catplay_carplay::now_playing::MAX_JSON_BYTES;
+
+use crate::now_playing_source::NowPlayingHub;
 use crate::status::{Freshness, StatusEncodeError, StatusReader};
 
 pub const STATUS_FILENAME: &str = "status-v1.json";
@@ -24,6 +27,8 @@ pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
 pub const AUDIO_FILENAME: &str = "audio-v1.json";
 pub const AUDIO_PIPELINE_FILENAME: &str = "audio-pipeline-v1.json";
 pub const SYSTEM_FILENAME: &str = "system-v1.json";
+/// Written only while `CATPLAY_NOW_PLAYING=1` supplies metadata. Holds private track text.
+pub const NOW_PLAYING_FILENAME: &str = "now-playing-v1.json";
 pub const MAX_AUDIO_BYTES: usize = 4096;
 pub const MAX_SYSTEM_BYTES: usize = 2048;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
@@ -303,12 +308,32 @@ impl SystemFileExporter {
     }
 }
 
+/// Exports the current track, or removes the file when nothing is known.
+struct NowPlayingFileExporter {
+    hub: NowPlayingHub,
+    dir: PathBuf,
+}
+
+impl NowPlayingFileExporter {
+    fn publish_once(&self) -> Result<(), StatusExportError> {
+        let snapshot = self.hub.snapshot();
+        if snapshot == Default::default() {
+            return invalidate(&self.dir, NOW_PLAYING_FILENAME);
+        }
+        let body = snapshot
+            .to_json()
+            .map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        publish_bytes(&self.dir, NOW_PLAYING_FILENAME, body.as_bytes(), MAX_JSON_BYTES).map(drop)
+    }
+}
+
 /// An EXPLICIT opt-in, cooperative publisher run by the existing engine
 /// reconcile loop. No background thread, listener or directory creation.
 /// The file lock prevents overlapping publisher processes from clobbering
 /// each other's private snapshots. The lock inode deliberately remains in
 /// the trusted directory after shutdown; unlinking could split the lock.
 pub struct RuntimeSnapshotPublisher {
+    now_playing: NowPlayingFileExporter,
     status: StatusFileExporter,
     events: EventsFileExporter,
     headunit: HeadUnitFileExporter,
@@ -339,6 +364,10 @@ impl RuntimeSnapshotPublisher {
             return Err(StatusExportError::ConcurrentProducer);
         }
         let publisher = Self {
+            now_playing: NowPlayingFileExporter {
+                hub: NowPlayingHub::shared(),
+                dir: dir.to_path_buf(),
+            },
             status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             headunit: HeadUnitFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
@@ -362,6 +391,7 @@ impl RuntimeSnapshotPublisher {
         invalidate(&self.audio.dir, AUDIO_FILENAME)?;
         invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME)?;
         self.system.invalidate()?;
+        invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME)?;
         Ok(())
     }
 
@@ -404,6 +434,10 @@ impl RuntimeSnapshotPublisher {
         if let Err(err) = self.system.publish_once() {
             let _ = self.system.invalidate();
             log::warn!("CatPlay private system diagnostics export unavailable: {err}");
+        }
+        if let Err(err) = self.now_playing.publish_once() {
+            let _ = invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME);
+            log::warn!("CatPlay private now-playing export unavailable: {err}");
         }
         true
     }
@@ -986,5 +1020,53 @@ mod tests {
         }
         assert!(publisher.tick(now));
         assert!(!system.exists(), "failed system export must invalidate old file");
+    }
+}
+
+#[cfg(test)]
+mod now_playing_export_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use catplay_carplay::now_playing::NowPlayingStore;
+    use catplay_csm::msg::{NowPlayingUpdate, NowPlayingUpdateMediaItemAttributes};
+
+    use super::*;
+
+    #[test]
+    fn file_exists_only_while_metadata_is_known() {
+        let dir = std::env::temp_dir().join(format!("catplay-now-playing-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let hub = NowPlayingHub::default();
+        let exporter = NowPlayingFileExporter {
+            hub: hub.clone(),
+            dir: dir.clone(),
+        };
+        let file = dir.join(NOW_PLAYING_FILENAME);
+
+        exporter.publish_once().unwrap();
+        assert!(!file.exists());
+
+        let store = NowPlayingStore::new();
+        hub.attach(store.reader());
+        store.apply(&NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_title: Some("synthetic".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        exporter.publish_once().unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("\"title\":\"synthetic\"")
+        );
+
+        store.clear();
+        exporter.publish_once().unwrap();
+        assert!(!file.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
