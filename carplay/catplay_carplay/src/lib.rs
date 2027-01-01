@@ -7,6 +7,7 @@ pub mod ctrl;
 pub mod device_time;
 pub mod events;
 pub mod keep_alive;
+pub mod location_nmea;
 pub mod modes;
 pub mod msg;
 pub mod now_playing;
