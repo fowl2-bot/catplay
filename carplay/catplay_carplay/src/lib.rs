@@ -18,6 +18,7 @@ mod persist_file;
 pub mod phone_control;
 pub mod phone_priority;
 pub mod power_status;
+pub mod route_guidance;
 pub mod rtp;
 pub mod rtsp_frame;
 pub mod rtsp_session;
