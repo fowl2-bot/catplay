@@ -38,7 +38,8 @@ Merged on `main` since `360ccf28`:
   fields have not been checked against real car captures.
 - On-screen split-screen layout designer behind `CATPLAY_LAYOUT_DESIGNER=1`
   (and `CATPLAY_NATIVE_DASHBOARD=1`) (#1164, PR #1002, `a1003f43`). Apply is
-  in memory only and does not change the video.
+  in memory only and does not change the video. #1171 later saves it to the
+  loaded config file.
 
 Merged on `main` between `a75c8c5d` and `360ccf28` (main items):
 

@@ -13,13 +13,20 @@ use super::{
     phones::{Ctx, Outcome, Picker, PhonesView},
     presentation::{DETAIL, PhoneState, Status, View},
 };
-use crate::phone_picker::{PhoneAction, Snapshot};
+use crate::{
+    layout_config,
+    phone_picker::{PhoneAction, Snapshot},
+};
 use catplay_carplay::msg::{Display, DisplayFeature, HidDevice, PrimaryInputDevice, StreamType};
 use catplay_fb::{
     layout_designer::{Outcome as DesignerOutcome, Preset},
     split_screen::SplitConfig,
 };
-use std::time::{Duration, Instant};
+use log::warn;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// Pairing buttons in the 1000x1000 normalized layout. At 800x480 each is
 /// 336x125 px. Cancel is left, Pair is right.
@@ -213,8 +220,12 @@ pub struct Controller {
     phones: Option<Snapshot>,
     /// Opt-in: offer the layout designer on the idle About page.
     layout_designer: bool,
-    /// Last applied layout. Held in memory only; no video path reads it.
+    /// Last applied layout. No video path reads it.
     layout: SplitConfig,
+    /// Where Apply saves the layout. `None` keeps it in memory only.
+    layout_config: Option<PathBuf>,
+    /// Why the last Apply was not saved, shown on the About page.
+    layout_error: Option<&'static str>,
     applied_layout: Option<SplitConfig>,
 }
 struct Active {
@@ -414,12 +425,20 @@ impl Controller {
             phones: None,
             layout_designer: false,
             layout: SplitConfig::default(),
+            layout_config: None,
+            layout_error: None,
             applied_layout: None,
         })
     }
 
     pub fn enable_layout_designer(&mut self) {
         self.layout_designer = true;
+    }
+
+    /// Start from the layout in `path` and save each Apply there.
+    pub fn set_layout_config(&mut self, path: PathBuf) {
+        self.layout = layout_config::load(&path).unwrap_or_default();
+        self.layout_config = Some(path);
     }
 
     /// The designer screen to draw, if it is open.
@@ -887,7 +906,10 @@ impl Controller {
         let (page, focus) = active.menu.view();
         let status = Status {
             phones_available: self.phones.is_some(),
-            layout_designer: self.layout_designer.then(|| Preset::of(self.layout.mode).name()),
+            layout_designer: self.layout_designer.then(|| {
+                self.layout_error
+                    .unwrap_or(Preset::of(self.layout.mode).name())
+            }),
             ..self.status
         };
         let focus = if page == super::menu::Page::Connections && status.phones_available {
@@ -1177,6 +1199,15 @@ impl Controller {
         if let DesignerOutcome::Applied(config) = outcome {
             self.layout = config;
             self.applied_layout = Some(config);
+            let display = (self.width, self.height);
+            let saved = self
+                .layout_config
+                .as_deref()
+                .map(|path| layout_config::save(path, config, display));
+            self.layout_error = saved.and_then(Result::err).map(|err| {
+                warn!("Layout not saved: {err}");
+                err.status()
+            });
         }
         // Back to the About page, which has to be seen again before it acts.
         a.designer = None;
@@ -2345,5 +2376,97 @@ mod layout_designer_tests {
         r.c.activate_session();
         assert!(r.c.designer_view().is_none());
         assert!(r.c.view().is_none());
+    }
+
+    /// A config file in a directory of its own, removed on drop.
+    struct Config(PathBuf);
+    impl Config {
+        const BODY: &str = "# keep\n[split_screen]\nsplit_mode = \"off\" # mine\n";
+
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("catplay-designer-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("catplay.conf");
+            std::fs::write(&path, Self::BODY).unwrap();
+            Self(path)
+        }
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap()
+        }
+        fn rig(&self) -> Rig {
+            let mut r = Rig::new(false, true);
+            r.c.set_layout_config(self.0.clone());
+            r.to_about();
+            r
+        }
+    }
+    impl Drop for Config {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn open_and_choose(r: &mut Rig, buttons: &[usize]) {
+        r.press();
+        r.present();
+        for &button in buttons {
+            r.choose(button);
+        }
+        assert!(r.c.designer_view().is_none());
+        r.present();
+    }
+
+    #[test]
+    fn apply_is_saved_and_a_new_controller_starts_from_it() {
+        let config = Config::new("apply");
+        let mut r = config.rig();
+        open_and_choose(&mut r, &[WIDGETS_RIGHT, SMALLER, APPLY]);
+        assert_eq!(r.designer_row(), Some("Widgets right"));
+        let applied = r.c.take_applied_layout().unwrap();
+        assert_eq!(layout_config::load(&config.0), Some(applied));
+        assert!(config.text().starts_with("# keep\n[split_screen]\n"));
+        assert!(config.text().contains("split_mode = \"side\" # mine\n"));
+
+        let mut r = config.rig();
+        assert_eq!(r.designer_row(), Some("Widgets right"));
+        r.press();
+        r.present();
+        assert_eq!(r.c.designer_view().unwrap().layout.carplay_rect().width, 584);
+    }
+
+    #[test]
+    fn cancel_and_back_write_nothing() {
+        let config = Config::new("cancel");
+        let mut r = config.rig();
+        open_and_choose(&mut r, &[WIDGETS_RIGHT, CANCEL]);
+        r.press();
+        r.present();
+        r.choose(WIDGETS_LEFT);
+        r.c.deactivate();
+        assert_eq!(config.text(), Config::BODY);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_and_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = Config::new("failed");
+        std::fs::set_permissions(&config.0, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let mut r = config.rig();
+        open_and_choose(&mut r, &[WIDGETS_RIGHT, APPLY]);
+        assert_eq!(r.designer_row(), Some("Not saved: read-only"));
+        // The session still uses the layout.
+        assert!(r.c.take_applied_layout().is_some());
+        assert_eq!(config.text(), Config::BODY);
+
+        std::fs::remove_file(&config.0).unwrap();
+        open_and_choose(&mut r, &[WIDGETS_LEFT, APPLY]);
+        assert_eq!(r.designer_row(), Some("Not saved: no config"));
+        assert!(!config.0.exists());
+
+        // The next successful save clears the message.
+        std::fs::write(&config.0, Config::BODY).unwrap();
+        open_and_choose(&mut r, &[WIDGETS_RIGHT, APPLY]);
+        assert_eq!(r.designer_row(), Some("Widgets right"));
     }
 }

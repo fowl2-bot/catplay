@@ -46,7 +46,10 @@ fn snapshot_opt_in(value: Option<&str>) -> Result<bool, &'static str> {
 
 impl Main {
     pub async fn start() -> Result<Main, Box<dyn Error>> {
-        let config = parse_config("./c2a.toml".into()).or(parse_config("/etc/catplay/catplay.conf".into()))?;
+        let local = parse_config("./c2a.toml".into()).map(|config| (config, "./c2a.toml"));
+        let packaged = parse_config("/etc/catplay/catplay.conf".into()).map(|config| (config, "/etc/catplay/catplay.conf"));
+        let (config, source) = local.or(packaged)?;
+        crate::layout_config::set_source(std::path::Path::new(source));
 
         // Validate explicit opt-in before any hardware manager start.
         let requested = match std::env::var("CATPLAY_PRIVATE_SNAPSHOT_EXPORT") {

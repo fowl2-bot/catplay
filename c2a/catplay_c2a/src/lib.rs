@@ -38,6 +38,7 @@ pub mod input_tester;
 /// Source model for the split-screen media card. Fed over wireless CarPlay when `CATPLAY_NOW_PLAYING=1`.
 pub use catplay_carplay::now_playing;
 pub mod proxy_rpc;
+pub mod layout_config;
 pub mod split_screen;
 pub mod status;
 pub mod status_export;

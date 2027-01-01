@@ -436,6 +436,9 @@ impl CarManager {
                     // The single opt-in for experimental layout features, default off.
                     if std::env::var("CATPLAY_LAYOUT_DESIGNER").as_deref() == Ok("1") {
                         dashboard.enable_layout_designer();
+                        if let Some(path) = crate::layout_config::source() {
+                            dashboard.set_layout_config(path.to_owned());
+                        }
                     }
                     overlay.set_dashboard(Some(dashboard));
                     overlay.set_phone_bridge(crate::phone_picker::PhoneBridge::shared());
