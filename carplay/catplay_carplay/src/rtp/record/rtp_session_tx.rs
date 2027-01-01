@@ -238,7 +238,8 @@ impl<E: AudioEncoder> Drop for RtpSessionTx<E> {
 mod tests {
     use super::super::rtp_recorder::tests::{TestEncoder, recorder};
     use super::*;
-    use crate::audio::{AudioRecorder, AudioStreamBasicDescription, RingProducer};
+    use crate::audio::{AudioRecorder, AudioStreamBasicDescription, BacklogTrim, RingProducer};
+    use crate::rtp::RTP_HEADER_SIZE;
     use std::{
         cell::{Cell, RefCell},
         sync::{Arc, Mutex},
@@ -865,5 +866,163 @@ mod tests {
             capture.lock().unwrap().events,
             [AudioRecorderEvent::Start, AudioRecorderEvent::DrainedDataFromRing]
         );
+    }
+
+    // Records the first sample of every encoded packet so tests can see the
+    // handoff ramp and tell stale from fresh PCM on the wire.
+    #[derive(Clone, Default)]
+    struct FirstSampleEncoder(Arc<Mutex<Vec<i16>>>);
+
+    impl AudioEncoder for FirstSampleEncoder {
+        type Error = std::convert::Infallible;
+        type Sample = i16;
+
+        fn input_type(&self) -> AudioStreamBasicDescription { AudioStreamBasicDescription::fill_pcm(44_100, 16, 16, 2, false) }
+        fn output_type(&self) -> AudioStreamBasicDescription { self.input_type() }
+        fn reset_after_discontinuity(&mut self) -> Result<bool, Self::Error> { Ok(true) }
+
+        fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
+            self.0.lock().unwrap().push(samples[0]);
+            output[..2].copy_from_slice(&samples[samples.len() / 2].to_le_bytes());
+            Ok((2, samples.len()))
+        }
+    }
+
+    const PCM_PACKET: usize = 704;
+
+    fn adaptive_policy() -> BacklogTrim {
+        BacklogTrim::with_adaptive(
+            Duration::from_millis(100),
+            crate::audio::AdaptiveBounds { min: Duration::from_millis(60), max: Duration::from_millis(400) },
+        )
+    }
+
+    fn adaptive_session() -> (RtpSessionTx<FirstSampleEncoder>, Arc<Mutex<Capture>>, Peer, AudioRecorderControl, Arc<Mutex<Vec<i16>>>) {
+        let encoder = FirstSampleEncoder::default();
+        let firsts = encoder.0.clone();
+        let (mut session, capture, peer) = session(encoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.set_backlog_trim(Some(adaptive_policy()));
+        (session, capture, peer, control, firsts)
+    }
+
+    fn write(capture: &Arc<Mutex<Capture>>, control: &AudioRecorderControl, value: i16, samples: usize) -> usize {
+        let mut capture = capture.lock().unwrap();
+        let ring = capture.ring.as_mut().unwrap();
+        ring.write(&vec![value; samples]);
+        let written = ring.stat().written;
+        drop(capture);
+        control.added_data_to_ring();
+        written
+    }
+
+    /// Music is paced in real time: keep reconciling until `count` packets
+    /// went out (bounded, so a stuck pacer fails the test).
+    fn reconcile_until_sent(session: &mut RtpSessionTx<FirstSampleEncoder>, peer: &Peer, count: usize) {
+        for _ in 0..100 {
+            session.reconcile(Some(peer)).unwrap();
+            if peer.sent.get() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("sent {} of {count}", peer.sent.get());
+    }
+
+    #[tokio::test]
+    async fn rapid_call_to_media_handoff_ramps_fresh_media_and_drops_stale() {
+        let (mut session, capture, peer, control, firsts) = adaptive_session();
+        control.start();
+        write(&capture, &control, 5000, PCM_PACKET);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(peer.sent.get(), 1);
+        assert_eq!(*firsts.lock().unwrap(), [5000], "first media is not an interruption");
+
+        // A call interrupts: media queued behind the pause boundary is stale.
+        let boundary = write(&capture, &control, 7000, 3 * PCM_PACKET);
+        control.pause_at_boundary(boundary);
+        // Rapid handoff back to media with no reconcile while paused.
+        control.start();
+        write(&capture, &control, 1000, 2 * PCM_PACKET);
+        reconcile_until_sent(&mut session, &peer, 3);
+        let firsts = firsts.lock().unwrap().clone();
+        assert_eq!(firsts, [5000, 0, 1000], "ramp once from silence; no stale 7000 packet");
+        let packets = peer.packets.borrow();
+        let mid = |packet: &Vec<u8>| i16::from_le_bytes([packet[RTP_HEADER_SIZE], packet[RTP_HEADER_SIZE + 1]]);
+        // 5 ms at 44.1 kHz is 220 frames: frame 176 of the 352-frame packet
+        // is still ramping, the next packet is untouched.
+        assert_eq!(mid(&packets[1]), 800);
+        assert_eq!(mid(&packets[2]), 1000, "ramp stays bounded inside the first packet");
+        assert_eq!(session.recorder.as_mut().unwrap().adaptive_target(), Some(Duration::from_millis(100)));
+        assert_eq!(control.trimmed_samples(), 0);
+    }
+
+    #[tokio::test]
+    async fn pause_restart_race_is_not_starvation_and_late_reconfigure_fails_closed() {
+        let (mut session, capture, peer, control, _firsts) = adaptive_session();
+        control.start();
+        for _ in 0..3 {
+            write(&capture, &control, 1, PCM_PACKET);
+            session.reconcile(Some(&peer)).unwrap();
+        }
+        // The output drained while running; an ordinary pause follows.
+        let boundary = capture.lock().unwrap().ring.as_mut().unwrap().stat().written;
+        control.pause_at_boundary(boundary);
+        session.reconcile(Some(&peer)).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        control.start();
+        write(&capture, &control, 1, PCM_PACKET);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(session.recorder.as_mut().unwrap().adaptive_target(), Some(Duration::from_millis(100)));
+
+        // Reconfiguring after start fails the session closed; nothing more is sent.
+        let sent = peer.sent.get();
+        control.set_backlog_trim(Some(BacklogTrim::with_target(Duration::from_millis(80))));
+        write(&capture, &control, 1, PCM_PACKET);
+        assert!(session.reconcile(Some(&peer)).is_err());
+        assert_eq!(peer.sent.get(), sent);
+        assert_eq!(control.backlog_trim(), Some(adaptive_policy()));
+    }
+
+    #[tokio::test]
+    async fn real_running_starvation_raises_target_through_session() {
+        let (mut session, capture, peer, control, _firsts) = adaptive_session();
+        control.start();
+        write(&capture, &control, 1, PCM_PACKET);
+        reconcile_until_sent(&mut session, &peer, 1);
+        // The source starves while running: the next 8 ms packet arrives
+        // about 50 ms later, so it goes out >= 42 ms past its deadline.
+        std::thread::sleep(Duration::from_millis(50));
+        write(&capture, &control, 1, PCM_PACKET);
+        reconcile_until_sent(&mut session, &peer, 2);
+        // The owner observes the measured lateness on its next pass.
+        write(&capture, &control, 1, PCM_PACKET);
+        session.reconcile(Some(&peer)).unwrap();
+        let target = session.recorder.as_mut().unwrap().adaptive_target().unwrap();
+        // Raised by the measured gap, at most doubled.
+        assert!(target >= Duration::from_millis(140) && target <= Duration::from_millis(200), "{target:?}");
+    }
+
+    #[tokio::test]
+    async fn fixed_mode_session_has_no_adaptive_state_or_ramp() {
+        let encoder = FirstSampleEncoder::default();
+        let firsts = encoder.0.clone();
+        let (mut session, capture, peer) = session(encoder);
+        session.on_connect("127.0.0.1:1234".parse().unwrap(), &peer).unwrap();
+        let control = capture.lock().unwrap().control.as_ref().unwrap().clone();
+        control.set_discard_queued_on_pause(true);
+        control.set_backlog_trim(Some(BacklogTrim::with_target(Duration::from_millis(100))));
+        control.start();
+        write(&capture, &control, 3000, PCM_PACKET);
+        session.reconcile(Some(&peer)).unwrap();
+        let boundary = write(&capture, &control, 7000, PCM_PACKET);
+        control.pause_at_boundary(boundary);
+        control.start();
+        write(&capture, &control, 1000, PCM_PACKET);
+        session.reconcile(Some(&peer)).unwrap();
+        assert_eq!(*firsts.lock().unwrap(), [3000, 1000]);
+        assert_eq!(session.recorder.as_mut().unwrap().adaptive_target(), None);
     }
 }

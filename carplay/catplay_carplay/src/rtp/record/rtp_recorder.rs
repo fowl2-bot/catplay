@@ -63,6 +63,26 @@ pub struct RtpRecorder<T: AudioEncoder> {
     crossfade_pending: bool,
     trimmed_samples: u64,
     trim_events: u64,
+    adaptive: AdaptiveState,
+    /// Fade in the first fresh packet after an interruption (adaptive only).
+    ramp_pending: bool,
+}
+
+/// Runtime state of the adaptive queue target. Reset on every pause/stop so
+/// an ordinary pause is never mistaken for starvation.
+#[derive(Debug, Default)]
+struct AdaptiveState {
+    /// Current target; `None` until adaptive mode is configured.
+    target: Option<Duration>,
+    /// Pacer lateness of the last sent packet. Kept across pauses because
+    /// the pacer timeline is, so only new lateness counts.
+    lateness: Duration,
+    /// Largest lateness growth since the last adaptation.
+    late_by: Option<Duration>,
+    /// Last increase, decrease or reset; the stable period counts from here.
+    last_change: Option<Instant>,
+    increases: u64,
+    decreases: u64,
 }
 
 /// One consumer-side backlog trim, reported outside the control lock.
@@ -104,6 +124,15 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     const PACKETS_RING_MULTIPLIER: usize = 50;
     /// Encode-ahead bound in low-latency mode (at least two packets).
     const LOW_LATENCY_ENCODE_AHEAD: Duration = Duration::from_millis(20);
+    /// Smallest empty interval that counts as jitter (at least two packets).
+    const ADAPTIVE_MIN_GAP: Duration = Duration::from_millis(20);
+    /// An empty interval at least this long is an idle source, not starvation.
+    const ADAPTIVE_IDLE_GAP: Duration = Duration::from_secs(2);
+    /// Stable playback required before each slow decrease.
+    const ADAPTIVE_STABLE: Duration = Duration::from_secs(10);
+    const ADAPTIVE_DECREASE: Duration = Duration::from_millis(10);
+    /// Fade-in length after an interruption; never longer than one packet.
+    const HANDOFF_RAMP: Duration = Duration::from_millis(5);
 
     pub fn new(
         encoder: T,
@@ -158,6 +187,8 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 crossfade_pending: false,
                 trimmed_samples: 0,
                 trim_events: 0,
+                adaptive: AdaptiveState::default(),
+                ramp_pending: false,
             },
             producer,
         )
@@ -190,6 +221,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 self.pause_discard_up_to = Some(boundary);
                 self.needs_codec_reset |= self.encoder_used;
                 self.reset_trim_state();
+                self.ramp_pending = self.adaptive.target.is_some();
                 while let Some(packet) = self.pending_transmit.pop_front() {
                     self.empty_buffers.push_back(packet.buffer);
                 }
@@ -218,6 +250,7 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         let boundary = boundary.max(stat.consumed);
         self.needs_codec_reset |= self.encoder_used;
         self.reset_trim_state();
+        self.ramp_pending = self.adaptive.target.is_some();
         match self.pause_discard_up_to {
             None => {
                 self.pause_discard_up_to = Some(boundary);
@@ -266,6 +299,16 @@ impl<T: AudioEncoder> RtpRecorder<T> {
             return;
         }
         self.backlog_trim = trim;
+        self.adaptive = AdaptiveState {
+            target: trim.and_then(|trim| trim.adaptive.map(|bounds| {
+                // Keep a learned target across a reconfigure, inside new bounds.
+                self.adaptive.target.unwrap_or(trim.target).clamp(bounds.min, bounds.max)
+            })),
+            ..AdaptiveState::default()
+        };
+        if self.adaptive.target.is_none() {
+            self.ramp_pending = false;
+        }
         self.max_pending = match trim {
             None => Self::UDP_QUEUE_SIZE,
             Some(_) => {
@@ -282,11 +325,69 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     pub(crate) fn reset_trim_state(&mut self) {
         self.trim_window = None;
         self.crossfade_pending = false;
+        self.adaptive.late_by = None;
+        self.adaptive.last_change = None;
+    }
+
+    /// Current adaptive target, if adaptive mode is active.
+    pub(crate) fn adaptive_target(&self) -> Option<Duration> {
+        self.adaptive.target
+    }
+
+    /// Trim policy with the adaptive target applied.
+    fn effective_trim(&self) -> Option<BacklogTrim> {
+        let mut trim = self.backlog_trim?;
+        if let Some(target) = self.adaptive.target {
+            trim.target = target;
+            trim.high = BacklogTrim::high_for(target);
+        }
+        Some(trim)
+    }
+
+    /// Record pacer lateness of a sent packet: growth between consecutive
+    /// packets is time the receiver was short of media (source starvation or
+    /// scheduling jitter). Bursty delivery ahead of real time never grows it.
+    fn observe_lateness(&mut self, lateness: Duration) {
+        if self.adaptive.target.is_none() {
+            return;
+        }
+        let growth = lateness.saturating_sub(self.adaptive.lateness);
+        self.adaptive.lateness = lateness;
+        if growth >= Self::ADAPTIVE_MIN_GAP {
+            self.adaptive.late_by = Some(self.adaptive.late_by.unwrap_or_default().max(growth));
+        }
     }
 
     fn duration_samples(&self, duration: Duration) -> usize {
         let samples = duration.as_nanos() * self.samples_per_sec as u128 / 1_000_000_000;
         samples.min(usize::MAX as u128) as usize
+    }
+
+    /// Adjust the adaptive target from real signals: measured lateness growth
+    /// (starvation or scheduling jitter) raises it quickly, by at most the
+    /// current target; a long stable period lowers it slowly. A gap of
+    /// `ADAPTIVE_IDLE_GAP` or more is an idle source and changes nothing.
+    fn adapt(&mut self, now: Instant) {
+        let (Some(target), Some(bounds)) = (self.adaptive.target, self.backlog_trim.and_then(|t| t.adaptive)) else {
+            return;
+        };
+        let last_change = *self.adaptive.last_change.get_or_insert(now);
+        if let Some(gap) = self.adaptive.late_by.take() {
+            self.adaptive.last_change = Some(now);
+            if gap < Self::ADAPTIVE_IDLE_GAP {
+                let next = (target + gap.min(target)).min(bounds.max);
+                if next != target {
+                    self.adaptive.target = Some(next);
+                    self.adaptive.increases += 1;
+                }
+            }
+            return;
+        }
+        if now.saturating_duration_since(last_change) >= Self::ADAPTIVE_STABLE && target > bounds.min {
+            self.adaptive.target = Some(target.saturating_sub(Self::ADAPTIVE_DECREASE).max(bounds.min));
+            self.adaptive.last_change = Some(now);
+            self.adaptive.decreases += 1;
+        }
     }
 
     /// Consumer-side music backlog trim on the output ring; never touches the
@@ -301,10 +402,12 @@ impl<T: AudioEncoder> RtpRecorder<T> {
     /// after the splice is crossfaded from the dropped head packet, so the
     /// transition is one packet long and the codec needs no reset.
     pub(crate) fn trim_backlog(&mut self, now: Instant) -> Option<BacklogTrimReport> {
-        let trim = self.backlog_trim?;
+        self.backlog_trim?;
         let packet = self.samples_per_packet.get();
         let readable = self.ring.stat().readable;
         let queued = readable + self.pending_transmit.len() * packet;
+        self.adapt(now);
+        let trim = self.effective_trim()?;
         let (start, min) = match self.trim_window {
             None => {
                 self.trim_window = Some((now, queued));
@@ -522,6 +625,10 @@ impl<T: AudioEncoder> RtpRecorder<T> {
         if std::mem::take(&mut self.crossfade_pending) {
             crossfade(&mut self.pcm_scratch, &self.fade_scratch, self.frame_size_in_samples.get());
         }
+        if std::mem::take(&mut self.ramp_pending) {
+            let frames = self.duration_samples(Self::HANDOFF_RAMP) / self.frame_size_in_samples.get();
+            fade_in(&mut self.pcm_scratch, self.frame_size_in_samples.get(), frames);
+        }
         let buffer = self.empty_buffers.front_mut().unwrap();
         self.encoder_used = true;
         let result = Self::prepare_packet(
@@ -630,6 +737,10 @@ impl<T: AudioEncoder> RtpRecorder<T> {
                 Err(err) => return Err(err),
             };
             assert!(sent <= decision.permits);
+            if let Some(last) = self.pending_transmit.iter().take(sent).last() {
+                let lateness = self.pacer.lateness(now, last.meta);
+                self.observe_lateness(lateness);
+            }
             self.pacer.commit(
                 now,
                 self.pending_transmit
@@ -650,6 +761,25 @@ impl<T: AudioEncoder> RtpRecorder<T> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Linear fade from silence over the first `frames` frames, one weight per
+/// frame so channels stay aligned. Unsupported sample formats are unchanged.
+fn fade_in<S: 'static>(samples: &mut Vec<S>, frame: usize, frames: usize) {
+    let frames = frames.min(samples.len() / frame.max(1));
+    if frames == 0 {
+        return;
+    }
+    let den = frames as i64;
+    if let Some(samples) = (samples as &mut dyn Any).downcast_mut::<Vec<i16>>() {
+        for (index, sample) in samples.iter_mut().take(frames * frame).enumerate() {
+            *sample = (*sample as i64 * (index / frame) as i64 / den) as i16;
+        }
+    } else if let Some(samples) = (samples as &mut dyn Any).downcast_mut::<Vec<f32>>() {
+        for (index, sample) in samples.iter_mut().take(frames * frame).enumerate() {
+            *sample *= (index / frame) as f32 / den as f32;
+        }
     }
 }
 
@@ -1122,5 +1252,233 @@ pub(super) mod tests {
         let mut to = vec![0i32; 4];
         crossfade(&mut to, &vec![9i32; 4], 2);
         assert_eq!(to, [0; 4]);
+    }
+
+    // 44.1 kHz stereo: 441-frame (10 ms) packets, 88.2 samples per ms.
+    struct Encoder441;
+
+    impl AudioEncoder for Encoder441 {
+        type Error = Infallible;
+        type Sample = i16;
+
+        fn input_type(&self) -> AudioStreamBasicDescription {
+            AudioStreamBasicDescription::fill_pcm(44_100, 16, 16, 2, false)
+        }
+
+        fn output_type(&self) -> AudioStreamBasicDescription {
+            self.input_type()
+        }
+
+        fn reset_after_discontinuity(&mut self) -> Result<bool, Infallible> {
+            Ok(true)
+        }
+
+        fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Infallible> {
+            output[0] = 42;
+            Ok((1, samples.len()))
+        }
+    }
+
+    const PACKET441: usize = 882;
+
+    fn adaptive_recorder(min_ms: u64, max_ms: u64, target_ms: u64) -> (RtpRecorder<Encoder441>, RingProducer<i16>) {
+        let (mut recorder, producer) = RtpRecorder::new(
+            Encoder441,
+            StreamType::MainAudio,
+            250,
+            NonZeroUsize::new(PACKET441).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
+            RtpCipher::None,
+        );
+        recorder.configure_backlog_trim(Some(BacklogTrim::with_adaptive(
+            Duration::from_millis(target_ms),
+            crate::audio::AdaptiveBounds { min: Duration::from_millis(min_ms), max: Duration::from_millis(max_ms) },
+        )));
+        (recorder, producer)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Steady cadence: one packet queued, flushed, drained every 10 ms.
+    fn steady(recorder: &mut RtpRecorder<Encoder441>, producer: &mut RingProducer<i16>, from: Instant, packets: u64) -> Instant {
+        let mut now = from;
+        for _ in 0..packets {
+            producer.write(&vec![1; PACKET441]);
+            recorder.trim_backlog(now);
+            send_at(recorder, now);
+            now += ms(10);
+        }
+        now
+    }
+
+    fn send_at(recorder: &mut RtpRecorder<Encoder441>, now: Instant) {
+        recorder.encode_all().unwrap();
+        recorder.drain_encoded_with_clock(&mut |batch| Ok(batch.len()), || now).unwrap();
+    }
+
+    /// The next packet reaches the pacer only at `at` (source stall or
+    /// scheduling delay), then the owner observes. Returns the next due time.
+    fn late(recorder: &mut RtpRecorder<Encoder441>, producer: &mut RingProducer<i16>, at: Instant) -> Instant {
+        producer.write(&vec![1; PACKET441]);
+        send_at(recorder, at);
+        recorder.trim_backlog(at);
+        at + ms(10)
+    }
+
+    #[test]
+    fn adaptive_ignores_normal_cadence_and_raises_on_starvation() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        let start = Instant::now();
+        let now = steady(&mut recorder, &mut producer, start, 50);
+        assert_eq!(recorder.adaptive_target(), Some(ms(100)));
+        assert_eq!(recorder.adaptive.lateness, Duration::ZERO);
+        // The source stalls: the next packet goes out 80 ms past its deadline.
+        let now = late(&mut recorder, &mut producer, now + ms(80));
+        assert_eq!(recorder.adaptive_target(), Some(ms(180)));
+        assert_eq!(recorder.adaptive.increases, 1);
+        // Playback continues on the shifted timeline: no further growth.
+        steady(&mut recorder, &mut producer, now, 20);
+        assert_eq!(recorder.adaptive_target(), Some(ms(180)));
+        assert_eq!(recorder.adaptive.increases, 1);
+    }
+
+    #[test]
+    fn adaptive_increase_doubles_at_most_and_respects_max() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 150, 100);
+        let start = Instant::now();
+        let now = steady(&mut recorder, &mut producer, start, 5);
+        let now = late(&mut recorder, &mut producer, now + ms(1500));
+        assert_eq!(recorder.adaptive_target(), Some(ms(150)));
+        // Already at max: a further stall changes nothing and counts nothing.
+        let now = steady(&mut recorder, &mut producer, now, 2);
+        late(&mut recorder, &mut producer, now + ms(500));
+        assert_eq!(recorder.adaptive_target(), Some(ms(150)));
+        assert_eq!(recorder.adaptive.increases, 1);
+    }
+
+    #[test]
+    fn ordinary_pause_and_idle_source_are_not_starvation() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        let start = Instant::now();
+        let now = steady(&mut recorder, &mut producer, start, 5);
+        // Pause, as the session does it: shift pacing and reset trim state.
+        recorder.delay_pacing(ms(800));
+        recorder.reset_trim_state();
+        let now = late(&mut recorder, &mut producer, now + ms(800));
+        assert_eq!(recorder.adaptive.lateness, Duration::ZERO);
+        assert_eq!(recorder.adaptive_target(), Some(ms(100)));
+        // A source idle for seconds while running is not starvation either.
+        let now = steady(&mut recorder, &mut producer, now, 3);
+        let now = late(&mut recorder, &mut producer, now + Duration::from_secs(5));
+        assert_eq!(recorder.adaptive_target(), Some(ms(100)));
+        // A sub-two-packet wobble is ordinary jitter.
+        let now = steady(&mut recorder, &mut producer, now, 3);
+        late(&mut recorder, &mut producer, now + ms(15));
+        assert_eq!(recorder.adaptive_target(), Some(ms(100)));
+        assert_eq!(recorder.adaptive.increases, 0);
+    }
+
+    #[test]
+    fn adaptive_decreases_slowly_to_min_only_when_stable() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 80);
+        let start = Instant::now();
+        let mut now = steady(&mut recorder, &mut producer, start, 1);
+        let mut seen = vec![];
+        for _ in 0..4 {
+            now = steady(&mut recorder, &mut producer, now, 1002);
+            seen.push(recorder.adaptive_target().unwrap());
+        }
+        assert_eq!(seen, [ms(70), ms(60), ms(60), ms(60)]);
+        assert_eq!(recorder.adaptive.decreases, 2);
+    }
+
+    #[test]
+    fn short_burst_below_sustain_is_neither_trimmed_nor_retargeted() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        let start = Instant::now();
+        recorder.trim_backlog(start);
+        // Burst far above high (150 ms) that lasts 0.9 s, under the 1 s window.
+        producer.write(&vec![1; 440 * 88]);
+        assert_eq!(recorder.trim_backlog(start + ms(900)), None);
+        assert_eq!(recorder.trim_events, 0);
+        assert_eq!(recorder.adaptive_target(), Some(ms(100)));
+        // It drains before the window closes: still no trim.
+        recorder.ring.read_commit(440 * 88 - PACKET441);
+        assert_eq!(recorder.trim_backlog(start + ms(1000)), None);
+    }
+
+    #[test]
+    fn sustained_backlog_trims_to_the_current_adaptive_target() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        let start = Instant::now();
+        producer.write(&vec![1; 400 * 88]);
+        recorder.trim_backlog(start);
+        let report = recorder.trim_backlog(start + ms(1000)).unwrap();
+        let readable = recorder.ring.stat().readable;
+        // At most one packet above the target: trims are whole packets.
+        assert!(recorder.samples_to_ms(readable) <= 110);
+        assert_eq!(report.trimmed % PACKET441, 0);
+    }
+
+    #[test]
+    fn late_reconfigure_clamps_learned_target_and_fixed_mode_is_unchanged() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        let start = Instant::now();
+        let now = steady(&mut recorder, &mut producer, start, 3);
+        let now = late(&mut recorder, &mut producer, now + ms(100));
+        assert_eq!(recorder.adaptive_target(), Some(ms(200)));
+        // Same config: state is kept. Narrower bounds: clamp, reset window.
+        recorder.trim_window = Some((now, 1));
+        recorder.configure_backlog_trim(recorder.backlog_trim);
+        assert!(recorder.trim_window.is_some());
+        recorder.configure_backlog_trim(Some(BacklogTrim::with_adaptive(
+            ms(100),
+            crate::audio::AdaptiveBounds { min: ms(50), max: ms(120) },
+        )));
+        assert_eq!(recorder.adaptive_target(), Some(ms(120)));
+        assert!(recorder.trim_window.is_none());
+        // Fixed and disabled modes carry no adaptive state or ramp.
+        recorder.configure_backlog_trim(Some(BacklogTrim::with_target(ms(100))));
+        assert_eq!(recorder.adaptive_target(), None);
+        recorder.discard_paused_queued_audio(true);
+        assert!(!recorder.ramp_pending);
+        recorder.configure_backlog_trim(None);
+        assert_eq!(recorder.adaptive_target(), None);
+        assert_eq!(recorder.trim_backlog(now + ms(5000)), None);
+    }
+
+    #[test]
+    fn first_fresh_packet_after_discard_ramps_and_never_replays_stale_pcm() {
+        let (mut recorder, mut producer) = adaptive_recorder(60, 400, 100);
+        producer.write(&vec![7000; 4 * PACKET441]);
+        recorder.discard_paused_queued_audio(true);
+        assert_eq!(recorder.ring.stat().readable, 0);
+        assert!(recorder.ramp_pending);
+        recorder.finish_pause_discard();
+        producer.write(&vec![1000; PACKET441]);
+        recorder.encode_all().unwrap();
+        // 5 ms at 44.1 kHz is 220 frames, inside the first packet only.
+        let ramp = &recorder.pcm_scratch;
+        assert_eq!(ramp[0], 0);
+        assert!(ramp.iter().all(|&sample| sample <= 1000 && sample >= 0));
+        assert!(ramp[..2 * 220].windows(2).all(|pair| pair[1] >= pair[0]));
+        assert_eq!(ramp[0], ramp[1], "stereo channels share one weight");
+        assert_eq!(ramp[2 * 220], 1000);
+        assert!(!recorder.ramp_pending);
+    }
+
+    #[test]
+    fn fade_in_handles_f32_and_bounds_to_the_packet() {
+        let mut samples = vec![1.0f32; 8];
+        fade_in(&mut samples, 2, 2);
+        assert_eq!(samples, [0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]);
+        let mut samples = vec![4i16; 4];
+        fade_in(&mut samples, 2, 100);
+        assert_eq!(samples, [0, 0, 2, 2]);
+        let mut samples = vec![9i32; 4];
+        fade_in(&mut samples, 2, 2);
+        assert_eq!(samples, [9; 4]);
     }
 }

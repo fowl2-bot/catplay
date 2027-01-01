@@ -147,6 +147,16 @@ impl RtpTxPacer {
         Some(tat.unwrap_or(now).max(now) + self.udp_interval)
     }
 
+    /// How long after its media deadline `packet` goes out at `now`. Zero
+    /// before the anchor exists. Pause time is excluded via `delay`, so this
+    /// grows only when media reached the pacer too late for real time.
+    pub(super) fn lateness(&self, now: Instant, packet: RtpPacketMeta) -> Duration {
+        if self.anchor.is_none() {
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(self.media_deadline(now, packet))
+    }
+
     /// Evaluate a FIFO prefix without changing pacer state.
     ///
     /// `wake_at` is meaningful when permits == 0.
