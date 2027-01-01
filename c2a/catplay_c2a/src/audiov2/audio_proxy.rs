@@ -10,7 +10,7 @@ use log::{info, warn};
 
 use crate::{
     audio_diagnostics::{audio_type_label, format_label, stream_type_label},
-    proxy::pcm_proxy::PcmProxyPlayer,
+    proxy::{call_end_fade::CallEndSignal, pcm_proxy::PcmProxyPlayer},
     proxy_rpc::OutputLease,
 };
 
@@ -37,8 +37,12 @@ fn rtsp_error_category(err: &RtspError) -> &'static str {
 /// microphone and alt audio are never trimmed. The environment is read per
 /// stream setup.
 fn music_backlog_trim(stream_type: StreamType, audio_type: AudioType, duplex: bool, trim: Option<BacklogTrim>) -> Option<BacklogTrim> {
+    is_music(stream_type, audio_type, duplex).then_some(trim).flatten()
+}
+
+fn is_music(stream_type: StreamType, audio_type: AudioType, duplex: bool) -> bool {
     let main = matches!(stream_type, StreamType::MainAudio | StreamType::MainHighAudio);
-    (main && audio_type == AudioType::Media && !duplex).then_some(trim).flatten()
+    main && audio_type == AudioType::Media && !duplex
 }
 
 pub struct AudioProxyUtil;
@@ -160,7 +164,12 @@ impl AudioProxyUtil {
             pcm_audio_format,
             audio_type,
             mic_player,
-            Box::new(audio_pair.1.with_backlog_trim(backlog_trim)),
+            Box::new(
+                audio_pair
+                    .1
+                    .with_backlog_trim(backlog_trim)
+                    .with_call_end_fade(is_music(stream_type, audio_type, duplex).then(CallEndSignal::shared)),
+            ),
         );
 
         let guard = guard_fut.await.map_err(|err| {

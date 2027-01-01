@@ -40,6 +40,8 @@ pub mod input_tester;
 pub use catplay_carplay::now_playing;
 pub use catplay_carplay::device_time;
 pub use now_playing_source::device_time_snapshot;
+/// Passive call state, fed by the same session as Now Playing.
+pub use catplay_carplay::call_state;
 pub mod proxy_rpc;
 pub mod split_screen;
 pub mod status;

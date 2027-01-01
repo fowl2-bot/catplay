@@ -292,7 +292,7 @@ fn is_hidden(c: char) -> bool {
 
 /// Drops control and hidden characters and cuts at a character boundary.
 /// Line breaks and tabs become spaces so that words stay separated.
-fn sanitize(raw: &str) -> Option<String> {
+pub(crate) fn sanitize(raw: &str) -> Option<String> {
     let mut out = String::new();
     for c in raw.chars() {
         let c = if c.is_whitespace() { ' ' } else { c };

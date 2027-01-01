@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::audio_pipeline::QueueObservation;
+use crate::proxy::call_end_fade::{CallEndFade, CallEndSignal};
 use catplay_carplay::{
     audio::{
         AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, BacklogTrim,
@@ -21,6 +22,8 @@ struct ProxyState {
     source: Option<RingConsumer<i16>>,
     destination: Option<RingProducer<i16>>,
     control: Option<AudioRecorderControl>,
+    /// Set for music pairs only.
+    call_end_fade: Option<CallEndFade>,
     playing: bool,
     recorder_ready: bool,
     stopped: bool,
@@ -105,6 +108,7 @@ impl ProxyShared {
                 playing,
                 recorder_ready,
                 recorder_started,
+                call_end_fade,
                 ..
             } = &mut *state;
             let mut observation = None;
@@ -124,7 +128,10 @@ impl ProxyShared {
                         control.start();
                         *recorder_started = true;
                     }
-                    transferred = destination.transfer_from(source);
+                    transferred = match call_end_fade {
+                        Some(fade) => fade.transfer(destination, source),
+                        None => destination.transfer_from(source),
+                    };
                     if transferred > 0 {
                         control.added_data_to_ring();
                     }
@@ -342,12 +349,18 @@ impl PcmProxyRecorder {
         self.backlog_trim = trim;
         self
     }
+
+    /// Ramp resuming audio after a call ends. Only for music.
+    pub(crate) fn with_call_end_fade(self, signal: Option<CallEndSignal>) -> Self {
+        self.shared.state.lock().unwrap().call_end_fade = signal.map(CallEndFade::new);
+        self
+    }
 }
 
 impl AudioRecorder for PcmProxyRecorder {
     type Sample = i16;
 
-    fn init(&mut self, ring: RingProducer<i16>, _format: AudioStreamBasicDescription, control: AudioRecorderControl) -> RtspResult<()> {
+    fn init(&mut self, ring: RingProducer<i16>, format: AudioStreamBasicDescription, control: AudioRecorderControl) -> RtspResult<()> {
         let mut state = self.shared.state.lock().unwrap();
         if state.stopped || state.destination.is_some() {
             return Err(RtspError::DisconnectNow);
@@ -356,6 +369,9 @@ impl AudioRecorder for PcmProxyRecorder {
         // and stop discard queued PCM at the consumer (see pause_recorder).
         control.set_discard_queued_on_pause(true);
         control.set_backlog_trim(self.backlog_trim);
+        if let Some(fade) = state.call_end_fade.as_mut() {
+            fade.configure(format.sample_rate as usize, format.channels_per_frame as usize);
+        }
         state.destination = Some(ring);
         state.control = Some(control);
         drop(state);
@@ -414,6 +430,28 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_end_ramps_only_a_pair_that_opted_in() {
+        for music in [false, true] {
+            let signal = CallEndSignal::default();
+            let (mut player, recorder) = PcmProxyPlayer::pair();
+            let mut recorder = recorder.with_call_end_fade(music.then(|| signal.clone()));
+            let (mut input, source) = RingBuffer::spsc(64);
+            let (destination, mut output) = RingBuffer::spsc(64);
+            player.init(source, format()).unwrap();
+            recorder.init(destination, format(), AudioRecorderControl::default()).unwrap();
+            recorder.on_event(AudioRecorderEvent::Start);
+            player.on_event(AudioPlayerEvent::Start);
+            signal.notify();
+            input.write(&[10_000; 4]);
+            player.on_event(AudioPlayerEvent::AddedDataToRing);
+            wait_for(|| output.stat().written == 4).await;
+            let mut samples = [0; 4];
+            output.read(&mut samples).unwrap();
+            assert_eq!(samples[..2], if music { [0, 0] } else { [10_000; 2] });
+        }
     }
 
     #[tokio::test]

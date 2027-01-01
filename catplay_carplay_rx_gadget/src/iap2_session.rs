@@ -75,6 +75,9 @@ pub struct CarPlaySessionIdentity {
     /// Declare that `DeviceTimeUpdate` is accepted and publish it as a session event.
     pub wants_device_time: bool,
 
+    /// Whether to subscribe to `CallStateUpdate`. Set only when the session events are consumed.
+    pub wants_call_state: bool,
+
     /// This iAP2 session is tunnelled over wireless CarPlay (AirPlay RTSP). Declares the wireless CarPlay
     /// transport without Wi-Fi credentials and subscribes to text-only Now Playing (no file transfers).
     pub over_wireless_carplay: bool,
@@ -100,6 +103,7 @@ impl Default for CarPlaySessionIdentity {
             has_gps: false,
             wants_now_playing: false,
             wants_device_time: false,
+            wants_call_state: false,
             over_wireless_carplay: false,
         }
     }
@@ -107,6 +111,8 @@ impl Default for CarPlaySessionIdentity {
 
 #[allow(clippy::large_enum_variant)]
 pub enum CarPlayServerSessionEventTx {
+    /// Call status change. Contains personal data: never print it.
+    CallStateUpdate(CallStateUpdate),
     /// iPhone requests regular GPS updates.
     StartLocationInformation(StartLocationInformation),
     /// iPhone no longer needs regular GPS updates.
@@ -418,6 +424,20 @@ impl CarPlayServerSession {
         id
     }
 
+    /// Only what the passive call state keeps; no numbers, address book ids or labels.
+    fn call_state_request() -> StartCallStateUpdates {
+        StartCallStateUpdates {
+            display_name: CsmFlag::Yes,
+            status: CsmFlag::Yes,
+            direction: CsmFlag::Yes,
+            call_uuid: CsmFlag::Yes,
+            is_conferenced: CsmFlag::Yes,
+            disconnect_reason: CsmFlag::Yes,
+            start_timestamp: CsmFlag::Yes,
+            ..Default::default()
+        }
+    }
+
     /// The subscription sent after authentication. Over wireless CarPlay only the text and timing fields
     /// are requested, so the iPhone starts no artwork or queue file transfers on the tunnel.
     pub fn now_playing_request(identity: &CarPlaySessionIdentity) -> StartNowPlayingUpdates {
@@ -486,7 +506,11 @@ impl CsmSession for CarPlayServerSession {
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
         // The tunnelled session exists for private metadata, so its packets are never printed.
-        if !self.identity.over_wireless_carplay && packet.cast::<NowPlayingUpdate>().is_none() {
+        // Call updates name the other party, so no transport prints them.
+        if !self.identity.over_wireless_carplay
+            && packet.cast::<NowPlayingUpdate>().is_none()
+            && packet.cast::<CallStateUpdate>().is_none()
+        {
             debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
         }
 
@@ -496,6 +520,10 @@ impl CsmSession for CarPlayServerSession {
         //         device_battery_should_charge_if_power_is_present: Some(true),
         //     })?;
         // }
+
+        if self.identity.wants_call_state && let Some(call) = packet.cast::<CallStateUpdate>() {
+            self.publish(CarPlayServerSessionEventTx::CallStateUpdate(call.clone()));
+        }
 
         if let Some(np) = packet.cast::<NowPlayingUpdate>() {
             self.on_now_playing(np.clone());
@@ -538,6 +566,9 @@ impl CsmSession for CarPlayServerSession {
 
             if self.identity.wants_now_playing {
                 _handle.send(&Self::now_playing_request(&self.identity))?;
+            }
+            if self.identity.wants_call_state {
+                _handle.send(&Self::call_state_request())?;
             }
         }
 
@@ -735,6 +766,25 @@ mod tests {
         respond(&mut session, reject_name(), handle.clone());
         assert_eq!(handle.sent().len(), 4);
         assert_eq!(CarPlayServerSession::id(&original).name, Some(original.name));
+    }
+
+    #[test]
+    fn call_state_is_subscribed_and_published_only_when_wanted() {
+        let request = CarPlayServerSession::call_state_request();
+        assert_eq!(request.status, CsmFlag::Yes);
+        assert_eq!(request.remote_id, CsmFlag::No);
+        assert_eq!(request.address_book_id, CsmFlag::No);
+
+        for wants_call_state in [false, true] {
+            let identity = CarPlaySessionIdentity { wants_call_state, ..Default::default() };
+            let (mut session, _tx, mut rx) = CarPlayServerSession::new(None, identity);
+            let handle = FakeHandle::new();
+            respond(&mut session, AuthenticationSucceeded::default(), handle.clone());
+            assert_eq!(handle.sent().len(), usize::from(wants_call_state));
+            respond(&mut session, CallStateUpdate::default(), handle.clone());
+            let published = matches!(next_event(&mut rx), Some(CarPlayServerSessionEventTx::CallStateUpdate(_)));
+            assert_eq!(published, wants_call_state);
+        }
     }
 
     fn tunnel_identity() -> CarPlaySessionIdentity {
