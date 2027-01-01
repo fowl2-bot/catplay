@@ -1,4 +1,4 @@
-use std::{fmt, time::Instant};
+use std::time::Instant;
 
 // location module is used by tests and future source wiring
 
@@ -32,7 +32,6 @@ pub struct CarPlayServerSession {
     wifi: Option<AccessoryWiFiConfigurationInformation>,
 
     now_playing: Option<NowPlayingUpdate>,
-    now_playing_summary: NowPlayingSummary,
     now_playing_next_cover_art: Option<u8>,
     cover_art_transfer_start: Option<Instant>,
 
@@ -72,6 +71,10 @@ pub struct CarPlaySessionIdentity {
 
     /// Whether NowPlaying should be subscribed; useless for a temporary Bluetooth connection during CarPlay pairing.
     pub wants_now_playing: bool,
+
+    /// This iAP2 session is tunnelled over wireless CarPlay (AirPlay RTSP). Declares the wireless CarPlay
+    /// transport without Wi-Fi credentials and subscribes to text-only Now Playing (no file transfers).
+    pub over_wireless_carplay: bool,
 }
 
 impl Default for CarPlaySessionIdentity {
@@ -93,6 +96,7 @@ impl Default for CarPlaySessionIdentity {
             is_usb_transport: false,
             has_gps: false,
             wants_now_playing: false,
+            over_wireless_carplay: false,
         }
     }
 }
@@ -104,6 +108,9 @@ pub enum CarPlayServerSessionEventTx {
     /// iPhone no longer needs regular GPS updates.
     StopLocationInformat(StopLocationInformation),
 
+    /// The NowPlaying update exactly as the iPhone sent it. Published before [`Self::NowPlayingMerged`].
+    /// Use this where a stale merged value (such as the previous track's position) must not be repeated.
+    NowPlayingDelta(NowPlayingUpdate),
     /// Current status of NowPlaying; deltas are already automatically merged for convenience.
     NowPlayingMerged(NowPlayingUpdate),
     /// Transfer of new cover art was started.
@@ -124,46 +131,6 @@ pub enum CarPlayServerSessionEventRx {
     FeedGpsGprmc(GPRMCDataStatusValuesNotification),
     /// Feed GPS NMEA data.
     FeedGpsNmea(LocationInformation),
-}
-
-#[derive(Default, Eq, PartialEq)]
-struct NowPlayingSummary {
-    title: Option<String>,
-    artists: Option<String>,
-    album: Option<String>,
-}
-
-impl NowPlayingSummary {
-    fn from_update(update: &NowPlayingUpdate) -> Self {
-        let Some(media_item) = &update.media_item_attributes else {
-            return Self::default();
-        };
-
-        Self {
-            title: media_item.media_item_title.clone(),
-            artists: media_item.media_item_artist.clone(),
-            album: media_item.media_item_album_title.clone(),
-        }
-    }
-}
-
-impl fmt::Display for NowPlayingSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let title = self.title.as_deref().filter(|s| !s.is_empty());
-        let artists = self.artists.as_deref().filter(|s| !s.is_empty());
-        let album = self.album.as_deref().filter(|s| !s.is_empty());
-
-        match (title, artists, album) {
-            (Some(title), Some(artists), Some(album)) => write!(f, "{title} - {artists} ({album})"),
-            (Some(title), Some(artists), None) => write!(f, "{title} - {artists}"),
-            (Some(title), None, Some(album)) => write!(f, "{title} ({album})"),
-            (Some(title), None, None) => f.write_str(title),
-            (None, Some(artists), Some(album)) => write!(f, "{artists} ({album})"),
-            (None, Some(artists), None) => f.write_str(artists),
-            (None, None, Some(album)) => f.write_str(album),
-            (None, None, None) => f.write_str("<unknown>"),
-        }
-    }
 }
 
 impl CarPlayServerSession {
@@ -232,7 +199,9 @@ impl CarPlayServerSession {
         }
     }
 
+    // Metadata is private: nothing here may log titles, artists or albums.
     pub fn on_now_playing(&mut self, np: NowPlayingUpdate) {
+        self.publish(CarPlayServerSessionEventTx::NowPlayingDelta(np.clone()));
         if self.now_playing.is_none() {
             self.now_playing.replace(np);
         } else {
@@ -252,15 +221,6 @@ impl CarPlayServerSession {
 
             let latest = self.now_playing.as_mut().unwrap();
             latest.deep_merge(np);
-            debug!("Now playing: {latest:?}");
-        }
-
-        if let Some(now_playing) = &self.now_playing {
-            let summary = NowPlayingSummary::from_update(now_playing);
-            if summary != self.now_playing_summary {
-                info!("Now playing summary: {summary}");
-                self.now_playing_summary = summary;
-            }
         }
 
         self.publish(CarPlayServerSessionEventTx::NowPlayingMerged(self.now_playing.clone().unwrap()));
@@ -286,7 +246,6 @@ impl CarPlayServerSession {
                 wifi: Self::wifi(&identity),
                 identity,
                 now_playing: None,
-                now_playing_summary: NowPlayingSummary::default(),
                 now_playing_next_cover_art: None,
                 cover_art_transfer_start: None,
                 events_rx: events_rx0,
@@ -438,7 +397,7 @@ impl CarPlayServerSession {
             }];
         }
 
-        if identity.wifi_ssid.is_some() {
+        if identity.wifi_ssid.is_some() || identity.over_wireless_carplay {
             id.wireless_car_play_transport_component = vec![WirelessCarPlayTransportComponent {
                 transport_component_identifier: 2,
                 transport_component_name: "IAP2-Wireless".into(),
@@ -449,6 +408,29 @@ impl CarPlayServerSession {
         }
 
         id
+    }
+
+    /// The subscription sent after authentication. Over wireless CarPlay only the text and timing fields
+    /// are requested, so the iPhone starts no artwork or queue file transfers on the tunnel.
+    pub fn now_playing_request(identity: &CarPlaySessionIdentity) -> StartNowPlayingUpdates {
+        if !identity.over_wireless_carplay {
+            return StartNowPlayingUpdates::all();
+        }
+        StartNowPlayingUpdates {
+            media_item_attributes: Some(StartNowPlayingUpdatesMediaItemAttributes {
+                media_item_title: CsmFlag::Yes,
+                media_item_playback_duration_in_milliseconds: CsmFlag::Yes,
+                media_item_album_title: CsmFlag::Yes,
+                media_item_artist: CsmFlag::Yes,
+                ..Default::default()
+            }),
+            playback_attributes: Some(StartNowPlayingUpdatesPlaybackAttributes {
+                playback_status: CsmFlag::Yes,
+                playback_elapsed_time_in_milliseconds: CsmFlag::Yes,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
     pub fn wifi(identity: &CarPlaySessionIdentity) -> Option<AccessoryWiFiConfigurationInformation> {
@@ -495,7 +477,10 @@ impl CsmSession for CarPlayServerSession {
     }
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
+        // The tunnelled session exists for private metadata, so its packets are never printed.
+        if !self.identity.over_wireless_carplay && packet.cast::<NowPlayingUpdate>().is_none() {
+            debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
+        }
 
         // if let Some(_) = packet.cast::<IdentificationAccepted>() {
         //     _handle.send(&PowerSourceUpdate {
@@ -540,7 +525,7 @@ impl CsmSession for CarPlayServerSession {
             // })?;
 
             if self.identity.wants_now_playing {
-                _handle.send(&StartNowPlayingUpdates::all())?;
+                _handle.send(&Self::now_playing_request(&self.identity))?;
             }
         }
 
@@ -738,6 +723,73 @@ mod tests {
         respond(&mut session, reject_name(), handle.clone());
         assert_eq!(handle.sent().len(), 4);
         assert_eq!(CarPlayServerSession::id(&original).name, Some(original.name));
+    }
+
+    fn tunnel_identity() -> CarPlaySessionIdentity {
+        CarPlaySessionIdentity {
+            over_wireless_carplay: true,
+            wants_now_playing: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tunnel_declares_wireless_carplay_without_wifi_credentials() {
+        let identity = tunnel_identity();
+        assert_eq!(
+            CarPlayServerSession::id(&identity)
+                .wireless_car_play_transport_component
+                .len(),
+            1
+        );
+        assert!(CarPlayServerSession::wifi(&identity).is_none());
+        assert!(
+            CarPlayServerSession::id(&CarPlaySessionIdentity::default())
+                .wireless_car_play_transport_component
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tunnel_subscribes_to_text_and_timing_only() {
+        let request = CarPlayServerSession::now_playing_request(&tunnel_identity());
+        let item = request.media_item_attributes.expect("media item");
+        assert_eq!(item.media_item_title, CsmFlag::Yes);
+        assert_eq!(item.media_item_artist, CsmFlag::Yes);
+        assert_eq!(item.media_item_album_title, CsmFlag::Yes);
+        assert_eq!(item.media_item_artwork_file_transfer_identifier, CsmFlag::No);
+        assert_eq!(item.media_item_persistent_identifier, CsmFlag::No);
+        let playback = request.playback_attributes.expect("playback");
+        assert_eq!(playback.playback_status, CsmFlag::Yes);
+        assert_eq!(playback.playback_app_name, CsmFlag::No);
+    }
+
+    #[test]
+    fn delta_is_published_unmerged_before_the_merged_state_and_drop_closes_the_channel() {
+        let (mut session, _tx, mut rx) = CarPlayServerSession::new(None, tunnel_identity());
+        let titled = |title: Option<&str>| NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_title: title.map(Into::into),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        session.on_now_playing(titled(Some("synthetic")));
+        session.on_now_playing(titled(None));
+        for expected_delta in [true, false] {
+            match next_event(&mut rx) {
+                Some(CarPlayServerSessionEventTx::NowPlayingDelta(u)) => {
+                    assert_eq!(u.media_item_attributes.unwrap().media_item_title.is_some(), expected_delta);
+                }
+                _ => panic!("expected delta"),
+            }
+            assert!(matches!(
+                next_event(&mut rx),
+                Some(CarPlayServerSessionEventTx::NowPlayingMerged(_))
+            ));
+        }
+        drop(session);
+        assert!(matches!(rx.try_next(), Ok(None)));
     }
 
     #[test]

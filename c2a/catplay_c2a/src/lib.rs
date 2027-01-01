@@ -5,6 +5,7 @@ mod cp_output_manager;
 mod homekit_manager;
 mod main_init;
 mod mfi_manager;
+mod now_playing_source;
 mod phone_control;
 pub mod phone_picker;
 mod prod_gadget;
@@ -34,7 +35,7 @@ pub mod headunit_inventory;
 pub mod headunit_video_profile;
 pub mod idr_gate;
 pub mod input_tester;
-/// Source model for the split-screen media card; no producer is wired yet.
+/// Source model for the split-screen media card. Fed over wireless CarPlay when `CATPLAY_NOW_PLAYING=1`.
 pub use catplay_carplay::now_playing;
 pub mod proxy_rpc;
 pub mod split_screen;

@@ -12,13 +12,14 @@ use catplay_carplay::{
 use catplay_iap2_client::CsmSessionBox;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
-use crate::proxy_rpc::tx_adapter::TxAdapter;
+use crate::{now_playing_source::NowPlayingSource, proxy_rpc::tx_adapter::TxAdapter};
 
 pub struct CarPlayRxSession {
     tx: Option<TxAdapter>,
     handle: Option<AirPlayReceiverHandleRef>,
     reject: bool,
     admission: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    now_playing: Option<NowPlayingSource>,
 }
 
 impl CarPlayRxSession {
@@ -28,6 +29,7 @@ impl CarPlayRxSession {
             handle: None,
             reject: false,
             admission: None,
+            now_playing: None,
         }
     }
 
@@ -37,11 +39,17 @@ impl CarPlayRxSession {
             handle: None,
             reject: true,
             admission: None,
+            now_playing: None,
         }
     }
 
     pub(crate) fn with_admission(mut self, admission: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.admission = Some(Box::new(admission));
+        self
+    }
+
+    pub(crate) fn with_now_playing(mut self, source: Option<NowPlayingSource>) -> Self {
+        self.now_playing = source;
         self
     }
 
@@ -99,7 +107,10 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     }
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
-        None
+        if self.reject_if_needed().is_err() {
+            return None;
+        }
+        self.now_playing.as_ref().map(NowPlayingSource::open)
     }
 
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -302,6 +313,38 @@ mod tests {
         session.on_info(&mut info).await;
         session.on_modes(&AirPlayModeState::default()).await;
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn iap2_opens_only_for_an_admitted_session_with_a_now_playing_source() {
+        let source = NowPlayingSource::new(Arc::new(NoMfi), "synthetic".into(), Default::default());
+
+        let (mut plain, _ops) = session();
+        assert!(plain.open_iap2().await.is_none());
+
+        let (tx, _ops) = adapter();
+        let mut denied = CarPlayRxSession::new(tx)
+            .with_admission(|| false)
+            .with_now_playing(Some(source.clone()));
+        assert!(denied.open_iap2().await.is_none());
+        let mut rejected = CarPlayRxSession::reject().with_now_playing(Some(source.clone()));
+        assert!(rejected.open_iap2().await.is_none());
+
+        let (tx, _ops) = adapter();
+        let mut admitted = CarPlayRxSession::new(tx).with_now_playing(Some(source));
+        assert!(admitted.open_iap2().await.is_some());
+    }
+
+    struct NoMfi;
+
+    impl catplay_mfi::MfiDevice for NoMfi {
+        fn read_certificate(&self) -> catplay_mfi::MfiResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn generate_challenge_response(&self, _challenge: &[u8]) -> catplay_mfi::MfiResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]

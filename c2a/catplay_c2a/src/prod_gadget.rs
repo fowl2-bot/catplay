@@ -23,6 +23,7 @@ use catplay_util::{
 use log::{debug, error, info, warn};
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::now_playing_source::{NowPlayingHub, NowPlayingSource};
 use crate::phone_control::PhoneControlRunner;
 use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp, WeakPhoneSession};
 
@@ -395,7 +396,14 @@ impl Reconcilable for ProdGadget {
         if car_live {
             if self.rx.is_none() {
                 let car = car.unwrap();
-                let sink_factory = car.receiver_factory();
+                let factory = car.receiver_factory();
+                let now_playing = self
+                    .cfg
+                    .mfi
+                    .clone()
+                    .filter(|_| crate::now_playing_source::enabled())
+                    .map(|mfi| NowPlayingSource::new(mfi, self.cfg.bt_name.clone(), NowPlayingHub::shared()));
+                let sink_factory = move || factory().with_now_playing(now_playing.clone());
                 let mut rx = CarPlayWirelessGadget::new(
                     self.cfg.homekit_rx.clone(),
                     self.cfg.mfi.clone(),
