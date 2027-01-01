@@ -4,7 +4,7 @@
 >
 > Upstream `master` (`catplay-labs/catplay` mirror) is kept untouched for clean syncs. Active fork work lives on **`main`**. Companion firmware repo: [`fowl2-bot/catplay-firmware` (`port/v851se-i2c`)](https://github.com/fowl2-bot/catplay-firmware).
 >
-> Snapshot 2027-01-01: `main` = `360ccf28`, firmware `port/v851se-i2c` = `6b9607ac`, both pushed to `fowl2-bot` on GitHub. Firmware work listed below is verified on the host only: the BitBake build, flash and parked Hyundai acceptance are still pending.
+> Snapshot 2027-01-01: `main` = `a1003f43`, firmware `port/v851se-i2c` = `6edf2fe4`, both pushed to `fowl2-bot` on GitHub. Work listed below is verified on the host only: the BitBake FIT build, flashing and Hyundai / Geely EX5 hardware checks are still pending.
 >
 > | Area | Status | Notes |
 > | --- | --- | --- |
@@ -18,14 +18,20 @@
 > | **Dismissible setup guidance** | `main` `f1c0a3a4` (`#1158`, PR #990) | `Back to CatPlay` button; fallback pairing explains how to decline on the phone |
 > | **Single session home** | `main` `360ccf28` (`#1159`, PR #992) | `Connections`, `Diagnostics`, `About`, `Resume CarPlay`, `Back to car` |
 > | **Firmware packaging of picker, dismissal & home** | Firmware `6b9607ac` (`#1156`, PR #993) | Patches `0021`–`0023` on top of `#1157` (`d89b3653`); host tests only, not built or run on a device |
+> | **Support export & stale panels** | `main` `f3d709ce` (`#1161`, PR #996) | Old diagnostics stay in the export and panels, labelled stale; HTTP 403 clears them, and turning log export off evicts logs |
+> | **Head-unit `/info` inventory** | `main` `e54566b0` + `79299748` (`#1162`/`#1163`, PR #999/#1000); firmware patch `0025` | Redacted, write-once, keyed by content hash; at most 10 × 64 KiB; no RTC needed; per-session view-area fields removed. Not checked against real car captures |
+> | **Blender idle clip preview** | `main` `97368552` (`#1149`, PR #998); firmware patch `0024` | Opt-in, manual, interruptible `Pickup`/`Play`/`Charge.h264`; clips are not in the repo; head-unit acceptance of the stream unchecked ([docs](docs/NATIVE-DASHBOARD.md#idle-clip-preview-1149)) |
+> | **Split-screen layout designer** | `main` `a1003f43` (`#1164`, PR #1002) | `CATPLAY_LAYOUT_DESIGNER=1` inside `CATPLAY_NATIVE_DASHBOARD=1`, default off; Apply is in memory only and does not change video. Not ported to firmware |
+> | **Cedrus E230 RGBA input** | Firmware `56bf40e0` (`#1133`, PR #995) | `RGBA32` no longer advertised; format negotiation falls back to `NV12`. `#889` stays open for a guarded hardware re-enable |
+> | **Firmware recipe patches** | Firmware `6edf2fe4` (`#1165`, PR #1001) | Adds `0024` (`#1149`) and `0025` (`#1162`/`#1163`); `0001`–`0025` apply with `patch -p1 -F0` (no fuzz or rejects) |
 > | **WebUI Audio Cockpit** | Merged on `main` (`37368f69`) | Live hop diagram, bitmask decoder for `/api/v1/diagnostics/audio/negotiation`, collapsible `<details>` protocol notes, session strip, settings catalog |
 > | **Phone priority & control IPC** | Merged on `main` (`6b464ae5`) | Upstream PR #88 (`/persist/phone_priority.txt`), disconnect/forget/resume file IPC (`phone_control.txt`, 16-id replay protection), `device_name.txt`, anti-lockout radio validator |
-> | **Single-phone split screen** | Helpers merged on `main` (`6b464ae5`) | `no_std` `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12` (no dual phone, no safe areas; live video proxy wiring pending) |
+> | **Single-phone split screen** | Helpers `main` `6b464ae5`; offline qualification `dbdb7f67` (`#1150`, PR #997) | `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12`; end-to-end host replay at `800x480` and `1920x720`. No dual phone; live video proxy not wired ([gaps](docs/SPLIT-SCREEN-OFFLINE-QUALIFICATION.md)) |
 >
 > **Open work**
 > - `#1148`: WebUI live audio path (PR #991, changes requested)
-> - `#1149`: Blender idle clips (opt-in preview in review; offline tests only, see [`docs/NATIVE-DASHBOARD.md`](docs/NATIVE-DASHBOARD.md#idle-clip-preview-1149))
-> - `#1150`: offline qualification of single-phone split screen
+> - `#889`: guarded hardware check before re-enabling Cedrus `RGBA32`
+> - `#1123`: wire split screen into the live video and touch path
 > - `#1130`: Now Playing bridge (metadata model on `main`; no producer or endpoint yet)
 > - `#1131`: head-unit input tester (ring and synthetic events on `main`; not wired to live HID or HTTP)
 > - `#1134`: IDR-wait gate (state machine on `main`; not wired into the live proxy)

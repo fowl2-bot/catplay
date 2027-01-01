@@ -1,10 +1,11 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2027-01-01 from Orch issue #1160, based on `main` =
-`360ccf28b23bcc4c85ee98171bccc6fc7bc9c124` and `catplay-firmware`
-`port/v851se-i2c` = `6b9607ac0e05b07ab4404351712ad6a7eb18c25f`. Earlier
-snapshots: 2026-12-31 (#1128, `main` = `a75c8c5d`) and 2026-12-23 (`main` =
-`3dd1c76c`). Tracking issue: Orch #1064 (continues #1050).
+Snapshot refreshed 2027-01-01 from Orch issue #1167, based on `main` =
+`a1003f43850609d61381aae508a8e4cad2d8db2e` and `catplay-firmware`
+`port/v851se-i2c` = `6edf2fe46e5a67effceeee751b184066006920dc`. Earlier
+snapshots: 2027-01-01 (#1160, `main` = `360ccf28`), 2026-12-31 (#1128,
+`main` = `a75c8c5d`) and 2026-12-23 (`main` = `3dd1c76c`).
+Tracking issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
 push/submission, no hardware/live actions. This refresh did not fetch the
@@ -12,15 +13,34 @@ upstream `catplay-labs/catplay` remote.
 
 ## Current state (2027-01-01)
 
-- **`main`:** `360ccf28b23bcc4c85ee98171bccc6fc7bc9c124`, pushed to
+- **`main`:** `a1003f43850609d61381aae508a8e4cad2d8db2e`, pushed to
   `fowl2-bot/catplay` on GitHub.
 - **Firmware `port/v851se-i2c`:**
-  `6b9607ac0e05b07ab4404351712ad6a7eb18c25f`, pushed to
+  `6edf2fe46e5a67effceeee751b184066006920dc`, pushed to
   `fowl2-bot/catplay-firmware` on GitHub. The firmware work below is
-  host-verified offline only. BitBake build, flash and parked Hyundai
-  acceptance are still pending.
+  host-verified offline only. BitBake FIT build, flashing and Hyundai /
+  Geely EX5 hardware checks are still pending.
 
-Merged on `main` since `a75c8c5d` (main items):
+Merged on `main` since `360ccf28`:
+
+- Support export and panels keep old diagnostics, labelled stale; HTTP 403
+  clears them and turning log export off evicts logs (#1161, PR #996,
+  `f3d709ce`).
+- Offline end-to-end qualification of single-phone split screen at `800x480`
+  and `1920x720` (#1150, PR #997, `dbdb7f67`). Tests and docs only; the live
+  proxy is not wired.
+- Opt-in, manual, interruptible Blender idle clip preview (`Pickup.h264`,
+  `Play.h264`, `Charge.h264`) (#1149, PR #998, `97368552`). The clips are not
+  in the repository, and no head unit has been checked for accepting them.
+- Head-unit `/info` inventory: redacted, write-once, keyed by content hash, at
+  most 10 entries of 64 KiB, no RTC dependency, volatile view-area fields
+  removed (#1162/#1163, PR #999 `e54566b0` and PR #1000 `79299748`). The kept
+  fields have not been checked against real car captures.
+- On-screen split-screen layout designer behind `CATPLAY_LAYOUT_DESIGNER=1`
+  (and `CATPLAY_NATIVE_DASHBOARD=1`) (#1164, PR #1002, `a1003f43`). Apply is
+  in memory only and does not change the video.
+
+Merged on `main` between `a75c8c5d` and `360ccf28` (main items):
 
 - Adaptive music backlog target and 5 ms handoff fade-in (#1146, `8464e147`),
   opt-in and music only.
@@ -42,14 +62,23 @@ Packaged on firmware (recipe patches on runtime pin `8fba0bf4`):
 | `18a72a9b` | #1151 | Adaptive music queue and `music_adaptive_queue` switch, default off (`0017`, `0018`) |
 | `d89b3653` | #1157 | Native session home and pairing screen (`0019`, `0020`) |
 | `6b9607ac` | #1156, PR #993 | Phone picker, dismissible setup guidance and single session home (`0021`–`0023`) |
+| `6edf2fe4` | #1165, PR #1001 | Idle clip preview from #1149 (`0024`) and head-unit inventory from #1162/#1163 (`0025`); `0001`–`0025` apply with `patch -p1 -F0`, no fuzz or rejects |
+
+Also merged on firmware: Cedrus E230 no longer advertises `RGBA32`, so format
+negotiation falls back to `NV12` (#1133, PR #995, `56bf40e0`). This is a
+kernel patch change with no kernel build or hardware run. #889 stays open for a
+guarded hardware re-enable.
+
+The layout designer (#1164) is not packaged on firmware.
 
 Open work:
 
 - #1148: WebUI live audio path (PR #991, changes requested). #1152 then embeds
   the reviewed dashboard in the firmware.
-- #1149: Blender idle clips (`Pickup.h264`, `Play.h264`, `Charge.h264`).
-- #1150: offline end-to-end qualification of single-phone split screen; live
-  wiring is tracked on #1123.
+- #889: guarded hardware check before re-enabling Cedrus `RGBA32`.
+- #1123: live wiring of single-phone split screen (decoder with NV12 output,
+  live-rate encoder, viewport negotiation, touch routing and strip renderer;
+  see `../SPLIT-SCREEN-OFFLINE-QUALIFICATION.md`).
 - #1130 (Now Playing bridge), #1131 (input tester) and #1134 (IDR-wait gate):
   the model, ring and state machine are on `main`, but none is wired into a
   live path.
@@ -83,8 +112,8 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `360ccf28b23bcc4c85ee98171bccc6fc7bc9c124` |
-| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `6b9607ac0e05b07ab4404351712ad6a7eb18c25f` |
+| `refs/heads/main` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `a1003f43850609d61381aae508a8e4cad2d8db2e` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
 | `refs/heads/main` (origin, 2026-12-31) | commit | `a75c8c5d451a346035b75ea790d228b8f52e52de` |
 | upstream `catplay-labs/catplay` HEAD note | commit | `e1cf6b04bc2ffba7033274e017ecca68106352ae` (3 past v0.40.0) |
 | `refs/heads/main` (hub and local, 2026-12-23) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
