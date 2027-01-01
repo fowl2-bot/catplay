@@ -178,9 +178,12 @@ pub fn compose_split_nv12(
     strip: Option<Nv12Surface<'_>>,
 ) -> Result<(), Nv12ComposeError> {
     let viewport = split.carplay_rect();
-    // The strip reaches the far corner of the display.
-    let corner = split.strip_rect().unwrap_or(viewport);
-    if (layout.width, layout.height) != ((corner.x + corner.width) as usize, (corner.y + corner.height) as usize) {
+    // The viewport and the strip together reach the far corner of the display,
+    // whichever side the strip is on.
+    let strip_rect = split.strip_rect().unwrap_or(viewport);
+    let right = (viewport.x + viewport.width).max(strip_rect.x + strip_rect.width);
+    let bottom = (viewport.y + viewport.height).max(strip_rect.y + strip_rect.height);
+    if (layout.width, layout.height) != (right as usize, bottom as usize) {
         return Err(Nv12ComposeError::Region);
     }
     let carplay = carplay.blit_to(viewport)?;
@@ -382,6 +385,10 @@ mod tests {
             ("side", 1280, 720),
             ("bottom", 1280, 720),
             ("side", 1920, 720),
+            ("left", 800, 480),
+            ("left", 1920, 720),
+            ("left", 2560, 1600),
+            ("bottom", 2560, 1600),
         ] {
             let split = split(mode, width, height);
             let (car_rect, strip_rect) = (split.carplay_rect(), split.strip_rect().unwrap());

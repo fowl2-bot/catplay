@@ -6,6 +6,7 @@
 // Several candidates are narrowed to the display's declared input kind (touch or
 // knob), and exactly one must remain. Names and list order never break a tie.
 use super::{
+    designer::{Designer, DesignerView},
     hid::Decoder,
     layout::{Geometry, Rect},
     menu::{Context, Event, Input, Menu, Owner},
@@ -14,6 +15,10 @@ use super::{
 };
 use crate::phone_picker::{PhoneAction, Snapshot};
 use catplay_carplay::msg::{Display, DisplayFeature, HidDevice, PrimaryInputDevice, StreamType};
+use catplay_fb::{
+    layout_designer::{Outcome as DesignerOutcome, Preset},
+    split_screen::SplitConfig,
+};
 use std::time::{Duration, Instant};
 
 /// Pairing buttons in the 1000x1000 normalized layout. At 800x480 each is
@@ -206,6 +211,11 @@ pub struct Controller {
     epoch: u64,
     status: Status,
     phones: Option<Snapshot>,
+    /// Opt-in: offer the layout designer on the idle About page.
+    layout_designer: bool,
+    /// Last applied layout. Held in memory only; no video path reads it.
+    layout: SplitConfig,
+    applied_layout: Option<SplitConfig>,
 }
 struct Active {
     decoder: Decoder,
@@ -230,6 +240,10 @@ struct Active {
     /// Knob focus on Connections: the Phone row (true) or Back.
     phone_focus: bool,
     phone_pressed: bool,
+    designer: Option<Designer>,
+    /// Knob focus on About while the designer is offered.
+    about_focus: usize,
+    designer_pressed: bool,
 }
 
 impl Active {
@@ -239,6 +253,11 @@ impl Active {
         self.picker = open.then(Picker::new);
         self.phone_pressed = false;
         self.phone_focus = true;
+        self.forget_seen();
+    }
+
+    /// Nothing on the display counts as seen and the decoder needs fresh input.
+    fn forget_seen(&mut self) {
         self.decoder.cancel();
         self.visible = None;
         self.visible_since = None;
@@ -393,7 +412,33 @@ impl Controller {
                 ..Status::default()
             },
             phones: None,
+            layout_designer: false,
+            layout: SplitConfig::default(),
+            applied_layout: None,
         })
+    }
+
+    pub fn enable_layout_designer(&mut self) {
+        self.layout_designer = true;
+    }
+
+    /// The designer screen to draw, if it is open.
+    pub fn designer_view(&self) -> Option<DesignerView> {
+        Some(self.active.as_ref()?.designer.as_ref()?.view())
+    }
+
+    pub fn designer_presented(&mut self, view: &DesignerView, now: Instant) {
+        if let Some(a) = self.active.as_mut()
+            && let Some(designer) = a.designer.as_mut()
+        {
+            a.since.get_or_insert(now);
+            designer.presented(view, now);
+        }
+    }
+
+    /// The validated config from the last Apply. Single use.
+    pub fn take_applied_layout(&mut self) -> Option<SplitConfig> {
+        self.applied_layout.take()
     }
     /// The negotiated input device's uuid, only when it is a supported touch
     /// device (its descriptor decodes as touch). A knob, or a touch device that
@@ -467,6 +512,9 @@ impl Controller {
             picker: None,
             phone_focus: true,
             phone_pressed: false,
+            designer: None,
+            about_focus: 0,
+            designer_pressed: false,
         });
     }
 
@@ -515,6 +563,7 @@ impl Controller {
             kernel_pairing_window: None,
             phones_available: self.phones.is_some(),
             preview_available: false,
+            layout_designer: None,
             ..self.status
         };
         let focus = if page == super::menu::Page::Connections && status.phones_available {
@@ -832,16 +881,19 @@ impl Controller {
         if active.pairing.is_some() || active.setup || active.session.is_some() {
             return None;
         }
-        if active.picker.is_some() {
+        if active.picker.is_some() || active.designer.is_some() {
             return None;
         }
         let (page, focus) = active.menu.view();
         let status = Status {
             phones_available: self.phones.is_some(),
+            layout_designer: self.layout_designer.then(|| Preset::of(self.layout.mode).name()),
             ..self.status
         };
         let focus = if page == super::menu::Page::Connections && status.phones_available {
             usize::from(!active.phone_focus)
+        } else if page == super::menu::Page::About && self.layout_designer {
+            active.about_focus
         } else {
             focus
         };
@@ -932,6 +984,7 @@ impl Controller {
             a.pair_start_pressed = false;
             a.preview_pressed = false;
             a.setup_pressed = false;
+            a.designer_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
@@ -952,6 +1005,10 @@ impl Controller {
                 return false;
             };
             return a.route_picker(self.phones.as_ref(), self.status, event.input, t) == Outcome::OpenPairing;
+        }
+        if self.active.as_ref().is_some_and(|a| a.designer.is_some()) {
+            self.designer_input(uuid, report, timestamp, now);
+            return false;
         }
         let desired = self.view();
         if desired.is_none() {
@@ -987,7 +1044,41 @@ impl Controller {
             let preview_action = desired.is_some_and(|v| v.page == super::menu::Page::About) && self.status.preview_available;
             let mut open = false;
             let mut open_picker = false;
+            let mut open_designer = false;
             let mut event = event;
+            if self.layout_designer && desired.is_some_and(|v| v.page == super::menu::Page::About) {
+                let row = DETAIL[2];
+                let preview = self.status.preview_available;
+                let items = 2 + usize::from(preview);
+                match event.input {
+                    Input::Next | Input::Previous => {
+                        let step = if event.input == Input::Next { 1 } else { items - 1 };
+                        a.about_focus = (a.about_focus.min(items - 1) + step) % items;
+                        event.input = Input::Cancel;
+                    }
+                    Input::Select if current_view => {
+                        event.input = match a.about_focus.min(items - 1) {
+                            0 => {
+                                open_designer = true;
+                                Input::Cancel
+                            }
+                            1 if preview => {
+                                a.preview_requested = true;
+                                Input::Cancel
+                            }
+                            _ => Input::Back,
+                        };
+                    }
+                    Input::Down(x, y) => a.designer_pressed = row.contains(x, y),
+                    Input::Move(x, y) => a.designer_pressed &= row.contains(x, y),
+                    Input::Up(x, y) => {
+                        open_designer = std::mem::take(&mut a.designer_pressed) && current_view && row.contains(x, y);
+                    }
+                    _ => a.designer_pressed = false,
+                }
+            } else {
+                a.designer_pressed = false;
+            }
             if phones {
                 let phone_row = DETAIL[0];
                 match event.input {
@@ -1051,6 +1142,11 @@ impl Controller {
                 a.set_picker(true);
                 return false;
             }
+            if open_designer {
+                a.designer = Some(Designer::new(self.layout, self.width, self.height));
+                a.forget_seen();
+                return false;
+            }
             if open {
                 // Force fresh neutral input before a subsequent action.
                 a.decoder.cancel();
@@ -1059,12 +1155,32 @@ impl Controller {
         } else {
             a.pair_start_pressed = false;
             a.preview_pressed = false;
+            a.designer_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
             });
         }
         false
+    }
+
+    fn designer_input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) {
+        let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
+            return;
+        };
+        let (Some(a), Some(t)) = (self.active.as_mut(), timestamp) else {
+            return;
+        };
+        let Some(outcome) = a.designer.as_mut().and_then(|d| d.input(event.input, t)) else {
+            return;
+        };
+        if let DesignerOutcome::Applied(config) = outcome {
+            self.layout = config;
+            self.applied_layout = Some(config);
+        }
+        // Back to the About page, which has to be seen again before it acts.
+        a.designer = None;
+        a.forget_seen();
     }
 
     /// A preview the driver asked for on the About page. Single use.
@@ -2005,5 +2121,229 @@ mod picker_tests {
         r.knob_press(&SELECT);
         r.present();
         assert_eq!(r.c.phones_view().unwrap().lines[0].label, "Phone 1");
+    }
+}
+
+#[cfg(test)]
+mod layout_designer_tests {
+    use super::*;
+    use crate::ui::native_dashboard::{designer::BUTTONS, menu::Page, layout::ROWS};
+    use catplay_fb::split_screen::SplitMode;
+
+    const FULLSCREEN: usize = 0;
+    const WIDGETS_RIGHT: usize = 1;
+    const WIDGETS_LEFT: usize = 2;
+    const SMALLER: usize = 4;
+    const CANCEL: usize = 8;
+    const APPLY: usize = 9;
+
+    struct Rig {
+        c: Controller,
+        t: Instant,
+        touch: bool,
+    }
+    impl Rig {
+        fn new(touch: bool, enabled: bool) -> Self {
+            let display = Display {
+                uuid: "main".into(),
+                width_pixels: 800,
+                height_pixels: 480,
+                ..Default::default()
+            };
+            let descriptor: Vec<u8> = if touch {
+                catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into()
+            } else {
+                catplay_hid::KnobMinimalReport::descriptor().into()
+            };
+            let device = HidDevice {
+                uuid: "dev".into(),
+                display_uuid: "main".into(),
+                hid_descriptor: descriptor.into(),
+                ..Default::default()
+            };
+            let mut c = Controller::negotiate(&display, &[device]).unwrap();
+            if enabled {
+                c.enable_layout_designer();
+            }
+            c.activate();
+            let mut rig = Self { c, t: Instant::now(), touch };
+            rig.present();
+            rig
+        }
+        fn present(&mut self) {
+            self.t += Duration::from_millis(5);
+            match self.c.designer_view() {
+                Some(view) => self.c.designer_presented(&view, self.t),
+                None => self.c.presented(self.c.view().unwrap(), self.t),
+            }
+            self.t += Duration::from_millis(5);
+        }
+        fn send(&mut self, report: &[u8]) {
+            self.t += Duration::from_millis(1);
+            self.c.input("dev", report, Some(self.t), self.t);
+        }
+        fn knob(&mut self, report: &[u8]) {
+            assert!(!self.touch);
+            self.send(&[0, 0]);
+            self.send(report);
+        }
+        fn press(&mut self) {
+            self.knob(&[1, 0]);
+        }
+        fn next(&mut self) {
+            self.knob(&[0, 1]);
+            self.present();
+        }
+        fn tap(&mut self, b: Rect) {
+            assert!(self.touch);
+            let x = (u32::from(b.x + b.w / 2) * 800 / 1000) as u16;
+            let y = (u32::from(b.y + b.h / 2) * 480 / 1000) as u16;
+            for down in [false, true, false] {
+                self.send(&catplay_hid::TouchScreenSingleReport::new(down, x, y).to_bytes());
+            }
+        }
+        fn tap_button(&mut self, i: usize) {
+            self.tap(BUTTONS[i].0);
+            self.present();
+        }
+        /// Turn the knob to a button, then press it.
+        fn choose(&mut self, i: usize) {
+            for _ in 0..BUTTONS.len() {
+                if self.c.designer_view().unwrap().focus == i {
+                    self.press();
+                    if self.c.designer_view().is_some() {
+                        self.present();
+                    }
+                    return;
+                }
+                self.next();
+            }
+            panic!("button {i} is not reachable");
+        }
+        fn to_about(&mut self) {
+            if self.touch {
+                self.tap(ROWS[2]);
+            } else {
+                self.next();
+                self.next();
+                self.press();
+            }
+            self.present();
+            assert_eq!(self.c.view().unwrap().page, Page::About);
+        }
+        fn designer_row(&self) -> Option<&'static str> {
+            let line = self.c.view().unwrap().lines[3]?;
+            assert_eq!(line.label, "Layout designer");
+            Some(line.value)
+        }
+    }
+
+    #[test]
+    fn flag_off_offers_nothing_and_about_keeps_its_behavior() {
+        let mut r = Rig::new(false, false);
+        r.to_about();
+        assert_eq!(r.designer_row(), None);
+        r.press();
+        assert!(r.c.designer_view().is_none());
+        // As before this feature, a knob press does nothing on About.
+        assert_eq!(r.c.view().unwrap().page, Page::About);
+
+        let mut r = Rig::new(true, false);
+        r.to_about();
+        r.tap(DETAIL[2]);
+        assert!(r.c.designer_view().is_none());
+        assert_eq!(r.c.take_applied_layout(), None);
+    }
+
+    #[test]
+    fn knob_picks_resizes_and_applies_once() {
+        let mut r = Rig::new(false, true);
+        r.to_about();
+        assert_eq!(r.designer_row(), Some("Fullscreen"));
+        r.press();
+        r.present();
+        assert_eq!(r.c.view(), None);
+        r.choose(WIDGETS_RIGHT);
+        r.choose(SMALLER);
+        let view = r.c.designer_view().unwrap();
+        assert_eq!(view.layout.carplay_rect().width, 584);
+        assert_eq!(r.c.take_applied_layout(), None);
+        r.choose(APPLY);
+        assert!(r.c.designer_view().is_none());
+        let applied = r.c.take_applied_layout().unwrap();
+        assert_eq!((applied.mode, applied.strip), (SplitMode::Side, Some(216)));
+        assert_eq!(r.c.take_applied_layout(), None);
+        r.present();
+        assert_eq!(r.designer_row(), Some("Widgets right"));
+    }
+
+    #[test]
+    fn cancel_keeps_the_applied_layout() {
+        let mut r = Rig::new(true, true);
+        r.to_about();
+        r.tap(DETAIL[2]);
+        r.present();
+        r.tap_button(WIDGETS_LEFT);
+        assert_eq!(r.c.designer_view().unwrap().layout.carplay_rect().x, 200);
+        r.tap_button(APPLY);
+        assert!(r.c.take_applied_layout().is_some());
+
+        r.tap(DETAIL[2]);
+        r.present();
+        r.tap_button(FULLSCREEN);
+        assert_eq!(r.c.designer_view().unwrap().layout.strip_rect(), None);
+        r.tap_button(CANCEL);
+        assert!(r.c.designer_view().is_none());
+        assert_eq!(r.c.take_applied_layout(), None);
+        assert_eq!(r.designer_row(), Some("Widgets left"));
+    }
+
+    #[test]
+    fn unshown_stale_and_foreign_input_cannot_apply() {
+        let mut r = Rig::new(false, true);
+        r.to_about();
+        r.press();
+        // Opened but never drawn.
+        r.press();
+        r.present();
+        r.choose(WIDGETS_RIGHT);
+        while r.c.designer_view().unwrap().focus != APPLY {
+            r.next();
+        }
+        r.knob(&[0, 1]);
+        // The focus moved on but that screen has not been drawn yet.
+        r.press();
+        assert_eq!(r.c.take_applied_layout(), None);
+        r.present();
+        r.send(&[0, 0]);
+        r.t += Duration::from_millis(1);
+        assert!(!r.c.input("other", &[1, 0], Some(r.t), r.t));
+        assert!(!r.c.input("dev", &[1, 0], None, r.t));
+        assert!(r.c.designer_view().is_some());
+        assert_eq!(r.c.take_applied_layout(), None);
+    }
+
+    #[test]
+    fn knob_still_reaches_the_preview_and_back() {
+        let mut r = Rig::new(false, true);
+        r.c.set_status(Status { preview_available: true, ..Status::default() });
+        r.to_about();
+        r.next();
+        r.press();
+        assert!(r.c.designer_view().is_none());
+        assert!(r.c.take_preview());
+        r.present();
+        r.next();
+        r.press();
+        assert_eq!(r.c.view().unwrap().page, Page::Home);
+    }
+
+    #[test]
+    fn sessions_never_offer_the_designer() {
+        let mut r = Rig::new(false, true);
+        r.c.deactivate();
+        r.c.activate_session();
+        assert!(r.c.designer_view().is_none());
+        assert!(r.c.view().is_none());
     }
 }

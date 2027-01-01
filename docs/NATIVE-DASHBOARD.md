@@ -212,3 +212,34 @@ dropped.
 Tests: `cargo test --offline -p catplay_c2a --lib idle`. To check the real
 clips, run the `project_clips` test with `-- --ignored` and
 `CATPLAY_IDLE_CLIPS_DIR` set.
+
+## Layout designer (#1164, offline only)
+
+Opt in with `CATPLAY_NATIVE_DASHBOARD=1` and `CATPLAY_LAYOUT_DESIGNER=1`. Without
+the second flag the dashboard behaves as before, and without the first nothing
+changes in passthrough.
+
+The idle About page gains a "Layout designer" row. It is not offered during a
+CarPlay session. The screen draws the display to scale with the CarPlay viewport,
+the widget cells and their pixel sizes.
+
+- Presets: Fullscreen, Widgets right, Widgets left, Bottom strip. "Widgets right"
+  puts CarPlay on the left, nearer a left-hand-drive driver; "Widgets left" suits
+  right-hand drive.
+- Bigger and Smaller change the CarPlay share by moving the strip edge in 16 px
+  steps. A side strip stays within 160..480 px, a bottom strip within 96..240 px,
+  and CarPlay keeps at least 480x320. Where the default strip is already at the
+  maximum (for example 1920x720 side), CarPlay cannot be made smaller.
+- Swap moves the strip right, left, then bottom.
+- Reset returns to the last applied layout. Cancel and Back discard the draft.
+
+**Apply does not change the video.** It keeps a validated `SplitConfig` in the
+dashboard controller until the receiver restarts. It does not write
+`catplay.conf`, and the proxy video path does not read it. See
+`SPLIT-SCREEN-OFFLINE-QUALIFICATION.md` for what live split screen still needs.
+
+To save PNGs of every preset at 800x480, 1920x720 and 2560x1600:
+
+```sh
+CATPLAY_NATIVE_PREVIEW_DIR=/tmp/designer cargo test -p catplay_c2a --lib layout_designer
+```

@@ -59,6 +59,9 @@ pub struct Status {
     pub phones_available: bool,
     /// An idle clip can be previewed from the About page.
     pub preview_available: bool,
+    /// `Some` offers the layout designer on the About page, showing the name of
+    /// the applied preset. `None` unless the opt-in flag is set.
+    pub layout_designer: Option<&'static str>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -71,6 +74,7 @@ impl Default for Status {
             kernel_pairing_window: None,
             phones_available: false,
             preview_available: false,
+            layout_designer: None,
         }
     }
 }
@@ -218,8 +222,15 @@ impl View {
             Page::About => {
                 lines[1] = Some(text(DETAIL[0], "CatPlay", "Native dashboard", Tone::Normal));
                 lines[2] = Some(text(DETAIL[1], "Local display", "Read-only", Tone::Normal));
+                // With the designer offered, the knob moves through designer,
+                // preview (if any) and Back.
+                let designer = s.layout_designer.is_some();
+                let tone = |item| if !designer || focus == item { Tone::Focus } else { Tone::Normal };
+                if let Some(preset) = s.layout_designer {
+                    lines[3] = Some(text(DETAIL[2], "Layout designer", preset, tone(0)));
+                }
                 if s.preview_available {
-                    lines[4] = Some(text(DETAIL[3], "Preview animation", "Select or tap", Tone::Focus));
+                    lines[4] = Some(text(DETAIL[3], "Preview animation", "Select or tap", tone(usize::from(designer))));
                 }
             }
         }
@@ -229,7 +240,11 @@ impl View {
                 label: "Back",
                 value: "",
                 tone: if (page == Page::Connections && s.phones_available && focus == 0)
-                    || (page == Page::About && s.preview_available)
+                    || (page == Page::About
+                        && match s.layout_designer {
+                            Some(_) => focus < 1 + usize::from(s.preview_available),
+                            None => s.preview_available,
+                        })
                 {
                     Tone::Normal
                 } else {

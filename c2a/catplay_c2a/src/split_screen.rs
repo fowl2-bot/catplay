@@ -5,8 +5,9 @@
 //!
 //! ```toml
 //! [split_screen]
-//! split_mode = "side"                 # off, side or bottom
+//! split_mode = "side"                 # off, side (strip right), left or bottom
 //! split_widgets = "clock,connection"
+//! split_strip = 200                   # optional strip thickness in pixels
 //! ```
 //!
 //! The live CarPlay proxy does not use this yet. It forwards the iPhone's video
@@ -22,8 +23,15 @@ pub fn config_from(table: Option<&toml::Value>) -> SplitConfig {
             .and_then(|table| table.get(key))
             .map_or(Some(""), toml::Value::as_str)
     };
-    match (value("split_mode"), value("split_widgets")) {
-        (Some(mode), Some(widgets)) => SplitConfig::parse(mode, widgets),
+    let strip = match table.and_then(|table| table.get("split_strip")) {
+        None => Some(None),
+        Some(value) => value.as_integer().and_then(|n| u32::try_from(n).ok()).map(Some),
+    };
+    match (value("split_mode"), value("split_widgets"), strip) {
+        (Some(mode), Some(widgets), Some(strip)) => SplitConfig {
+            strip,
+            ..SplitConfig::parse(mode, widgets)
+        },
         _ => SplitConfig::default(),
     }
 }
@@ -140,6 +148,17 @@ mod tests {
         assert_eq!(config_from(config.split_screen.as_ref()), side());
         let config = load("[split_screen]\nsplit_mode = true\n");
         assert_eq!(config_from(config.split_screen.as_ref()), SplitConfig::default());
+    }
+
+    #[test]
+    fn config_reads_the_left_side_and_an_optional_strip() {
+        let config = parsed("split_mode = 'left'\nsplit_widgets = 'clock'\nsplit_strip = 216");
+        assert_eq!((config.mode, config.strip), (SplitMode::Left, Some(216)));
+        assert_eq!(parsed("split_mode = 'side'\nsplit_widgets = 'clock'").strip, None);
+        for bad in ["-2", "'216'", "4294967296"] {
+            let body = format!("split_mode = 'side'\nsplit_widgets = 'clock'\nsplit_strip = {bad}");
+            assert_eq!(parsed(&body), SplitConfig::default(), "{bad}");
+        }
     }
 
     #[test]

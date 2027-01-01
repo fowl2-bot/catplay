@@ -27,6 +27,11 @@ CATPLAY_SPLIT_PREVIEW_DIR=/tmp/split cargo test -p catplay_c2a --test split_scre
 cargo test --release -p catplay_c2a --test split_screen_offline -- --ignored --nocapture
 ```
 
+`[split_screen]` also accepts `split_mode = "left"` and an optional
+`split_strip` thickness in pixels. The on-screen designer (#1164, see
+`NATIVE-DASHBOARD.md`) previews these layouts; it does not drive this harness or
+the live video.
+
 ## Frame cost
 
 Host only: Intel i3-8100 at 3.60 GHz, 4 cores, release profile, 120 frames,
