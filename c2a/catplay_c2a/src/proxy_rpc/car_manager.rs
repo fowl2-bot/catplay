@@ -426,6 +426,8 @@ impl CarManager {
             screen.max_fps.unwrap_or(30),
             screen.dpi(),
         );
+        // Fire and forget: storage never delays or fails the session.
+        crate::headunit_inventory::record_in_background(persist_dir.as_deref(), info, car.enabled_features());
         let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
         if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
             let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
