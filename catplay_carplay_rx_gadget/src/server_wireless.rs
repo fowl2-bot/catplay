@@ -544,9 +544,16 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         &self.hci
     }
 
-    /// The phone currently linked or last paged, if known.
-    pub fn active_phone(&mut self) -> Option<MacAddr6> {
-        self.get_bt_last_connect().or(self.last_bt_peer)
+    /// The phone that last opened the Bluetooth link. The record outlives the
+    /// link, so on its own it does not say the phone is still here: confirm it
+    /// with [`Self::has_session`] or the adapter's link state.
+    pub fn last_linked_phone(&mut self) -> Option<MacAddr6> {
+        self.get_bt_last_connect()
+    }
+
+    /// Whether an AirPlay session is running on this receiver.
+    pub fn has_session(&mut self) -> bool {
+        self.find_active_session().is_some()
     }
 
     /// Pages and invites only `peer` until [`Self::clear_phone_selection`]. The
@@ -600,6 +607,14 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     #[cfg(target_os = "linux")]
     pub async fn disconnect_phone(&mut self) -> io::Result<()> {
         let peer = self.get_bt_last_connect().or(self.last_bt_peer);
+        self.disconnect_phone_peer(peer).await
+    }
+
+    /// Linux only. As [`Self::disconnect_phone`], but drops the link to `peer`
+    /// only, the phone the caller confirmed. With `None` no link is touched;
+    /// paging and invites are still held and the session ended.
+    #[cfg(target_os = "linux")]
+    pub async fn disconnect_phone_peer(&mut self, peer: Option<MacAddr6>) -> io::Result<()> {
         self.user_disconnected = true;
         self.last_bt_peer_task.take();
         // Closing the listener cancels its sessions; `render` starts a new one.

@@ -2,10 +2,13 @@
 //! to the running wireless receiver.
 
 use std::{
+    io,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+use futures::future::BoxFuture;
 
 use macaddr::MacAddr6;
 
@@ -18,7 +21,7 @@ use catplay_carplay_rx_gadget::CarPlayWirelessGadget;
 use log::{info, warn};
 
 use crate::phone_picker::{
-    ActionKind, MAX_PHONES, Notice, PhoneAction, PhoneBridge, PhoneEntry, PhoneId, PhoneList, sanitize_name,
+    ActionKind, MAX_PHONES, Notice, PhoneAction, PhoneBridge, PhoneEntry, PhoneId, PhoneList, SubmitError, sanitize_name,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -29,6 +32,120 @@ const WANT_WINDOW: Duration = Duration::from_secs(10);
 /// A switch that has not connected by then is given up.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(45);
 const NOTICE_TTL: Duration = Duration::from_secs(10);
+/// One bond listing may take this long. It runs beside the render loop, never in it.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// While lookups fail, the last listing is shown this long, then none.
+const BONDS_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// Lists the adapter's bonded devices; `Ok(None)` when there is no bond database.
+pub(crate) type BondLookup =
+    Arc<dyn Fn(String) -> BoxFuture<'static, io::Result<Option<Vec<catplay_bt::PairedDevice>>>> + Send + Sync>;
+
+#[cfg(target_os = "linux")]
+fn bluez_lookup() -> BondLookup {
+    Arc::new(|adapter: String| Box::pin(async move { catplay_bt::paired_devices(&adapter).await }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bluez_lookup() -> BondLookup {
+    Arc::new(|_adapter: String| Box::pin(async { Ok(None) }))
+}
+
+enum Found {
+    Listed(Vec<Bonded>),
+    NoDatabase,
+    Failed,
+}
+
+/// The newest bond listing. Lookups run as their own task with a timeout, so a
+/// slow or hung BlueZ never stalls the caller; the caller only reads the cache.
+struct BondCache {
+    lookup: BondLookup,
+    timeout: Duration,
+    task: Option<tokio::task::JoinHandle<Found>>,
+    /// The last answer and when it came; inner `None` means no database.
+    known: Option<(Instant, Option<Vec<Bonded>>)>,
+    next: Instant,
+}
+
+impl BondCache {
+    fn new(lookup: BondLookup) -> Self {
+        Self {
+            lookup,
+            timeout: LOOKUP_TIMEOUT,
+            task: None,
+            known: None,
+            next: Instant::now(),
+        }
+    }
+
+    /// Starts a lookup unless one is running or the last one is recent.
+    fn refresh(&mut self, adapter: &str) {
+        if self.task.is_some() || Instant::now() < self.next {
+            return;
+        }
+        self.next = Instant::now() + SNAPSHOT_INTERVAL;
+        let lookup = (self.lookup)(adapter.to_owned());
+        let timeout = self.timeout;
+        self.task = Some(tokio::spawn(async move {
+            match tokio::time::timeout(timeout, lookup).await {
+                Ok(Ok(Some(list))) => Found::Listed(
+                    list.into_iter()
+                        .map(|d| Bonded {
+                            addr: d.addr,
+                            name: d.name,
+                            connected: d.connected,
+                        })
+                        .collect(),
+                ),
+                Ok(Ok(None)) => Found::NoDatabase,
+                Ok(Err(err)) => {
+                    warn!("Listing paired phones failed: {}", err.kind());
+                    Found::Failed
+                }
+                Err(_) => {
+                    warn!("Listing paired phones timed out");
+                    Found::Failed
+                }
+            }
+        }));
+    }
+
+    /// Takes a finished lookup's answer without waiting. True if it arrived.
+    async fn collect(&mut self) -> bool {
+        if !self.task.as_ref().is_some_and(|task| task.is_finished()) {
+            return false;
+        }
+        let Some(task) = self.task.take() else {
+            return false;
+        };
+        let found = task.await.unwrap_or(Found::Failed);
+        let now = Instant::now();
+        match found {
+            Found::Listed(list) => self.known = Some((now, Some(list))),
+            Found::NoDatabase => self.known = Some((now, None)),
+            // A recent listing outlives one failed lookup; `current` ages it out.
+            Found::Failed if self.known.as_ref().is_some_and(|(_, list)| list.is_some()) => {}
+            Found::Failed => self.known = Some((now, None)),
+        }
+        true
+    }
+
+    /// `None` until the first answer. Then the listing, or `Some(None)` when
+    /// there is no database or the last good listing is too old.
+    fn current(&self) -> Option<Option<&[Bonded]>> {
+        let (at, list) = self.known.as_ref()?;
+        Some(list.as_deref().filter(|_| at.elapsed() <= BONDS_MAX_AGE))
+    }
+}
+
+impl Drop for BondCache {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
 
 /// A switch to one phone, in progress. The receiver holds the selection in
 /// memory; the configured priority list is never written for it.
@@ -54,15 +171,30 @@ pub(crate) struct PhoneControlRunner {
     switch: Option<SwitchState>,
     notice: Option<(Notice, Instant)>,
     next_snapshot: Instant,
+    bonds: BondCache,
+    /// The confirmed active phone of the last published list. Disconnects and
+    /// switches act on this phone only.
+    active_peer: Option<MacAddr6>,
     /// Tests stand in for BlueZ: `Some(list)` is what it reports.
     #[cfg(test)]
     bonded: Option<Option<Vec<catplay_bt::PairedDevice>>>,
     /// Tests stand in for the receiver's projection check.
     #[cfg(test)]
     projecting: Option<bool>,
+    /// Tests stand in for the receiver's link: the last linked phone and
+    /// whether a session runs.
+    #[cfg(test)]
+    link: Option<(Option<MacAddr6>, bool)>,
+    /// Tests make the Bluetooth disconnect fail.
+    #[cfg(test)]
+    disconnect_fails: bool,
+    /// Tests see which phone each disconnect was aimed at.
+    #[cfg(test)]
+    disconnected: Vec<Option<MacAddr6>>,
 }
 
 /// One bonded phone as BlueZ reports it. Never printed.
+#[derive(Clone)]
 struct Bonded {
     addr: MacAddr6,
     name: Option<String>,
@@ -71,10 +203,16 @@ struct Bonded {
 
 impl PhoneControlRunner {
     pub(crate) fn new(persist_dir: &Path, bridge: Arc<PhoneBridge>, bt_name: &str) -> Self {
-        Self::with_store(persist_dir, PhonePriorityStore::default(), bridge, bt_name)
+        Self::with_store(persist_dir, PhonePriorityStore::default(), bridge, bt_name, bluez_lookup())
     }
 
-    fn with_store(persist_dir: &Path, priority: PhonePriorityStore, bridge: Arc<PhoneBridge>, bt_name: &str) -> Self {
+    fn with_store(
+        persist_dir: &Path,
+        priority: PhonePriorityStore,
+        bridge: Arc<PhoneBridge>,
+        bt_name: &str,
+        lookup: BondLookup,
+    ) -> Self {
         Self {
             files: PhoneControlFiles::new(persist_dir),
             priority,
@@ -84,10 +222,18 @@ impl PhoneControlRunner {
             switch: None,
             notice: None,
             next_snapshot: Instant::now(),
+            bonds: BondCache::new(lookup),
+            active_peer: None,
             #[cfg(test)]
             bonded: None,
             #[cfg(test)]
             projecting: None,
+            #[cfg(test)]
+            link: None,
+            #[cfg(test)]
+            disconnect_fails: false,
+            #[cfg(test)]
+            disconnected: Vec::new(),
         }
     }
 
@@ -104,7 +250,7 @@ impl PhoneControlRunner {
             return;
         }
         self.next_poll = Instant::now() + POLL_INTERVAL;
-        let mut refresh = false;
+        let mut refresh = self.bonds.collect().await;
         match self.files.poll() {
             Some(Ok(request)) => {
                 // Another controller (the WebUI) decides from here on.
@@ -125,15 +271,24 @@ impl PhoneControlRunner {
             self.run_action(action, gadget.as_deref_mut()).await;
             refresh = true;
         }
+        // Reported after the queued action ran: a notice changes the list, and
+        // so the generation that action was chosen on.
+        if let Some(rejected) = self.bridge.take_rejection() {
+            self.set_notice(if rejected == SubmitError::Busy { Notice::Busy } else { Notice::Stale });
+            refresh = true;
+        }
         self.advance_switch(gadget.as_deref_mut()).await;
         if self.notice.is_some_and(|(_, at)| at.elapsed() >= NOTICE_TTL) {
             self.notice = None;
             refresh = true;
         }
         let wanted = self.bridge.wanted_within(WANT_WINDOW);
+        if wanted && let Some(rx) = gadget.as_deref() {
+            self.bonds.refresh(rx.bluetooth_adapter());
+        }
         if refresh || (wanted && Instant::now() >= self.next_snapshot) {
             self.next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
-            self.publish_list(gadget.as_deref_mut()).await;
+            self.publish_list(gadget.as_deref_mut());
         }
         let status = self.status(gadget.as_deref());
         if let Err(err) = self.files.publish(status) {
@@ -141,10 +296,11 @@ impl PhoneControlRunner {
         }
     }
 
-    async fn bonded(&self, adapter: &str) -> Option<Vec<Bonded>> {
+    /// The cached bond listing; see [`BondCache::current`].
+    fn bonded(&self) -> Option<Option<Vec<Bonded>>> {
         #[cfg(test)]
         if let Some(fixed) = self.bonded.as_ref() {
-            return fixed.as_ref().map(|list| {
+            return Some(fixed.as_ref().map(|list| {
                 list.iter()
                     .map(|d| Bonded {
                         addr: d.addr,
@@ -152,32 +308,26 @@ impl PhoneControlRunner {
                         connected: d.connected,
                     })
                     .collect()
-            });
+            }));
         }
-        #[cfg(target_os = "linux")]
-        match catplay_bt::paired_devices(adapter).await {
-            Ok(list) => {
-                return list.map(|list| {
-                    list.into_iter()
-                        .map(|d| Bonded {
-                            addr: d.addr,
-                            name: d.name,
-                            connected: d.connected,
-                        })
-                        .collect()
-                });
-            }
-            Err(err) => warn!("Listing paired phones failed: {}", err.kind()),
-        }
-        let _ = adapter;
-        None
+        self.bonds.current().map(|list| list.map(<[Bonded]>::to_vec))
     }
 
-    /// Rebuilds and publishes the picker's list. Returns its generation.
-    async fn publish_list<T: AirPlayReceiverSink>(&mut self, gadget: Option<&mut CarPlayWirelessGadget<T>>) -> Option<(u64, PhoneList)> {
+    /// The last phone to link and whether a session runs.
+    fn link<T: AirPlayReceiverSink>(&self, gadget: &mut CarPlayWirelessGadget<T>) -> (Option<MacAddr6>, bool) {
+        #[cfg(test)]
+        if let Some(link) = self.link {
+            return link;
+        }
+        (gadget.last_linked_phone(), gadget.has_session())
+    }
+
+    /// Rebuilds and publishes the picker's list from the receiver's state now
+    /// and the cached bond listing. Returns its generation, or `None` before
+    /// the first bond lookup has answered.
+    fn publish_list<T: AirPlayReceiverSink>(&mut self, gadget: Option<&mut CarPlayWirelessGadget<T>>) -> Option<(u64, PhoneList)> {
         let gadget = gadget?;
-        let adapter = gadget.bluetooth_adapter().to_owned();
-        let bonded = self.bonded(&adapter).await;
+        let bonded = self.bonded()?;
         let bonds_unavailable = bonded.is_none();
         // Only the bond database says which phones are paired. The priority
         // list only orders them: it can name phones whose bond is gone, so
@@ -205,10 +355,21 @@ impl PhoneControlRunner {
             })
             .collect();
         let listed = |mac: MacAddr6| entries.iter().any(|e| e.id.0 == mac);
-        let active = gadget.active_phone();
+        // The last-linked record outlives the link: only a running session or
+        // the adapter's live link makes that phone the active one.
+        let (last, session) = self.link(gadget);
+        let active = last.filter(|mac| session || bonded.iter().any(|d| d.addr == *mac && d.connected));
+        self.active_peer = active;
+        // A switch to a phone whose bond went away cannot finish.
+        if let Some(target) = self.switch.as_ref().map(|sw| sw.target)
+            && !bonds_unavailable
+            && !listed(target)
+        {
+            self.end_switch(SwitchEnd::Abandoned, Some(&mut *gadget));
+        }
         let list = PhoneList {
             active: active.filter(|mac| listed(*mac)).map(PhoneId),
-            linked: active.is_some(),
+            linked: active.is_some() || session,
             held: gadget.is_user_disconnected(),
             switching: self.switch.as_ref().map(|sw| PhoneId(sw.target)).filter(|id| listed(id.0)),
             notice: self.notice.map(|(notice, _)| notice),
@@ -223,7 +384,7 @@ impl PhoneControlRunner {
     /// Runs one picker action, but only against a list rebuilt right now: an
     /// action chosen on an older screen is dropped.
     async fn run_action<T: AirPlayReceiverSink>(&mut self, action: PhoneAction, mut gadget: Option<&mut CarPlayWirelessGadget<T>>) {
-        let fresh = self.publish_list(gadget.as_deref_mut()).await;
+        let fresh = self.publish_list(gadget.as_deref_mut());
         let Some((generation, list)) = fresh else {
             self.set_notice(Notice::ActionFailed);
             return;
@@ -238,7 +399,10 @@ impl PhoneControlRunner {
             (ActionKind::Resume, _) => self.execute(PhoneCommand::Resume, gadget.as_deref_mut()).await,
             (ActionKind::Disconnect, _) => {
                 self.end_switch(SwitchEnd::Abandoned, gadget.as_deref_mut());
-                self.execute(PhoneCommand::Disconnect, gadget.as_deref_mut()).await
+                match gadget.as_deref_mut() {
+                    Some(rx) => self.disconnect(rx, self.active_peer).await,
+                    None => Err(PhoneControlError::NoReceiver),
+                }
             }
             (ActionKind::Forget, Some(PhoneId(mac))) => {
                 self.end_switch(SwitchEnd::Abandoned, gadget.as_deref_mut());
@@ -255,17 +419,57 @@ impl PhoneControlRunner {
         }
     }
 
-    /// Whether the fresh list still offers the action. A switch or forget
-    /// needs a paired phone that is listed now; a resume needs the hold; a
-    /// disconnect needs no hold and either the listed phone or, with no
-    /// listing, some linked phone.
+    /// Whether the fresh list still offers the action. A forget needs a paired
+    /// phone that is listed now, and a switch one that is not already active. A
+    /// resume needs the hold. A disconnect needs no hold and the chosen phone
+    /// to be the active one or, with no phone chosen, a session or link.
     fn still_offered(action: &PhoneAction, list: &PhoneList) -> bool {
         let listed = action.id.is_some_and(|id| list.entries.iter().any(|e| e.id == id));
         match action.kind {
-            ActionKind::Switch | ActionKind::Forget => listed,
+            ActionKind::Forget => listed,
+            ActionKind::Switch => listed && list.active != action.id,
             ActionKind::Resume => list.held && (listed || action.id.is_none()),
-            ActionKind::Disconnect => !list.held && (listed || (action.id.is_none() && list.linked)),
+            ActionKind::Disconnect => {
+                !list.held
+                    && match action.id {
+                        Some(id) => list.active == Some(id),
+                        None => list.linked,
+                    }
+            }
         }
+    }
+
+    /// Holds connections, ends the session and drops the link to `peer`, the
+    /// confirmed active phone, and no other.
+    #[cfg(target_os = "linux")]
+    async fn disconnect<T: AirPlayReceiverSink>(
+        &mut self,
+        gadget: &mut CarPlayWirelessGadget<T>,
+        peer: Option<MacAddr6>,
+    ) -> Result<(), PhoneControlError> {
+        #[cfg(test)]
+        let peer = {
+            // No Bluetooth in tests: record the target instead of calling BlueZ.
+            self.disconnected.push(peer);
+            let _ = peer;
+            None
+        };
+        let result = gadget.disconnect_phone_peer(peer).await;
+        #[cfg(test)]
+        let result = if self.disconnect_fails { Err(io::Error::other("test")) } else { result };
+        result.map_err(|err| {
+            warn!("Phone disconnect failed: {}", err.kind());
+            PhoneControlError::Failed
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn disconnect<T: AirPlayReceiverSink>(
+        &mut self,
+        _gadget: &mut CarPlayWirelessGadget<T>,
+        _peer: Option<MacAddr6>,
+    ) -> Result<(), PhoneControlError> {
+        Err(PhoneControlError::NoReceiver)
     }
 
     fn set_notice(&mut self, notice: Notice) {
@@ -273,9 +477,10 @@ impl PhoneControlRunner {
     }
 
     /// Moves to one phone once: the receiver is told to page and invite only
-    /// that phone, the current one is disconnected and connections resume.
-    /// Nothing is written to the priority list, so a power loss mid-switch
-    /// leaves the configured order as it was.
+    /// that phone, the active one (if any) is disconnected and connections
+    /// resume. Nothing is written to the priority list, so a power loss
+    /// mid-switch leaves the configured order as it was. If the disconnect
+    /// fails, the selection is dropped and the hold is put back as it was.
     async fn start_switch<T: AirPlayReceiverSink>(
         &mut self,
         target: MacAddr6,
@@ -284,9 +489,13 @@ impl PhoneControlRunner {
         let Some(gadget) = gadget else {
             return Err(PhoneControlError::NoReceiver);
         };
+        let was_held = gadget.is_user_disconnected();
         gadget.select_phone_once(target);
-        if let Err(err) = self.execute(PhoneCommand::Disconnect, Some(&mut *gadget)).await {
+        if let Err(err) = self.disconnect(gadget, self.active_peer).await {
             gadget.clear_phone_selection();
+            if !was_held {
+                gadget.resume_phone_connections();
+            }
             return Err(err);
         }
         gadget.resume_phone_connections();
@@ -301,6 +510,12 @@ impl PhoneControlRunner {
     /// is not enough: the session must be its own.
     async fn advance_switch<T: AirPlayReceiverSink>(&mut self, mut gadget: Option<&mut CarPlayWirelessGadget<T>>) {
         let Some(target) = self.switch.as_ref().map(|sw| sw.target) else {
+            // Only a switch selects. A selection that outlived it is dropped.
+            if let Some(rx) = gadget
+                && rx.selected_phone().is_some()
+            {
+                rx.clear_phone_selection();
+            }
             return;
         };
         let Some(rx) = gadget.as_deref_mut() else {
@@ -386,6 +601,11 @@ mod tests {
     use super::*;
     use crate::proxy_rpc::CarPlayRxSession;
 
+    /// Tests that fix the bond list never need a real lookup.
+    fn no_lookup() -> BondLookup {
+        Arc::new(|_| Box::pin(async { Ok(None) }))
+    }
+
     /// Never reconciled: no Bluetooth, network or D-Bus access.
     fn gadget() -> Reconciler<CarPlayWirelessGadget<CarPlayRxSession>> {
         CarPlayWirelessGadget::new(
@@ -432,7 +652,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("catplay-phone-control-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store = PhonePriorityStore::new(dir.join("phone_priority.txt"));
-        let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), PhoneBridge::new(), "CatPlay");
+        let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), PhoneBridge::new(), "CatPlay", no_lookup());
         let mut rx = gadget();
         let disconnect = "v1\nid=1\ncommand=disconnect_phone\n";
 
@@ -513,7 +733,7 @@ mod tests {
             let text: Vec<String> = priority.iter().map(|m| mac(*m).to_string()).collect();
             store.set(&text).unwrap();
             let bridge = PhoneBridge::new();
-            let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), bridge.clone(), "CatPlay");
+            let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), bridge.clone(), "CatPlay", no_lookup());
             runner.bonded = Some(Some(devices));
             bridge.want();
             Self {
@@ -585,7 +805,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("catplay-picker-idle-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let bridge = PhoneBridge::new();
-        let mut runner = PhoneControlRunner::with_store(&dir, Store::new(dir.join("p.txt")), bridge.clone(), "CatPlay");
+        let mut runner = PhoneControlRunner::with_store(&dir, Store::new(dir.join("p.txt")), bridge.clone(), "CatPlay", no_lookup());
         runner.bonded = Some(Some(vec![bonded(1, false)]));
         let mut rx = gadget();
         runner.tick(Some(rx.child_mut())).await;
@@ -805,6 +1025,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_switch_waits_and_a_disconnect_cancels_the_first() {
         let mut f = Fixture::new("second", &[1, 2, 3], three());
+        f.runner.link = Some((Some(mac(1)), true));
         f.tick().await;
         f.switch_to(2).await;
         f.switch_to(3).await;
@@ -812,7 +1033,7 @@ mod tests {
         f.tick().await;
         assert_eq!(f.snapshot().list.notice, Some(Notice::SwitchFailed));
         let generation = f.snapshot().generation;
-        f.act(2, ActionKind::Disconnect, generation).await;
+        f.act(1, ActionKind::Disconnect, generation).await;
         assert!(f.runner.switch.is_none());
         assert_eq!(f.selected(), None);
         assert!(f.rx.child_mut().is_user_disconnected());
@@ -867,6 +1088,7 @@ mod tests {
     #[tokio::test]
     async fn disconnect_holds_and_resume_releases() {
         let mut f = Fixture::new("hold", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), false));
         f.tick().await;
         let generation = f.snapshot().generation;
         f.act(1, ActionKind::Disconnect, generation).await;
@@ -911,5 +1133,250 @@ mod tests {
         f.tick().await;
         let text = format!("{:?}", f.snapshot());
         assert!(!text.contains("Phone 1") && !text.to_lowercase().contains("44:01"));
+    }
+
+    // ---- review findings on rev/1 ----
+
+    #[tokio::test]
+    async fn a_switch_whose_disconnect_fails_resumes_connections() {
+        let mut f = Fixture::new("discfail", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), true));
+        f.runner.disconnect_fails = true;
+        f.tick().await;
+        let before = f.bytes();
+        f.switch_to(2).await;
+        assert_eq!(f.runner.disconnected, vec![Some(mac(1))]);
+        assert!(!f.rx.child_mut().is_user_disconnected(), "a failed switch must not leave connections held");
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.bytes(), before);
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, Some(Notice::SwitchFailed));
+        assert!(!f.snapshot().list.held);
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_keeps_an_earlier_hold() {
+        let mut f = Fixture::new("heldfail", &[1, 2], vec![bonded(1, false), bonded(2, false)]);
+        send(&mut f.runner, &f.dir, Some(f.rx.child_mut()), "v1\nid=1\ncommand=disconnect_phone\n").await;
+        f.runner.disconnect_fails = true;
+        f.tick().await;
+        assert!(f.snapshot().list.held);
+        f.switch_to(2).await;
+        assert!(f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.selected(), None);
+    }
+
+    #[tokio::test]
+    async fn an_idle_switch_touches_no_link() {
+        // Phone 1 linked earlier, but has neither a session nor a link now.
+        let mut f = Fixture::new("idle", &[1, 2], vec![bonded(1, false), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), false));
+        f.tick().await;
+        let before = f.bytes();
+        f.switch_to(2).await;
+        assert_eq!(f.runner.disconnected, vec![None]);
+        assert!(f.runner.switch.is_some());
+        assert_eq!(f.selected(), Some(mac(2)));
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_linked_earlier_is_not_active() {
+        let mut f = Fixture::new("earlier", &[1, 2], vec![bonded(1, false), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), false));
+        f.tick().await;
+        let list = f.snapshot().list;
+        assert_eq!((list.active, list.linked), (None, false));
+        f.act(1, ActionKind::Disconnect, f.snapshot().generation).await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert!(f.runner.disconnected.is_empty());
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+        // A live link confirms it.
+        f.devices(vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        assert_eq!(f.snapshot().list.active, Some(PhoneId(mac(1))));
+        // So does a running session.
+        f.devices(vec![bonded(1, false), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), true));
+        f.tick().await;
+        assert_eq!(f.snapshot().list.active, Some(PhoneId(mac(1))));
+        // A Bluetooth link to another phone does not make that one active.
+        f.devices(vec![bonded(1, false), bonded(2, true)]);
+        f.runner.link = Some((Some(mac(1)), false));
+        f.tick().await;
+        assert_eq!(f.snapshot().list.active, None);
+    }
+
+    #[tokio::test]
+    async fn disconnect_is_bound_to_the_active_phone() {
+        // 1 projects; 2 also has a Bluetooth link.
+        let mut f = Fixture::new("bound", &[1, 2], vec![bonded(1, true), bonded(2, true)]);
+        f.runner.link = Some((Some(mac(1)), true));
+        f.tick().await;
+        f.act(2, ActionKind::Disconnect, f.snapshot().generation).await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert!(f.runner.disconnected.is_empty());
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+        f.act(1, ActionKind::Disconnect, f.snapshot().generation).await;
+        assert!(f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.runner.disconnected, vec![Some(mac(1))]);
+    }
+
+    #[tokio::test]
+    async fn the_active_phone_cannot_be_switched_to() {
+        let mut f = Fixture::new("self", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.runner.link = Some((Some(mac(1)), true));
+        f.tick().await;
+        f.switch_to(1).await;
+        assert!(f.runner.switch.is_none());
+        assert!(f.runner.disconnected.is_empty());
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+    }
+
+    #[tokio::test]
+    async fn a_refused_press_is_reported() {
+        let mut f = Fixture::new("refused", &[1, 2, 3], three());
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        let action = |last, generation| PhoneAction {
+            generation,
+            id: Some(PhoneId(mac(last))),
+            kind: ActionKind::Switch,
+        };
+        f.bridge.submit(action(2, generation)).unwrap();
+        assert_eq!(f.bridge.submit(action(3, generation)), Err(crate::phone_picker::SubmitError::Busy));
+        f.tick().await;
+        assert_eq!(f.selected(), Some(mac(2)));
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Busy));
+        assert_eq!(
+            f.bridge.submit(action(3, generation.wrapping_sub(1))),
+            Err(crate::phone_picker::SubmitError::Stale)
+        );
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+    }
+
+    #[tokio::test]
+    async fn a_selection_without_a_switch_is_dropped() {
+        let mut f = Fixture::new("orphan", &[1, 2], vec![bonded(1, false), bonded(2, false)]);
+        f.tick().await;
+        f.rx.child_mut().select_phone_once(mac(2));
+        f.tick().await;
+        assert_eq!(f.selected(), None);
+    }
+
+    #[tokio::test]
+    async fn a_switch_to_a_phone_whose_bond_went_away_is_abandoned() {
+        let mut f = Fixture::new("unbonded", &[1, 2, 3], three());
+        f.tick().await;
+        f.switch_to(3).await;
+        assert_eq!(f.selected(), Some(mac(3)));
+        f.devices(vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.snapshot().list.switching, None);
+    }
+
+    // ---- bond lookups run beside the render path, bounded ----
+
+    type Answers = Arc<std::sync::Mutex<std::collections::VecDeque<io::Result<Option<Vec<PairedDevice>>>>>>;
+
+    /// Answers lookups in order; with nothing queued, never answers.
+    fn scripted(answers: &Answers) -> BondLookup {
+        let answers = answers.clone();
+        Arc::new(move |_| {
+            let next = answers.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            })
+        })
+    }
+
+    impl Fixture {
+        fn looked_up(name: &str, priority: &[u8], lookup: BondLookup, timeout: Duration) -> Self {
+            let mut f = Self::new(name, priority, vec![]);
+            f.runner.bonded = None;
+            f.runner.bonds = BondCache::new(lookup);
+            f.runner.bonds.timeout = timeout;
+            f
+        }
+
+        /// Lets the lookup task finish, then ticks.
+        async fn settle(&mut self) {
+            for _ in 0..10_000 {
+                if self.runner.bonds.task.as_ref().is_none_or(|task| task.is_finished()) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(self.runner.bonds.task.as_ref().is_none_or(|task| task.is_finished()));
+            self.tick().await;
+        }
+
+        fn lookup_again(&mut self) {
+            self.runner.bonds.next = Instant::now();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_bond_lookup_never_blocks_the_tick() {
+        let answers = Answers::default();
+        let mut f = Fixture::looked_up("hung", &[1], scripted(&answers), Duration::from_secs(3600));
+        tokio::time::timeout(Duration::from_secs(5), f.tick()).await.expect("tick returned");
+        tokio::time::timeout(Duration::from_secs(5), f.tick()).await.expect("tick returned");
+        assert!(f.runner.bonds.task.as_ref().is_some_and(|task| !task.is_finished()));
+        // No answer yet: nothing is offered, not even a guess.
+        assert!(f.bridge.snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_lookup_shows_the_bonds_unavailable() {
+        let answers = Answers::default();
+        let mut f = Fixture::looked_up("timeout", &[1], scripted(&answers), Duration::ZERO);
+        f.tick().await;
+        f.settle().await;
+        let list = f.snapshot().list;
+        assert!(list.bonds_unavailable);
+        assert!(list.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_good_listing_outlives_a_failed_lookup_then_ages_out() {
+        let answers = Answers::default();
+        answers.lock().unwrap().push_back(Ok(Some(vec![bonded(1, false)])));
+        answers.lock().unwrap().push_back(Err(io::Error::other("dbus")));
+        let mut f = Fixture::looked_up("aging", &[1], scripted(&answers), Duration::from_secs(3600));
+        f.tick().await;
+        f.settle().await;
+        let ids: Vec<_> = f.snapshot().list.entries.iter().map(|e| e.id.0).collect();
+        assert_eq!(ids, vec![mac(1)]);
+        f.lookup_again();
+        f.tick().await;
+        f.settle().await;
+        assert!(answers.lock().unwrap().is_empty());
+        assert!(!f.snapshot().list.bonds_unavailable);
+        assert_eq!(f.snapshot().list.entries.len(), 1);
+        // Too old to be trusted.
+        let at = &mut f.runner.bonds.known.as_mut().unwrap().0;
+        *at -= BONDS_MAX_AGE + Duration::from_secs(1);
+        f.tick().await;
+        assert!(f.snapshot().list.bonds_unavailable);
+        assert!(f.snapshot().list.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_kernel_backend_answer_is_no_database() {
+        let answers = Answers::default();
+        answers.lock().unwrap().push_back(Ok(None));
+        let mut f = Fixture::looked_up("nodb", &[1], scripted(&answers), Duration::from_secs(3600));
+        f.tick().await;
+        f.settle().await;
+        assert!(f.snapshot().list.bonds_unavailable);
     }
 }

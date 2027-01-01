@@ -63,6 +63,8 @@ pub enum Notice {
     ActionFailed,
     /// The list changed under the screen, so the action was dropped.
     Stale,
+    /// An earlier action was still waiting, so this one was dropped.
+    Busy,
 }
 
 impl Notice {
@@ -71,6 +73,7 @@ impl Notice {
             Self::SwitchFailed => "Switch failed. Try again",
             Self::ActionFailed => "That did not work",
             Self::Stale => "Phone list changed. Try again",
+            Self::Busy => "Still working. Try again",
         }
     }
 }
@@ -84,7 +87,9 @@ pub struct PhoneList {
     pub bt_name: String,
     /// A deliberate disconnect is holding connections off.
     pub held: bool,
-    /// The phone the receiver is linked to or last paged.
+    /// The listed phone the receiver is using now: the last phone to link,
+    /// confirmed by a running session or a live Bluetooth link. A phone that
+    /// merely linked earlier is not active.
     pub active: Option<PhoneId>,
     /// The target of a switch in progress.
     pub switching: Option<PhoneId>,
@@ -93,8 +98,8 @@ pub struct PhoneList {
     /// `entries` is empty: a saved priority list may name phones that are no
     /// longer paired, so it is never offered in their place.
     pub bonds_unavailable: bool,
-    /// The receiver is linked to, or paging, some phone. Lets a disconnect be
-    /// offered even when that phone cannot be listed.
+    /// The receiver has a session or a confirmed phone link. Lets a disconnect
+    /// be offered even when that phone cannot be listed.
     pub linked: bool,
 }
 
@@ -151,6 +156,8 @@ struct Inner {
     snapshot: Option<Snapshot>,
     pending: Option<PhoneAction>,
     wanted_at: Option<Instant>,
+    /// Why the last submit was refused, until the runner reports it.
+    rejected: Option<SubmitError>,
 }
 
 /// One per process in production (see [`PhoneBridge::shared`]); tests make their own.
@@ -202,19 +209,28 @@ impl PhoneBridge {
         self.lock().wanted_at.is_some_and(|at| at.elapsed() <= window)
     }
 
+    /// Queues `action` for the runner. A refusal is also kept for the runner,
+    /// which tells the driver, so no press is dropped silently.
     pub fn submit(&self, action: PhoneAction) -> Result<(), SubmitError> {
         let mut inner = self.lock();
-        let Some(snapshot) = inner.snapshot.as_ref() else {
-            return Err(SubmitError::NoList);
+        let result = match inner.snapshot.as_ref() {
+            None => Err(SubmitError::NoList),
+            Some(snapshot) if snapshot.generation != action.generation => Err(SubmitError::Stale),
+            Some(_) if inner.pending.is_some() => Err(SubmitError::Busy),
+            Some(_) => Ok(()),
         };
-        if snapshot.generation != action.generation {
-            return Err(SubmitError::Stale);
+        match result {
+            Ok(()) => inner.pending = Some(action),
+            // Without a list there is nothing to show the notice on.
+            Err(SubmitError::NoList) => {}
+            Err(err) => inner.rejected = Some(err),
         }
-        if inner.pending.is_some() {
-            return Err(SubmitError::Busy);
-        }
-        inner.pending = Some(action);
-        Ok(())
+        result
+    }
+
+    /// The refusal of the last rejected submit, at most once.
+    pub fn take_rejection(&self) -> Option<SubmitError> {
+        self.lock().rejected.take()
     }
 
     /// Takes the waiting action, at most once.
@@ -308,5 +324,25 @@ mod tests {
         assert_eq!(bridge.take_action(), None);
         bridge.publish(list(3));
         assert_eq!(bridge.submit(action(1)), Err(SubmitError::Stale));
+    }
+
+    #[test]
+    fn a_refused_submit_is_kept_for_the_runner_to_report() {
+        let bridge = PhoneBridge::new();
+        let action = |generation| PhoneAction {
+            generation,
+            id: Some(PhoneId(mac(1))),
+            kind: ActionKind::Switch,
+        };
+        assert_eq!(bridge.submit(action(1)), Err(SubmitError::NoList));
+        assert_eq!(bridge.take_rejection(), None);
+        bridge.publish(list(2));
+        assert_eq!(bridge.submit(action(1)), Ok(()));
+        assert_eq!(bridge.take_rejection(), None);
+        assert_eq!(bridge.submit(action(1)), Err(SubmitError::Busy));
+        assert_eq!(bridge.take_rejection(), Some(SubmitError::Busy));
+        assert_eq!(bridge.take_rejection(), None);
+        assert_eq!(bridge.submit(action(7)), Err(SubmitError::Stale));
+        assert_eq!(bridge.take_rejection(), Some(SubmitError::Stale));
     }
 }

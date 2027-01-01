@@ -272,19 +272,21 @@ impl Picker {
                 if let Some((i, e)) = Self::entry_of(ctx, id) {
                     lines.push(text(HEADER, display_name(e, i), "", Tone::Title));
                     lines.push(text(row(0), "Status", state_label(ctx, e), Tone::Normal));
-                    let connected = state_label(ctx, e) == "Connected";
+                    // Disconnect and switch act on the receiver's active phone,
+                    // which a Bluetooth link alone does not make.
+                    let active = list.active == Some(id);
                     let mut slot = 1;
                     let mut add = |label: &str, value: &str, target| {
                         lines.push(button(row(slot), label, value, target));
                         slot += 1;
                     };
-                    if !connected && list.switching.is_none() {
+                    if !active && list.switching.is_none() {
                         add("Switch to this phone", "", Target::Switch);
                     }
                     if list.held {
                         add("Resume connections", "", Target::Resume);
                     }
-                    if connected || list.active == Some(id) && !list.held {
+                    if active && !list.held {
                         add("Disconnect", "", Target::Disconnect);
                     }
                     add("Forget this phone", "", Target::Forget);
@@ -744,12 +746,31 @@ mod tests {
         assert_eq!(rig.targets(&c), vec![Target::Disconnect, Target::Forget, Target::Back]);
         let mut held = s.clone();
         held.list.entries[0].connected = false;
+        held.list.active = None;
         held.list.held = true;
         let c = ctx(&held);
         assert_eq!(rig.targets(&c), vec![Target::Switch, Target::Resume, Target::Forget, Target::Back]);
         rig.show(&c);
         rig.tap(Target::Resume, &c);
         assert_eq!(rig.p.take_action().map(|a| a.kind), Some(ActionKind::Resume));
+    }
+
+    #[test]
+    fn a_linked_phone_that_is_not_the_active_one_offers_no_disconnect() {
+        // Phone 1 projects; phone 2 only has a Bluetooth link.
+        let mut s = snap(2);
+        s.list.active = Some(s.list.entries[0].id);
+        s.list.entries[0].connected = true;
+        s.list.entries[1].connected = true;
+        let c = ctx(&s);
+        let mut rig = Rig::new();
+        rig.show(&c);
+        rig.tap(Target::Phone(1), &c);
+        assert_eq!(rig.targets(&c), vec![Target::Switch, Target::Forget, Target::Back]);
+        // The active phone itself cannot be switched to.
+        let mut rig = Rig::new();
+        to_detail(&mut rig, &c);
+        assert_eq!(rig.targets(&c), vec![Target::Disconnect, Target::Forget, Target::Back]);
     }
 
     #[test]

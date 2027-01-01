@@ -686,9 +686,7 @@ impl BluezManager {
             .method_call("org.bluez.Device1", "Disconnect", ())
             .await;
 
-        disconnect?;
-
-        Ok(())
+        already_disconnected_is_ok(disconnect)
     }
 
     /// Removes a BlueZ device object and its stored bond state.
@@ -734,6 +732,30 @@ impl BluezManager {
     pub async fn is_device_connected(&self, adapter: &str, addr: MacAddr6) -> BluezResult<bool> {
         let value = self.get_device_prop(adapter, addr, "Connected").await?;
         Ok(value.0.as_i64().unwrap_or(0) != 0 || value.0.as_u64().unwrap_or(0) != 0)
+    }
+}
+
+/// A peer without a link is already where a disconnect would leave it.
+fn already_disconnected_is_ok(result: Result<(), dbus::Error>) -> BluezResult<()> {
+    match result {
+        Err(err) if err.name() == Some("org.bluez.Error.NotConnected") => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+#[cfg(test)]
+mod disconnect_tests {
+    use super::already_disconnected_is_ok;
+
+    #[test]
+    fn a_peer_without_a_link_counts_as_disconnected() {
+        let not_connected = dbus::Error::new_custom("org.bluez.Error.NotConnected", "Not Connected");
+        assert!(already_disconnected_is_ok(Err(not_connected)).is_ok());
+        assert!(already_disconnected_is_ok(Ok(())).is_ok());
+        let failed = dbus::Error::new_custom("org.bluez.Error.Failed", "boom");
+        assert!(already_disconnected_is_ok(Err(failed)).is_err());
+        let timeout = dbus::Error::new_custom("org.freedesktop.DBus.Error.NoReply", "timeout");
+        assert!(already_disconnected_is_ok(Err(timeout)).is_err());
     }
 }
 
