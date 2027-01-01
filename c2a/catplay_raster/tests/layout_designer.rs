@@ -87,6 +87,32 @@ fn resizing_steps_evenly_and_clamps_at_both_ends() {
 }
 
 #[test]
+fn strip_max_scales_to_half_the_display_and_default_presets_can_shrink() {
+    // (width, height, side (default, max), bottom (default, max))
+    for (w, h, side, bottom) in [
+        (800, 480, (200, 320), (120, 160)),
+        (1920, 720, (480, 960), (180, 360)),
+        (2560, 1600, (480, 1280), (240, 800)),
+    ] {
+        for (preset, (default, max)) in [
+            (Preset::WidgetsRight, side),
+            (Preset::WidgetsLeft, side),
+            (Preset::BottomStrip, bottom),
+        ] {
+            let range = StripRange::of(preset.mode(), w, h).unwrap();
+            assert_eq!((range.default, range.max), (default, max), "{w}x{h} {preset:?}");
+            let mut d = open(w, h);
+            d.act(Action::Preset(preset));
+            assert!(d.available(Action::Shrink), "{w}x{h} {preset:?}");
+        }
+    }
+    // An odd half stays even.
+    assert_eq!(StripRange::of(SplitMode::Side, 1924, 720).unwrap().max, 962);
+    assert_eq!(StripRange::of(SplitMode::Side, 1922, 720).unwrap().max, 960);
+    assert_eq!(StripRange::of(SplitMode::Bottom, 1920, 722).unwrap().max, 360);
+}
+
+#[test]
 fn swap_side_cycles_and_keeps_the_side_width() {
     let mut d = open(800, 480);
     assert!(!d.available(Action::SwapSide) && !d.available(Action::Grow) && !d.available(Action::Shrink));
