@@ -2,7 +2,16 @@
 //!
 //! One file per distinct capability set, `<persist_dir>/headunit_inventory/<sha256>.json`,
 //! so a firmware update that changes anything recorded here, or a different car,
-//! adds an entry.
+//! adds an entry. An entry is written once and never rewritten: the dongle has no
+//! RTC, and rewriting would only wear the flash. The oldest written entry is
+//! evicted first.
+//!
+//! Only what should hold between firmware updates is recorded. Left out on
+//! purpose: night mode, limited UI, modes, status flags, and the initial and
+//! adjacent view areas, which describe the layout active when a session starts.
+//! `car_enabled` is the car's SETUP answer limited to what this build offers, so
+//! runtime settings such as the video codec limit do not affect it; a CatPlay
+//! update that offers more features can add an entry.
 //!
 //! The snapshot is an allowlist: nothing is copied from /info unless it is named
 //! below, and no free-form string from the car is ever stored. Names, UUIDs,
@@ -21,7 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use catplay_carplay::msg::{ControllerFeature, Display, DisplayFeature, HidDevice, InfoMessageResponse, ViewArea};
@@ -33,11 +42,9 @@ use sha2::{Digest, Sha256};
 use crate::headunit_diagnostics::ControllerCapabilities;
 
 pub const DIRECTORY: &str = "headunit_inventory";
-const SCHEMA_VERSION: u8 = 1;
-const MAX_ENTRIES: usize = 32;
-const MAX_ENTRY_BYTES: usize = 16 * 1024;
-/// A known entry is rewritten at most this often, to spare the flash.
-const REFRESH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+const SCHEMA_VERSION: u8 = 2;
+const MAX_ENTRIES: usize = 10;
+const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
 const MAX_DISPLAYS: usize = 4;
 const MAX_VIEW_AREAS: usize = 8;
@@ -86,8 +93,6 @@ struct DisplayEntry {
     touchpad: bool,
     primary_input_device: Option<String>,
     view_areas: Vec<ViewAreaEntry>,
-    initial_view_area: Option<u64>,
-    adjacent_view_areas: Vec<u64>,
     view_area_transition_control: Option<bool>,
     corner_masks: Option<bool>,
 }
@@ -237,14 +242,6 @@ fn display_entry(display: &Display) -> DisplayEntry {
             .take(MAX_VIEW_AREAS)
             .map(view_area_entry)
             .collect(),
-        initial_view_area: display.initial_view_area,
-        adjacent_view_areas: display
-            .adjacent_view_areas
-            .iter()
-            .flatten()
-            .take(MAX_VIEW_AREAS)
-            .copied()
-            .collect(),
         view_area_transition_control: display
             .view_area_transition_control
             .as_ref()
@@ -376,25 +373,20 @@ fn hid_entry(device: &HidDevice, displays: &[Display]) -> HidEntry {
     }
 }
 
-/// What is read back from an existing entry. Timestamps are only as good as the
-/// dongle's clock, so eviction order uses `sequence`.
+/// What is read back from an existing entry.
 #[derive(Deserialize)]
 struct Metadata {
     fingerprint: String,
     sequence: u64,
-    first_seen_at: String,
-    last_seen_at: String,
-    seen_count: u64,
 }
 
 #[derive(Serialize)]
 struct Entry<'a> {
     fingerprint: &'a str,
+    /// Write order, independent of the clock; the lowest is evicted first.
     sequence: u64,
+    /// Informational only: the dongle's clock may be wrong.
     first_seen_at: String,
-    last_seen_at: String,
-    /// Sightings recorded, counting at most one per [`REFRESH_AFTER`].
-    seen_count: u64,
     catplay_version: &'static str,
     capabilities: &'a Capabilities,
 }
@@ -402,7 +394,6 @@ struct Entry<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     New,
-    Refreshed,
     Unchanged,
 }
 
@@ -423,7 +414,7 @@ pub fn record_in_background(
         .name("hu-inventory".into())
         .spawn(move || match record(&persist_dir, &capabilities, SystemTime::now()) {
             Ok(Outcome::New) => info!("Head-unit inventory: recorded a new capability set"),
-            Ok(_) => {}
+            Ok(Outcome::Unchanged) => {}
             Err(err) => warn_once(&err),
         })
         .map_err(|err| warn_once(&err))
@@ -456,15 +447,8 @@ pub fn record(persist_dir: &Path, capabilities: &Capabilities, now: SystemTime) 
     let fingerprint = capabilities.fingerprint()?;
     let path = dir.join(format!("{fingerprint}.json"));
     // A missing or damaged entry is simply written afresh.
-    let known = read_metadata(&path).filter(|m| m.fingerprint == fingerprint);
-    let now: DateTime<Utc> = now.into();
-    if let Some(known) = &known {
-        let due = DateTime::parse_from_rfc3339(&known.last_seen_at).map_or(true, |last| {
-            now.signed_duration_since(last).num_seconds() >= REFRESH_AFTER.as_secs() as i64
-        });
-        if !due {
-            return Ok(Outcome::Unchanged);
-        }
+    if read_metadata(&path).is_some_and(|m| m.fingerprint == fingerprint) {
+        return Ok(Outcome::Unchanged);
     }
 
     let others: Vec<(u64, PathBuf)> = scan(&dir)?
@@ -472,22 +456,15 @@ pub fn record(persist_dir: &Path, capabilities: &Capabilities, now: SystemTime) 
         .filter(|other| *other != path)
         .map(|other| (read_metadata(&other).map_or(0, |m| m.sequence), other))
         .collect();
-    let now = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let outcome = if known.is_some() { Outcome::Refreshed } else { Outcome::New };
     let entry = Entry {
         fingerprint: &fingerprint,
         sequence: others
             .iter()
             .map(|(sequence, _)| *sequence)
-            .chain(known.iter().map(|m| m.sequence))
             .max()
             .unwrap_or(0)
             .saturating_add(1),
-        first_seen_at: known
-            .as_ref()
-            .map_or_else(|| now.clone(), |m| m.first_seen_at.clone()),
-        seen_count: known.as_ref().map_or(1, |m| m.seen_count.saturating_add(1)),
-        last_seen_at: now,
+        first_seen_at: DateTime::<Utc>::from(now).to_rfc3339_opts(SecondsFormat::Secs, true),
         catplay_version: env!("CARGO_PKG_VERSION"),
         capabilities,
     };
@@ -499,7 +476,7 @@ pub fn record(persist_dir: &Path, capabilities: &Capabilities, now: SystemTime) 
     // Make room first, so that a full volume can still take the new entry.
     evict(others, MAX_ENTRIES - 1)?;
     write_atomic(&dir, &path, &json)?;
-    Ok(outcome)
+    Ok(Outcome::New)
 }
 
 /// Lists entry files and removes temporary files left by a power cut.
@@ -522,7 +499,7 @@ fn scan(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-/// Removes the least recently written entries; damaged ones (sequence 0) go first.
+/// Removes the oldest written entries; damaged ones (sequence 0) go first.
 fn evict(mut entries: Vec<(u64, PathBuf)>, keep: usize) -> io::Result<()> {
     entries.sort();
     let excess = entries.len().saturating_sub(keep);
@@ -572,9 +549,8 @@ fn write_atomic(dir: &Path, path: &Path, content: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use catplay_carplay::msg::{AudioFormat, AudioFormatStruct, SafeArea};
-    use std::time::UNIX_EPOCH;
+    use std::time::{Duration, UNIX_EPOCH};
 
-    const DAY: u64 = 24 * 60 * 60;
     /// Consumer page, one application collection, report 1 with 8 one-bit inputs.
     const DESCRIPTOR: &[u8] = &[
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xc0,
@@ -652,25 +628,36 @@ mod tests {
     }
 
     #[test]
-    fn identical_car_is_one_entry_and_rewritten_at_most_daily() {
+    fn identical_car_is_written_once_whatever_the_clock_says() {
         let dir = Dir::new("dedup");
         assert_eq!(save(&dir, &car(), 1000), Outcome::New);
+        let path = scan(&dir.0.join(DIRECTORY)).unwrap().remove(0);
         let first = dir.entries();
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
         // Per-boot identifiers do not make a new car.
         let mut again = car();
         again.displays[0].uuid = "other".into();
         again.hid_devices[0].display_uuid = "other".into();
         again.hid_devices[0].uuid = "other".into();
-        assert_eq!(save(&dir, &again, 1000 + DAY - 1), Outcome::Unchanged);
-        assert_eq!(save(&dir, &again, 5), Outcome::Unchanged, "clock went backwards");
+        for clock in [1000, 5, u64::from(u32::MAX)] {
+            assert_eq!(save(&dir, &again, clock), Outcome::Unchanged);
+        }
         assert_eq!(dir.entries(), first);
-        assert_eq!(save(&dir, &again, 1000 + DAY), Outcome::Refreshed);
-        let entries = dir.entries();
-        assert_eq!(entries.len(), 1);
-        let entry = metadata(&entries[0]);
-        assert_eq!(entry.seen_count, 2);
-        assert_eq!(entry.first_seen_at, "1970-01-01T00:16:40Z");
-        assert_eq!(entry.last_seen_at, "1970-01-02T00:16:40Z");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+        let entry: serde_json::Value = serde_json::from_str(&first[0]).unwrap();
+        assert_eq!(entry["first_seen_at"], "1970-01-01T00:16:40Z");
+    }
+
+    #[test]
+    fn session_state_does_not_make_a_new_entry() {
+        let dir = Dir::new("volatile");
+        assert_eq!(save(&dir, &car(), 0), Outcome::New);
+        let mut later = car();
+        later.night_mode = Some(true.into());
+        later.limited_ui = true.into();
+        later.displays[0].initial_view_area = Some(1);
+        later.displays[0].adjacent_view_areas = Some(vec![0]);
+        assert_eq!(save(&dir, &later, 1), Outcome::Unchanged);
     }
 
     #[test]
@@ -784,6 +771,10 @@ mod tests {
         assert_eq!(entries.len(), MAX_ENTRIES);
         let oldest = entries.iter().map(|e| metadata(e).sequence).min().unwrap();
         assert_eq!(oldest, 4);
+        // A surviving entry is left alone; an evicted one is new again.
+        assert_eq!(save(&dir, &width(MAX_ENTRIES + 2), 0), Outcome::Unchanged);
+        assert_eq!(save(&dir, &width(0), 0), Outcome::New);
+        assert_eq!(dir.entries().len(), MAX_ENTRIES);
     }
 
     #[test]
@@ -832,6 +823,7 @@ mod tests {
         let len = dir.entries()[0].len();
         eprintln!("worst-case entry: {len} bytes");
         assert!(len <= MAX_ENTRY_BYTES);
+        assert_eq!(MAX_ENTRIES * MAX_ENTRY_BYTES, 640 * 1024);
     }
 
     #[test]
@@ -844,7 +836,7 @@ mod tests {
             fs::write(path.with_extension("tmp"), "power cut").unwrap();
             assert_eq!(save(&dir, &car(), 0), Outcome::New);
             assert_eq!(dir.entries().len(), 1);
-            assert_eq!(metadata(&dir.entries()[0]).seen_count, 1);
+            assert_eq!(metadata(&dir.entries()[0]).sequence, 1);
         }
     }
 
