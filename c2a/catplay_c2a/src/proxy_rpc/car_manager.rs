@@ -8,7 +8,7 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandRequestUI, CommandType, ControllerFeature, InfoMessageResponse, OemIcon, negotiate_proxied_features},
+    msg::{Command, CommandHidSendReport, CommandRequestUI, CommandType, ControllerFeature, InfoMessageResponse, OemIcon, negotiate_proxied_features},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -237,6 +237,9 @@ pub struct CarManager {
     car_media_clock: MediaClockBox,
 
     iphone_peer: Option<IphonePeer>,
+    /// Touch contact last forwarded to the phone as pressed: device uuid and the
+    /// 5-byte report. Cleared by any later report for that device and by peer changes.
+    phone_contact: Option<(String, [u8; 5])>,
     phone_source: Option<OutputLease>,
     pending_phone_drain: Option<oneshot::Receiver<()>>,
     pending_phone_admission: Option<(PhoneSession, AirPlayReceiverHandleRef, oneshot::Sender<RtspResult<()>>)>,
@@ -446,6 +449,7 @@ impl CarManager {
             car_media_clock,
             car_had_record: false,
             iphone_peer: None,
+            phone_contact: None,
             phone_source: None,
             pending_phone_drain: None,
             pending_phone_admission: None,
@@ -1324,6 +1328,7 @@ impl CarManager {
         self.revoke_airplay();
         debug!("iPhone: peer");
 
+        self.phone_contact = None;
         self.iphone_peer.replace(IphonePeer {
             car_to_iphone_proxy: Default::default(),
             iphone: handle.clone(),
@@ -1361,6 +1366,7 @@ impl CarManager {
             status.phone_disconnected();
         }
         debug!("iPhone gone?");
+        self.phone_contact = None;
         if let Some(peer) = self.iphone_peer.take() {
             // If iPhone happened to disconnect while we were proxying commands
             // treat this as a hard sanity error
@@ -1465,6 +1471,7 @@ impl CarManager {
             }
             if self.overlay.enter_session_home(self.modes.has_screen()) {
                 info!("Phone RequestUI answered with the native session home");
+                self.release_orphan_phone_contact();
                 self.modes.mark_dirty();
                 let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
                 return;
@@ -1580,6 +1587,9 @@ impl CarManager {
 
         let peer = self.iphone_peer.as_mut().expect("iPhone peer missing");
         let phone = peer.iphone.clone();
+        if let Command::HidSendReport(hid) = cmd.command() {
+            Self::track_phone_contact(&mut self.phone_contact, &hid.uuid, hid.hid_report.as_ref());
+        }
         if let Command::HidSendReport(hid) = cmd.command_mut() {
             let car_media_clock = &mut self.car_media_clock;
 
@@ -1645,6 +1655,40 @@ impl CarManager {
                 peer.car_to_iphone_proxy.push_back(task);
             }
         }
+    }
+
+    /// Remembers whether the phone last saw a touch-down on a device. Only the
+    /// 5-byte touch report (bit 0 = contact, then x and y) can leave contact open.
+    fn track_phone_contact(contact: &mut Option<(String, [u8; 5])>, uuid: &str, report: &[u8]) {
+        match <[u8; 5]>::try_from(report) {
+            Ok(r) if r[0] & 1 != 0 => *contact = Some((uuid.to_owned(), r)),
+            Ok(_) => {
+                if contact.as_ref().is_some_and(|(u, _)| u == uuid) {
+                    *contact = None;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The native session took the display while the phone still holds a
+    /// forwarded touch-down. The car's release will now be swallowed, so send
+    /// the phone a release at the same point. Otherwise it keeps an orphan contact.
+    fn release_orphan_phone_contact(&mut self) {
+        let Some((uuid, mut report)) = self.phone_contact.take() else {
+            return;
+        };
+        let Some(peer) = self.iphone_peer.as_ref() else {
+            return;
+        };
+        report[0] &= !1;
+        let timestamp = peer.iphone.media_clock().encode_remote(Instant::now()).map(|t| t.0);
+        info!("Releasing forwarded touch contact before the session home takes input");
+        peer.iphone.send_command_and_forget(Command::HidSendReport(CommandHidSendReport {
+            hid_report: report.to_vec().into(),
+            timestamp,
+            uuid,
+        }));
     }
 
     /// Acts on a choice made on the native session home. Resume needs nothing

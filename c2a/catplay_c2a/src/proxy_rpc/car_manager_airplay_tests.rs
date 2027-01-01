@@ -1311,6 +1311,7 @@ mod session_home {
     struct Recording {
         inner: AirPlayReceiverHandleRef,
         log: Arc<Mutex<Vec<ToPhone>>>,
+        hids: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
     }
     impl Recording {
         fn push(&self, e: ToPhone) {
@@ -1323,10 +1324,16 @@ mod session_home {
             self.inner.media_clock()
         }
         fn send_command(&self, cmd: Command) -> RtspResult<RtspFuture> {
+            if let Command::HidSendReport(h) = &cmd {
+                self.hids.lock().unwrap().push((h.uuid.clone(), h.hid_report.as_ref().to_vec()));
+            }
             self.push(ToPhone::Command(cmd.get_type()));
             self.inner.send_command(cmd)
         }
         fn send_command_and_forget(&self, cmd: Command) {
+            if let Command::HidSendReport(h) = &cmd {
+                self.hids.lock().unwrap().push((h.uuid.clone(), h.hid_report.as_ref().to_vec()));
+            }
             self.push(ToPhone::Command(cmd.get_type()));
         }
         fn send_hid_report(&self, _ts: Instant, _device: &HidDevice, _report: &[u8]) {
@@ -1376,8 +1383,12 @@ mod session_home {
     struct Phone {
         source: PhoneSession,
         log: Arc<Mutex<Vec<ToPhone>>>,
+        hids: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
     }
     impl Phone {
+        fn take_hids(&self) -> Vec<(String, Vec<u8>)> {
+            std::mem::take(&mut *self.hids.lock().unwrap())
+        }
         fn take(&self) -> Vec<ToPhone> {
             std::mem::take(&mut *self.log.lock().unwrap())
         }
@@ -1412,7 +1423,8 @@ mod session_home {
             catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close),
         );
         let log = Arc::new(Mutex::new(Vec::new()));
-        let handle: AirPlayReceiverHandleRef = Arc::new(Recording { inner, log: log.clone() });
+        let hids = Arc::new(Mutex::new(Vec::new()));
+        let handle: AirPlayReceiverHandleRef = Arc::new(Recording { inner, log: log.clone(), hids: hids.clone() });
         let phone = PhoneSession::default();
         let (admitted, result) = oneshot::channel();
         f.manager.dispatch_tx_op(TxAdapterOp {
@@ -1420,7 +1432,7 @@ mod session_home {
             action: TxAdapterAction::IphoneConnected { handle, admitted },
         });
         assert!(result.await.unwrap().is_ok());
-        Phone { source: phone, log }
+        Phone { source: phone, log, hids }
     }
 
     /// Sends a phone command through the real dispatch path and returns the
@@ -1444,6 +1456,10 @@ mod session_home {
 
     /// A car HID report through the same dispatch the head unit's commands use.
     async fn car_knob(f: &mut Fixture, report: [u8; 2]) -> RtspResponse {
+        car_report(f, "knob", &report).await
+    }
+
+    async fn car_report(f: &mut Fixture, uuid: &str, report: &[u8]) -> RtspResponse {
         let (queue, drain) = CommandQueue::new();
         // Car HID reports carry the car clock; unstamped input cannot be ordered
         // against what was on screen and is never acted on.
@@ -1451,7 +1467,7 @@ mod session_home {
         let command = Command::HidSendReport(CommandHidSendReport {
             hid_report: report.to_vec().into(),
             timestamp: Some(stamp),
-            uuid: "knob".into(),
+            uuid: uuid.into(),
         });
         let run = tokio::spawn(async move { queue.run(command).await });
         let pending = timeout(LIMIT, async {
@@ -1773,5 +1789,110 @@ mod session_home {
         car_knob(&mut f, NEXT).await;
         settle(&mut f).await;
         assert!(next.take().contains(&ToPhone::Command(CommandType::HidSendReport)));
+    }
+
+    const TOUCH_DOWN: [u8; 5] = [1, 0x10, 0x01, 0x20, 0x01];
+    const TOUCH_UP: [u8; 5] = [0, 0x10, 0x01, 0x20, 0x01];
+
+    #[tokio::test]
+    async fn takeover_during_a_forwarded_touch_sends_the_phone_a_clean_release() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        phone.take();
+        car_report(&mut f, "touch", &TOUCH_DOWN).await;
+        settle(&mut f).await;
+        assert_eq!(phone.take_hids(), vec![("touch".to_string(), TOUCH_DOWN.to_vec())]);
+
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        assert_eq!(timeout(LIMIT, rx).await.unwrap().unwrap().status, HttpStatus::Ok);
+        assert!(f.manager.overlay.captures_hid());
+        // Same point, contact bit cleared, exactly once.
+        assert_eq!(phone.take_hids(), vec![("touch".to_string(), TOUCH_UP.to_vec())]);
+        // The car's own release is swallowed by the session and adds nothing.
+        car_report(&mut f, "touch", &TOUCH_UP).await;
+        settle(&mut f).await;
+        assert_eq!(phone.take_hids(), vec![]);
+        // A repeated RequestUI does not release again.
+        let again = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, again).await.unwrap().unwrap();
+        assert_eq!(phone.take_hids(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn takeover_after_a_completed_touch_sends_no_release() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        car_report(&mut f, "touch", &TOUCH_DOWN).await;
+        car_report(&mut f, "touch", &TOUCH_UP).await;
+        settle(&mut f).await;
+        phone.take_hids();
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        assert!(f.manager.overlay.captures_hid());
+        assert_eq!(phone.take_hids(), vec![]);
+    }
+
+    #[test]
+    fn contact_tracking_follows_only_touch_reports_per_device() {
+        let mut c = None;
+        CarManager::track_phone_contact(&mut c, "touch", &TOUCH_DOWN);
+        assert_eq!(c, Some(("touch".to_string(), TOUCH_DOWN)));
+        // Other devices and non-touch reports do not clear or replace it.
+        CarManager::track_phone_contact(&mut c, "other", &TOUCH_UP);
+        CarManager::track_phone_contact(&mut c, "knob", &[0, 0]);
+        CarManager::track_phone_contact(&mut c, "knob", &[1, 0]);
+        assert_eq!(c, Some(("touch".to_string(), TOUCH_DOWN)));
+        CarManager::track_phone_contact(&mut c, "touch", &TOUCH_UP);
+        assert_eq!(c, None);
+    }
+
+    /// Opens the session home, leaves through Back to car and holds the car's
+    /// reply so the 10 s command timeout is the only thing that can end it.
+    #[tokio::test]
+    async fn back_to_car_with_no_car_response_times_out_like_a_proxied_command() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        for _ in 0..2 {
+            assert!(press(&mut f, NEXT).await.is_none());
+            present(&mut f).await;
+        }
+        let held = match press(&mut f, SELECT).await {
+            Some(req) => req,
+            None => expect_request_ui_none(&mut f).await,
+        };
+        // Keep `held.reply` alive and unanswered: the car never responds.
+        let started = tokio::time::Instant::now();
+        let err = loop {
+            assert!(started.elapsed() < Duration::from_secs(20), "no timeout observed");
+            let _ = f.manager.overlay.sleep().now_or_never();
+            match f.manager.reconcile().await {
+                Err(e) => break e,
+                Ok(_) => {}
+            }
+            if f.manager.tx_idle()
+                && let Some(task) = f.manager.tx_queue.pop_front()
+            {
+                f.manager.tx_current.replace(LazyAsync::new(move || task));
+            }
+            let _ = f.manager.tx_current.sleep().now_or_never();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(started.elapsed() >= Duration::from_secs(9), "failed before the 10 s timeout: {:?}", started.elapsed());
+        assert!(
+            matches!(err, CarManagerError::CarFailedToRespond(_)),
+            "expected CarFailedToRespond, got {err:?}"
+        );
+        // The phone was sent nothing for it, and the car was asked exactly once.
+        assert!(phone.take().iter().all(|e| *e == ToPhone::Keyframe));
+        drop(held);
     }
 }
