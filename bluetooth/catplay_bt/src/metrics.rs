@@ -1,24 +1,15 @@
 //! Bounded, privacy-safe per-backend Bluetooth metrics.
 //!
-//! Hot-path updates are lock-free and allocation-free: every counter and
-//! latency statistic lives in a fixed-size atomic. Snapshots expose only the
-//! backend discriminator and numeric aggregates; they never carry device
+//! Hot-path updates take a single bounded mutex and perform no allocation:
+//! every counter and latency statistic is a fixed-size `u64` inside one
+//! [`Mutex`], so the module builds on targets without 64-bit atomics (such as
+//! MIPS32) and snapshots are point-in-time consistent. Snapshots expose only
+//! the backend discriminator and numeric aggregates; they never carry device
 //! addresses, phone names, adapter paths, or any other identifier.
 
 use crate::BluetoothBackend;
 use serde::Serialize;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-const RELAXED: Ordering = Ordering::Relaxed;
-
-/// Saturating atomic increment. Never wraps and never blocks.
-fn increment_saturating(counter: &AtomicU64, delta: u64) {
-    let _ = counter.try_update(RELAXED, RELAXED, |current| {
-        let next = current.saturating_add(delta);
-        (next != current).then_some(next)
-    });
-}
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Latency summary in milliseconds. `min_ms`, `max_ms`, `average_ms` and
 /// `last_ms` are `None` until at least one sample has been recorded.
@@ -32,64 +23,80 @@ pub struct LatencySnapshot {
     pub last_ms: Option<u64>,
 }
 
-/// Fixed-size, lock-free latency histogram.
-#[derive(Debug)]
+/// Fixed-size latency summary (count/sum/min/max/last).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LatencyStats {
-    count: AtomicU64,
-    sum: AtomicU64,
-    min: AtomicU64,
-    max: AtomicU64,
-    last: AtomicU64,
+    count: u64,
+    sum: u64,
+    min: Option<u64>,
+    max: Option<u64>,
+    last: Option<u64>,
 }
 
 impl LatencyStats {
     const fn new() -> Self {
         Self {
-            count: AtomicU64::new(0),
-            sum: AtomicU64::new(0),
-            min: AtomicU64::new(u64::MAX),
-            max: AtomicU64::new(0),
-            last: AtomicU64::new(0),
+            count: 0,
+            sum: 0,
+            min: None,
+            max: None,
+            last: None,
         }
     }
 
-    fn record(&self, latency_ms: u64) {
-        let _ = self
-            .min
-            .try_update(RELAXED, RELAXED, |current| (latency_ms < current).then_some(latency_ms));
-        let _ = self
-            .max
-            .try_update(RELAXED, RELAXED, |current| (latency_ms > current).then_some(latency_ms));
-        increment_saturating(&self.sum, latency_ms);
-        self.last.store(latency_ms, RELAXED);
-        // Publish count last with Release so an Acquire snapshot that observes
-        // a sample also observes its sum/min/max/last updates.
-        let _ = self.count.try_update(Ordering::Release, RELAXED, |current| {
-            let next = current.saturating_add(1);
-            (next != current).then_some(next)
-        });
+    fn record(&mut self, latency_ms: u64) {
+        self.count = self.count.saturating_add(1);
+        self.sum = self.sum.saturating_add(latency_ms);
+        self.min = Some(self.min.map_or(latency_ms, |min| min.min(latency_ms)));
+        self.max = Some(self.max.map_or(latency_ms, |max| max.max(latency_ms)));
+        self.last = Some(latency_ms);
     }
 
     fn snapshot(&self) -> LatencySnapshot {
-        let count = self.count.load(Ordering::Acquire);
-        if count == 0 {
-            return LatencySnapshot {
-                count: 0,
-                min_ms: None,
-                max_ms: None,
-                sum_ms: 0,
-                average_ms: None,
-                last_ms: None,
-            };
-        }
-        let sum_ms = self.sum.load(RELAXED);
         LatencySnapshot {
-            count,
-            min_ms: Some(self.min.load(RELAXED)),
-            max_ms: Some(self.max.load(RELAXED)),
-            sum_ms,
-            average_ms: Some(sum_ms as f64 / count as f64),
-            last_ms: Some(self.last.load(RELAXED)),
+            count: self.count,
+            min_ms: self.min,
+            max_ms: self.max,
+            sum_ms: self.sum,
+            average_ms: (self.count > 0).then(|| self.sum as f64 / self.count as f64),
+            last_ms: self.last,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BtMetricsState {
+    connect_attempts: u64,
+    connect_successes: u64,
+    connect_failures: u64,
+    reconnect_attempts: u64,
+    reconnect_successes: u64,
+    reconnect_failures: u64,
+    pairing_attempts: u64,
+    pairing_successes: u64,
+    pairing_failures: u64,
+    unexpected_drops: u64,
+    connect_latency_ms: LatencyStats,
+    time_to_carplay_ms: LatencyStats,
+    pairing_latency_ms: LatencyStats,
+}
+
+impl BtMetricsState {
+    const fn new() -> Self {
+        Self {
+            connect_attempts: 0,
+            connect_successes: 0,
+            connect_failures: 0,
+            reconnect_attempts: 0,
+            reconnect_successes: 0,
+            reconnect_failures: 0,
+            pairing_attempts: 0,
+            pairing_successes: 0,
+            pairing_failures: 0,
+            unexpected_drops: 0,
+            connect_latency_ms: LatencyStats::new(),
+            time_to_carplay_ms: LatencyStats::new(),
+            pairing_latency_ms: LatencyStats::new(),
         }
     }
 }
@@ -98,38 +105,14 @@ impl LatencyStats {
 #[derive(Debug)]
 pub struct BtMetrics {
     backend: BluetoothBackend,
-    connect_attempts: AtomicU64,
-    connect_successes: AtomicU64,
-    connect_failures: AtomicU64,
-    reconnect_attempts: AtomicU64,
-    reconnect_successes: AtomicU64,
-    reconnect_failures: AtomicU64,
-    pairing_attempts: AtomicU64,
-    pairing_successes: AtomicU64,
-    pairing_failures: AtomicU64,
-    unexpected_drops: AtomicU64,
-    connect_latency_ms: LatencyStats,
-    time_to_carplay_ms: LatencyStats,
-    pairing_latency_ms: LatencyStats,
+    state: Mutex<BtMetricsState>,
 }
 
 impl BtMetrics {
     pub const fn new(backend: BluetoothBackend) -> Self {
         Self {
             backend,
-            connect_attempts: AtomicU64::new(0),
-            connect_successes: AtomicU64::new(0),
-            connect_failures: AtomicU64::new(0),
-            reconnect_attempts: AtomicU64::new(0),
-            reconnect_successes: AtomicU64::new(0),
-            reconnect_failures: AtomicU64::new(0),
-            pairing_attempts: AtomicU64::new(0),
-            pairing_successes: AtomicU64::new(0),
-            pairing_failures: AtomicU64::new(0),
-            unexpected_drops: AtomicU64::new(0),
-            connect_latency_ms: LatencyStats::new(),
-            time_to_carplay_ms: LatencyStats::new(),
-            pairing_latency_ms: LatencyStats::new(),
+            state: Mutex::new(BtMetricsState::new()),
         }
     }
 
@@ -137,65 +120,74 @@ impl BtMetrics {
         self.backend
     }
 
+    fn lock(&self) -> MutexGuard<'_, BtMetricsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Record one connection attempt and its latency in milliseconds.
     pub fn record_connect(&self, success: bool, latency_ms: u64) {
-        increment_saturating(&self.connect_attempts, 1);
+        let mut state = self.lock();
+        state.connect_attempts = state.connect_attempts.saturating_add(1);
         if success {
-            increment_saturating(&self.connect_successes, 1);
+            state.connect_successes = state.connect_successes.saturating_add(1);
         } else {
-            increment_saturating(&self.connect_failures, 1);
+            state.connect_failures = state.connect_failures.saturating_add(1);
         }
-        self.connect_latency_ms.record(latency_ms);
+        state.connect_latency_ms.record(latency_ms);
     }
 
     /// Record one reconnect attempt.
     pub fn record_reconnect(&self, success: bool) {
-        increment_saturating(&self.reconnect_attempts, 1);
+        let mut state = self.lock();
+        state.reconnect_attempts = state.reconnect_attempts.saturating_add(1);
         if success {
-            increment_saturating(&self.reconnect_successes, 1);
+            state.reconnect_successes = state.reconnect_successes.saturating_add(1);
         } else {
-            increment_saturating(&self.reconnect_failures, 1);
+            state.reconnect_failures = state.reconnect_failures.saturating_add(1);
         }
     }
 
     /// Record one pairing attempt and its latency in milliseconds.
     pub fn record_pairing(&self, success: bool, latency_ms: u64) {
-        increment_saturating(&self.pairing_attempts, 1);
+        let mut state = self.lock();
+        state.pairing_attempts = state.pairing_attempts.saturating_add(1);
         if success {
-            increment_saturating(&self.pairing_successes, 1);
+            state.pairing_successes = state.pairing_successes.saturating_add(1);
         } else {
-            increment_saturating(&self.pairing_failures, 1);
+            state.pairing_failures = state.pairing_failures.saturating_add(1);
         }
-        self.pairing_latency_ms.record(latency_ms);
+        state.pairing_latency_ms.record(latency_ms);
     }
 
     /// Record the elapsed time from connection start to CarPlay readiness.
     pub fn record_time_to_carplay(&self, latency_ms: u64) {
-        self.time_to_carplay_ms.record(latency_ms);
+        self.lock().time_to_carplay_ms.record(latency_ms);
     }
 
     /// Record an unexpected link drop.
     pub fn record_drop(&self) {
-        increment_saturating(&self.unexpected_drops, 1);
+        let mut state = self.lock();
+        state.unexpected_drops = state.unexpected_drops.saturating_add(1);
     }
 
-    /// Take a consistent-by-value point-in-time copy of all metrics.
+    /// Take a point-in-time consistent copy of all metrics.
     pub fn snapshot(&self) -> BtMetricsSnapshot {
+        let state = self.lock();
         BtMetricsSnapshot {
             backend: self.backend,
-            connect_attempts: self.connect_attempts.load(RELAXED),
-            connect_successes: self.connect_successes.load(RELAXED),
-            connect_failures: self.connect_failures.load(RELAXED),
-            reconnect_attempts: self.reconnect_attempts.load(RELAXED),
-            reconnect_successes: self.reconnect_successes.load(RELAXED),
-            reconnect_failures: self.reconnect_failures.load(RELAXED),
-            pairing_attempts: self.pairing_attempts.load(RELAXED),
-            pairing_successes: self.pairing_successes.load(RELAXED),
-            pairing_failures: self.pairing_failures.load(RELAXED),
-            unexpected_drops: self.unexpected_drops.load(RELAXED),
-            connect_latency_ms: self.connect_latency_ms.snapshot(),
-            time_to_carplay_ms: self.time_to_carplay_ms.snapshot(),
-            pairing_latency_ms: self.pairing_latency_ms.snapshot(),
+            connect_attempts: state.connect_attempts,
+            connect_successes: state.connect_successes,
+            connect_failures: state.connect_failures,
+            reconnect_attempts: state.reconnect_attempts,
+            reconnect_successes: state.reconnect_successes,
+            reconnect_failures: state.reconnect_failures,
+            pairing_attempts: state.pairing_attempts,
+            pairing_successes: state.pairing_successes,
+            pairing_failures: state.pairing_failures,
+            unexpected_drops: state.unexpected_drops,
+            connect_latency_ms: state.connect_latency_ms.snapshot(),
+            time_to_carplay_ms: state.time_to_carplay_ms.snapshot(),
+            pairing_latency_ms: state.pairing_latency_ms.snapshot(),
         }
     }
 }
@@ -220,13 +212,14 @@ pub struct BtMetricsSnapshot {
     pub pairing_latency_ms: LatencySnapshot,
 }
 
+static BLUEZ_METRICS: BtMetrics = BtMetrics::new(BluetoothBackend::Bluez);
+static KERNEL_METRICS: BtMetrics = BtMetrics::new(BluetoothBackend::Kernel);
+
 /// Process-wide metrics tagged with the selected backend.
 pub fn backend_metrics(backend: BluetoothBackend) -> &'static BtMetrics {
-    static BLUEZ: OnceLock<BtMetrics> = OnceLock::new();
-    static KERNEL: OnceLock<BtMetrics> = OnceLock::new();
     match backend {
-        BluetoothBackend::Bluez => BLUEZ.get_or_init(|| BtMetrics::new(BluetoothBackend::Bluez)),
-        BluetoothBackend::Kernel => KERNEL.get_or_init(|| BtMetrics::new(BluetoothBackend::Kernel)),
+        BluetoothBackend::Bluez => &BLUEZ_METRICS,
+        BluetoothBackend::Kernel => &KERNEL_METRICS,
     }
 }
 
@@ -395,39 +388,27 @@ mod tests {
 
     #[test]
     fn counters_saturate_instead_of_wrapping() {
-        let backend_counters: [(&str, fn(&BtMetrics) -> u64); 10] = [
-            ("connect_attempts", |m| m.snapshot().connect_attempts),
-            ("connect_successes", |m| m.snapshot().connect_successes),
-            ("connect_failures", |m| m.snapshot().connect_failures),
-            ("reconnect_attempts", |m| m.snapshot().reconnect_attempts),
-            ("reconnect_successes", |m| m.snapshot().reconnect_successes),
-            ("reconnect_failures", |m| m.snapshot().reconnect_failures),
-            ("pairing_attempts", |m| m.snapshot().pairing_attempts),
-            ("pairing_successes", |m| m.snapshot().pairing_successes),
-            ("pairing_failures", |m| m.snapshot().pairing_failures),
-            ("unexpected_drops", |m| m.snapshot().unexpected_drops),
-        ];
-        assert_eq!(backend_counters.len(), 10);
-
-        // Drive every individual counter to saturation.
         for backend in [BluetoothBackend::Bluez, BluetoothBackend::Kernel] {
             let m = BtMetrics::new(backend);
-            m.connect_attempts.store(u64::MAX, RELAXED);
-            m.connect_successes.store(u64::MAX, RELAXED);
-            m.connect_failures.store(u64::MAX, RELAXED);
-            m.reconnect_attempts.store(u64::MAX, RELAXED);
-            m.reconnect_successes.store(u64::MAX, RELAXED);
-            m.reconnect_failures.store(u64::MAX, RELAXED);
-            m.pairing_attempts.store(u64::MAX, RELAXED);
-            m.pairing_successes.store(u64::MAX, RELAXED);
-            m.pairing_failures.store(u64::MAX, RELAXED);
-            m.unexpected_drops.store(u64::MAX, RELAXED);
-            m.connect_latency_ms.count.store(u64::MAX, RELAXED);
-            m.connect_latency_ms.sum.store(u64::MAX - 1, RELAXED);
-            m.time_to_carplay_ms.count.store(u64::MAX, RELAXED);
-            m.time_to_carplay_ms.sum.store(u64::MAX - 1, RELAXED);
-            m.pairing_latency_ms.count.store(u64::MAX, RELAXED);
-            m.pairing_latency_ms.sum.store(u64::MAX - 1, RELAXED);
+            {
+                let mut state = m.lock();
+                state.connect_attempts = u64::MAX;
+                state.connect_successes = u64::MAX;
+                state.connect_failures = u64::MAX;
+                state.reconnect_attempts = u64::MAX;
+                state.reconnect_successes = u64::MAX;
+                state.reconnect_failures = u64::MAX;
+                state.pairing_attempts = u64::MAX;
+                state.pairing_successes = u64::MAX;
+                state.pairing_failures = u64::MAX;
+                state.unexpected_drops = u64::MAX;
+                state.connect_latency_ms.count = u64::MAX;
+                state.connect_latency_ms.sum = u64::MAX - 1;
+                state.time_to_carplay_ms.count = u64::MAX;
+                state.time_to_carplay_ms.sum = u64::MAX - 1;
+                state.pairing_latency_ms.count = u64::MAX;
+                state.pairing_latency_ms.sum = u64::MAX - 1;
+            }
 
             m.record_connect(true, 100);
             m.record_connect(false, 100);
@@ -439,39 +420,37 @@ mod tests {
             m.record_drop();
 
             let snapshot = m.snapshot();
-            for (name, field) in backend_counters {
-                assert_eq!(field(&m), u64::MAX, "counter {name} wrapped");
-            }
+            assert_eq!(snapshot.connect_attempts, u64::MAX);
+            assert_eq!(snapshot.connect_successes, u64::MAX);
+            assert_eq!(snapshot.connect_failures, u64::MAX);
+            assert_eq!(snapshot.reconnect_attempts, u64::MAX);
+            assert_eq!(snapshot.reconnect_successes, u64::MAX);
+            assert_eq!(snapshot.reconnect_failures, u64::MAX);
+            assert_eq!(snapshot.pairing_attempts, u64::MAX);
+            assert_eq!(snapshot.pairing_successes, u64::MAX);
+            assert_eq!(snapshot.pairing_failures, u64::MAX);
+            assert_eq!(snapshot.unexpected_drops, u64::MAX);
             for latency in [snapshot.connect_latency_ms, snapshot.time_to_carplay_ms, snapshot.pairing_latency_ms] {
                 assert_eq!(latency.count, u64::MAX);
                 assert_eq!(latency.sum_ms, u64::MAX);
             }
-            assert_eq!(m.connect_attempts.load(RELAXED), u64::MAX);
-            assert_eq!(m.connect_successes.load(RELAXED), u64::MAX);
-            assert_eq!(m.connect_failures.load(RELAXED), u64::MAX);
-            assert_eq!(m.reconnect_attempts.load(RELAXED), u64::MAX);
-            assert_eq!(m.reconnect_successes.load(RELAXED), u64::MAX);
-            assert_eq!(m.reconnect_failures.load(RELAXED), u64::MAX);
-            assert_eq!(m.pairing_attempts.load(RELAXED), u64::MAX);
-            assert_eq!(m.pairing_successes.load(RELAXED), u64::MAX);
-            assert_eq!(m.pairing_failures.load(RELAXED), u64::MAX);
-            assert_eq!(m.unexpected_drops.load(RELAXED), u64::MAX);
         }
     }
 
     #[test]
     fn near_saturation_increment_clamps_to_max() {
         let m = BtMetrics::new(BluetoothBackend::Bluez);
-        m.unexpected_drops.store(u64::MAX - 1, RELAXED);
+        m.lock().unexpected_drops = u64::MAX - 1;
         m.record_drop();
         m.record_drop();
         m.record_drop();
         assert_eq!(m.snapshot().unexpected_drops, u64::MAX);
 
-        m.connect_latency_ms.sum.store(u64::MAX - 3, RELAXED);
+        m.lock().connect_latency_ms.sum = u64::MAX - 3;
         m.record_connect(true, 10);
-        assert_eq!(m.connect_latency_ms.sum.load(RELAXED), u64::MAX);
-        assert_eq!(m.connect_latency_ms.last.load(RELAXED), 10);
+        let latency = m.snapshot().connect_latency_ms;
+        assert_eq!(latency.sum_ms, u64::MAX);
+        assert_eq!(latency.last_ms, Some(10));
     }
 
     #[test]
@@ -495,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_updates_are_lossless() {
+    fn concurrent_updates_are_lossless_and_snapshots_stay_consistent() {
         let metrics = Arc::new(BtMetrics::new(BluetoothBackend::Kernel));
         let threads = 8;
         let per_thread = 500;
@@ -512,9 +491,20 @@ mod tests {
                 }
             }));
         }
+        let reader_metrics = Arc::clone(&metrics);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                let latency = reader_metrics.snapshot().connect_latency_ms;
+                if let (Some(average), Some(max), Some(min)) = (latency.average_ms, latency.max_ms, latency.min_ms) {
+                    assert!(average <= max as f64, "average {average} exceeded max {max}");
+                    assert!(average >= min as f64, "average {average} below min {min}");
+                }
+            }
+        });
         for handle in handles {
             handle.join().unwrap();
         }
+        reader.join().unwrap();
 
         let snapshot = metrics.snapshot();
         let total = (threads * per_thread) as u64;
@@ -528,6 +518,7 @@ mod tests {
         let expected_sum = threads as u64 * (per_thread as u64 * (per_thread as u64 + 1) / 2);
         assert_eq!(latency.sum_ms, expected_sum);
         assert!(latency.last_ms.is_some());
+        assert!(latency.average_ms.unwrap() <= latency.max_ms.unwrap() as f64);
     }
 
     #[test]
