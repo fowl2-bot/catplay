@@ -1,4 +1,7 @@
-use super::native_dashboard::presentation::{Tone, View};
+use super::native_dashboard::{
+    controller::{SESSION_MENU_RETURN, SessionButton, SessionMenuView, SessionView},
+    presentation::{Tone, View},
+};
 use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
 use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
@@ -35,6 +38,10 @@ pub enum UiState {
     Hidden,
     NativeDashboard(View),
     NativePairing { token: u64, device: String, pin: Option<u32> },
+    /// Live phone session paused for the Resume / Back to car choice.
+    NativeSessionHome(SessionView),
+    /// Native dashboard opened from the session home; idle-only actions are absent.
+    NativeSessionDashboard(SessionMenuView),
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
     Pairing { device: String, pin: String },
@@ -56,6 +63,12 @@ impl UiState {
         if let Self::NativeDashboard(view) = self {
             return dashboard_ops(view, width, height, dpi);
         }
+        if let Self::NativeSessionHome(view) = self {
+            return session_home_ops(view, width, height, dpi);
+        }
+        if let Self::NativeSessionDashboard(menu) = self {
+            return dashboard_ops_inner(&menu.view, Some(menu.back_focus), width, height, dpi);
+        }
         if let Self::NativePairing { device, pin, .. } = self {
             return native_pairing_ops(device, *pin, width, height, dpi);
         }
@@ -64,7 +77,11 @@ impl UiState {
         }
         match self {
             UiState::Hidden => ASSET_OPS.to_vec(),
-            UiState::NativeDashboard(_) | UiState::NativePairing { .. } | UiState::Pairing { .. } => {
+            UiState::NativeDashboard(_)
+            | UiState::NativeSessionHome(_)
+            | UiState::NativeSessionDashboard(_)
+            | UiState::NativePairing { .. }
+            | UiState::Pairing { .. } => {
                 unreachable!("handled above")
             }
             UiState::WaitingForConnection => status_ops("Waiting for connection...", width, height, dpi),
@@ -119,6 +136,8 @@ impl std::fmt::Debug for UiState {
                 .finish_non_exhaustive(),
             Self::Pairing { .. } => f.write_str("Pairing([redacted])"),
             Self::NativePairing { token, .. } => f.debug_tuple("NativePairing").field(token).finish(),
+            Self::NativeSessionHome(view) => f.debug_tuple("NativeSessionHome").field(&view.focus).finish(),
+            Self::NativeSessionDashboard(menu) => f.debug_tuple("NativeSessionDashboard").field(menu).finish(),
         }
     }
 }
@@ -136,6 +155,12 @@ impl Display for UiState {
 // For now the offline renderer uses full display geometry. The runtime adapter must
 // supply the negotiated stable area before enabling physical input.
 fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    dashboard_ops_inner(view, None, width, height, dpi)
+}
+
+/// `session_back` is `Some(focused)` inside a session: the Home footer becomes a
+/// "Back to session" button.
+fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::layout::Geometry;
     let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
@@ -150,6 +175,10 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
     ops.extend_from_slice(&ASSET_OPS);
     let type_scale = TypeScale::new(width, height);
     for line in view.lines.iter().flatten() {
+        if session_back.is_some() && line.tone == Tone::Muted && view.page == super::native_dashboard::menu::Page::Home {
+            // The idle footer hint is replaced by the return button below.
+            continue;
+        }
         let Some((x, y, w, h)) = geometry.pixels(line.bounds) else {
             continue;
         };
@@ -247,6 +276,11 @@ fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp
                 TextAlign::Right,
             );
         }
+    }
+    if let Some(focused) = session_back
+        && view.page == super::native_dashboard::menu::Page::Home
+    {
+        push_button(&mut ops, &geometry, SESSION_MENU_RETURN, "Back to session", focused, dpi, type_scale.label);
     }
     // The logo stays cached: releasing it would decode the PNG on every focus move.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
@@ -373,6 +407,82 @@ fn pairing_ops(device: &str, pin: &str, width: i32, height: i32, dpi: f32) -> Ve
             h: line_h,
         };
         push_text(&mut ops, text, rect, dpi, 0xFFFFFFFF, size_px, TextAlign::Center);
+    }
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
+}
+
+fn push_button(
+    ops: &mut Vec<RenderOp>,
+    geometry: &super::native_dashboard::layout::Geometry,
+    bounds: super::native_dashboard::layout::Rect,
+    text: &str,
+    focused: bool,
+    dpi: f32,
+    size_px: f32,
+) {
+    let Some((x, y, w, h)) = geometry.pixels(bounds) else {
+        return;
+    };
+    let rect = DirtyRect { x, y, w, h };
+    ops.push(RenderOp::FillRect {
+        rect,
+        rgba: if focused { 0x214B4BFF } else { CARD_COLOR },
+    });
+    if focused {
+        ops.push(RenderOp::FillRect {
+            rect: DirtyRect { w: (w / 90).max(2), ..rect },
+            rgba: 0x80E3D5FF,
+        });
+    }
+    let pad = (w / 25).max(1);
+    push_text(
+        ops,
+        text,
+        DirtyRect { x: x + pad, w: w.saturating_sub(2 * pad), ..rect },
+        dpi,
+        if focused { 0xF5F8FCFF } else { 0xE0E7EFFF },
+        size_px,
+        TextAlign::Center,
+    );
+}
+
+fn session_home_ops(view: &SessionView, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    use super::native_dashboard::layout::{Geometry, Rect};
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ops;
+    };
+    let Some(geometry) = Geometry::new(w, h, 0, 0, w, h) else {
+        return ops;
+    };
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return ops;
+    }
+    ops.extend_from_slice(&ASSET_OPS);
+    let type_scale = TypeScale::new(width, height);
+    if let Some((x, y, w, h)) = geometry.pixels(Rect {
+        x: 60,
+        y: 40,
+        w: 880,
+        h: 230,
+    }) {
+        let side = h.min(w);
+        ops.push(logo_op(DirtyRect {
+            x: x + (w - side) / 2,
+            y,
+            w: side,
+            h: side,
+        }));
+    }
+    for button in SessionButton::ALL {
+        let text = match button {
+            SessionButton::Resume => "Resume CarPlay",
+            SessionButton::Dashboard => "Dashboard",
+            SessionButton::BackToCar => "Back to car",
+        };
+        push_button(&mut ops, &geometry, button.bounds(), text, view.focus == button, dpi, type_scale.label);
     }
     ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops.push(RenderOp::ReleaseFont { id: "font".into() });

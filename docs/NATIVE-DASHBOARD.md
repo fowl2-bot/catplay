@@ -120,3 +120,54 @@ The shared status producer is available on the separate dashboard branch
 Map its typed observations directly after integration rather than adding
 another file reader or duplicating runtime state. Vehicle and Wi-Fi data
 remain unknown without authoritative observations.
+
+## Native session home from the CarPlay icon (#1153)
+Opt-in with CATPLAY_NATIVE_DASHBOARD=1; default behavior is unchanged. While a
+phone session runs, CarManager intercepts only a phone RequestUI whose url is
+absent (the head unit's CarPlay icon), as in reference PR 96. It opens the
+session home only when the native dashboard is configured, CatPlay owns the
+screen, the phone peer and lazy screen are present, display ownership allows a
+normal screen (no mirroring or overlay priority), and no pairing request is
+pending. Otherwise the request is proxied to the car exactly as before. URL
+requests, the reverse direction, unsupported configurations and disabled mode
+keep the proxy path. A request from a retired phone lease is dropped. A
+repeated url-less RequestUI while the home is open is answered without
+re-entry. Session and audio streams stay up throughout.
+
+The home has three full-width buttons. At Hyundai 800x480 each card is
+704x81 px at (48,135), (48,231) and (48,327), from the normalized bounds
+{60,280|480|680,880,170}. Knob Next/Previous wrap and Select activates. Touch
+activates on release over the button the press landed on; sliding off cancels.
+Input is accepted only after the screen has been presented.
+
+- Resume CarPlay clears the overlay and requests a phone keyframe. Nothing is
+  sent to the car.
+- Dashboard opens the existing Home, Connections, Diagnostics and About pages
+  locally. The "Pair new phone" action is masked, so idle-only actions
+  cannot run. On Home a "Back to session" footer returns to the session home;
+  sub-pages keep their Back row. Knob Previous from the first Home row focuses
+  the footer, and Select on it returns. #1155 will extend Connections.
+- Back to car closes the home and sends the original url-less RequestUI to
+  the head unit (the PR 96 behavior). The phone receives nothing. If the head
+  unit answers, the phone can open the home again later. A send error or no
+  answer within 10 s fails CarManager with CarFailedToRespond, the same
+  policy as any other unanswered car command; it is not retried.
+
+While the home or its dashboard is shown, every car HID report is answered OK
+to the car and consumed locally; none reaches the phone. Phone disconnect or
+lease retirement ends the session home, and a new phone starts clean.
+
+Tests use the real dispatch and overlay paths: 9 CarManager tests (fallbacks,
+repeated entry, retired lease, input swallow, dashboard navigation,
+Back to car recipient/command, empty head-unit reply and re-entry, Resume,
+reconnect), 6 controller tests
+(touch and knob) and 2 renderer tests at 800x480. Set
+CATPLAY_NATIVE_PREVIEW_DIR to an existing directory while running
+`cargo test -p catplay_c2a --lib native_session` to save 800x480 PNG captures
+of the home (per focus) and the session dashboard pages.
+
+Limits: no Hyundai hardware run. How the head unit reacts to the forwarded
+RequestUI, the keyframe timing on Resume, and whether a touch still held
+across Resume reaches the phone as a stale contact are unverified. The
+800x480 evidence is synthetic renders only. The 10 s timeout failure path
+has no dedicated test.

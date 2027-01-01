@@ -8,7 +8,7 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandType, ControllerFeature, InfoMessageResponse, OemIcon, negotiate_proxied_features},
+    msg::{Command, CommandRequestUI, CommandType, ControllerFeature, InfoMessageResponse, OemIcon, negotiate_proxied_features},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -43,6 +43,7 @@ use crate::{
 };
 
 use super::audio_negotiation::filter_audio_sample_rates_observed;
+use crate::ui::native_dashboard::controller::SessionAction;
 
 /// 104x104 PNG CatPlay launcher/return-to-car icon.
 ///
@@ -1454,6 +1455,22 @@ impl CarManager {
         let command = command.clone();
         let car = self.car_state.clone();
 
+        // A phone RequestUI with no URL is the user asking for the phone UI (for
+        // example the CarPlay icon). Offer the native session home instead, but
+        // only when the display and input can be owned safely. URL requests and
+        // every other case keep the existing proxy path.
+        if matches!(&command, Command::RequestUI(req) if req.url.is_none()) {
+            if source.retired() {
+                return;
+            }
+            if self.overlay.enter_session_home(self.modes.has_screen()) {
+                info!("Phone RequestUI answered with the native session home");
+                self.modes.mark_dirty();
+                let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
+                return;
+            }
+        }
+
         let proxy = match command.get_type() {
             CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
             CommandType::DisableBluetooth => {
@@ -1541,10 +1558,28 @@ impl CarManager {
     }
 
     fn on_car_command_connected(&mut self, mut cmd: CommandPending) {
-        let peer = self.iphone_peer.as_mut().expect("iPhone peer missing");
-        let phone = peer.iphone.clone();
         let cmd_type = cmd.command().get_type();
 
+        // While the native session home or its dashboard is on the display, car
+        // input belongs to it and must never reach the phone.
+        if self.overlay.captures_hid() {
+            if let Command::HidSendReport(hid) = cmd.command() {
+                let now = self.car_media_clock.encode_local(Instant::now()).0;
+                let timestamp = hid
+                    .timestamp
+                    .filter(|t| now.wrapping_sub(*t) <= (2u64 << 32))
+                    .map(|t| self.car_media_clock.decode_local(NtpU64(t)));
+                let action = self.overlay.on_session_hid(&hid.uuid, hid.hid_report.as_ref(), timestamp);
+                cmd.respond_ok();
+                if let Some(action) = action {
+                    self.on_session_action(action);
+                }
+                return;
+            }
+        }
+
+        let peer = self.iphone_peer.as_mut().expect("iPhone peer missing");
+        let phone = peer.iphone.clone();
         if let Command::HidSendReport(hid) = cmd.command_mut() {
             let car_media_clock = &mut self.car_media_clock;
 
@@ -1610,6 +1645,49 @@ impl CarManager {
                 peer.car_to_iphone_proxy.push_back(task);
             }
         }
+    }
+
+    /// Acts on a choice made on the native session home. Resume needs nothing
+    /// more here: the overlay has cleared and requests a decodable keyframe.
+    fn on_session_action(&mut self, action: SessionAction) {
+        match action {
+            SessionAction::Resume => info!("Session home: resume CarPlay"),
+            SessionAction::BackToCar => {
+                info!("Session home: back to car");
+                self.send_request_ui_to_car();
+            }
+        }
+    }
+
+    /// Hands the display back to the car by delivering the phone's original
+    /// url-less RequestUI to the head unit, which the session home had
+    /// answered locally. The phone is not sent anything, and neither is audio
+    /// touched. Not verified on hardware.
+    fn send_request_ui_to_car(&mut self) {
+        let Some(source) = self.phone_source.clone() else {
+            return;
+        };
+        let car = self.car_state.clone();
+        let command = Command::RequestUI(CommandRequestUI { url: None });
+        self.tx_queue.push_back(
+            async move {
+                if source.retired() {
+                    return Ok(());
+                }
+                match car.send_command_noresp(&command, Duration::from_secs(10)) {
+                    Ok(pending) => match pending.await {
+                        Ok(_) => Ok(()),
+                        Err(_) if source.retired() => Ok(()),
+                        Err(err) => {
+                            error!("Car did not respond to back-to-car RequestUI: {err}");
+                            Err(err)
+                        }
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+            .boxed(),
+        );
     }
 
     async fn on_car_command_unconnected(&mut self, mut cmd: CommandPending) {

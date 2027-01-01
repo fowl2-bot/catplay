@@ -69,6 +69,7 @@ impl EventSink<RtspTransmitterEvent, ()> for ClientInit {
 impl RtspTransmitterCallback for ClientInit {}
 struct CarRequest {
     method: RtspMethod,
+    url: String,
     command: Option<Command>,
     setup: Option<Setup>,
     teardown: Option<TeardownPayload>,
@@ -93,6 +94,7 @@ impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for MockCar {
             self.0
                 .send(CarRequest {
                     method: request.method,
+                    url: request.url.to_string(),
                     command,
                     setup: if request.method == RtspMethod::Setup {
                         Some(request.get_plist().unwrap())
@@ -1280,4 +1282,496 @@ async fn audio_proxy_duplex_records_both_negotiated_routes() {
     let snapshot = observed_audio_routes(true).await;
     assert_eq!(snapshot.output_route, "headunit");
     assert_eq!(snapshot.input_route, "headunit");
+}
+
+// ---- Native session home (#1153) -------------------------------------------------
+
+mod session_home {
+    use super::*;
+    use crate::ui::native_dashboard::controller::{Controller, SessionScreen};
+    use catplay_carplay::msg::{CommandHidSendReport, CommandRequestUI, HidDevice};
+    use catplay_carplay::carplay_rx::AirPlayReceiverHandle;
+    use catplay_carplay::clock::MediaClockBox;
+    use catplay_carplay::modes::{AirPlayModeState, AppState, ChangeModes, Resource};
+    use catplay_carplay::rtsp_frame::{RtspFuture, RtspResult};
+    use std::sync::{Arc, Mutex};
+
+    /// What the manager sent to the phone, in order.
+    #[derive(Debug, Clone, PartialEq)]
+    enum ToPhone {
+        Command(CommandType),
+        Hid,
+        Keyframe,
+        RequestUi,
+        Modes,
+    }
+
+    /// Phone handle that records everything the manager sends it and
+    /// otherwise behaves like a handle with no events channel.
+    struct Recording {
+        inner: AirPlayReceiverHandleRef,
+        log: Arc<Mutex<Vec<ToPhone>>>,
+    }
+    impl Recording {
+        fn push(&self, e: ToPhone) {
+            self.log.lock().unwrap().push(e);
+        }
+    }
+    #[async_trait]
+    impl AirPlayReceiverHandle for Recording {
+        fn media_clock(&self) -> MediaClockBox {
+            self.inner.media_clock()
+        }
+        fn send_command(&self, cmd: Command) -> RtspResult<RtspFuture> {
+            self.push(ToPhone::Command(cmd.get_type()));
+            self.inner.send_command(cmd)
+        }
+        fn send_command_and_forget(&self, cmd: Command) {
+            self.push(ToPhone::Command(cmd.get_type()));
+        }
+        fn send_hid_report(&self, _ts: Instant, _device: &HidDevice, _report: &[u8]) {
+            self.push(ToPhone::Hid)
+        }
+        fn send_iap2(&self, csm: catplay_csm::decoder::CsmPacketBox) {
+            self.inner.send_iap2(csm)
+        }
+        fn request_keyframe(&self) {
+            self.push(ToPhone::Keyframe)
+        }
+        fn request_display_keyframe(&self, _uuid: &str) {
+            self.push(ToPhone::Keyframe)
+        }
+        fn request_ui(&self, _url: &str) {
+            self.push(ToPhone::RequestUi)
+        }
+        fn close(&self, err: RtspError) {
+            self.inner.close(err)
+        }
+        fn iface(&self) -> &str {
+            "lo"
+        }
+        fn is_wireless(&self) -> bool {
+            true
+        }
+        async fn change_modes(&self, _modes: ChangeModes) -> RtspResult<AirPlayModeState> {
+            self.push(ToPhone::Modes);
+            Err(RtspError::NotSupported)
+        }
+        async fn change_resource_mode(&self, _resource: Resource) -> RtspResult<AirPlayModeState> {
+            self.push(ToPhone::Modes);
+            Err(RtspError::NotSupported)
+        }
+        async fn change_app_state(&self, _app_state: AppState) -> RtspResult<AirPlayModeState> {
+            self.push(ToPhone::Modes);
+            Err(RtspError::NotSupported)
+        }
+        fn is_car(&self) -> bool {
+            false
+        }
+        fn is_mirroring(&self) -> bool {
+            false
+        }
+    }
+
+    struct Phone {
+        source: PhoneSession,
+        log: Arc<Mutex<Vec<ToPhone>>>,
+    }
+    impl Phone {
+        fn take(&self) -> Vec<ToPhone> {
+            std::mem::take(&mut *self.log.lock().unwrap())
+        }
+    }
+
+    const SELECT: [u8; 2] = [1, 0];
+    const NEXT: [u8; 2] = [0, 1];
+    const PREV: [u8; 2] = [0, 255];
+    const NEUTRAL: [u8; 2] = [0, 0];
+
+    fn enable_dashboard(f: &mut Fixture) {
+        let display = Display {
+            uuid: "fixture".into(),
+            width_pixels: 800,
+            height_pixels: 480,
+            ..Default::default()
+        };
+        let device = HidDevice {
+            uuid: "knob".into(),
+            display_uuid: "fixture".into(),
+            hid_descriptor: catplay_hid::KnobMinimalReport::descriptor().into(),
+            ..Default::default()
+        };
+        f.manager.overlay.set_dashboard(Some(Controller::negotiate(&display, &[device]).unwrap()));
+    }
+
+    async fn connect(f: &mut Fixture) -> Phone {
+        let (_, clock) = TimingServer::new();
+        let (tasks, _tasks_rx) = mpsc::unbounded();
+        let (close, _close_rx) = mpsc::channel(1);
+        let inner: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close),
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let handle: AirPlayReceiverHandleRef = Arc::new(Recording { inner, log: log.clone() });
+        let phone = PhoneSession::default();
+        let (admitted, result) = oneshot::channel();
+        f.manager.dispatch_tx_op(TxAdapterOp {
+            source: phone.clone(),
+            action: TxAdapterAction::IphoneConnected { handle, admitted },
+        });
+        assert!(result.await.unwrap().is_ok());
+        Phone { source: phone, log }
+    }
+
+    /// Sends a phone command through the real dispatch path and returns the
+    /// phone-side response receiver.
+    fn phone_command(f: &mut Fixture, phone: &Phone, command: Command) -> oneshot::Receiver<RtspResponse> {
+        let (response, rx) = oneshot::channel();
+        f.manager.dispatch_tx_op(TxAdapterOp {
+            source: phone.source.clone(),
+            action: TxAdapterAction::Command { command, response },
+        });
+        rx
+    }
+
+    fn request_ui(url: Option<&str>) -> Command {
+        Command::RequestUI(CommandRequestUI { url: url.map(Into::into) })
+    }
+
+    async fn settle(f: &mut Fixture) {
+        drive(&mut f.manager, |m| m.tx_idle() && m.tx_queue.is_empty()).await;
+    }
+
+    /// A car HID report through the same dispatch the head unit's commands use.
+    async fn car_knob(f: &mut Fixture, report: [u8; 2]) -> RtspResponse {
+        let (queue, drain) = CommandQueue::new();
+        // Car HID reports carry the car clock; unstamped input cannot be ordered
+        // against what was on screen and is never acted on.
+        let stamp = f.manager.car_media_clock.encode_local(Instant::now()).0;
+        let command = Command::HidSendReport(CommandHidSendReport {
+            hid_report: report.to_vec().into(),
+            timestamp: Some(stamp),
+            uuid: "knob".into(),
+        });
+        let run = tokio::spawn(async move { queue.run(command).await });
+        let pending = timeout(LIMIT, async {
+            loop {
+                if let Some(p) = drain.pop() {
+                    return p;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.manager.dispatch_car_command(pending).await;
+        run.await.unwrap().unwrap().unwrap()
+    }
+
+    /// Lets the renderer deliver the visible session screen so input is accepted.
+    async fn present(f: &mut Fixture) {
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while !f.manager.overlay.session_screen_visible() {
+            assert!(tokio::time::Instant::now() < deadline, "session screen never rendered");
+            if let Some(req) = next_car_request(f, Duration::from_millis(5)).await {
+                panic!("unexpected car request while presenting: {:?}", req.command);
+            }
+        }
+        // The frame becomes visible a little after it is submitted.
+        no_car_request(f).await;
+    }
+
+    async fn press(f: &mut Fixture, report: [u8; 2]) -> Option<CarRequest> {
+        car_knob(f, NEUTRAL).await;
+        car_knob(f, report).await;
+        car_knob(f, NEUTRAL).await;
+        next_car_request(f, Duration::from_millis(60)).await
+    }
+
+    /// Runs the manager and answers the car's ModesChanged and /feedback bookkeeping posts.
+    /// Returns the first other car request, if one arrives within `window`.
+    async fn next_car_request(f: &mut Fixture, window: Duration) -> Option<CarRequest> {
+        let deadline = tokio::time::Instant::now() + window;
+        while tokio::time::Instant::now() < deadline {
+            // The shared tick does not poll the overlay's render worker slot.
+            let _ = f.manager.overlay.sleep().now_or_never();
+            tick(&mut f.manager).await;
+            if let Ok(req) = f.requests.try_recv() {
+                if req.url == "/feedback" || matches!(&req.command, Some(Command::ModesChanged(_))) {
+                    req.reply.send(None).unwrap();
+                    continue;
+                }
+                return Some(req);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        None
+    }
+
+    async fn no_car_request(f: &mut Fixture) {
+        if let Some(req) = next_car_request(f, Duration::from_millis(150)).await {
+            panic!("unexpected car request {:?}", req.command);
+        }
+    }
+
+    async fn expect_request_ui_none(f: &mut Fixture) -> CarRequest {
+        let req = next_car_request(f, LIMIT).await.expect("car RequestUI");
+        assert!(
+            matches!(&req.command, Some(Command::RequestUI(r)) if r.url.is_none()),
+            "car got {:?} {} {:?} {:?}",
+            req.method,
+            req.url,
+            req.command,
+            req.setup.as_ref().map(|s| s.streams.len())
+        );
+        req
+    }
+
+    #[tokio::test]
+    async fn absent_url_request_opens_the_session_home_and_is_not_proxied() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let response = phone_command(&mut f, &phone, request_ui(None));
+        let response = timeout(LIMIT, response).await.unwrap().unwrap();
+        assert_eq!(response.status, HttpStatus::Ok);
+        assert!(f.manager.overlay.captures_hid());
+        settle(&mut f).await;
+        no_car_request(&mut f).await;
+        // Repeated entry is idempotent and still answers the phone.
+        let again = phone_command(&mut f, &phone, request_ui(None));
+        assert_eq!(timeout(LIMIT, again).await.unwrap().unwrap().status, HttpStatus::Ok);
+        no_car_request(&mut f).await;
+        assert!(f.manager.overlay.captures_hid());
+    }
+
+    #[tokio::test]
+    async fn url_request_and_disabled_dashboard_keep_the_proxy_path() {
+        // URL present: proxied even with the dashboard on.
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let _rx = phone_command(&mut f, &phone, request_ui(Some("maps://")));
+        let req = car_request(&mut f, RtspMethod::Post).await;
+        assert!(matches!(&req.command, Some(Command::RequestUI(r)) if r.url.as_deref() == Some("maps://")));
+        assert!(!f.manager.overlay.captures_hid());
+        req.reply.send(None).unwrap();
+
+        // Dashboard disabled: an absent URL is proxied unchanged.
+        let mut f = fixture().await;
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let _rx = phone_command(&mut f, &phone, request_ui(None));
+        let req = car_request(&mut f, RtspMethod::Post).await;
+        assert!(matches!(&req.command, Some(Command::RequestUI(r)) if r.url.is_none()));
+        assert!(!f.manager.overlay.captures_hid());
+        req.reply.send(None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_the_screen_the_request_falls_back_to_the_proxy() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        f.manager.modes.modes_mut().screen = ResourceManager::new(
+            ResourceState::AccessoryHas,
+            ResourceConstraint::Anytime,
+            ResourceConstraint::Anytime,
+        );
+        let _rx = phone_command(&mut f, &phone, request_ui(None));
+        let req = car_request(&mut f, RtspMethod::Post).await;
+        assert!(matches!(&req.command, Some(Command::RequestUI(_))));
+        assert!(!f.manager.overlay.captures_hid());
+        req.reply.send(None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_phone_request_is_dropped() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        phone.source.retire();
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        settle(&mut f).await;
+        assert!(!f.manager.overlay.captures_hid());
+        no_car_request(&mut f).await;
+        assert!(timeout(LIMIT, rx).await.unwrap().is_err(), "no fabricated response");
+    }
+
+    #[tokio::test]
+    async fn session_input_is_swallowed_and_back_to_car_sends_request_ui_to_the_head_unit() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        phone.take();
+
+        // Knob: Resume -> Dashboard -> Back to car. Nothing is forwarded.
+        for _ in 0..2 {
+            assert!(press(&mut f, NEXT).await.is_none());
+            present(&mut f).await;
+        }
+        assert!(f.manager.overlay.captures_hid());
+        assert_eq!(phone.take(), vec![], "session input reached the phone");
+        let req = match press(&mut f, SELECT).await {
+            Some(req) => req,
+            None => expect_request_ui_none(&mut f).await,
+        };
+        // Back to car: the head unit receives the original url-less RequestUI,
+        // and the phone is sent no command for it.
+        assert_eq!(req.method, RtspMethod::Post);
+        assert_eq!(req.url, "/command");
+        assert!(
+            matches!(&req.command, Some(Command::RequestUI(r)) if r.url.is_none()),
+            "car got {:?} {}",
+            req.command,
+            req.url
+        );
+        req.reply.send(None).unwrap();
+        settle(&mut f).await;
+        assert!(!f.manager.overlay.captures_hid(), "session left");
+        no_car_request(&mut f).await;
+        let sent = phone.take();
+        assert!(
+            sent.iter().all(|e| *e == ToPhone::Keyframe),
+            "phone was sent {sent:?} for back to car"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_sub_mode_keeps_input_local_and_returns_to_the_session_home() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        phone.take();
+
+        // Open the dashboard from the session home.
+        assert!(press(&mut f, NEXT).await.is_none());
+        present(&mut f).await;
+        assert!(press(&mut f, SELECT).await.is_none());
+        present(&mut f).await;
+        assert!(f.manager.overlay.captures_hid());
+        assert!(matches!(
+            f.manager.overlay.session_screen_state(),
+            Some(SessionScreen::Menu(_))
+        ));
+        // Open Connections and go back with Select; then focus the return
+        // target with Previous and leave the dashboard.
+        assert!(press(&mut f, SELECT).await.is_none());
+        present(&mut f).await;
+        assert!(press(&mut f, SELECT).await.is_none());
+        present(&mut f).await;
+        assert!(press(&mut f, PREV).await.is_none());
+        present(&mut f).await;
+        assert!(press(&mut f, SELECT).await.is_none());
+        present(&mut f).await;
+        assert!(matches!(
+            f.manager.overlay.session_screen_state(),
+            Some(SessionScreen::Home(_))
+        ));
+        assert!(f.manager.overlay.captures_hid());
+        assert_eq!(phone.take(), vec![], "dashboard input reached the phone");
+        no_car_request(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn back_to_car_with_an_empty_car_reply_closes_the_home_and_it_can_reopen() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        for _ in 0..2 {
+            assert!(press(&mut f, NEXT).await.is_none());
+            present(&mut f).await;
+        }
+        let req = match press(&mut f, SELECT).await {
+            Some(req) => req,
+            None => expect_request_ui_none(&mut f).await,
+        };
+        assert!(matches!(&req.command, Some(Command::RequestUI(r)) if r.url.is_none()));
+        // Drop the reply: the mock car still answers with an empty OK body.
+        // A send error or 10 s without an answer is a different path: it fails
+        // CarManager with CarFailedToRespond like any other car command.
+        drop(req);
+        settle(&mut f).await;
+        assert!(!f.manager.overlay.captures_hid());
+        // The phone can open the home again afterwards.
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        assert_eq!(timeout(LIMIT, rx).await.unwrap().unwrap().status, HttpStatus::Ok);
+        assert!(f.manager.overlay.captures_hid());
+    }
+
+    #[tokio::test]
+    async fn resume_sends_nothing_to_the_car_requests_a_keyframe_and_input_flows_to_the_phone_again() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        phone.take();
+        // Resume is the default focus. Nothing reaches the car.
+        assert!(press(&mut f, SELECT).await.is_none());
+        settle(&mut f).await;
+        no_car_request(&mut f).await;
+        assert!(!f.manager.overlay.captures_hid());
+        let sent = phone.take();
+        assert!(sent.contains(&ToPhone::Keyframe), "resume must request a decodable keyframe: {sent:?}");
+        assert!(
+            !sent.iter().any(|e| matches!(e, ToPhone::Command(CommandType::HidSendReport))),
+            "session input leaked on resume: {sent:?}"
+        );
+        // Later car input belongs to the phone again.
+        car_knob(&mut f, NEXT).await;
+        settle(&mut f).await;
+        assert!(
+            phone.take().contains(&ToPhone::Command(CommandType::HidSendReport)),
+            "input after resume must reach the phone"
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_disconnect_ends_the_session_and_a_new_phone_starts_clean() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        assert!(f.manager.overlay.captures_hid());
+        f.manager.dispatch_tx_op(TxAdapterOp { source: phone.source.clone(), action: TxAdapterAction::IphoneDisconnected });
+        assert!(!f.manager.overlay.captures_hid());
+        assert!(f.manager.overlay.session_screen_state().is_none());
+        // Answer the disconnect's ModesChanged so the phone drain completes.
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while f.manager.pending_phone_drain.is_some() || !f.manager.tx_idle() || !f.manager.tx_queue.is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "phone drain deadline");
+            if let Some(req) = next_car_request(&mut f, Duration::from_millis(5)).await {
+                panic!("unexpected car request after disconnect: {:?}", req.command);
+            }
+        }
+
+        // Reconnect: no session state carries over to the new phone.
+        let next = connect(&mut f).await;
+        assert!(!f.manager.overlay.captures_hid());
+        assert!(f.manager.overlay.session_screen_state().is_none());
+        car_knob(&mut f, NEXT).await;
+        settle(&mut f).await;
+        assert!(next.take().contains(&ToPhone::Command(CommandType::HidSendReport)));
+    }
 }

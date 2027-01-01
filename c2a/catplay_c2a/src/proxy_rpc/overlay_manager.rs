@@ -6,7 +6,7 @@ use crate::{
     ui::{
         UiRenderer, UiResult, UiState,
         native_dashboard::{
-            controller::Controller,
+            controller::{Controller, SessionAction, SessionScreen},
             presentation::{Availability, PhoneState, Status},
             render_policy::{Completion, RenderPolicy, Ticket},
         },
@@ -63,6 +63,8 @@ pub struct OverlayManager {
     dashboard: Option<Controller>,
     pairing: Option<(u64, catplay_bt::PairingRequest)>,
     pairing_generation: u64,
+    // Session home (Resume / Back to car) requested and not yet resolved.
+    session_home: bool,
     // stream_state: ResourceTransferType,
 }
 
@@ -95,6 +97,7 @@ impl OverlayManager {
             dashboard: None,
             pairing: None,
             pairing_generation: 0,
+            session_home: false,
             lazy_screen: None,
             display_ownership: DisplayOwnership::default(),
             mirror_bridge: None,
@@ -294,6 +297,82 @@ impl OverlayManager {
         true
     }
 
+    /// Try to pause a live phone session on the native home screen. Returns
+    /// false, leaving everything untouched, unless the car display and input
+    /// are usable right now. Repeated calls while engaged are no-ops.
+    pub fn enter_session_home(&mut self, owns_screen: bool) -> bool {
+        if !self.session_home_allowed(owns_screen) {
+            return false;
+        }
+        let Some(dashboard) = self.dashboard.as_mut() else {
+            return false;
+        };
+        if !self.session_home {
+            self.session_home = true;
+            dashboard.activate_session();
+            if !dashboard.session_engaged() {
+                self.session_home = false;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn session_home_allowed(&self, owns_screen: bool) -> bool {
+        self.dashboard.is_some()
+            && owns_screen
+            && self.iphone_peer.is_some()
+            && self.lazy_screen.is_some()
+            && self.normal_screen_allowed()
+            && self.policy.pending_pairing().is_none()
+    }
+
+    /// Car input must not reach the phone while the home screen is, or just was,
+    /// on the display.
+    pub fn captures_hid(&self) -> bool {
+        self.session_home
+            || matches!(
+                self.overlay_current,
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_))
+            )
+    }
+
+    #[cfg(test)]
+    pub fn session_screen_state(&self) -> Option<SessionScreen> {
+        if !self.session_home {
+            return None;
+        }
+        self.dashboard.as_ref().and_then(|d| d.session_screen())
+    }
+
+    #[cfg(test)]
+    pub fn session_screen_visible(&self) -> bool {
+        self.dashboard.as_ref().is_some_and(|d| d.session_was_presented())
+    }
+
+    /// Route one car HID report to the session home. Returns the chosen action once.
+    pub fn on_session_hid(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>) -> Option<SessionAction> {
+        if !self.session_home {
+            return None;
+        }
+        let action = self
+            .dashboard
+            .as_mut()?
+            .session_input(uuid, report, timestamp, Instant::now());
+        if action.is_some() {
+            self.session_home = false;
+        }
+        action
+    }
+
+    /// Abandon the session home without acting, e.g. the phone went away.
+    pub fn leave_session_home(&mut self) {
+        self.session_home = false;
+        if let Some(dashboard) = self.dashboard.as_mut() {
+            dashboard.deactivate();
+        }
+    }
+
     pub fn on_hid_interact(&mut self) -> bool {
         if !self.normal_screen_allowed() {
             self.revoke_mirror();
@@ -309,6 +388,7 @@ impl OverlayManager {
             .checked_add(1)
             .expect("overlay epoch exhausted");
         self.render_policy.set_epoch(self.render_epoch);
+        self.session_home = false;
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.deactivate();
         }
@@ -400,6 +480,16 @@ impl OverlayManager {
                                     {
                                         dashboard.presented(view, visible_at);
                                     }
+                                    let session_screen = match self.overlay_current {
+                                        Some(UiState::NativeSessionHome(view)) => Some(SessionScreen::Home(view)),
+                                        Some(UiState::NativeSessionDashboard(menu)) => Some(SessionScreen::Menu(menu)),
+                                        _ => None,
+                                    };
+                                    if let Some(screen) = session_screen
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        dashboard.session_presented(screen, visible_at);
+                                    }
                                     if let Some(UiState::NativePairing { token, .. }) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
@@ -464,6 +554,10 @@ impl OverlayManager {
         } else {
             None
         };
+        if self.session_home && !self.session_home_allowed(owns_screen) {
+            info!("Session home no longer safe, returning the display");
+            self.leave_session_home();
+        }
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.set_status(Status {
                 phone: phone_state.unwrap_or(if self.iphone_peer.is_some() {
@@ -484,7 +578,17 @@ impl OverlayManager {
                 },
                 ..Status::default()
             });
-            if matches!(next, Some(UiState::Pairing { .. })) && self.iphone_peer.is_none() {
+            if self.session_home {
+                self.pairing = None;
+                match dashboard.session_screen() {
+                    Some(SessionScreen::Home(view)) => next = Some(UiState::NativeSessionHome(view)),
+                    Some(SessionScreen::Menu(menu)) => next = Some(UiState::NativeSessionDashboard(menu)),
+                    None => {
+                        self.session_home = false;
+                        next = None;
+                    }
+                }
+            } else if matches!(next, Some(UiState::Pairing { .. })) && self.iphone_peer.is_none() {
                 if let Some(request) = self
                     .policy
                     .pending_pairing()
@@ -637,7 +741,12 @@ impl OverlayManager {
         {
             return;
         }
-        if let Some(iphone) = self.iphone_peer.as_ref() {
+        if let Some(iphone) = self.iphone_peer.as_ref()
+            && !matches!(
+                self.overlay_current,
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_))
+            )
+        {
             iphone.request_keyframe();
         } else if let Some(a) = self.lazy_screen.as_mut()
             && self.overlay_current.is_some()

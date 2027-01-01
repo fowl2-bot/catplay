@@ -21,6 +21,107 @@ pub const PAIR_CONFIRM: Rect = Rect {
     h: 210,
 };
 
+/// Session-home buttons in the 1000x1000 normalized layout. At 800x480 each is
+/// 704x82 px, well above a finger-sized target.
+pub const SESSION_RESUME: Rect = Rect {
+    x: 60,
+    y: 280,
+    w: 880,
+    h: 170,
+};
+pub const SESSION_DASHBOARD: Rect = Rect {
+    x: 60,
+    y: 480,
+    w: 880,
+    h: 170,
+};
+pub const SESSION_BACK_TO_CAR: Rect = Rect {
+    x: 60,
+    y: 680,
+    w: 880,
+    h: 170,
+};
+/// "Back to session" target drawn over the dashboard home footer during a session.
+pub const SESSION_MENU_RETURN: Rect = Rect {
+    x: 60,
+    y: 830,
+    w: 880,
+    h: 150,
+};
+
+/// What the driver chose on the session home screen that leaves it. Single use.
+/// Opening the dashboard is local to the controller and never reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction {
+    Resume,
+    BackToCar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionButton {
+    Resume,
+    Dashboard,
+    BackToCar,
+}
+
+impl SessionButton {
+    pub const ALL: [SessionButton; 3] = [SessionButton::Resume, SessionButton::Dashboard, SessionButton::BackToCar];
+    pub const fn bounds(self) -> Rect {
+        match self {
+            SessionButton::Resume => SESSION_RESUME,
+            SessionButton::Dashboard => SESSION_DASHBOARD,
+            SessionButton::BackToCar => SESSION_BACK_TO_CAR,
+        }
+    }
+    const fn index(self) -> usize {
+        match self {
+            SessionButton::Resume => 0,
+            SessionButton::Dashboard => 1,
+            SessionButton::BackToCar => 2,
+        }
+    }
+    fn step(self, forward: bool) -> Self {
+        let n = Self::ALL.len();
+        Self::ALL[(self.index() + if forward { 1 } else { n - 1 }) % n]
+    }
+    fn at(x: u16, y: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.bounds().contains(x, y))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionView {
+    pub focus: SessionButton,
+}
+
+/// The native dashboard opened from the session home. `back_focus` means the
+/// "Back to session" target is focused (knob), not a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionMenuView {
+    pub view: View,
+    pub back_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScreen {
+    Home(SessionView),
+    Menu(SessionMenuView),
+}
+
+struct Session {
+    focus: SessionButton,
+    pressed: Option<SessionButton>,
+    visible: Option<SessionView>,
+    visible_since: Option<Instant>,
+    // Dashboard sub-mode.
+    menu: bool,
+    back_focus: bool,
+    pressed_return: bool,
+    menu_visible: Option<SessionMenuView>,
+    menu_visible_since: Option<Instant>,
+    menu_page_since: Option<Instant>,
+}
+
 /// Why negotiation failed. Carries only counts and fixed strings so that it is
 /// safe to log: no UUIDs, names, serials or descriptor bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +188,42 @@ struct Active {
     pairing: Option<u64>,
     confirm_pressed: bool,
     pair_start_pressed: bool,
+    session: Option<Session>,
+}
+
+impl Active {
+    fn session_reset_menu_state(&mut self) {
+        self.menu = Menu::new(self.context);
+        self.decoder.cancel();
+        self.visible = None;
+        self.visible_since = None;
+        self.page_since = None;
+    }
+
+    fn session_open_menu(&mut self) {
+        self.session_reset_menu_state();
+        if let Some(s) = self.session.as_mut() {
+            s.menu = true;
+            s.back_focus = false;
+            s.pressed = None;
+            s.pressed_return = false;
+            s.menu_visible = None;
+            s.menu_visible_since = None;
+            s.menu_page_since = None;
+        }
+    }
+
+    fn session_close_menu(&mut self) {
+        self.session_reset_menu_state();
+        if let Some(s) = self.session.as_mut() {
+            s.menu = false;
+            s.focus = SessionButton::Dashboard;
+            s.pressed = None;
+            s.pressed_return = false;
+            s.visible = None;
+            s.visible_since = None;
+        }
+    }
 }
 
 impl Controller {
@@ -206,8 +343,228 @@ impl Controller {
             pairing: None,
             confirm_pressed: false,
             pair_start_pressed: false,
+            session: None,
         });
     }
+
+    /// Enter the session home screen (Resume / Dashboard / Back to car).
+    /// Idempotent while already in it. Replaces the menu, never a pairing prompt.
+    pub fn activate_session(&mut self) {
+        if self.active.as_ref().is_some_and(|a| a.pairing.is_some()) {
+            return;
+        }
+        if self.session_engaged() {
+            return;
+        }
+        self.deactivate();
+        self.activate();
+        if let Some(a) = self.active.as_mut() {
+            a.session = Some(Session {
+                focus: SessionButton::Resume,
+                pressed: None,
+                visible: None,
+                visible_since: None,
+                menu: false,
+                back_focus: false,
+                pressed_return: false,
+                menu_visible: None,
+                menu_visible_since: None,
+                menu_page_since: None,
+            });
+        }
+    }
+
+    pub fn session_engaged(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.session.is_some())
+    }
+
+    /// What the session should currently show. Idle-only actions (starting a
+    /// pairing window) are never offered inside a session.
+    pub fn session_screen(&self) -> Option<SessionScreen> {
+        let a = self.active.as_ref()?;
+        let s = a.session.as_ref()?;
+        if !s.menu {
+            return Some(SessionScreen::Home(SessionView { focus: s.focus }));
+        }
+        let (page, focus) = a.menu.view();
+        let status = Status {
+            kernel_pairing_window: None,
+            ..self.status
+        };
+        Some(SessionScreen::Menu(SessionMenuView {
+            view: View::new(page, if s.back_focus { usize::MAX } else { focus }, status),
+            back_focus: s.back_focus,
+        }))
+    }
+
+    /// True once the renderer has delivered a session screen to the display.
+    #[cfg(test)]
+    pub fn session_was_presented(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.session.as_ref())
+            .is_some_and(|s| s.visible.is_some() || s.menu_visible.is_some())
+    }
+
+    pub fn session_presented(&mut self, screen: SessionScreen, now: Instant) {
+        if self.session_screen() != Some(screen) {
+            return;
+        }
+        let Some(a) = self.active.as_mut() else { return };
+        a.since.get_or_insert(now);
+        let Some(s) = a.session.as_mut() else { return };
+        match screen {
+            SessionScreen::Home(view) => {
+                if s.visible != Some(view) {
+                    s.visible_since = Some(now);
+                }
+                s.visible = Some(view);
+            }
+            SessionScreen::Menu(view) => {
+                if s.menu_visible.is_none_or(|old| old.view.page != view.view.page) {
+                    s.menu_page_since = Some(now);
+                }
+                if s.menu_visible != Some(view) {
+                    s.menu_visible_since = Some(now);
+                }
+                s.menu_visible = Some(view);
+            }
+        }
+    }
+
+    /// Feed one car HID report while the session is engaged. Returns an exit
+    /// action at most once; the session is deactivated when it fires.
+    pub fn session_input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> Option<SessionAction> {
+        if !self.session_engaged() {
+            return None;
+        }
+        let event = self.decode_input(uuid, report, timestamp, now);
+        let screen = self.session_screen();
+        let a = self.active.as_mut()?;
+        let context = a.context;
+        let Some(event) = event else {
+            if let Some(s) = a.session.as_mut() {
+                s.pressed = None;
+                s.pressed_return = false;
+            }
+            return None;
+        };
+        let t = timestamp?;
+        let mut fired = None;
+        if let Some(SessionScreen::Home(_)) = screen {
+            let s = a.session.as_mut()?;
+            // Select only counts against the view the driver could see. Touch is
+            // positional, so it only needs the screen to have been shown.
+            let current_view = s.visible == Some(SessionView { focus: s.focus }) && s.visible_since.is_some_and(|v| t >= v);
+            let shown = s.visible_since.is_some();
+            let mut chosen = None;
+            match event.input {
+                Input::Next | Input::Previous if shown => {
+                    s.focus = s.focus.step(event.input == Input::Next);
+                    s.pressed = None;
+                }
+                Input::Select if current_view => chosen = Some(s.focus),
+                Input::Down(x, y) if shown => s.pressed = SessionButton::at(x, y),
+                Input::Move(x, y) => {
+                    if s.pressed.is_some_and(|p| !p.bounds().contains(x, y)) {
+                        s.pressed = None;
+                    }
+                }
+                Input::Up(x, y) => {
+                    if let Some(p) = s.pressed.take()
+                        && p.bounds().contains(x, y)
+                        && shown
+                    {
+                        chosen = Some(p);
+                    }
+                }
+                _ => s.pressed = None,
+            }
+            match chosen {
+                Some(SessionButton::Resume) => fired = Some(SessionAction::Resume),
+                Some(SessionButton::BackToCar) => fired = Some(SessionAction::BackToCar),
+                Some(SessionButton::Dashboard) => a.session_open_menu(),
+                None => {}
+            }
+        } else if let Some(SessionScreen::Menu(desired)) = screen {
+            let s = a.session.as_mut()?;
+            let current_view = s.menu_visible == Some(desired) && s.menu_visible_since.is_some_and(|v| t >= v);
+            let same_page = s.menu_visible.is_some_and(|v| v.view.page == desired.view.page);
+            let current_page = same_page && s.menu_page_since.is_some_and(|v| t >= v);
+            let allowed = current_view
+                || matches!(event.input, Input::Cancel)
+                || (current_page
+                    && matches!(
+                        event.input,
+                        Input::Next | Input::Previous | Input::Down(..) | Input::Move(..) | Input::Up(..)
+                    ));
+            if !allowed {
+                s.pressed_return = false;
+                a.menu.apply(Event {
+                    context,
+                    input: Input::Cancel,
+                });
+                return None;
+            }
+            let (page, focus) = a.menu.view();
+            let home = page == super::menu::Page::Home;
+            let mut leave = false;
+            let mut forward = Some(event.input);
+            match event.input {
+                Input::Back | Input::Home if home => {
+                    leave = true;
+                    forward = None;
+                }
+                // A knob without a back button: Select on the Back row goes back.
+                Input::Select if !home => forward = Some(Input::Back),
+                Input::Select if s.back_focus => {
+                    leave = true;
+                    forward = None;
+                }
+                Input::Next | Input::Previous if home => {
+                    let next = event.input == Input::Next;
+                    if s.back_focus {
+                        s.back_focus = false;
+                        // Coming back from the return target lands on the row
+                        // the wheel direction expects; the menu is already there.
+                        forward = if next { Some(Input::Next) } else { None };
+                    } else if (next && focus == 2) || (!next && focus == 0) {
+                        s.back_focus = true;
+                        forward = None;
+                    }
+                }
+                Input::Down(x, y) if home && SESSION_MENU_RETURN.contains(x, y) => {
+                    s.pressed_return = true;
+                    forward = Some(Input::Cancel);
+                }
+                Input::Move(x, y) if s.pressed_return => {
+                    s.pressed_return &= SESSION_MENU_RETURN.contains(x, y);
+                    forward = Some(Input::Cancel);
+                }
+                Input::Up(x, y) if s.pressed_return => {
+                    s.pressed_return = false;
+                    leave = SESSION_MENU_RETURN.contains(x, y);
+                    forward = Some(Input::Cancel);
+                }
+                Input::Down(..) => {
+                    s.back_focus = false;
+                    s.pressed_return = false;
+                }
+                _ => s.pressed_return = false,
+            }
+            if let Some(input) = forward {
+                a.menu.apply(Event { context, input });
+            }
+            if leave {
+                a.session_close_menu();
+            }
+        }
+        if fired.is_some() {
+            self.deactivate();
+        }
+        fired
+    }
+
     pub fn activate_pairing(&mut self, token: u64) {
         if self
             .active
@@ -280,7 +637,7 @@ impl Controller {
     }
     pub fn view(&self) -> Option<View> {
         let active = self.active.as_ref()?;
-        if active.pairing.is_some() {
+        if active.pairing.is_some() || active.session.is_some() {
             return None;
         }
         let (page, focus) = active.menu.view();
@@ -749,5 +1106,212 @@ mod native_dashboard_status_tests {
         assert_eq!(v.lines[2].unwrap().label, "Pairing agent");
         assert_eq!(v.lines[2].unwrap().value, "Ready");
         assert_eq!(v.lines[4].unwrap().value, "Inactive");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::ui::native_dashboard::menu::Page;
+
+    fn display() -> Display {
+        Display {
+            uuid: "main".into(),
+            width_pixels: 800,
+            height_pixels: 480,
+            ..Default::default()
+        }
+    }
+    fn device(descriptor: Vec<u8>) -> HidDevice {
+        HidDevice {
+            uuid: "dev".into(),
+            display_uuid: "main".into(),
+            hid_descriptor: descriptor.into(),
+            ..Default::default()
+        }
+    }
+    struct Rig {
+        c: Controller,
+        t: Instant,
+    }
+    impl Rig {
+        fn new(descriptor: Vec<u8>) -> Self {
+            let mut c = Controller::negotiate(&display(), &[device(descriptor)]).unwrap();
+            c.set_status(Status {
+                kernel_pairing_window: Some(false),
+                ..Status::default()
+            });
+            c.activate_session();
+            Self { c, t: Instant::now() }
+        }
+        fn knob() -> Self {
+            Self::new(catplay_hid::KnobMinimalReport::descriptor().into())
+        }
+        fn touch() -> Self {
+            Self::new(catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into())
+        }
+        /// The renderer delivered the current screen; later input is valid.
+        fn present(&mut self) {
+            self.t += Duration::from_millis(5);
+            let screen = self.c.session_screen().unwrap();
+            self.c.session_presented(screen, self.t);
+            self.t += Duration::from_millis(5);
+        }
+        fn send(&mut self, report: &[u8]) -> Option<SessionAction> {
+            self.t += Duration::from_millis(1);
+            self.c.session_input("dev", report, Some(self.t), self.t)
+        }
+        /// Press one knob report and release it.
+        fn knob_press(&mut self, report: &[u8]) -> Option<SessionAction> {
+            self.send(&[0, 0]);
+            let action = self.send(report);
+            self.send(&[0, 0]);
+            action
+        }
+        fn home_focus(&self) -> SessionButton {
+            match self.c.session_screen() {
+                Some(SessionScreen::Home(v)) => v.focus,
+                other => panic!("expected session home, got {other:?}"),
+            }
+        }
+        fn menu(&self) -> SessionMenuView {
+            match self.c.session_screen() {
+                Some(SessionScreen::Menu(v)) => v,
+                other => panic!("expected session dashboard, got {other:?}"),
+            }
+        }
+    }
+    const SELECT: [u8; 2] = [1, 0];
+    const NEXT: [u8; 2] = [0, 1];
+    const PREV: [u8; 2] = [0, 255];
+
+    #[test]
+    fn input_before_the_screen_is_presented_is_ignored() {
+        let mut r = Rig::knob();
+        assert_eq!(r.knob_press(&SELECT), None);
+        assert!(r.c.session_engaged());
+        r.present();
+        assert_eq!(r.knob_press(&SELECT), Some(SessionAction::Resume));
+        assert!(!r.c.session_engaged());
+    }
+
+    #[test]
+    fn knob_cycles_three_buttons_with_wrap_and_actions_fire_once() {
+        let mut r = Rig::knob();
+        r.present();
+        assert_eq!(r.home_focus(), SessionButton::Resume);
+        assert_eq!(r.knob_press(&PREV), None);
+        assert_eq!(r.home_focus(), SessionButton::BackToCar);
+        assert_eq!(r.knob_press(&NEXT), None);
+        assert_eq!(r.home_focus(), SessionButton::Resume);
+        r.present();
+        r.knob_press(&NEXT);
+        r.knob_press(&NEXT);
+        assert_eq!(r.home_focus(), SessionButton::BackToCar);
+        r.present();
+        assert_eq!(r.knob_press(&SELECT), Some(SessionAction::BackToCar));
+        assert_eq!(r.knob_press(&SELECT), None, "single use");
+        assert_eq!(r.c.session_screen(), None);
+    }
+
+    #[test]
+    fn dashboard_is_local_pairing_is_never_offered_and_knob_returns() {
+        let mut r = Rig::knob();
+        r.present();
+        r.knob_press(&NEXT);
+        r.present();
+        assert_eq!(r.knob_press(&SELECT), None, "Dashboard never ends the session");
+        assert!(r.c.session_engaged());
+        assert_eq!(r.menu().view.page, Page::Home);
+        // Input that raced the new screen is not acted on.
+        assert_eq!(r.knob_press(&NEXT), None);
+        assert_eq!(r.menu().view.page, Page::Home);
+        r.present();
+        // Open Connections: the idle-only pairing row must not exist.
+        r.knob_press(&SELECT);
+        r.present();
+        let m = r.menu();
+        assert_eq!(m.view.page, Page::Connections);
+        for line in m.view.lines.iter().flatten() {
+            assert!(
+                line.label != "Pair new phone" && line.label != "Pairing open",
+                "pairing offered in a session: {}",
+                line.label
+            );
+        }
+        // Select on a sub-page goes back, because the knob has no back button.
+        assert_eq!(r.knob_press(&SELECT), None);
+        assert_eq!(r.menu().view.page, Page::Home);
+        r.present();
+        // Previous from the first row focuses the return target; Select leaves.
+        r.knob_press(&PREV);
+        assert!(r.menu().back_focus);
+        r.present();
+        assert_eq!(r.knob_press(&SELECT), None);
+        assert!(r.c.session_engaged());
+        assert_eq!(r.home_focus(), SessionButton::Dashboard);
+        r.present();
+        assert_eq!(r.knob_press(&SELECT), None);
+        assert!(matches!(r.c.session_screen(), Some(SessionScreen::Menu(_))), "reopens after return");
+    }
+
+    fn at(b: Rect) -> (u16, u16) {
+        let px = |n: u16, span: u32| (u32::from(n) * span / 1000) as u16;
+        (px(b.x + b.w / 2, 799), px(b.y + b.h / 2, 479))
+    }
+
+    fn tap(r: &mut Rig, b: Rect) -> Option<SessionAction> {
+        let (x, y) = at(b);
+        r.send(&catplay_hid::TouchScreenSingleReport::new(false, 0, 0).to_bytes());
+        let down = r.send(&catplay_hid::TouchScreenSingleReport::new(true, x, y).to_bytes());
+        assert_eq!(down, None, "acts on release, not press");
+        r.send(&catplay_hid::TouchScreenSingleReport::new(false, x, y).to_bytes())
+    }
+
+    #[test]
+    fn touch_opens_dashboard_and_returns_with_the_footer_target() {
+        let mut r = Rig::touch();
+        r.present();
+        assert_eq!(tap(&mut r, SESSION_DASHBOARD), None);
+        assert!(r.c.session_engaged());
+        assert!(matches!(r.c.session_screen(), Some(SessionScreen::Menu(_))));
+        // A tap that raced the new screen is ignored.
+        assert_eq!(tap(&mut r, SESSION_MENU_RETURN), None);
+        assert!(matches!(r.c.session_screen(), Some(SessionScreen::Menu(_))));
+        r.present();
+        assert_eq!(tap(&mut r, SESSION_MENU_RETURN), None);
+        assert!(matches!(r.c.session_screen(), Some(SessionScreen::Home(_))));
+        r.present();
+        assert_eq!(tap(&mut r, SESSION_RESUME), Some(SessionAction::Resume));
+        assert_eq!(r.c.session_screen(), None);
+    }
+
+    #[test]
+    fn touch_back_to_car_and_a_slide_off_cancels() {
+        let mut r = Rig::touch();
+        r.present();
+        let (x, y) = at(SESSION_BACK_TO_CAR);
+        let (ox, oy) = at(SESSION_RESUME);
+        r.send(&catplay_hid::TouchScreenSingleReport::new(false, 0, 0).to_bytes());
+        r.send(&catplay_hid::TouchScreenSingleReport::new(true, x, y).to_bytes());
+        r.send(&catplay_hid::TouchScreenSingleReport::new(true, ox, oy).to_bytes());
+        let up = r.send(&catplay_hid::TouchScreenSingleReport::new(false, ox, oy).to_bytes());
+        assert_eq!(up, None, "down on one button, up on another does nothing");
+        assert!(r.c.session_engaged());
+        assert_eq!(tap(&mut r, SESSION_BACK_TO_CAR), Some(SessionAction::BackToCar));
+    }
+
+    #[test]
+    fn leaving_the_session_clears_everything() {
+        let mut r = Rig::knob();
+        r.present();
+        r.knob_press(&NEXT);
+        r.present();
+        r.knob_press(&SELECT);
+        assert!(r.c.session_engaged());
+        r.c.deactivate();
+        assert!(!r.c.session_engaged());
+        assert_eq!(r.c.session_screen(), None);
+        assert_eq!(r.c.session_input("dev", &SELECT, Some(r.t), r.t), None);
     }
 }

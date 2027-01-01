@@ -821,3 +821,107 @@ fn video_proxied_rejects_malformed_packets_end_to_end() {
     assert!(proxied_avcc(&[0x12, 0x34, 0x56]).is_err());
     assert!(proxied_avcc(&[0, 0, 1]).is_err());
 }
+
+#[cfg(test)]
+fn session_fill_rects(state: &UiState) -> Vec<(u32, u32, u32, u32, u32)> {
+    state
+        .as_ops(800, 480, 160.0)
+        .into_iter()
+        .filter_map(|op| match op {
+            catplay_fb::RenderOp::FillRect { rect, rgba } => Some((rect.x, rect.y, rect.w, rect.h, rgba)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn session_texts(state: &UiState) -> Vec<String> {
+    state
+        .as_ops(800, 480, 160.0)
+        .into_iter()
+        .filter_map(|op| match op {
+            catplay_fb::RenderOp::DrawText { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Render `state` at the Hyundai 800x480 geometry, encode it as a transmitter
+/// frame and, when `CATPLAY_NATIVE_PREVIEW_DIR` is set, save a PNG of the framebuffer.
+#[cfg(test)]
+fn session_render_and_capture(state: UiState, name: &str) {
+    use catplay_carplay::{clock::MediaClockSession, screen::ScreenFrame};
+    assert!(state.cache_file_name().is_none());
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    let frame = renderer
+        .render_and_encode_frame(state, Duration::ZERO, false)
+        .unwrap();
+    assert!(!frame.data.is_empty());
+    if let Some(dir) = std::env::var_os("CATPLAY_NATIVE_PREVIEW_DIR") {
+        renderer
+            .export_img_to_disk(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+    ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new()).expect("session frame must serialize");
+}
+
+#[test]
+fn native_session_home_draws_three_large_buttons_at_800x480_and_encodes() {
+    use crate::ui::native_dashboard::controller::{SessionButton, SessionView};
+    for focus in [SessionButton::Resume, SessionButton::Dashboard, SessionButton::BackToCar] {
+        let state = UiState::NativeSessionHome(SessionView { focus });
+        // Full-width 704x81 px cards at the Hyundai 800x480 geometry.
+        let buttons: Vec<_> = session_fill_rects(&state)
+            .into_iter()
+            .filter(|&(_, _, w, _, _)| w == 704)
+            .collect();
+        let rects: Vec<_> = buttons.iter().map(|&(x, y, w, h, _)| (x, y, w, h)).collect();
+        assert_eq!(rects, [(48, 135, 704, 81), (48, 231, 704, 81), (48, 327, 704, 81)], "{focus:?}");
+        let focused: Vec<_> = buttons.iter().filter(|b| b.4 == 0x214B4BFF).collect();
+        assert_eq!(focused.len(), 1, "{focus:?}: exactly one focused button");
+        let texts = session_texts(&state);
+        for label in ["Resume CarPlay", "Dashboard", "Back to car"] {
+            assert!(texts.iter().any(|t| t == label), "{label} missing: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("Pair")), "{texts:?}");
+        let name = format!("session-home-{focus:?}").to_lowercase();
+        session_render_and_capture(state, &name);
+    }
+}
+
+#[test]
+fn native_session_dashboard_pages_show_back_to_session_and_encode() {
+    use crate::ui::native_dashboard::{
+        controller::SessionMenuView,
+        menu::Page,
+        presentation::{Status, View},
+    };
+    for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {
+        for back_focus in [false, true] {
+            let state = UiState::NativeSessionDashboard(SessionMenuView {
+                view: View::new(page, 0, Status::default()),
+                back_focus,
+            });
+            let texts = session_texts(&state);
+            // Home carries the return footer; sub-pages keep their own Back row,
+            // which leads to the session dashboard Home.
+            if page == Page::Home {
+                assert!(texts.iter().any(|t| t == "Back to session"), "{page:?}: {texts:?}");
+                let footer = session_fill_rects(&state)
+                    .into_iter()
+                    .filter(|&(x, _, w, _, _)| (x, w) == (48, 704))
+                    .last()
+                    .expect("return footer");
+                assert_eq!(footer.4 == 0x214B4BFF, back_focus, "{page:?}: footer focus");
+            } else {
+                assert!(texts.iter().any(|t| t == "Back"), "{page:?}: {texts:?}");
+            }
+            assert!(
+                !texts.iter().any(|t| t == "Pair new phone" || t == "Pairing open"),
+                "{page:?}: {texts:?}"
+            );
+            let name = format!("session-dashboard-{page:?}-{}", if back_focus { "back" } else { "row" }).to_lowercase();
+            session_render_and_capture(state, &name);
+        }
+    }
+}
