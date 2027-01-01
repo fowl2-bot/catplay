@@ -227,9 +227,10 @@ the widget cells and their pixel sizes.
   puts CarPlay on the left, nearer a left-hand-drive driver; "Widgets left" suits
   right-hand drive.
 - Bigger and Smaller change the CarPlay share by moving the strip edge in 16 px
-  steps. A side strip stays within 160..480 px, a bottom strip within 96..240 px,
-  and CarPlay keeps at least 480x320. Where the default strip is already at the
-  maximum (for example 1920x720 side), CarPlay cannot be made smaller.
+  steps. A side strip is at least 160 px and a bottom strip at least 96 px. Either
+  may take up to half the display (width for a side strip, height for a bottom
+  strip), and CarPlay keeps at least 480x320. The default strip is a quarter of
+  that axis, capped at 480 px (side) or 240 px (bottom).
 - Swap moves the strip right, left, then bottom.
 - Reset returns to the last applied layout. Cancel and Back discard the draft.
 

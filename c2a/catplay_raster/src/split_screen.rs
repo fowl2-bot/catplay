@@ -29,8 +29,9 @@ pub const MIN_SIDE_CELL_HEIGHT: u32 = 64;
 /// Smallest widget cell width in the bottom strip.
 pub const MIN_BOTTOM_CELL_WIDTH: u32 = 120;
 
-// Unless configured, the strip takes a quarter of the split axis. Any strip
-// thickness stays within these limits.
+// Unless configured, the strip takes a quarter of the split axis, within these
+// (minimum, largest default) limits. A configured strip may take up to half the
+// axis.
 const SIDE_STRIP_WIDTH: (u32, u32) = (160, 480);
 const BOTTOM_STRIP_HEIGHT: (u32, u32) = (96, 240);
 
@@ -190,13 +191,13 @@ impl StripRange {
     /// `None` for [`SplitMode::Off`] and when no thickness leaves a usable
     /// CarPlay viewport. Only meaningful for even display dimensions.
     pub fn of(mode: SplitMode, width: u32, height: u32) -> Option<Self> {
-        let (axis, (min, max), carplay) = match mode {
+        let (axis, (min, max_default), carplay) = match mode {
             SplitMode::Off => return None,
             SplitMode::Side | SplitMode::Left => (width, SIDE_STRIP_WIDTH, MIN_CARPLAY_WIDTH),
             SplitMode::Bottom => (height, BOTTOM_STRIP_HEIGHT, MIN_CARPLAY_HEIGHT),
         };
-        let default = (axis / 4).clamp(min, max) & !1;
-        let max = max.min(axis.saturating_sub(carplay)) & !1;
+        let default = (axis / 4).clamp(min, max_default) & !1;
+        let max = (axis / 2).min(axis.saturating_sub(carplay)) & !1;
         (max >= min).then(|| Self {
             min,
             max,
