@@ -1,8 +1,11 @@
 /* Interpret firmware failures without reading or displaying error bodies. */
 (function (root) {
   'use strict';
-  function requireOk(response) {
+  /* A 403 also drops the route's retained observation, so a refusal can never
+   * be answered later from page memory. */
+  function requireOk(response, key) {
     if (response.ok) return;
+    if (response.status === 403 && key) forget(key);
     const error = new Error('Device request failed');
     error.httpStatus = response.status;
     throw error;
@@ -104,7 +107,10 @@
     const entry = kept.get(key);
     return entry ? { raw: entry.raw, ageMs: entry.ageMs + Math.max(0, at - entry.receivedAt) } : null;
   }
-  function forget() { kept.clear(); }
+  function forget(key) {
+    if (key === undefined) kept.clear();
+    else kept.delete(key);
+  }
   const api = { requireOk, responseNow, requireFresh, unavailable, expiry, ageText, holder, flag, remember, retained, forget };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayDeviceResponse = api;

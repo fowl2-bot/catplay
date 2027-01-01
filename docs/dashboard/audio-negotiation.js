@@ -15,7 +15,7 @@
  * PCM layout substitution, not to switching codecs. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember, forget } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL = '/api/v1/diagnostics/audio/negotiation';
   const MAX_AGE = 60000;
@@ -229,6 +229,7 @@
       }, 4000);
       try {
         const reply = await fetcher(URL, { method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
+        if (reply.status === 403) forget('audio_negotiation');
         if (pending !== request || controller.signal.aborted) return;
         requireOk(reply);
         if (reply.status !== 200) fail();

@@ -202,14 +202,14 @@
   function init(doc, transport = root.fetch, clocks = root) {
     const msgSystem = doc.getElementById('systemDiagnosticsMessage');
     const msgHeadunit = doc.getElementById('headunitDiagnosticsMessage');
-    const get = async (url) => {
+    const get = async (url, key) => {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4000);
       try {
         const response = await transport(url, {
           method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
         });
-        requireOk(response);
+        requireOk(response, key);
         const text = await response.text();
         if (new TextEncoder().encode(text).length > MAX_RESPONSE) throw new Error('Oversized');
         return { raw: text, now: responseNow(response) };
@@ -241,7 +241,7 @@
       if (busySystem) return;
       busySystem = true;
       try {
-        const { raw, now } = await get(SYSTEM_URL);
+        const { raw, now } = await get(SYSTEM_URL, 'system');
         const d = validateSystem(raw);
         const sampledAt = timestamp(d.sampled_at);
         requireFresh(sampledAt, now, Infinity);
@@ -258,7 +258,7 @@
       if (busyHeadunit) return;
       busyHeadunit = true;
       try {
-        const { raw, now } = await get(HEADUNIT_URL);
+        const { raw, now } = await get(HEADUNIT_URL, 'headunit');
         const d = validateHeadunit(raw);
         const sampledAt = timestamp(d.car_observed_at);
         requireFresh(sampledAt, now, Infinity);

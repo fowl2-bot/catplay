@@ -216,7 +216,10 @@ closed" wording about age and failed reads in the sections below.
 **Panels.** Status, system, head unit, audio pipeline, the deep panels, Wi-Fi
 and firmware show `Stale (last seen Xs ago)` with the failure reason, and are
 greyed (`data-stale`), after expiry, a failed or invalid read, or a hidden or
-paused tab. A HTTP 403 still clears the panel. A panel that never had a valid
+paused tab. A HTTP 403 still clears the panel and evicts that route's retained
+observation from page memory. An export that gets a 403 omits the section and
+never falls back to an earlier reading. Turning `allow_log_export` off evicts
+retained logs. A panel that never had a valid
 reading shows unavailable. Stale status gives neutral overview tones and no
 "OK" in the guided check. The activity recorder, phone identifiers, glitch
 timeline and radio history take current data only.

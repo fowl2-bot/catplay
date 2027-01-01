@@ -68,14 +68,14 @@
     put('firmwareSoc', snapshot?.platform.soc || null);
     put('firmwareRam', formatBytes(snapshot?.platform.ram_bytes));
   }
-  async function get(url, fetcher, clock) {
+  async function get(url, fetcher, clock, key) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
       const response = await fetcher(url, {
         method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
       });
-      requireOk(response);
+      requireOk(response, key);
       const raw = await response.text();
       if (new TextEncoder().encode(raw).length > MAX_BYTES) fail();
       return { raw, now: responseNow(response, clock) };
@@ -107,7 +107,7 @@
       busyWifi = true;
       const area = doc.getElementById('wifiDetails');
       try {
-        const { raw, now } = await get(WIFI_URL, fetcher, clock);
+        const { raw, now } = await get(WIFI_URL, fetcher, clock, 'wifi');
         const d = validateWifi(raw);
         const sampledAt = timestamp(d.sampled_at);
         requireFresh(sampledAt, now, Infinity);
@@ -140,7 +140,7 @@
       busyFirmware = true;
       const area = doc.getElementById('firmwareDetails');
       try {
-        const { raw, now } = await get(FIRMWARE_URL, fetcher, clock);
+        const { raw, now } = await get(FIRMWARE_URL, fetcher, clock, 'firmware');
         const d = validateFirmware(raw);
         const sampledAt = timestamp(d.sampled_at);
         requireFresh(sampledAt, now, Infinity);

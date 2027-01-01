@@ -280,7 +280,7 @@
       const timer = setTimeout(() => controller.abort(), 4000);
       try {
         const response = await transport(url, options);
-        requireOk(response);
+        requireOk(response, url === '/api/v1/status' ? 'status' : undefined);
         const result = await response.text();
         if (utf8Length(result) > limit) throw new Error('Oversized response');
         return { raw: result, now: responseNow(response) };

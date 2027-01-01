@@ -3,7 +3,7 @@
 (function (root) {
   'use strict';
   const node = typeof module !== 'undefined' && module.exports;
-  const { responseNow, remember, retained } = node ? require('./device-response.js') : root.CatPlayDeviceResponse;
+  const { responseNow, remember, retained, forget } = node ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const MAX_BYTES = 16384;
   const MAX_LOG_BYTES = 1024 * 1024;
   const MAX_LOG_LINES = 1024;
@@ -183,6 +183,7 @@
       const response = await transport(url, {
         method: 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal,
       });
+      if (response.status === 403) return { denied: true };
       if (!response.ok) return null;
       const text = await response.text();
       if (new TextEncoder().encode(text).length > maxBytes) return null;
@@ -209,11 +210,16 @@
     let pending = false;
     const logsOff = () => prefs?.allowed?.('log_export') === false;
     const actionsOff = () => prefs?.allowed?.('quick_actions') === false;
+    // Turning log export off also drops the logs already held in page memory.
+    const dropLogs = () => { if (logsOff()) forget('logs'); };
     const idle = () => (logsOff()
       ? 'Downloads a JSON diagnostics report without device logs (allow_log_export is off). It is not admin authentication.'
       : 'Downloads a JSON diagnostics report, only when selected.');
     // allow_log_export limits only /api/v1/diagnostics/logs; the rest of the report stays available.
-    prefs?.onChange?.(() => { if (!pending) message.textContent = idle(); });
+    prefs?.onChange?.(() => {
+      dropLogs();
+      if (!pending) message.textContent = idle();
+    });
     async function exportReport() {
       if (pending) return;
       pending = true;
@@ -225,13 +231,20 @@
         const results = await Promise.all(REQUESTS.map(([name, url, max]) => (skip(name) ? Promise.resolve(null) : get(url, transport, clock, max))));
         const raw = {};
         const responses = [];
+        const denied = new Set();
         results.forEach((result, index) => {
-          raw[REQUESTS[index][0]] = result?.raw ?? null;
-          if (result) responses.push(result);
+          const name = REQUESTS[index][0];
+          raw[name] = result?.raw ?? null;
+          if (result?.denied) {
+            // A refusal: evict, and never fall back to an earlier observation.
+            denied.add(name);
+            forget(name);
+          } else if (result) responses.push(result);
         });
+        dropLogs();
         const wallNow = clock();
         const deviceNow = responses.length ? responses[0].now : wallNow;
-        const report = makeReport(raw, deviceNow, null, wallNow, REQUESTS.map(([name]) => name).filter(skip));
+        const report = makeReport(raw, deviceNow, null, wallNow, REQUESTS.map(([name]) => name).filter((name) => skip(name) || denied.has(name)));
         const json = JSON.stringify(report, null, 2) + '\n';
         const date = new Date(wallNow).toISOString().slice(0, 10);
         deliver(doc, json, `catplay-support-${date}.json`);
@@ -244,6 +257,7 @@
       }
     }
     button.addEventListener('click', () => { void exportReport(); });
+    dropLogs();
     message.textContent = idle();
     return { exportReport };
   }

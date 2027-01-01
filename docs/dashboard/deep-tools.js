@@ -287,7 +287,7 @@
     }
     async function get(kind, request) {
       const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:request.controller.signal});
-      requireOk(response);
+      requireOk(response, kind);
       clockShift=responseNow(response,clock)-clock();
       if (active.get(kind)!==request) fail();
       const raw=await readBounded(response);

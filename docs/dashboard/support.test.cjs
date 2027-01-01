@@ -335,3 +335,28 @@ test('every timestamped section is exported at any age and retained when its end
   // Opting a section out also withholds the remembered copy.
   assert.equal(makeReport({}, now, all, now, ['logs']).logs, null);
 });
+
+test('a 403 during the export never falls back to the retained observation', async () => {
+  await exportWith(ok(JSON.stringify(negotiation())));
+  const denied = await exportWith(() => ({ ok: false, status: 403, text: async () => '' }));
+  assert.equal(denied.audio_negotiation, null);
+  assert.equal(denied.freshness.audio_negotiation, undefined);
+  assert.equal(shared.retained('audio_negotiation'), null);
+  assert.equal(denied.status.engine, 'available', 'other sections are unaffected');
+  const later = await exportWith(() => { throw new TypeError('offline'); });
+  assert.equal(later.audio_negotiation, null);
+});
+
+test('turning allow_log_export off evicts retained logs', () => {
+  let allowed = true;
+  let changed;
+  const prefs = { allowed: (name) => name !== 'log_export' || allowed, onChange: (fn) => { changed = fn; } };
+  const doc = { getElementById: () => ({ addEventListener() {} }) };
+  init(doc, async () => {}, () => {}, () => now, prefs);
+  shared.remember('logs', '{}', now, now, now);
+  changed();
+  assert.notEqual(shared.retained('logs'), null);
+  allowed = false;
+  changed();
+  assert.equal(shared.retained('logs'), null);
+});

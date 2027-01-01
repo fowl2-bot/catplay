@@ -245,3 +245,28 @@ test('a stale head-unit observation stays on the panel, marked, and is retained 
   assert.ok(shared.retained('headunit').ageMs >= 120000);
   reader.stop();
 });
+
+test('a panel 403 evicts page memory, so a later support export omits the section', async () => {
+  const shared = require('./device-response.js');
+  const { makeReport } = require('./support.js');
+  shared.forget();
+  const doc = document();
+  let denied = false;
+  const reader = init(doc, async (url) => {
+    if (denied && url.endsWith('/headunit')) return { ok: false, status: 403 };
+    const d = url.endsWith('/system') ? system() : headunit();
+    d[url.endsWith('/system') ? 'sampled_at' : 'car_observed_at'] = new Date().toISOString();
+    return response(JSON.stringify(d));
+  }, { setInterval: () => 1, clearInterval() {} });
+  await flush();
+  const apis = { diagnostics: require('./diagnostics.js') };
+  const report = () => makeReport({}, Date.now(), apis);
+  assert.equal(report().headunit.source, 'page_memory');
+  denied = true;
+  await reader.headunit();
+  assert.equal(shared.retained('headunit'), null);
+  assert.equal(report().headunit, null);
+  assert.equal(report().freshness.headunit, undefined);
+  assert.equal(report().system.sampled_at !== undefined, true, 'other sections stay retained');
+  reader.stop();
+});

@@ -2,7 +2,7 @@
  * queue occupancy is not end-to-end playback latency or an audio XRUN. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember, forget } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/diagnostics/audio/pipeline';
   const MAX_AGE=10000;
@@ -114,6 +114,7 @@
       },4000);
       try {
         const reply=await fetcher(URL,{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:controller.signal});
+        if(reply.status===403)forget('audio_pipeline');
         if(pending!==request||controller.signal.aborted)return;
         requireOk(reply);
         if(reply.status!==200)fail();
