@@ -748,10 +748,9 @@ impl Controller {
         if !self.active.as_ref().is_some_and(|a| a.setup) {
             return false;
         }
+        // Reports from other devices leave the press alone; decode_input clears
+        // it for a stale or untimed report from the bound device.
         let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
-            if let Some(a) = self.active.as_mut() {
-                a.setup_pressed = false;
-            }
             return false;
         };
         let Some(a) = self.active.as_mut() else {
@@ -942,6 +941,7 @@ impl Controller {
             a.confirm_pressed = false;
             a.cancel_pressed = false;
             a.pair_start_pressed = false;
+            a.setup_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
@@ -1343,6 +1343,31 @@ mod tests {
         assert!(!send(&mut c, true, 400, 440));
         assert!(send(&mut c, false, 400, 440));
         assert!(!send(&mut c, false, 400, 440));
+    }
+
+    #[test]
+    fn setup_press_survives_other_devices_but_not_stale_reports() {
+        let (display, mut device) = fixture();
+        device.hid_descriptor = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let when = |n| t + Duration::from_millis(n);
+        let touch = |down, x, y| catplay_hid::TouchScreenSingleReport::new(down, x, y).to_bytes();
+        c.activate_setup();
+        c.setup_presented(t);
+        assert!(!c.setup_input("knob", &touch(false, 400, 440), Some(when(1)), when(1)));
+        assert!(!c.setup_input("knob", &touch(true, 400, 440), Some(when(2)), when(2)));
+        // Another device's report does not cancel the driver's press.
+        assert!(!c.setup_input("other", &touch(false, 0, 0), Some(when(3)), when(3)));
+        assert!(c.setup_input("knob", &touch(false, 400, 440), Some(when(4)), when(4)));
+
+        // A stale report from the bound device abandons the press.
+        c.activate_setup();
+        c.setup_presented(when(10));
+        assert!(!c.setup_input("knob", &touch(false, 400, 440), Some(when(11)), when(11)));
+        assert!(!c.setup_input("knob", &touch(true, 400, 440), Some(when(12)), when(12)));
+        assert!(!c.setup_input("knob", &touch(true, 400, 440), None, when(13)));
+        assert!(!c.setup_input("knob", &touch(false, 400, 440), Some(when(14)), when(14)));
     }
 
     #[test]
