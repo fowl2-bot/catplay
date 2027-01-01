@@ -13,7 +13,7 @@ use catplay_fb::{
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
 
-use crate::ui::UiState;
+use crate::ui::{UiState, native_dashboard::theme::Theme};
 
 pub struct UiRenderer {
     width: i32,
@@ -24,6 +24,7 @@ pub struct UiRenderer {
     encoder_backend: H264EncoderBackend,
     headers: BytesMut,
     last_state: UiState,
+    theme: Theme,
     persist_dir: Option<PathBuf>,
 }
 
@@ -57,9 +58,18 @@ impl UiRenderer {
             fb: Renderer::new(width, height, dpi),
             encoder_backend,
             last_state: UiState::Hidden,
+            theme: Theme::default(),
             headers: BytesMut::new(),
             persist_dir,
         })
+    }
+
+    /// Switching repaints the next state even if it was the last one drawn.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.last_state = UiState::Hidden;
+        }
     }
 
     fn render_framebuffer(&mut self, state: UiState, reset: bool) -> UiResult<()> {
@@ -70,8 +80,9 @@ impl UiRenderer {
         if reset {
             self.fb.reset(self.width, self.height, self.dpi);
         }
-        self.fb
-            .execute(&state.as_ops(self.width, self.height, self.dpi))?;
+        let mut ops = state.as_ops(self.width, self.height, self.dpi);
+        self.theme.apply(&mut ops);
+        self.fb.execute(&ops)?;
         self.last_state = state;
         Ok(())
     }
@@ -110,12 +121,13 @@ impl UiRenderer {
     }
 
     fn cache_file(&self, state: &UiState) -> Option<KeyframeCacheFile> {
-        Some(KeyframeCacheFile::new(self.persist_dir.as_ref()?.join(state.cache_file_name()?)))
+        let name = self.theme.cache_file_name(state.cache_file_name()?);
+        Some(KeyframeCacheFile::new(self.persist_dir.as_ref()?.join(name)))
     }
 
     fn keyframe_cache_key(&self, state: &UiState) -> KeyframeCacheKey {
         KeyframeCacheKey {
-            hash: state.cache_hash(),
+            hash: self.theme.cache_hash(state.cache_hash()),
             width: self.width as u32,
             height: self.height as u32,
             dpi: self.dpi.round() as u32,
@@ -1035,4 +1047,158 @@ fn native_phone_picker_screens_draw_at_800x480_and_encode() {
         }
     }
     assert!(drawn >= 15, "{drawn}");
+}
+
+/// One state per screen builder, with focused, muted and disabled elements.
+#[cfg(test)]
+fn themed_screens() -> Vec<(&'static str, UiState)> {
+    use crate::phone_picker::{Snapshot, sample_list};
+    use crate::ui::native_dashboard::{
+        controller::{SessionButton, SessionView},
+        designer::Designer,
+        menu::Page,
+        phones::{Ctx, preview_screens},
+        presentation::{PhoneState, Status, View},
+    };
+    let mut screens = vec![
+        ("dashboard", UiState::NativeDashboard(View::new(Page::Home, 0, Status::default()))),
+        ("about", UiState::NativeDashboard(View::new(Page::About, 0, Status::default()))),
+        (
+            "session-home",
+            UiState::NativeSessionHome(SessionView {
+                focus: SessionButton::Resume,
+                phone: PhoneState::Connected,
+            }),
+        ),
+        (
+            "pairing",
+            UiState::NativePairing { token: 1, device: "Demo phone".into(), pin: Some(4271) },
+        ),
+        ("pairing-setup", UiState::NativePairingSetup { device: "Demo phone".into() }),
+        (
+            "pairing-fallback",
+            UiState::Pairing { device: "Demo phone".into(), pin: "004271".into(), car_confirms: true },
+        ),
+        ("designer", UiState::NativeLayoutDesigner(Designer::new(Default::default(), 1920, 720).view())),
+    ];
+    let mut snapshot = Snapshot { generation: 1, list: sample_list(3) };
+    snapshot.list.entries[0].connected = true;
+    let ctx = Ctx { snapshot: &snapshot, phone: PhoneState::Connected, idle: true, pairing_window: Some(false) };
+    for (_, view) in preview_screens(&ctx) {
+        screens.push(("phones", UiState::NativePhones(view)));
+    }
+    screens
+}
+
+#[test]
+fn day_theme_recolours_every_screen_legibly_without_moving_anything() {
+    use crate::ui::native_dashboard::theme::Theme;
+    use catplay_fb::RenderOp;
+
+    fn luminance(rgba: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = f64::from((rgba >> shift) & 0xFF) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(24) + 0.7152 * channel(16) + 0.0722 * channel(8)
+    }
+
+    for (name, state) in themed_screens() {
+        let night = state.as_ops(800, 480, 160.0);
+        let mut unchanged = night.clone();
+        Theme::Night.apply(&mut unchanged);
+        assert_eq!(format!("{unchanged:?}"), format!("{night:?}"), "{name}: Night is the original look");
+
+        let mut day = night.clone();
+        Theme::Day.apply(&mut day);
+        assert_eq!(day.len(), night.len(), "{name}");
+        let mut background = 0;
+        let mut fills: Vec<(catplay_fb::DirtyRect, u32)> = Vec::new();
+        for (night, day) in night.iter().zip(&day) {
+            match (night, day) {
+                (RenderOp::SetBackground { rgba: n }, RenderOp::SetBackground { rgba: d }) => {
+                    assert_ne!(n, d, "{name}: background");
+                    background = *d;
+                }
+                (RenderOp::FillRect { rect: a, rgba: n }, RenderOp::FillRect { rect: b, rgba: d }) => {
+                    assert_eq!((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h), "{name}");
+                    assert!(n != d || *n == 0x5A6670FF, "{name}: unmapped fill {n:08X}");
+                    fills.push((*b, *d));
+                }
+                (RenderOp::DrawText { text: a, color: n, .. }, RenderOp::DrawText { text, color: d, rect, align, .. }) => {
+                    assert_eq!(a, text);
+                    assert_ne!(n, d, "{name}: unmapped text colour on {text:?}");
+                    let (catplay_fb::Unit::Px(x), catplay_fb::Unit::Px(y)) = (rect.x, rect.y) else {
+                        panic!("pixel text positions")
+                    };
+                    // A point just inside the text's anchor edge.
+                    let x = match align {
+                        catplay_fb::TextAlign::Left => x + 1.0,
+                        catplay_fb::TextAlign::Center => x,
+                        catplay_fb::TextAlign::Right => x - 1.0,
+                    };
+                    let under = fills
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| {
+                            x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32
+                        })
+                        .map_or(background, |(_, rgba)| *rgba);
+                    let colour = d.swap_bytes() | 0xFF;
+                    let ratio = (luminance(under) + 0.05) / (luminance(colour) + 0.05);
+                    // Disabled designer buttons are meant to recede.
+                    let minimum = if colour == 0x727D86FF { 3.0 } else { 4.5 };
+                    assert!(ratio >= minimum, "{name}: {text:?} contrast {ratio:.2}");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_switch_repaints_the_same_state_and_captures_both() {
+    use crate::ui::native_dashboard::theme::Theme;
+
+    let dir = std::env::var_os("CATPLAY_NATIVE_PREVIEW_DIR").map(PathBuf::from);
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    for (name, state) in themed_screens() {
+        let mut shots = Vec::new();
+        for (theme, suffix) in [(Theme::Night, "night"), (Theme::Day, "day"), (Theme::Night, "night")] {
+            renderer.set_theme(theme);
+            renderer.update(state.clone()).unwrap();
+            shots.push(catplay_fb::Canvas::as_rgba(renderer.fb.framebuffer()).to_vec());
+            if let Some(dir) = &dir
+                && name != "phones"
+            {
+                renderer
+                    .export_img_to_disk(dir.join(format!("{name}-{suffix}.png")))
+                    .unwrap();
+            }
+        }
+        assert_ne!(shots[0], shots[1], "{name}");
+        assert_eq!(shots[0], shots[2], "{name}");
+    }
+}
+
+#[test]
+fn welcome_keyframe_cache_is_separate_per_theme() {
+    use crate::ui::native_dashboard::theme::Theme;
+
+    let dir = std::env::temp_dir().join(format!("catplay-ui-theme-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, Some(dir.clone())).unwrap();
+    let mut frames = Vec::new();
+    for theme in [Theme::Night, Theme::Day, Theme::Night] {
+        renderer.set_theme(theme);
+        let frame = renderer
+            .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
+            .unwrap();
+        frames.push(frame.data);
+    }
+    assert_ne!(frames[0], frames[1]);
+    assert_eq!(frames[0], frames[2], "Night is served from its own cache");
+    assert!(dir.join("catplay_welcome.h264").exists());
+    assert!(dir.join("day_catplay_welcome.h264").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1289,6 +1289,8 @@ async fn audio_proxy_duplex_records_both_negotiated_routes() {
 mod session_home {
     use super::*;
     use crate::ui::native_dashboard::controller::{Controller, SessionScreen};
+    use crate::ui::native_dashboard::theme::Theme;
+    use catplay_carplay::msg::CommandSetNightMode;
     use catplay_carplay::msg::{CommandHidSendReport, CommandRequestUI, HidDevice};
     use catplay_carplay::carplay_rx::AirPlayReceiverHandle;
     use catplay_carplay::clock::MediaClockBox;
@@ -1557,6 +1559,80 @@ mod session_home {
             req.setup.as_ref().map(|s| s.streams.len())
         );
         req
+    }
+
+    /// A single-contact report for the 999x999 test touch screen.
+    fn touch_at(down: bool, x: u16, y: u16) -> [u8; 5] {
+        let [x0, x1] = x.to_le_bytes();
+        let [y0, y1] = y.to_le_bytes();
+        [u8::from(down), x0, x1, y0, y1]
+    }
+
+    /// The head unit's live day/night switch, through the real dispatch. The
+    /// response belongs to the phone when one is connected, so it is not awaited.
+    async fn car_night_mode(f: &mut Fixture, night_mode: bool) {
+        let (queue, drain) = CommandQueue::new();
+        let command = Command::SetNightMode(CommandSetNightMode { night_mode });
+        tokio::spawn(async move { queue.run(command).await });
+        let pending = timeout(LIMIT, async {
+            loop {
+                if let Some(p) = drain.pop() {
+                    return p;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.manager.dispatch_car_command(pending).await;
+    }
+
+    async fn repainted(f: &mut Fixture, theme: Theme) {
+        let deadline = tokio::time::Instant::now() + LIMIT * 5;
+        while f.manager.overlay.delivered_theme() != Some(theme) {
+            assert!(tokio::time::Instant::now() < deadline, "{theme:?} never delivered");
+            run_for(f, Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn night_mode_rethemes_the_idle_page_and_keeps_the_focus() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        assert_eq!(f.manager.overlay.theme(), Theme::Night, "unreported night mode");
+        step(&mut f, NEXT).await;
+        visible(&mut f).await;
+        let shown = f.manager.overlay.overlay_state();
+        for (night_mode, theme) in [(false, Theme::Day), (true, Theme::Night), (false, Theme::Day)] {
+            car_night_mode(&mut f, night_mode).await;
+            assert_eq!(f.manager.overlay.theme(), theme);
+            repainted(&mut f, theme).await;
+            assert_eq!(f.manager.overlay.overlay_state(), shown);
+        }
+    }
+
+    #[tokio::test]
+    async fn night_mode_switch_keeps_session_focus_and_a_held_touch() {
+        let mut f = fixture().await;
+        enable_touch_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        present(&mut f).await;
+        let shown = f.manager.overlay.overlay_state();
+
+        // Finger down on "Back to car", day mode arrives, finger up.
+        let down = touch_at(true, 719, 833);
+        car_report(&mut f, "touch", &touch_at(false, 719, 833)).await;
+        car_report(&mut f, "touch", &down).await;
+        car_night_mode(&mut f, false).await;
+        repainted(&mut f, Theme::Day).await;
+        assert_eq!(f.manager.overlay.overlay_state(), shown, "focus and screen unchanged");
+        assert!(f.manager.overlay.captures_hid());
+        car_report(&mut f, "touch", &touch_at(false, 719, 833)).await;
+        expect_request_ui_none(&mut f).await.reply.send(None).unwrap();
     }
 
     #[tokio::test]

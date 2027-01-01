@@ -429,6 +429,10 @@ impl CarManager {
         // Fire and forget: storage never delays or fails the session.
         crate::headunit_inventory::record_in_background(persist_dir.as_deref(), info, car.enabled_features());
         let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
+        // A car that reports no night mode keeps the default Night theme.
+        if let Some(night_mode) = info.night_mode.clone() {
+            overlay.set_night_mode(*night_mode);
+        }
         if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
             let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
             match dashboard {
@@ -1620,6 +1624,7 @@ impl CarManager {
 
         if let Command::SetNightMode(mode) = cmd.command() {
             self.night_mode = mode.night_mode;
+            self.overlay.set_night_mode(mode.night_mode);
         }
 
         if let Command::ChangeModes(cm) = cmd.command() {
@@ -1797,6 +1802,7 @@ impl CarManager {
             }
             Command::SetNightMode(v) => {
                 self.night_mode = v.night_mode;
+                self.overlay.set_night_mode(v.night_mode);
                 cmd.respond_ok();
             }
             Command::RequestUI(_) => {

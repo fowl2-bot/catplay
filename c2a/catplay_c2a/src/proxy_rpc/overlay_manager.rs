@@ -11,6 +11,7 @@ use crate::{
             controller::{Controller, SessionAction, SessionScreen},
             presentation::{Availability, PhoneState, Status},
             render_policy::{Completion, RenderPolicy, Ticket},
+            theme::Theme,
         },
     },
 };
@@ -65,7 +66,10 @@ pub struct OverlayManager {
 
     // Never drop a running blocking encoder just to cancel presentation.
     overlay_render_queue: FuturesOrdered<BoxFuture<'static, (Ticket, UiResult<EncodedVideoFrame>)>>,
-    render_policy: RenderPolicy<UiState>,
+    render_policy: RenderPolicy<(Theme, UiState)>,
+    theme: Theme,
+    #[cfg(test)]
+    delivered_theme: Option<Theme>,
     render_epoch: u64,
     retry_after: Instant,
     overlay_current: Option<UiState>,
@@ -111,6 +115,9 @@ impl OverlayManager {
 
             overlay_render_queue: Default::default(),
             render_policy: RenderPolicy::new(0),
+            theme: Theme::default(),
+            #[cfg(test)]
+            delivered_theme: None,
             render_epoch: 0,
             retry_after: Instant::now(),
             overlay_current: None,
@@ -290,6 +297,23 @@ impl OverlayManager {
         self.dashboard = dashboard;
     }
 
+    /// The next reconcile repaints the current screen. Nothing else changes: the
+    /// shown frame stays valid for input, and the controller keeps focus and presses.
+    pub fn set_night_mode(&mut self, night_mode: bool) {
+        self.theme = Theme::from_night_mode(night_mode);
+    }
+
+    #[cfg(test)]
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Theme of the frame the sink last accepted for the current screen.
+    #[cfg(test)]
+    pub fn delivered_theme(&self) -> Option<Theme> {
+        self.render_policy.cached().and(self.delivered_theme)
+    }
+
     /// Offered only when the car screen matches the clips and can keep their rate.
     pub fn set_idle_clips(&mut self, clips: Vec<Arc<IdleClip>>) {
         let compatible = (self.width, self.height) == (CLIP_WIDTH, CLIP_HEIGHT) && self.fps >= CLIP_FPS;
@@ -318,6 +342,8 @@ impl OverlayManager {
             && self.policy.pending_pairing().is_none()
             && self.policy.kernel_pairing_window() != Some(true)
             && self.overlay_last_keyframe.is_some()
+            // Not while a theme repaint is pending.
+            && self.render_policy.cached().is_some()
             && matches!(self.overlay_current, Some(UiState::NativeDashboard(_)));
         if !idle || self.clips.is_empty() {
             return;
@@ -783,6 +809,11 @@ impl OverlayManager {
                         match sink.push_frame(frame.clone()).await {
                             Ok(()) => {
                                 if self.render_policy.delivered(ticket) {
+                                    // The desired job carries this ticket, so it used this theme.
+                                    #[cfg(test)]
+                                    {
+                                        self.delivered_theme = Some(self.theme);
+                                    }
                                     let visible_at = frame.pts.0.max(Instant::now());
                                     self.overlay_last_keyframe = Some(frame);
                                     self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
@@ -1013,7 +1044,7 @@ impl OverlayManager {
             self.retry_after = Instant::now();
             match next.as_ref() {
                 Some(state) => {
-                    self.render_policy.request(self.render_epoch, state.clone());
+                    self.render_policy.request(self.render_epoch, (self.theme, state.clone()));
                 }
                 None => {
                     self.render_policy.hide(self.render_epoch);
@@ -1021,6 +1052,9 @@ impl OverlayManager {
                 }
             }
             self.overlay_current = next;
+        } else if let Some(state) = next {
+            // No-op unless the theme changed. The old frame stays on screen until replaced.
+            self.render_policy.request(self.render_epoch, (self.theme, state));
         }
     }
 
@@ -1046,7 +1080,9 @@ impl OverlayManager {
                 let mut renderer = renderer
                     .lock()
                     .map_err(|_| std::io::Error::other("overlay renderer poisoned"))?;
-                renderer.render_and_encode_frame(job.view, latency, false)
+                let (theme, state) = job.view;
+                renderer.set_theme(theme);
+                renderer.render_and_encode_frame(state, latency, false)
             })
             .await
             .unwrap_or_else(|err| Err(std::io::Error::other(err).into()));
@@ -1448,13 +1484,13 @@ mod tests {
         };
         overlay
             .render_policy
-            .request(overlay.render_epoch, state.clone());
+            .request(overlay.render_epoch, (Theme::Night, state.clone()));
         overlay.overlay_current = Some(state.clone());
         let old = overlay.render_policy.next().unwrap();
         assert!(overlay.drop_car_peer().is_none());
         assert!(overlay.overlay_current.is_none());
         assert!(overlay.overlay_last_keyframe.is_none());
-        overlay.render_policy.request(overlay.render_epoch, state);
+        overlay.render_policy.request(overlay.render_epoch, (Theme::Night, state));
         assert!(overlay.render_policy.next().is_none());
         assert_eq!(overlay.render_policy.complete(old.ticket, true), Completion::Discard);
         assert!(overlay.render_policy.next().is_some());
@@ -1474,7 +1510,7 @@ mod tests {
         let state = UiState::WaitingForConnection;
         overlay
             .render_policy
-            .request(overlay.render_epoch, state.clone());
+            .request(overlay.render_epoch, (Theme::Night, state.clone()));
         overlay.overlay_current = Some(state.clone());
         let old = overlay.render_policy.next().unwrap();
         assert!(overlay.reserve_mirror(eligible(1)).unwrap().is_none());
@@ -1487,7 +1523,7 @@ mod tests {
         assert!(!overlay.normal_screen_allowed());
         overlay.acknowledge_mirror_restored(1).unwrap();
         assert!(overlay.normal_screen_allowed());
-        overlay.render_policy.request(overlay.render_epoch, state);
+        overlay.render_policy.request(overlay.render_epoch, (Theme::Night, state));
         // Even after restoration the old encoder has to finish before the
         // new generation gets a ticket.
         assert!(overlay.render_policy.next().is_none());
@@ -1526,17 +1562,17 @@ mod tests {
         let epoch = overlay.render_epoch;
         overlay
             .render_policy
-            .request(epoch, UiState::WaitingForConnection);
+            .request(epoch, (Theme::Night, UiState::WaitingForConnection));
         let welcome = overlay.render_policy.next().unwrap();
         let pairing = UiState::Pairing {
             device: "fixture".into(),
             pin: "123456".into(),
             car_confirms: true,
         };
-        overlay.render_policy.request(epoch, pairing.clone());
+        overlay.render_policy.request(epoch, (Theme::Night, pairing.clone()));
         assert_eq!(overlay.render_policy.complete(welcome.ticket, true), Completion::Discard);
         let next = overlay.render_policy.next().unwrap();
-        assert_eq!(next.view, pairing);
+        assert_eq!(next.view, (Theme::Night, pairing));
         assert_eq!(overlay.render_policy.complete(next.ticket, true), Completion::Present);
         overlay.set_iphone_peer(None);
         assert!(!overlay.render_policy.can_present(next.ticket));
