@@ -866,63 +866,54 @@ fn session_render_and_capture(state: UiState, name: &str) {
 }
 
 #[test]
-fn native_session_home_draws_three_large_buttons_at_800x480_and_encodes() {
-    use crate::ui::native_dashboard::controller::{SessionButton, SessionView};
-    for focus in [SessionButton::Resume, SessionButton::Dashboard, SessionButton::BackToCar] {
-        let state = UiState::NativeSessionHome(SessionView { focus });
-        // Full-width 704x81 px cards at the Hyundai 800x480 geometry.
-        let buttons: Vec<_> = session_fill_rects(&state)
+fn native_session_home_shows_pages_and_both_exits_at_800x480_and_encodes() {
+    use crate::ui::native_dashboard::{
+        controller::{SessionButton, SessionView},
+        presentation::PhoneState,
+    };
+    for focus in SessionButton::ALL {
+        let state = UiState::NativeSessionHome(SessionView {
+            focus,
+            phone: PhoneState::Connected,
+        });
+        // Card fills only; the narrow focus stripe is filtered out.
+        let cards: Vec<_> = session_fill_rects(&state)
             .into_iter()
-            .filter(|&(_, _, w, _, _)| w == 704)
+            .filter(|&(_, _, w, _, _)| w > 100)
             .collect();
-        let rects: Vec<_> = buttons.iter().map(|&(x, y, w, h, _)| (x, y, w, h)).collect();
-        assert_eq!(rects, [(48, 135, 704, 81), (48, 231, 704, 81), (48, 327, 704, 81)], "{focus:?}");
-        let focused: Vec<_> = buttons.iter().filter(|b| b.4 == 0x214B4BFF).collect();
-        assert_eq!(focused.len(), 1, "{focus:?}: exactly one focused button");
+        let rects: Vec<_> = cards.iter().map(|&(x, y, w, h, _)| (x, y, w, h)).collect();
+        assert_eq!(
+            rects,
+            [(48, 96, 704, 72), (48, 178, 704, 72), (48, 260, 704, 72), (48, 351, 344, 101), (408, 351, 344, 101)],
+            "{focus:?}"
+        );
+        let focused: Vec<_> = cards.iter().enumerate().filter(|(_, c)| c.4 == 0x214B4BFF).map(|(i, _)| i).collect();
+        assert_eq!(focused, [focus.index()], "{focus:?}: exactly one focused button");
         let texts = session_texts(&state);
-        for label in ["Resume CarPlay", "Dashboard", "Back to car"] {
+        for label in ["CatPlay", "Connections", "Connected", "Diagnostics", "About", "Resume CarPlay", "Back to car"] {
             assert!(texts.iter().any(|t| t == label), "{label} missing: {texts:?}");
         }
-        assert!(!texts.iter().any(|t| t.contains("Pair")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Dashboard" || t.contains("Pair")), "{texts:?}");
         let name = format!("session-home-{focus:?}").to_lowercase();
         session_render_and_capture(state, &name);
     }
 }
 
 #[test]
-fn native_session_dashboard_pages_show_back_to_session_and_encode() {
+fn native_session_pages_show_back_and_never_offer_pairing() {
     use crate::ui::native_dashboard::{
-        controller::SessionMenuView,
         menu::Page,
         presentation::{Status, View},
     };
-    for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {
-        for back_focus in [false, true] {
-            let state = UiState::NativeSessionDashboard(SessionMenuView {
-                view: View::new(page, 0, Status::default()),
-                back_focus,
-            });
-            let texts = session_texts(&state);
-            // Home carries the return footer; sub-pages keep their own Back row,
-            // which leads to the session dashboard Home.
-            if page == Page::Home {
-                assert!(texts.iter().any(|t| t == "Back to session"), "{page:?}: {texts:?}");
-                let footer = session_fill_rects(&state)
-                    .into_iter()
-                    .filter(|&(x, _, w, _, _)| (x, w) == (48, 704))
-                    .last()
-                    .expect("return footer");
-                assert_eq!(footer.4 == 0x214B4BFF, back_focus, "{page:?}: footer focus");
-            } else {
-                assert!(texts.iter().any(|t| t == "Back"), "{page:?}: {texts:?}");
-            }
-            assert!(
-                !texts.iter().any(|t| t == "Pair new phone" || t == "Pairing open"),
-                "{page:?}: {texts:?}"
-            );
-            let name = format!("session-dashboard-{page:?}-{}", if back_focus { "back" } else { "row" }).to_lowercase();
-            session_render_and_capture(state, &name);
-        }
+    for page in [Page::Connections, Page::Diagnostics, Page::About] {
+        let state = UiState::NativeSessionPage(View::new(page, 0, Status::default()));
+        let texts = session_texts(&state);
+        assert!(texts.iter().any(|t| t == "Back"), "{page:?}: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Pair new phone" || t == "Pairing open"),
+            "{page:?}: {texts:?}"
+        );
+        session_render_and_capture(state, &format!("session-page-{page:?}").to_lowercase());
     }
 }
 

@@ -1396,7 +1396,6 @@ mod session_home {
 
     const SELECT: [u8; 2] = [1, 0];
     const NEXT: [u8; 2] = [0, 1];
-    const PREV: [u8; 2] = [0, 255];
     const NEUTRAL: [u8; 2] = [0, 0];
 
     fn enable_dashboard(f: &mut Fixture) {
@@ -1646,11 +1645,9 @@ mod session_home {
         present(&mut f).await;
         phone.take();
 
-        // Knob: Resume -> Dashboard -> Back to car. Nothing is forwarded.
-        for _ in 0..2 {
-            assert!(press(&mut f, NEXT).await.is_none());
-            present(&mut f).await;
-        }
+        // Knob: Resume -> Back to car. Nothing is forwarded.
+        assert!(press(&mut f, NEXT).await.is_none());
+        present(&mut f).await;
         assert!(f.manager.overlay.captures_hid());
         assert_eq!(phone.take(), vec![], "session input reached the phone");
         let req = match press(&mut f, SELECT).await {
@@ -1679,7 +1676,7 @@ mod session_home {
     }
 
     #[tokio::test]
-    async fn dashboard_sub_mode_keeps_input_local_and_returns_to_the_session_home() {
+    async fn session_pages_keep_input_local_and_return_to_the_session_home() {
         let mut f = fixture().await;
         enable_dashboard(&mut f);
         let _screen = normal_screen(&mut f).await;
@@ -1689,32 +1686,23 @@ mod session_home {
         present(&mut f).await;
         phone.take();
 
-        // Open the dashboard from the session home.
-        assert!(press(&mut f, NEXT).await.is_none());
-        present(&mut f).await;
-        assert!(press(&mut f, SELECT).await.is_none());
-        present(&mut f).await;
+        // From Resume, two clicks reach Connections; one more each reaches the
+        // next page. Select opens it and Select on its Back row returns.
+        for clicks in [2, 1, 1] {
+            for _ in 0..clicks {
+                assert!(press(&mut f, NEXT).await.is_none());
+                present(&mut f).await;
+            }
+            assert!(press(&mut f, SELECT).await.is_none());
+            present(&mut f).await;
+            assert!(f.manager.overlay.captures_hid());
+            assert!(matches!(f.manager.overlay.session_screen_state(), Some(SessionScreen::Page(_))));
+            assert!(press(&mut f, SELECT).await.is_none());
+            present(&mut f).await;
+            assert!(matches!(f.manager.overlay.session_screen_state(), Some(SessionScreen::Home(_))));
+        }
         assert!(f.manager.overlay.captures_hid());
-        assert!(matches!(
-            f.manager.overlay.session_screen_state(),
-            Some(SessionScreen::Menu(_))
-        ));
-        // Open Connections and go back with Select; then focus the return
-        // target with Previous and leave the dashboard.
-        assert!(press(&mut f, SELECT).await.is_none());
-        present(&mut f).await;
-        assert!(press(&mut f, SELECT).await.is_none());
-        present(&mut f).await;
-        assert!(press(&mut f, PREV).await.is_none());
-        present(&mut f).await;
-        assert!(press(&mut f, SELECT).await.is_none());
-        present(&mut f).await;
-        assert!(matches!(
-            f.manager.overlay.session_screen_state(),
-            Some(SessionScreen::Home(_))
-        ));
-        assert!(f.manager.overlay.captures_hid());
-        assert_eq!(phone.take(), vec![], "dashboard input reached the phone");
+        assert_eq!(phone.take(), vec![], "session page input reached the phone");
         no_car_request(&mut f).await;
     }
 
@@ -1778,10 +1766,8 @@ mod session_home {
         let rx = phone_command(&mut f, &phone, request_ui(None));
         timeout(LIMIT, rx).await.unwrap().unwrap();
         present(&mut f).await;
-        for _ in 0..2 {
-            assert!(press(&mut f, NEXT).await.is_none());
-            present(&mut f).await;
-        }
+        assert!(press(&mut f, NEXT).await.is_none());
+        present(&mut f).await;
         let req = match press(&mut f, SELECT).await {
             Some(req) => req,
             None => expect_request_ui_none(&mut f).await,
@@ -1973,10 +1959,8 @@ mod session_home {
         let rx = phone_command(&mut f, &phone, request_ui(None));
         timeout(LIMIT, rx).await.unwrap().unwrap();
         present(&mut f).await;
-        for _ in 0..2 {
-            assert!(press(&mut f, NEXT).await.is_none());
-            present(&mut f).await;
-        }
+        assert!(press(&mut f, NEXT).await.is_none());
+        present(&mut f).await;
         let held = match press(&mut f, SELECT).await {
             Some(req) => req,
             None => expect_request_ui_none(&mut f).await,

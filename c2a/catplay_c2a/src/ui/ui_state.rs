@@ -1,7 +1,8 @@
 use super::native_dashboard::{
-    controller::{SESSION_MENU_RETURN, SETUP_BACK, SessionButton, SessionMenuView, SessionView},
+    controller::{SETUP_BACK, SessionButton, SessionView},
+    menu::Page,
     phones::PhonesView,
-    presentation::{Tone, View},
+    presentation::{Status, Tone, View},
 };
 use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
 use std::cell::RefCell;
@@ -46,7 +47,7 @@ pub enum UiState {
     /// Live phone session paused for the Resume / Back to car choice.
     NativeSessionHome(SessionView),
     /// Native dashboard opened from the session home; idle-only actions are absent.
-    NativeSessionDashboard(SessionMenuView),
+    NativeSessionPage(View),
     /// Phone picker, reachable idle and in a session.
     NativePhones(PhonesView),
     WaitingForConnection,
@@ -74,8 +75,8 @@ impl UiState {
         if let Self::NativeSessionHome(view) = self {
             return session_home_ops(view, width, height, dpi);
         }
-        if let Self::NativeSessionDashboard(menu) = self {
-            return dashboard_ops_inner(&menu.view, Some(menu.back_focus), width, height, dpi);
+        if let Self::NativeSessionPage(view) = self {
+            return dashboard_ops(view, width, height, dpi);
         }
         if let Self::NativePhones(view) = self {
             return phone_picker_ops(view, width, height, dpi);
@@ -93,7 +94,7 @@ impl UiState {
             UiState::Hidden => ASSET_OPS.to_vec(),
             UiState::NativeDashboard(_)
             | UiState::NativeSessionHome(_)
-            | UiState::NativeSessionDashboard(_)
+            | UiState::NativeSessionPage(_)
             | UiState::NativePhones(_)
             | UiState::NativePairing { .. }
             | UiState::NativePairingSetup { .. }
@@ -154,7 +155,7 @@ impl std::fmt::Debug for UiState {
             Self::NativePairing { token, .. } => f.debug_tuple("NativePairing").field(token).finish(),
             Self::NativePairingSetup { .. } => f.write_str("NativePairingSetup"),
             Self::NativeSessionHome(view) => f.debug_tuple("NativeSessionHome").field(&view.focus).finish(),
-            Self::NativeSessionDashboard(menu) => f.debug_tuple("NativeSessionDashboard").field(menu).finish(),
+            Self::NativeSessionPage(view) => f.debug_tuple("NativeSessionPage").field(view).finish(),
             Self::NativePhones(view) => f.debug_tuple("NativePhones").field(view).finish(),
         }
     }
@@ -173,12 +174,6 @@ impl Display for UiState {
 // For now the offline renderer uses full display geometry. The runtime adapter must
 // supply the negotiated stable area before enabling physical input.
 fn dashboard_ops(view: &View, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
-    dashboard_ops_inner(view, None, width, height, dpi)
-}
-
-/// `session_back` is `Some(focused)` inside a session: the Home footer becomes a
-/// "Back to session" button.
-fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::layout::Geometry;
     let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
@@ -193,16 +188,7 @@ fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, heig
     ops.extend_from_slice(&ASSET_OPS);
     let type_scale = TypeScale::new(width, height);
     for line in view.lines.iter().flatten() {
-        if session_back.is_some() && line.tone == Tone::Muted && view.page == super::native_dashboard::menu::Page::Home {
-            // The idle footer hint is replaced by the return button below.
-            continue;
-        }
         draw_line(&mut ops, &geometry, line.bounds, line.label, line.value, line.tone, dpi, &type_scale);
-    }
-    if let Some(focused) = session_back
-        && view.page == super::native_dashboard::menu::Page::Home
-    {
-        push_button(&mut ops, &geometry, SESSION_MENU_RETURN, "Back to session", focused, dpi, type_scale.label);
     }
     // The logo stays cached: releasing it would decode the PNG on every focus move.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
@@ -543,7 +529,7 @@ fn push_button(
 }
 
 fn session_home_ops(view: &SessionView, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
-    use super::native_dashboard::layout::{Geometry, Rect};
+    use super::native_dashboard::layout::Geometry;
     let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
         return ops;
@@ -556,29 +542,30 @@ fn session_home_ops(view: &SessionView, width: i32, height: i32, dpi: f32) -> Ve
     }
     ops.extend_from_slice(&ASSET_OPS);
     let type_scale = TypeScale::new(width, height);
-    if let Some((x, y, w, h)) = geometry.pixels(Rect {
-        x: 60,
-        y: 40,
-        w: 880,
-        h: 230,
-    }) {
-        let side = h.min(w);
-        ops.push(logo_op(DirtyRect {
-            x: x + (w - side) / 2,
-            y,
-            w: side,
-            h: side,
-        }));
+    // Header and page rows come from the dashboard Home, so labels and values match.
+    let status = Status {
+        phone: view.phone,
+        ..Status::default()
+    };
+    let home = View::new(Page::Home, view.focus.index(), status);
+    if let Some(title) = home.lines[0] {
+        let bounds = super::native_dashboard::layout::Rect { y: 30, ..title.bounds };
+        draw_line(&mut ops, &geometry, bounds, title.label, title.value, title.tone, dpi, &type_scale);
     }
     for button in SessionButton::ALL {
-        let text = match button {
+        let label = match button {
             SessionButton::Resume => "Resume CarPlay",
-            SessionButton::Dashboard => "Dashboard",
             SessionButton::BackToCar => "Back to car",
+            page => {
+                if let Some(row) = home.lines[page.index() + 1] {
+                    draw_line(&mut ops, &geometry, page.bounds(), row.label, row.value, row.tone, dpi, &type_scale);
+                }
+                continue;
+            }
         };
-        push_button(&mut ops, &geometry, button.bounds(), text, view.focus == button, dpi, type_scale.label);
+        push_button(&mut ops, &geometry, button.bounds(), label, view.focus == button, dpi, type_scale.label);
     }
-    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    // The logo stays cached, as on the dashboard pages.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
 }

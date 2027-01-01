@@ -387,7 +387,7 @@ impl OverlayManager {
         self.session_home
             || matches!(
                 self.overlay_current,
-                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_) | UiState::NativePhones(_))
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionPage(_) | UiState::NativePhones(_))
             )
     }
 
@@ -578,7 +578,7 @@ impl OverlayManager {
                                     }
                                     let session_screen = match self.overlay_current {
                                         Some(UiState::NativeSessionHome(view)) => Some(SessionScreen::Home(view)),
-                                        Some(UiState::NativeSessionDashboard(menu)) => Some(SessionScreen::Menu(menu)),
+                                        Some(UiState::NativeSessionPage(view)) => Some(SessionScreen::Page(view)),
                                         _ => None,
                                     };
                                     if let Some(screen) = session_screen
@@ -701,7 +701,7 @@ impl OverlayManager {
                 match dashboard.session_screen() {
                     _ if phones.is_some() => next = phones.map(UiState::NativePhones),
                     Some(SessionScreen::Home(view)) => next = Some(UiState::NativeSessionHome(view)),
-                    Some(SessionScreen::Menu(menu)) => next = Some(UiState::NativeSessionDashboard(menu)),
+                    Some(SessionScreen::Page(view)) => next = Some(UiState::NativeSessionPage(view)),
                     None => {
                         self.session_home = false;
                         next = None;
@@ -880,7 +880,7 @@ impl OverlayManager {
         if let Some(iphone) = self.iphone_peer.as_ref()
             && !matches!(
                 self.overlay_current,
-                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_) | UiState::NativePhones(_))
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionPage(_) | UiState::NativePhones(_))
             )
         {
             iphone.request_keyframe();
