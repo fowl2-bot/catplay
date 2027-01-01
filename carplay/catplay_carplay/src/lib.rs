@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod cipher;
 pub mod clock;
+pub mod comms_status;
 pub mod common;
 pub mod ctrl;
 pub mod device_time;
@@ -14,6 +15,7 @@ pub mod pairing;
 mod persist_file;
 pub mod phone_control;
 pub mod phone_priority;
+pub mod power_status;
 pub mod rtp;
 pub mod rtsp_frame;
 pub mod rtsp_session;
