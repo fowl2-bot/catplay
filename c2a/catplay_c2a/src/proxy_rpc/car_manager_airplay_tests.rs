@@ -1718,6 +1718,57 @@ mod session_home {
         no_car_request(&mut f).await;
     }
 
+    /// Waits until the setup guidance frame was delivered to the car display.
+    async fn present_setup(f: &mut Fixture) {
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while !f.manager.overlay.setup_screen_visible() {
+            assert!(tokio::time::Instant::now() < deadline, "setup screen never rendered");
+            if let Some(req) = next_car_request(f, Duration::from_millis(5)).await {
+                panic!("unexpected car request while presenting: {:?}", req.command);
+            }
+        }
+        no_car_request(f).await;
+    }
+
+    #[tokio::test]
+    async fn setup_guidance_is_dismissed_by_a_fresh_knob_select_and_returns_to_the_dashboard() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        f.manager.overlay.arm_pairing_setup("Demo phone", Duration::from_secs(60));
+        present_setup(&mut f).await;
+        // Another device's Select does not dismiss it.
+        car_report(&mut f, "other", &NEUTRAL).await;
+        car_report(&mut f, "other", &SELECT).await;
+        no_car_request(&mut f).await;
+        assert!(f.manager.overlay.pairing_setup_active());
+        assert!(matches!(f.manager.overlay.overlay_state(), Some(crate::ui::UiState::NativePairingSetup { .. })));
+        // Knob Select dismisses the guidance only; no car or phone request follows.
+        assert!(press(&mut f, SELECT).await.is_none());
+        no_car_request(&mut f).await;
+        assert!(!f.manager.overlay.pairing_setup_active());
+        assert!(matches!(f.manager.overlay.overlay_state(), Some(crate::ui::UiState::NativeDashboard(_))));
+    }
+
+    #[tokio::test]
+    async fn expired_setup_guidance_returns_to_the_dashboard_without_input() {
+        let mut f = fixture().await;
+        enable_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        f.manager.overlay.arm_pairing_setup("Demo phone", Duration::from_millis(300));
+        present_setup(&mut f).await;
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while f.manager.overlay.pairing_setup_active() {
+            assert!(tokio::time::Instant::now() < deadline, "setup guidance never expired");
+            let _ = next_car_request(&mut f, Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while !matches!(f.manager.overlay.overlay_state(), Some(crate::ui::UiState::NativeDashboard(_))) {
+            assert!(tokio::time::Instant::now() < deadline, "dashboard did not return after expiry");
+            let _ = next_car_request(&mut f, Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn back_to_car_with_an_empty_car_reply_closes_the_home_and_it_can_reopen() {
         let mut f = fixture().await;

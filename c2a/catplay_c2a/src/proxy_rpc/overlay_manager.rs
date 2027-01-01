@@ -328,6 +328,16 @@ impl OverlayManager {
                     self.render_policy.hide(self.render_epoch);
                 }
             }
+            Some(UiState::NativePairingSetup { .. }) => {
+                // Dismisses the guidance only: no pairing decision, no bond change.
+                if self.pairing_setup.is_some()
+                    && dashboard.setup_input(uuid, report, timestamp, Instant::now())
+                {
+                    self.pairing_setup = None;
+                    self.overlay_last_keyframe = None;
+                    self.render_policy.hide(self.render_epoch);
+                }
+            }
             Some(UiState::NativeDashboard(_) | UiState::NativePhones(_))
                 if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) =>
             {
@@ -390,6 +400,27 @@ impl OverlayManager {
     }
 
     #[cfg(test)]
+    pub fn arm_pairing_setup(&mut self, device: &str, for_: Duration) {
+        self.pairing_setup = Some((device.into(), Instant::now() + for_));
+    }
+
+    #[cfg(test)]
+    pub fn pairing_setup_active(&self) -> bool {
+        self.pairing_setup.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn overlay_state(&self) -> Option<UiState> {
+        self.overlay_current.clone()
+    }
+
+    #[cfg(test)]
+    pub fn setup_screen_visible(&self) -> bool {
+        matches!(self.overlay_current, Some(UiState::NativePairingSetup { .. }))
+            && self.dashboard.as_ref().is_some_and(|d| d.setup_was_presented())
+    }
+
+    #[cfg(test)]
     pub fn session_screen_visible(&self) -> bool {
         self.dashboard.as_ref().is_some_and(|d| d.session_was_presented())
     }
@@ -423,7 +454,22 @@ impl OverlayManager {
             self.revoke_mirror();
             return true;
         }
+        // Legacy acceptance needs the exact valid prompt to be on the car display.
+        if self
+            .policy
+            .pending_pairing()
+            .is_some_and(|req| crate::proxy_rpc::overlay_default::pairing_code_valid(&req))
+            && !self.pairing_prompt_shown()
+        {
+            return true;
+        }
         self.policy.on_hid_interact()
+    }
+
+    fn pairing_prompt_shown(&mut self) -> bool {
+        self.overlay_last_keyframe.is_some()
+            && matches!(self.overlay_current, Some(UiState::Pairing { .. }))
+            && self.overlay_current == self.policy.overlay()
     }
 
     fn invalidate_overlay(&mut self) {
@@ -539,6 +585,11 @@ impl OverlayManager {
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
                                         dashboard.session_presented(screen, visible_at);
+                                    }
+                                    if let Some(UiState::NativePairingSetup { .. }) = self.overlay_current
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        dashboard.setup_presented(visible_at);
                                     }
                                     if let Some(UiState::NativePairing { token, .. }) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
@@ -700,7 +751,7 @@ impl OverlayManager {
                 matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none()
             }) {
                 self.pairing = None;
-                dashboard.deactivate();
+                dashboard.activate_setup();
                 next = Some(UiState::NativePairingSetup { device: device.clone() });
             } else {
                 self.pairing = None;

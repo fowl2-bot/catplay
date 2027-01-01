@@ -31,6 +31,14 @@ pub const PAIR_CONFIRM: Rect = Rect {
     h: 260,
 };
 
+/// "Back to CatPlay" on the post-confirmation setup guidance screen.
+pub const SETUP_BACK: Rect = Rect {
+    x: 60,
+    y: 820,
+    w: 880,
+    h: 150,
+};
+
 /// Session-home buttons in the 1000x1000 normalized layout. At 800x480 each is
 /// 704x82 px, well above a finger-sized target.
 pub const SESSION_RESUME: Rect = Rect {
@@ -197,6 +205,9 @@ struct Active {
     visible_since: Option<Instant>,
     page_since: Option<Instant>,
     pairing: Option<u64>,
+    /// Setup guidance is on screen: only a dismissal is possible.
+    setup: bool,
+    setup_pressed: bool,
     confirm_pressed: bool,
     cancel_pressed: bool,
     pair_start_pressed: bool,
@@ -421,6 +432,8 @@ impl Controller {
             visible_since: None,
             page_since: None,
             pairing: None,
+            setup: false,
+            setup_pressed: false,
             confirm_pressed: false,
             cancel_pressed: false,
             pair_start_pressed: false,
@@ -434,7 +447,7 @@ impl Controller {
     /// Enter the session home screen (Resume / Dashboard / Back to car).
     /// Idempotent while already in it. Replaces the menu, never a pairing prompt.
     pub fn activate_session(&mut self) {
-        if self.active.as_ref().is_some_and(|a| a.pairing.is_some()) {
+        if self.active.as_ref().is_some_and(|a| a.pairing.is_some() || a.setup) {
             return;
         }
         if self.session_engaged() {
@@ -488,6 +501,11 @@ impl Controller {
     }
 
     /// True once the renderer has delivered a session screen to the display.
+    #[cfg(test)]
+    pub fn setup_was_presented(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.setup && a.since.is_some())
+    }
+
     #[cfg(test)]
     pub fn session_was_presented(&self) -> bool {
         self.active
@@ -702,8 +720,67 @@ impl Controller {
         }
     }
 
+    /// Setup guidance after a car-side confirmation. Dismissal is the only
+    /// input it accepts; it never touches a pairing or a bond.
+    pub fn activate_setup(&mut self) {
+        if self.active.as_ref().is_some_and(|a| a.setup) {
+            return;
+        }
+        self.deactivate();
+        self.activate();
+        if let Some(a) = self.active.as_mut() {
+            a.setup = true;
+        }
+    }
+
+    pub fn setup_presented(&mut self, now: Instant) {
+        if let Some(a) = self.active.as_mut()
+            && a.setup
+        {
+            a.since.get_or_insert(now);
+        }
+    }
+
+    /// True once, when the driver dismissed the guidance with a complete touch
+    /// press and release on the button, or knob Select/Back. Needs a fresh,
+    /// timestamped report after the screen was presented.
+    pub fn setup_input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> bool {
+        if !self.active.as_ref().is_some_and(|a| a.setup) {
+            return false;
+        }
+        let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
+            if let Some(a) = self.active.as_mut() {
+                a.setup_pressed = false;
+            }
+            return false;
+        };
+        let Some(a) = self.active.as_mut() else {
+            return false;
+        };
+        let done = match event.input {
+            Input::Select | Input::Back => true,
+            Input::Down(x, y) => {
+                a.setup_pressed = SETUP_BACK.contains(x, y);
+                false
+            }
+            Input::Move(x, y) => {
+                a.setup_pressed &= SETUP_BACK.contains(x, y);
+                false
+            }
+            Input::Up(x, y) => std::mem::take(&mut a.setup_pressed) && SETUP_BACK.contains(x, y),
+            _ => {
+                a.setup_pressed = false;
+                false
+            }
+        };
+        if done {
+            self.deactivate();
+        }
+        done
+    }
+
     pub fn activate_menu(&mut self) {
-        if self.active.as_ref().is_some_and(|a| a.pairing.is_some()) {
+        if self.active.as_ref().is_some_and(|a| a.pairing.is_some() || a.setup) {
             self.deactivate();
         }
         self.activate();
@@ -764,7 +841,7 @@ impl Controller {
     }
     pub fn view(&self) -> Option<View> {
         let active = self.active.as_ref()?;
-        if active.pairing.is_some() || active.session.is_some() {
+        if active.pairing.is_some() || active.setup || active.session.is_some() {
             return None;
         }
         if active.picker.is_some() {
@@ -1231,6 +1308,63 @@ mod tests {
         assert_eq!(c.pairing_input(2, "knob", &[0, 1], Some(when(10)), when(10)), None);
         assert_eq!(c.pairing_input(2, "knob", &[1, 0], Some(when(11)), when(11)), Some(true));
         assert_eq!(c.pairing_input(2, "knob", &[1, 0], Some(when(12)), when(12)), None);
+    }
+
+    #[test]
+    fn setup_back_needs_fresh_render_and_a_complete_touch_release() {
+        let (display, mut device) = fixture();
+        device.hid_descriptor = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let n = std::cell::Cell::new(0u64);
+        let send = |c: &mut Controller, down: bool, x: u16, y: u16| {
+            n.set(n.get() + 1);
+            let when = t + Duration::from_millis(n.get());
+            let report = catplay_hid::TouchScreenSingleReport::new(down, x, y).to_bytes();
+            c.setup_input("knob", &report, Some(when), when)
+        };
+        c.activate_setup();
+        // Not yet presented: nothing counts.
+        assert!(!send(&mut c, false, 400, 440));
+        assert!(!send(&mut c, true, 400, 440));
+        assert!(!send(&mut c, false, 400, 440));
+        c.setup_presented(t + Duration::from_millis(10));
+        n.set(10);
+        // A release without a press on the button (touch began elsewhere) never dismisses.
+        assert!(!send(&mut c, false, 400, 440));
+        assert!(!send(&mut c, true, 400, 50));
+        assert!(!send(&mut c, true, 400, 440));
+        assert!(!send(&mut c, false, 400, 440));
+        // Press inside, slide off, release: no dismissal.
+        assert!(!send(&mut c, true, 400, 440));
+        assert!(!send(&mut c, true, 400, 50));
+        assert!(!send(&mut c, false, 400, 440));
+        // Complete press and release on the button dismisses once.
+        assert!(!send(&mut c, true, 400, 440));
+        assert!(send(&mut c, false, 400, 440));
+        assert!(!send(&mut c, false, 400, 440));
+    }
+
+    #[test]
+    fn setup_back_knob_select_or_back_and_wrong_device() {
+        let (display, device) = fixture();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let when = |n| t + Duration::from_millis(n);
+        c.activate_setup();
+        c.setup_presented(t);
+        assert!(!c.setup_input("knob", &[0, 0], Some(when(1)), when(1)));
+        assert!(!c.setup_input("other", &[1, 0], Some(when(2)), when(2)));
+        // A missing timestamp is rejected as stale input.
+        assert!(!c.setup_input("knob", &[1, 0], None, when(3)));
+        assert!(!c.setup_input("knob", &[0, 0], Some(when(4)), when(4)));
+        assert!(c.setup_input("knob", &[1, 0], Some(when(5)), when(5)));
+        assert!(!c.setup_input("knob", &[1, 0], Some(when(6)), when(6)));
+        // The setup screen is never the dashboard menu.
+        c.activate_setup();
+        assert!(c.view().is_none());
+        c.activate_menu();
+        assert!(c.view().is_some());
     }
 
     #[test]

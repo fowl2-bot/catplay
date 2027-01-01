@@ -1,5 +1,5 @@
 use super::native_dashboard::{
-    controller::{SESSION_MENU_RETURN, SessionButton, SessionMenuView, SessionView},
+    controller::{SESSION_MENU_RETURN, SETUP_BACK, SessionButton, SessionMenuView, SessionView},
     phones::PhonesView,
     presentation::{Tone, View},
 };
@@ -474,6 +474,8 @@ fn pairing_ops(device: &str, pin: &str, car_confirms: bool, width: i32, height: 
         (false, true) => "Check the code on your phone. Accept only there",
         (false, false) => "Unverified pairing: accept only on your phone",
     };
+    // This screen has no buttons: declining happens on the phone.
+    let decline = "To decline, tap Cancel or Don't Pair on your phone";
     let name = bounded_name(device);
     let type_scale = TypeScale::new(width, height);
     let lines = [
@@ -486,6 +488,7 @@ fn pairing_ops(device: &str, pin: &str, car_confirms: bool, width: i32, height: 
             if has_code { type_scale.code } else { type_scale.label },
             0xFFFFFFFF,
         ),
+        (decline, at(870), at(90), type_scale.secondary, 0xA6B3C2FF),
     ];
     for (text, y, line_h, size_px, color) in lines {
         if text.is_empty() {
@@ -692,7 +695,8 @@ fn native_pairing_setup_ops(device: &str, width: i32, height: i32, dpi: f32) -> 
     push_pair_line(&mut ops, &geometry, 240, 120, &name, 0x80E3D5FF, type_scale.title, dpi);
     push_pair_line(&mut ops, &geometry, 400, 120, "Continue setup on your phone", 0xF5F8FCFF, type_scale.label, dpi);
     push_pair_line(&mut ops, &geometry, 540, 110, "Accept any prompt there and connect CarPlay", 0xA6B3C2FF, type_scale.secondary, dpi);
-    push_pair_line(&mut ops, &geometry, 700, 100, "Waiting for the phone...", 0xA6B3C2FF, type_scale.secondary, dpi);
+    push_pair_line(&mut ops, &geometry, 690, 100, "Waiting for the phone...", 0xA6B3C2FF, type_scale.secondary, dpi);
+    push_button(&mut ops, &geometry, SETUP_BACK, "Back to CatPlay", true, dpi, type_scale.label);
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops
@@ -767,7 +771,8 @@ mod native_dashboard_visual_tests {
                 [
                     "Check the code on your phone, then press any key",
                     "iPhone van Bas with a long de...",
-                    "459608"
+                    "459608",
+                    "To decline, tap Cancel or Don't Pair on your phone"
                 ]
             );
 
@@ -871,6 +876,7 @@ mod native_dashboard_visual_tests {
             }
             let setup = UiState::NativePairingSetup { device: "W".repeat(64) };
             assert_layout(&setup, w, h);
+            assert_layout(&UiState::Pairing { device: "W".repeat(64), pin: "004271".into(), car_confirms: true }, w, h);
         }
     }
 
@@ -944,6 +950,38 @@ mod native_dashboard_visual_tests {
         assert!(texts.iter().any(|t| t == "Confirmed on the car"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Continue setup on your phone"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.to_lowercase().contains("paired") || t.contains("Connected")), "{texts:?}");
+    }
+
+    #[test]
+    fn setup_screen_offers_one_full_size_back_button_and_no_pairing_actions() {
+        let state = UiState::NativePairingSetup { device: "Bas iPhone".into() };
+        let texts = draw_texts(&state);
+        assert!(texts.iter().any(|t| t == "Back to CatPlay"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Pair" || t == "Cancel"), "{texts:?}");
+        let buttons: Vec<_> = state
+            .as_ops(800, 480, 160.0)
+            .into_iter()
+            .filter_map(|op| match op {
+                RenderOp::FillRect { rect, .. } if rect.w > 100 => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 1);
+        assert!(buttons[0].w >= 600 && buttons[0].h >= 60, "{:?}", (buttons[0].w, buttons[0].h));
+    }
+
+    #[test]
+    fn fallback_explains_declining_on_the_phone_without_fake_buttons() {
+        for car_confirms in [false, true] {
+            for pin in ["004271", "JUST WORKS (no MITM)"] {
+                let state = UiState::Pairing { device: "Lab".into(), pin: pin.into(), car_confirms };
+                let texts = draw_texts(&state);
+                assert!(texts.iter().any(|t| t.starts_with("To decline") && t.contains("on your phone")), "{texts:?}");
+                assert!(!texts.iter().any(|t| t == "Cancel" || t == "Pair" || t == "Back to CatPlay"), "{texts:?}");
+                let fills = state.as_ops(800, 480, 160.0).into_iter().filter(|op| matches!(op, RenderOp::FillRect { .. })).count();
+                assert_eq!(fills, 0);
+            }
+        }
     }
 
     #[test]
