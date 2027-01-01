@@ -88,6 +88,19 @@ pub async fn disconnect_peer(adapter: &str, peer: MacAddr6) -> io::Result<()> {
     }
 }
 
+/// Paired devices with names and link state. `None` on the kernel backend,
+/// which has no device database to ask.
+pub async fn paired_devices(adapter: &str) -> io::Result<Option<Vec<crate::PairedDevice>>> {
+    match configured_backend()? {
+        BluetoothBackend::Bluez => BluezManager::new()
+            .paired_devices(adapter)
+            .await
+            .map(Some)
+            .map_err(io::Error::other),
+        BluetoothBackend::Kernel => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

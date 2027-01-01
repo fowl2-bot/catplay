@@ -22,6 +22,93 @@ use crate::{
 
 pub type BluezValue = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
 
+type ManagedObjects = HashMap<dbus::Path<'static>, HashMap<String, HashMap<String, BluezValue>>>;
+
+/// One bonded device as BlueZ reports it. The name is the remote's own alias
+/// and must never be logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairedDevice {
+    pub addr: MacAddr6,
+    pub name: Option<String>,
+    pub connected: bool,
+}
+
+impl std::fmt::Debug for PairedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairedDevice").field("connected", &self.connected).finish_non_exhaustive()
+    }
+}
+
+fn prop_bool(props: &HashMap<String, BluezValue>, key: &str) -> bool {
+    props
+        .get(key)
+        .is_some_and(|v| v.0.as_i64().unwrap_or(0) != 0 || v.0.as_u64().unwrap_or(0) != 0)
+}
+
+fn prop_str(props: &HashMap<String, BluezValue>, key: &str) -> Option<String> {
+    props.get(key)?.0.as_str().map(ToString::to_string)
+}
+
+fn parse_paired_devices(adapter: &str, objects: &ManagedObjects) -> Vec<PairedDevice> {
+    let prefix = format!("/org/bluez/{adapter}/dev_");
+    let mut out: Vec<PairedDevice> = objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let rest = path.strip_prefix(&prefix)?;
+            let addr: MacAddr6 = rest.replace('_', ":").parse().ok()?;
+            let props = interfaces.get("org.bluez.Device1")?;
+            prop_bool(props, "Paired").then(|| PairedDevice {
+                addr,
+                name: prop_str(props, "Alias").or_else(|| prop_str(props, "Name")),
+                connected: prop_bool(props, "Connected"),
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| d.addr.into_array());
+    out
+}
+
+#[cfg(test)]
+mod paired_device_tests {
+    use super::*;
+
+    fn props(pairs: &[(&str, Box<dyn RefArg>)]) -> HashMap<String, BluezValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), dbus::arg::Variant(v.box_clone())))
+            .collect()
+    }
+
+    #[test]
+    fn lists_only_paired_devices_of_the_adapter() {
+        let mut objects = ManagedObjects::new();
+        let mut add = |path: &str, p: HashMap<String, BluezValue>| {
+            objects.insert(dbus::Path::new(path.to_string()).unwrap(), HashMap::from([("org.bluez.Device1".to_string(), p)]));
+        };
+        add(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+            props(&[("Paired", Box::new(true)), ("Connected", Box::new(true)), ("Alias", Box::new("Ann".to_string()))]),
+        );
+        add(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02",
+            props(&[("Paired", Box::new(true)), ("Name", Box::new("Bo".to_string()))]),
+        );
+        add("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_03", props(&[("Paired", Box::new(false))]));
+        add("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_04", props(&[("Paired", Box::new(true))]));
+        add("/org/bluez/hci0/dev_not_a_mac", props(&[("Paired", Box::new(true))]));
+        let found = parse_paired_devices("hci0", &objects);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].addr.to_string(), "AA:BB:CC:DD:EE:01");
+        assert_eq!(found[0].name.as_deref(), Some("Ann"));
+        assert!(found[0].connected);
+        assert_eq!(found[1].name.as_deref(), Some("Bo"));
+        assert!(!found[1].connected);
+        assert!(!format!("{:?}", found[0]).contains("Ann"), "name must not appear in Debug");
+    }
+}
+
+
+
 struct DbusConnection {
     conn: Arc<SyncConnection>,
     resource_task: AbortOnDropHandle<()>,
@@ -627,6 +714,16 @@ impl BluezManager {
             .method_call("org.freedesktop.DBus.Properties", "Get", ("org.bluez.Device1", key.to_string()))
             .await?;
         Ok(value)
+    }
+
+    /// Every paired BlueZ device of one adapter, in no particular order.
+    pub async fn paired_devices(&self, adapter: &str) -> BluezResult<Vec<PairedDevice>> {
+        let conn = Self::open_client_connection().await?;
+        let proxy = Proxy::new("org.bluez", "/", Duration::from_secs(10), conn.conn.clone());
+        let (objects,): (ManagedObjects,) = proxy
+            .method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ())
+            .await?;
+        Ok(parse_paired_devices(adapter, &objects))
     }
 
     pub async fn is_device_paired(&self, adapter: &str, addr: MacAddr6) -> BluezResult<bool> {

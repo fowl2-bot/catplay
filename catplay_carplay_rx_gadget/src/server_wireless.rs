@@ -120,6 +120,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     #[cfg(windows)]
     last_bound_snapshot: Option<BoundSnapshot>,
     allowed_peer: Option<MacAddr6>,
+    selection: Option<PhoneSelection>,
     #[cfg(target_os = "linux")]
     just_works_repair_window: catplay_bt::JustWorksRepairWindow,
 
@@ -199,6 +200,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 #[cfg(windows)]
                 last_bound_snapshot: None,
                 allowed_peer: None,
+                selection: None,
                 #[cfg(target_os = "linux")]
                 just_works_repair_window: catplay_bt::JustWorksRepairWindow::default(),
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
@@ -333,6 +335,47 @@ fn poll_interval(status: &Result<CarPlayWirelessGadgetState, CarPlayWirelessGadg
             Duration::from_millis(500)
         }
         Ok(_) => Duration::from_millis(50),
+    }
+}
+
+/// A one-time move to one phone. Held in memory only: the configured
+/// priority list is never rewritten for it, so a restart forgets it.
+struct PhoneSelection {
+    peer: MacAddr6,
+    /// The session that was running when the selection was made. It does
+    /// not count as the selected phone's session.
+    before: Option<std::sync::Weak<dyn catplay_carplay::carplay_rx::AirPlayReceiverHandle>>,
+}
+
+/// Whether the selected phone is the one projecting: a session that started
+/// after the selection, with the selected phone as the Bluetooth link. A
+/// Bluetooth link alone is not enough, and neither is a session alone.
+fn selection_confirmed<H: ?Sized>(
+    peer: MacAddr6,
+    before: Option<&std::sync::Weak<H>>,
+    session: Option<&Arc<H>>,
+    bt_link: Option<MacAddr6>,
+) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    let fresh = before.is_none_or(|before| !std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(session)));
+    fresh && bt_link == Some(peer)
+}
+
+/// Phones to page, in order. A pin pages only `peer`; a one-time selection
+/// pages only the selected phone; otherwise the priority list comes first.
+fn paging_candidates(
+    pinned: bool,
+    selected: Option<MacAddr6>,
+    priority: &[MacAddr6],
+    peer: MacAddr6,
+    last: Option<MacAddr6>,
+) -> Vec<MacAddr6> {
+    match (pinned, selected) {
+        (true, _) => vec![peer],
+        (false, Some(selected)) => vec![selected],
+        (false, None) => ordered_candidates(priority, [Some(peer), last]),
     }
 }
 
@@ -496,6 +539,46 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         self.invites_blocked || self.user_disconnected
     }
 
+    /// Bluetooth adapter this receiver pages on.
+    pub fn bluetooth_adapter(&self) -> &str {
+        &self.hci
+    }
+
+    /// The phone currently linked or last paged, if known.
+    pub fn active_phone(&mut self) -> Option<MacAddr6> {
+        self.get_bt_last_connect().or(self.last_bt_peer)
+    }
+
+    /// Pages and invites only `peer` until [`Self::clear_phone_selection`]. The
+    /// priority list on disk is not touched. A pinned peer still wins.
+    pub fn select_phone_once(&mut self, peer: MacAddr6) {
+        let before = self.find_active_session().map(|session| Arc::downgrade(&session));
+        self.selection = Some(PhoneSelection { peer, before });
+        // Restart paging so the selected phone is paged next.
+        self.last_bt_peer_task.take();
+    }
+
+    /// Back to the configured order.
+    pub fn clear_phone_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.last_bt_peer_task.take();
+        }
+    }
+
+    pub fn selected_phone(&self) -> Option<MacAddr6> {
+        self.selection.as_ref().map(|sel| sel.peer)
+    }
+
+    /// True once the selected phone has a new session and the Bluetooth link.
+    pub fn selected_phone_projecting(&mut self) -> bool {
+        let Some((peer, before)) = self.selection.as_ref().map(|sel| (sel.peer, sel.before.clone())) else {
+            return false;
+        };
+        let session = self.find_active_session();
+        let link = self.get_bt_last_connect();
+        selection_confirmed(peer, before.as_ref(), session.as_ref(), link)
+    }
+
     /// Whether a deliberate disconnect or forget is holding paging and invites off.
     pub fn is_user_disconnected(&self) -> bool {
         self.user_disconnected
@@ -555,6 +638,9 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
 
     #[cfg(target_os = "linux")]
     fn drop_remembered_peer(&mut self, peer: MacAddr6) -> Result<(), CarPlayWirelessGadgetError> {
+        if self.selected_phone() == Some(peer) {
+            self.selection = None;
+        }
         if let Some(bt) = self.bluetooth.as_mut() {
             bt.forget_last_connected(peer);
         }
@@ -960,9 +1046,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 }
                 self.server.replace(server);
 
-                let preferred = match self.allowed_peer {
-                    None => PhonePriorityStore::default().load().ok().and_then(|list| list.first().copied()),
-                    Some(_) => None,
+                let preferred = match (self.allowed_peer, self.selected_phone()) {
+                    (None, Some(selected)) => Some(selected),
+                    (None, None) => PhonePriorityStore::default().load().ok().and_then(|list| list.first().copied()),
+                    (Some(_), _) => None,
                 };
                 if let Some(peer_mac) = cached_peer_to_page(self.paging_suppressed(), preferred.or(self.last_bt_peer)) {
                     return LocalState::StartingLastConnect {
@@ -995,13 +1082,12 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     else {
                         return LocalError::Bluetooth(ArcBox::new(BluetoothError::ProfileLost)).into();
                     };
-                    let candidates = match self.allowed_peer {
-                        None => ordered_candidates(
-                            &PhonePriorityStore::default().load().unwrap_or_default(),
-                            [Some(peer_mac), self.last_bt_peer],
-                        ),
-                        Some(_) => vec![peer_mac],
+                    let selected = self.selected_phone();
+                    let priority = match (self.allowed_peer, selected) {
+                        (None, None) => PhonePriorityStore::default().load().unwrap_or_default(),
+                        _ => Vec::new(),
                     };
+                    let candidates = paging_candidates(self.allowed_peer.is_some(), selected, &priority, peer_mac, self.last_bt_peer);
                     let status = Arc::new(Mutex::new((candidates[0], BluetoothPageOutcome::Attempting)));
                     let task_status = status.clone();
                     let task = spawn(async move {
@@ -1099,6 +1185,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 LocalState::Inviting.into()
             }
             LocalState::Inviting {} => {
+                let invite_target = self.allowed_peer.or(self.selected_phone());
                 if self.find_active_session().is_some() {
                     self.last_bt_peer_task.take();
                     return LocalState::Receiving.into();
@@ -1114,7 +1201,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::Passive.into();
                 }
 
-                server.start_inviting_to(self.allowed_peer);
+                server.start_inviting_to(invite_target);
                 LocalState::Inviting.into()
             }
             LocalState::Receiving | LocalState::Passive => {
@@ -1398,6 +1485,40 @@ mod bound_set_recovery_tests {
         let probe: io::Result<BoundSnapshot> = Err(io::Error::from(io::ErrorKind::NotFound));
         let err = bound_snapshot_health("wlan0", &prev, probe).unwrap_err();
         assert!(matches!(err, CarPlayWirelessGadgetError::InterfaceGone(_)));
+    }
+}
+
+#[cfg(test)]
+mod phone_selection_tests {
+    use super::*;
+
+    fn mac(last: u8) -> MacAddr6 {
+        MacAddr6::new(0x02, 0x11, 0x22, 0x33, 0x44, last)
+    }
+
+    #[test]
+    fn a_selection_pages_only_the_selected_phone_and_a_pin_still_wins() {
+        let priority = [mac(1), mac(2)];
+        assert_eq!(paging_candidates(false, None, &priority, mac(3), Some(mac(4))), vec![mac(1), mac(2), mac(3), mac(4)]);
+        assert_eq!(paging_candidates(false, Some(mac(2)), &priority, mac(1), Some(mac(1))), vec![mac(2)]);
+        assert_eq!(paging_candidates(true, Some(mac(2)), &priority, mac(5), None), vec![mac(5)]);
+    }
+
+    #[test]
+    fn only_a_new_session_with_the_selected_link_confirms() {
+        let old = Arc::new(());
+        let before = Some(Arc::downgrade(&old));
+        let new = Arc::new(());
+        // Bluetooth link alone.
+        assert!(!selection_confirmed(mac(2), before.as_ref(), None, Some(mac(2))));
+        // The session from before the selection, even with the right link.
+        assert!(!selection_confirmed(mac(2), before.as_ref(), Some(&old), Some(mac(2))));
+        // A new session, but another phone holds the link or none does.
+        assert!(!selection_confirmed(mac(2), before.as_ref(), Some(&new), Some(mac(1))));
+        assert!(!selection_confirmed(mac(2), before.as_ref(), Some(&new), None));
+        assert!(selection_confirmed(mac(2), before.as_ref(), Some(&new), Some(mac(2))));
+        // Nothing was running when the selection was made.
+        assert!(selection_confirmed(mac(2), None, Some(&old), Some(mac(2))));
     }
 }
 
