@@ -120,7 +120,7 @@ test('missing optional firmware routes show unavailable and only GET is used', a
   assert.match(doc.getElementById('usbDeepFallback').textContent, /Unknown/);
   assert.match(doc.getElementById('phoneDeepFallback').textContent, /Unknown/);
 });
-test('all five fresh responses render, stale/error clears; recovery remains strictly read-only', async () => {
+test('all five fresh responses render, stale/error keeps them marked; recovery remains strictly read-only', async () => {
   const map = { '/api/v1/diagnostics/usb': usb(), '/api/v1/diagnostics/audio': audio(),
     '/api/v1/diagnostics/health': health(), '/api/v1/diagnostics/recovery': recovery(), '/api/v1/phones': phones() };
   let online = true, now = clock;
@@ -142,8 +142,8 @@ test('all five fresh responses render, stale/error clears; recovery remains stri
     if (online) now += 61000;
     for (const kind of Object.keys(deep.URLS)) {
       await service.refresh(kind);
-      assert.equal(doc.getElementById(`${kind}DeepData`).children.length, 0);
-      assert.match(doc.getElementById(`${kind}DeepMessage`).textContent, new RegExp(outcome));
+      assert.ok(doc.getElementById(`${kind}DeepData`).children.length > 0, kind);
+      assert.match(doc.getElementById(`${kind}DeepMessage`).textContent, /^Stale \(last seen/);
     }
   }
   service.system(null);
@@ -215,7 +215,7 @@ test('visual instrumentation panels show only real reported states and never imp
   assert.equal(nodes[1].children[1].textContent, 'B');
   assert.equal(doc.getElementById('recoveryDeepVisual').textContent, '');
 });
-test('stale advanced read clears the previous visual panels as well as the metric grid', async () => {
+test('failed advanced read keeps visual panels and metrics, marked stale', async () => {
   const doc = fakeDoc(); let live = true;
   const service = init(doc, async (url) => url === deep.URLS.usb && live ?
     { ok: true, text: async () => JSON.stringify(usb()) } : { ok: false }, () => clock);
@@ -223,9 +223,9 @@ test('stale advanced read clears the previous visual panels as well as the metri
   assert.equal(doc.getElementById('usbDeepVisual').children.length, 3);
   live = false;
   await service.refresh('usb');
-  assert.equal(doc.getElementById('usbDeepVisual').children.length, 0);
-  assert.equal(doc.getElementById('usbDeepData').children.length, 0);
-  assert.match(doc.getElementById('usbDeepSummary').textContent, /No fresh measurements/);
+  assert.equal(doc.getElementById('usbDeepVisual').children.length, 3);
+  assert.ok(doc.getElementById('usbDeepData').children.length > 0);
+  assert.match(doc.getElementById('usbDeepSummary').textContent, /^Stale: /);
 });
 function manualTimers() {
   let seq = 0, now = 0; const jobs = new Map();
@@ -237,7 +237,7 @@ function manualTimers() {
       now = end; } };
 }
 const ok = (value) => ({ ok: true, text: async () => JSON.stringify(value) });
-test('read-only observations expire at 60s without polling', async () => {
+test('read-only observations turn stale at 60s without polling', async () => {
   const doc = fakeDoc(), timers = manualTimers(), calls = []; let now = clock;
   const fixtures = { usb: usb(), audio: audio(), health: health(), recovery: recovery(), phones: phones() };
   init(doc, async (url, opt) => { calls.push([url, opt.method]); return ok(fixtures[Object.keys(deep.URLS).find((k) => deep.URLS[k] === url)]); }, () => now, timers);
@@ -246,7 +246,10 @@ test('read-only observations expire at 60s without polling', async () => {
   now += 30000; timers.advance(30000);
   for (const k of ['usb', 'audio', 'health', 'recovery', 'phones']) assert.ok(doc.getElementById(k + 'DeepData').children.length > 0, k);
   now += 30000; timers.advance(30000);
-  for (const k of ['usb', 'audio', 'health', 'recovery', 'phones']) assert.equal(doc.getElementById(k + 'DeepData').children.length, 0, k);
+  for (const k of ['usb', 'audio', 'health', 'recovery', 'phones']) {
+    assert.ok(doc.getElementById(k + 'DeepData').children.length > 0, k);
+    assert.match(doc.getElementById(k + 'DeepMessage').textContent, /Stale \(last seen 63s ago\)/, k);
+  }
   assert.equal(calls.length, 5);
 });
 test('hide/show invalidates pending GET; manual refresh restores', async () => {

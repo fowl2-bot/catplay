@@ -207,6 +207,41 @@ strict `status-v1.json` schema remains unchanged. Only fixed booleans, bounded
 numbers, input type, counts and timestamps are exported; no device IDs, raw
 HID descriptors, gestures, vehicle sensor readings or pairing material.
 
+## Stale data: kept and labelled (ISSUE-1161)
+
+Age never removes a valid observation. It stays on screen and in the support
+report, labelled stale. This replaces the older "expire", "clear" and "fail
+closed" wording about age and failed reads in the sections below.
+
+**Panels.** Status, system, head unit, audio pipeline, the deep panels, Wi-Fi
+and firmware show `Stale (last seen Xs ago)` with the failure reason, and are
+greyed (`data-stale`), after expiry, a failed or invalid read, or a hidden or
+paused tab. A HTTP 403 still clears the panel. A panel that never had a valid
+reading shows unavailable. Stale status gives neutral overview tones and no
+"OK" in the guided check. The activity recorder, phone identifiers, glitch
+timeline and radio history take current data only.
+
+**Support report.** `report_version` stays 1 and section payloads keep their
+shapes. A new `freshness.<section>` object carries `observed_at`,
+`observed_age_ms`, `stale` and `source` (`current_response` or `page_memory`).
+`stale` is true for `page_memory`, or when the age exceeds 60 s (10 s for
+`audio_pipeline`). `headunit` also has `observed_age_ms`, `stale`, `source`,
+`hid_devices_truncated` and `displays_truncated` inline. Timestamps more than
+5 s in the future are rejected. Sections the user opted out of stay empty.
+`events` and `actions` have no age check.
+
+Retention is page memory only: a reload, or a value that no poll or export ever
+received, leaves nothing to include. The head-unit `observed_at` is the
+engine's `car_observed_at`, which its heartbeat refreshes during a car session.
+
+Physical display size and HID input kinds are not exported. Firmware validates
+`headunit-v1.json` with `deny_unknown_fields`, so adding `physical_width_mm`,
+`physical_height_mm` or `hid_input_kinds` needs a firmware validator that
+accepts them first, then the engine and this UI.
+
+The phone identifiers reveal, control and quick-action gating, and latency lab
+results still expire.
+
 ## Optional System and Head-unit browser panels (ISSUE-98)
 
 `admin.html` now loads dependency-free `diagnostics.js`. The **System** panel
@@ -219,8 +254,8 @@ with text nodes, never raw HID descriptors or identifiers. Both are read-only
 and preserve the already implemented explicit settings Save/PUT controls.
 
 If the firmware route is missing/invalid, System or Head-unit shows **Unavailable**
-rather than fake measurements. System timestamps older than 60 seconds are
-rejected; head-unit handshake capture time is shown without misrepresenting
+rather than fake measurements. System and head-unit values older than 60
+seconds are shown labelled stale; head-unit handshake capture time is shown without misrepresenting
 it as continuously sampled vehicle sensor telemetry. Neither endpoint is
 installed in the firmware yet. Backend integration and actual iPhone/Safari
 validation remain separate work. Tests:
@@ -345,7 +380,8 @@ dongle or host system package change occurred**.
 
 The compiled SPA browser smoke also rejects **200 OK** responses with stale
 or future timestamps, invalid version, injected unknown fields or truncated
-JSON; it must clear prior success and recover on the next valid snapshot. Unknown
+JSON; it must keep the prior report labelled stale and recover on the next valid
+snapshot. Unknown
 link/display capabilities remain explicitly unknown. No new backend/SPA source
 change, firmware asset re-pin or runtime dependency is necessary.
 
@@ -453,8 +489,8 @@ is truly opt-in, remains tab-local, and excludes channel changes, long gaps,
 resets and paused intervals from cumulative TX retry comparisons. Anonymous
 phone switching additionally requires a visible tab and a fresh (≤30s)
 capability advertisement before both deliberate confirmation clicks;
-streaming diagnostic GETs abort when the 4-KiB wire limit is exceeded. All
-missing/stale data clears prior highlights; read-only boot/recovery remains
+streaming diagnostic GETs abort when the 4-KiB wire limit is exceeded.
+Missing or stale data keeps the prior values, labelled stale; read-only boot/recovery remains
 non-actionable. Native/browser tests pass; 23,415-byte Brotli package, still
 not pinned or deployed on the V851SE. See
 [DEEP-DEVICE-POLISH-2026-11-24.md](DEEP-DEVICE-POLISH-2026-11-24.md).
@@ -462,7 +498,7 @@ not pinned or deployed on the V851SE. See
 ## Current-observation evidence UI (ISSUE-184)
 
 USB, audio, health and read-only recovery now have responsive four-metric
-**current observation** tiles, removed on stale/absent data; these never
+**current observation** tiles, labelled stale on stale/absent data; these never
 claim historical state transitions or proven boot-ROM recovery. Wi-Fi's
 explicit 15-second, max-24-sample capture adds an accessible UTC ledger of
 measured client counts, reset-aware retry changes and source comparison
@@ -598,11 +634,10 @@ walks through the live state and suggests the next step.
 Revision notes (ISSUE-1115 rev/2):
 
 - Status expiry: the status report, the guided check and phone state that
-  depends on it expire on a timer set from the device clock (response `Date`
+  depends on it turn stale on a timer set from the device clock (response `Date`
   minus `captured_at`, 60 s limit). The timer runs without polling, so pause or
-  a long cadence cannot keep old data. Returning to a hidden tab expires an
-  overdue report at once, and a newer report or a failed fetch replaces the
-  timer. Pause also stops diagnostic polling and a Wi-Fi capture the user
+  a long cadence cannot pass old data off as live. Returning to a hidden tab
+  marks an overdue report at once. Pause also stops diagnostic polling and a Wi-Fi capture the user
   started. Manual refresh always works.
 - Quick actions: the first `GET /api/v1/actions` waits until the first `/props`
   read has finished, so a device with `allow_quick_actions` off sees no request.

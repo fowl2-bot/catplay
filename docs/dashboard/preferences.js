@@ -147,7 +147,7 @@
         mk('h3', { textContent: 'This browser' }),
         mk('p', { className: 'micro', textContent: 'These choices are saved only in this browser and change nothing on the device. No phone or device identifiers are stored.' }),
         mk('h4', { textContent: 'Auto refresh' }), row([paused, pausedLabel, mk('label', { htmlFor: 'pref-cadence', textContent: 'Every' }), cadence]),
-        mk('p', { className: 'micro', textContent: 'Applies to live status, system diagnostics and a Wi-Fi capture you started. Manual refresh always works. Pause does not keep old data: a status report expires on its own timer and is then shown as stale.' }),
+        mk('p', { className: 'micro', textContent: 'Applies to live status, system diagnostics and a Wi-Fi capture you started. Manual refresh always works. Older readings stay on screen and are labelled stale with their age.' }),
         mk('h4', { textContent: 'Tab activity history' }), row([history, historyLabel, historyMax]),
         mk('p', { className: 'micro', textContent: 'Applies to the recent activity list in this tab only. Turning it off clears the list.' }),
         mk('h4', { textContent: 'Learning' }), row([notes, notesLabel]),

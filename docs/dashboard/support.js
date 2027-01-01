@@ -3,7 +3,7 @@
 (function (root) {
   'use strict';
   const node = typeof module !== 'undefined' && module.exports;
-  const { responseNow } = node ? require('./device-response.js') : root.CatPlayDeviceResponse;
+  const { responseNow, remember, retained } = node ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const MAX_BYTES = 16384;
   const MAX_LOG_BYTES = 1024 * 1024;
   const MAX_LOG_LINES = 1024;
@@ -51,11 +51,11 @@
     if (!Number.isFinite(at) || age < -5000 || age > maxAge) fail();
     return at;
   }
-  function validateLogs(raw, now) {
+  function validateLogs(raw, now, maxAge = 60000) {
     const d = parse(raw);
     shape(d, ['schema_version', 'sampled_at', 'catplay', 'dmesg']);
     if (d.schema_version !== 1) fail();
-    timestamp(d.sampled_at, now);
+    timestamp(d.sampled_at, now, maxAge);
     for (const name of ['catplay', 'dmesg']) {
       const stream = d[name];
       shape(stream, ['truncated', 'lines']);
@@ -68,7 +68,7 @@
     }
     return { sampled_at: d.sampled_at, catplay: d.catplay, dmesg: d.dmesg };
   }
-  function makeReport(raw, now = Date.now(), apis = null, generatedAt = now) {
+  function makeReport(raw, now = Date.now(), apis = null, generatedAt = now, skipped = []) {
     const statusApi = apis?.status || moduleApi('./viewer.js', 'CatPlayStatus');
     const diagnostics = apis?.diagnostics || moduleApi('./diagnostics.js', 'CatPlayDiagnostics');
     const deep = apis?.deepTools || moduleApi('./deep-tools.js', 'CatPlayDeepTools');
@@ -80,77 +80,99 @@
     const report = {
       report_version: 1,
       generated_at: new Date(generatedAt).toISOString(),
-      description: 'User-initiated CatPlay device diagnostics. Missing sections were unavailable or stale.',
+      description: 'User-initiated CatPlay device diagnostics. Sections may be earlier observations: check freshness.<section>.stale. Missing sections had no valid observation.',
       status: null, system: null, headunit: null, audio: null, audio_pipeline: null,
       audio_negotiation: null,
       usb: null, health: null, recovery: null, phones: null, wifi: null,
       firmware: null, events: null, logs: null, actions: null,
+      freshness: {},
     };
-    try {
-      const d = statusApi.validateSnapshot(raw.status);
-      if (statusApi.buildModel(d, now).freshness === 'fresh') report.status = {
-        captured_at: d.captured_at,
-        engine: d.source.availability,
-        links: { car_usb: d.links.car_usb, phone_session: d.links.phone_session, bluetooth: d.links.bluetooth, wifi: d.links.wifi },
-        display: { main: d.displays.main, alternate: d.displays.alternate,
-          width_px: d.displays.negotiated.width_px, height_px: d.displays.negotiated.height_px,
-          max_fps: d.displays.negotiated.max_fps },
-        last_error: { code: d.last_error.code, origin: d.last_error.origin },
+    /* Last valid observation at any age: this response, else page memory. Each
+     * is labelled in report.freshness. Future-dated data is rejected. */
+    const observe = (key, read, project = (d) => d, maxAge = 60000) => {
+      if (skipped.includes(key)) return;
+      const attempt = (text, at) => {
+        const d = read(text, at);
+        const observedAt = d.sampled_at ?? d.captured_at ?? d.car_observed_at;
+        const ageMs = at - Date.parse(observedAt);
+        if (!Number.isFinite(ageMs) || ageMs < -5000) fail();
+        return { d, observedAt, ageMs: Math.max(0, ageMs) };
       };
-    } catch { /* Unavailable or invalid fields are omitted, never exported raw. */ }
-    try {
-      const d = diagnostics.validateSystem(raw.system);
-      const age = now - Date.parse(d.sampled_at);
-      if (age >= -5000 && age <= 60000) report.system = {
-        sampled_at: d.sampled_at,
-        mem_total_bytes: d.mem_total_bytes,
-        mem_available_bytes: d.mem_available_bytes,
-        process_rss_bytes: d.process_rss_bytes,
-        uptime_seconds: d.uptime_seconds,
-        load_1: d.load_1, load_5: d.load_5, load_15: d.load_15,
-      };
-    } catch { /* Preserve explicit missing, not raw errors. */ }
-    try {
-      const d = diagnostics.validateHeadunit(raw.headunit);
-      const age = now - Date.parse(d.car_observed_at);
-      if (age >= -5000 && age <= 60000) report.headunit = {
-        observed_at: d.car_observed_at,
-        hid_devices_count: d.hid_devices_count,
-        displays_count: d.displays.length,
-        displays: d.displays,
-        car_enabled: { ...d.car_enabled },
-        phone_negotiated: d.phone_negotiated === null ? null : { ...d.phone_negotiated },
-      };
-    } catch { /* Some firmware images do not expose this endpoint. */ }
+      let found = null;
+      let source = 'current_response';
+      try {
+        found = attempt(raw[key], now);
+        remember(key, raw[key], Date.parse(found.observedAt), now, generatedAt);
+      } catch { /* Unavailable or invalid responses are never exported raw. */ }
+      if (!found) {
+        try {
+          const kept = retained(key, generatedAt);
+          if (!kept) return;
+          // Validate against the observation's own time, then apply its age.
+          const parsed = JSON.parse(kept.raw);
+          const own = Date.parse(parsed.sampled_at ?? parsed.captured_at ?? parsed.car_observed_at);
+          found = { ...attempt(kept.raw, own), ageMs: kept.ageMs };
+          source = 'page_memory';
+        } catch { return; }
+      }
+      try {
+        report[key] = project(found.d);
+        report.freshness[key] = {
+          observed_at: found.observedAt,
+          observed_age_ms: Math.round(found.ageMs),
+          stale: source !== 'current_response' || found.ageMs > maxAge,
+          source,
+        };
+      } catch { report[key] = null; }
+    };
+    observe('status', (v) => statusApi.validateSnapshot(v), (d) => ({
+      captured_at: d.captured_at,
+      engine: d.source.availability,
+      links: { car_usb: d.links.car_usb, phone_session: d.links.phone_session, bluetooth: d.links.bluetooth, wifi: d.links.wifi },
+      display: { main: d.displays.main, alternate: d.displays.alternate,
+        width_px: d.displays.negotiated.width_px, height_px: d.displays.negotiated.height_px,
+        max_fps: d.displays.negotiated.max_fps },
+      last_error: { code: d.last_error.code, origin: d.last_error.origin },
+    }));
+    observe('system', (v) => diagnostics.validateSystem(v), (d) => ({
+      sampled_at: d.sampled_at,
+      mem_total_bytes: d.mem_total_bytes,
+      mem_available_bytes: d.mem_available_bytes,
+      process_rss_bytes: d.process_rss_bytes,
+      uptime_seconds: d.uptime_seconds,
+      load_1: d.load_1, load_5: d.load_5, load_15: d.load_15,
+    }));
+    observe('headunit', (v) => diagnostics.validateHeadunit(v), (d) => ({
+      observed_at: d.car_observed_at,
+      hid_devices_count: d.hid_devices_count,
+      hid_devices_truncated: d.hid_devices_truncated,
+      displays_count: d.displays.length,
+      displays_truncated: d.displays_truncated,
+      displays: d.displays,
+      car_enabled: { ...d.car_enabled },
+      phone_negotiated: d.phone_negotiated === null ? null : { ...d.phone_negotiated },
+    }));
+    observe('audio', (v) => deep.validateAudio(v));
+    observe('audio_pipeline', (v, at) => pipeline.validate(v, at, Infinity), undefined, 10000);
+    observe('audio_negotiation', (v, at) => negotiation.validate(v, at, Infinity));
+    observe('usb', (v) => deep.validateUsb(v));
+    observe('health', (v) => deep.validateHealth(v));
+    observe('recovery', (v) => deep.validateRecovery(v));
+    observe('phones', (v) => deep.validatePhones(v));
+    observe('wifi', (v) => features.validateWifi(v));
+    observe('firmware', (v) => features.validateFirmware(v));
+    observe('logs', (v, at) => validateLogs(v, at, Infinity),
+      (d) => ({ sampled_at: d.sampled_at, catplay: d.catplay, dmesg: d.dmesg }));
+    // Head-unit consumers read the labels inline as well.
+    if (report.headunit) {
+      const { observed_age_ms, stale, source } = report.freshness.headunit;
+      Object.assign(report.headunit, { observed_age_ms, stale, source });
+    }
     const include = (key, fn) => {
       if (raw[key] === null || raw[key] === undefined) return;
       try { report[key] = fn(raw[key]); } catch { report[key] = null; }
     };
-    include('audio', (v) => {
-      const d = deep.validateAudio(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('audio_pipeline', (v) => pipeline.validate(v, now));
-    include('audio_negotiation', (v) => negotiation.validate(v, now));
-    include('usb', (v) => {
-      const d = deep.validateUsb(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('health', (v) => {
-      const d = deep.validateHealth(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('recovery', (v) => {
-      const d = deep.validateRecovery(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('phones', (v) => {
-      const d = deep.validatePhones(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('wifi', (v) => {
-      const d = features.validateWifi(v); timestamp(d.sampled_at, now); return d;
-    });
-    include('firmware', (v) => {
-      const d = features.validateFirmware(v); timestamp(d.sampled_at, now); return d;
-    });
     include('events', (v) => events.validate(v));
-    include('logs', (v) => validateLogs(v, now));
     include('actions', (v) => actions.validate(v));
     return report;
   }
@@ -197,8 +219,9 @@
       pending = true;
       button.disabled = true;
       message.textContent = 'Gathering available diagnostics…';
+      let skip;
       try {
-        const skip = (name) => (name === 'logs' && logsOff()) || (name === 'actions' && actionsOff());
+        skip = (name) => (name === 'logs' && logsOff()) || (name === 'actions' && actionsOff());
         const results = await Promise.all(REQUESTS.map(([name, url, max]) => (skip(name) ? Promise.resolve(null) : get(url, transport, clock, max))));
         const raw = {};
         const responses = [];
@@ -208,7 +231,7 @@
         });
         const wallNow = clock();
         const deviceNow = responses.length ? responses[0].now : wallNow;
-        const report = makeReport(raw, deviceNow, null, wallNow);
+        const report = makeReport(raw, deviceNow, null, wallNow, REQUESTS.map(([name]) => name).filter(skip));
         const json = JSON.stringify(report, null, 2) + '\n';
         const date = new Date(wallNow).toISOString().slice(0, 10);
         deliver(doc, json, `catplay-support-${date}.json`);

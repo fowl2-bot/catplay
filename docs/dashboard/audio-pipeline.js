@@ -2,7 +2,7 @@
  * queue occupancy is not end-to-end playback latency or an audio XRUN. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL='/api/v1/diagnostics/audio/pipeline';
   const MAX_AGE=10000;
@@ -12,7 +12,7 @@
   // Newer firmware (#1142) may add this one counter; older payloads omit it.
   const OPTIONAL=['trimmed_samples'];
   const fail=()=>{throw new Error('Invalid audio queue sample');};
-  function validate(raw,now=Date.now()) {
+  function validate(raw,now=Date.now(),maxAge=MAX_AGE) {
     if(typeof raw!=='string'||new TextEncoder().encode(raw).length>4096) fail();
     let d;try{d=JSON.parse(raw);}catch{fail();}
     if(!d||typeof d!=='object'||Array.isArray(d)||FIELDS.some(key=>!Object.hasOwn(d,key)) ||
@@ -24,7 +24,7 @@
     const [y,m,day]=d.sampled_at.slice(0,10).split('-').map(Number);
     if(!Number.isFinite(t)||y<1970||y>2200||m<1||m>12||day<1||
        day>new Date(Date.UTC(y,m,0)).getUTCDate())fail();
-    requireFresh(t,now,MAX_AGE);
+    requireFresh(t,now,maxAge);
     for(const field of ['sample_rate_hz','channels','source_queued_ms','output_queued_ms',
       'source_capacity_ms','output_capacity_ms','source_overflow_samples','output_overflow_samples',
       'transferred_timeline_samples']) {
@@ -45,14 +45,19 @@
     const stats=doc.getElementById('audioPipelineStats');
     const status=doc.getElementById('audioPipelineMessage');
     let pending=null;
-    let expiry=null;
-    function cancelExpiry() {
-      if(expiry!==null)timers.clearTimeout(expiry);
-      expiry=null;
-    }
+    let observed='';
+    const held=holder(clock,timers,MAX_AGE,(stale)=>{
+      flag(queues,stale);flag(stats,stale);
+      status.textContent=stale??observed;
+    });
     function clear(message) {
-      cancelExpiry();
+      held.reset();
       queues.replaceChildren();stats.replaceChildren();status.textContent=message;
+    }
+    // Keep the last sample, marked stale, unless the device refuses access.
+    function lost(message,error) {
+      if(error?.httpStatus!==403&&held.mark(message))return;
+      clear(message);
     }
     const create=(tag,text,className)=>{
       const el=doc.createElement(tag);el.textContent=text;
@@ -90,15 +95,10 @@
         card.append(create('span',name,'metric-label'),create('span',value,'value'));
         stats.append(card);
       }
-      status.textContent=`PCM queue observation at ${d.sampled_at} (event-driven; not speaker latency)`;
-      cancelExpiry();
-      // Expire from the source observation, not the time of the GET. A
-      // future-tolerated timestamp cannot extend the visible lifetime.
-      const remaining=Math.max(0,Math.min(MAX_AGE,MAX_AGE-(now-Date.parse(d.sampled_at))));
-      expiry=timers.setTimeout(()=>{
-        expiry=null;
-        clear('PCM queue observation expired. Refresh for current measurements.');
-      },remaining);
+      observed=`PCM queue observation at ${d.sampled_at} (event-driven; not speaker latency)`;
+      // Age from the source observation, not the time of the GET. A
+      // future-tolerated timestamp cannot extend the fresh lifetime.
+      held.live(Date.parse(d.sampled_at),now);
     }
     async function refresh() {
       if(pending||doc.hidden===true)return;
@@ -109,7 +109,7 @@
         controller.abort();
         if(pending===request) {
           pending=null;
-          clear('PCM queue instrumentation unavailable. Request timed out. Refresh to retry.');
+          lost('PCM queue instrumentation unavailable. Request timed out. Refresh to retry.');
         }
       },4000);
       try {
@@ -122,10 +122,12 @@
         const raw=await bounded(reply);
         if(pending!==request||controller.signal.aborted||doc.hidden===true)return;
         const now=responseNow(reply,clock);
-        render(validate(raw,now),now);
+        const d=validate(raw,now,Infinity);
+        remember('audio_pipeline',raw,Date.parse(d.sampled_at),now,clock());
+        render(d,now);
       } catch (error) {
-        if(pending===request)clear(unavailable('PCM queue instrumentation',error,
-          'No current forwarding sample. Refresh during active audio playback.'));
+        if(pending===request)lost(unavailable('PCM queue instrumentation',error,
+          'No current forwarding sample. Refresh during active audio playback.'),error);
       } finally {
         timers.clearTimeout(request.timeout);
         if(pending===request)pending=null;
@@ -141,9 +143,9 @@
           timers.clearTimeout(request.timeout);
           request.controller.abort();
         }
-        clear('PCM queue measurements hidden while the tab is not visible.');
+        lost('PCM queue measurements hidden while the tab is not visible.');
       } else {
-        clear('PCM queue measurements paused. Refresh for current measurements.');
+        lost('PCM queue measurements paused. Refresh for current measurements.');
       }
     });
     void refresh();

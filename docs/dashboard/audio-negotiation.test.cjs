@@ -92,7 +92,7 @@ const flush = () => new Promise((r) => setImmediate(r));
 const timers = () => { const fns = []; return { fns, setTimeout: (f) => fns.push(f), clearTimeout() {} }; };
 const reply = (status, body) => ({ ok: status === 200, status, headers: { get: () => null }, text: async () => body });
 
-test('a good report renders, then expires to Unknown', async () => {
+test('a good report renders, then is kept and marked stale', async () => {
   const { doc, text } = page(), t = timers(), calls = [];
   init(doc, async (url, o) => { calls.push([url, o.method]); return reply(200, FIXTURE); }, () => NOW, t);
   await flush(); await flush();
@@ -100,8 +100,8 @@ test('a good report renders, then expires to Unknown', async () => {
   assert.match(text('audioCarOffered'), /Out: PCM 48k stereo\s+In: Unknown/);
   assert.match(text('audioActive'), /AAC-LC 48k stereo/);
   t.fns.at(-1)();
-  assert.match(text('audioNegotiationMessage'), /stale/);
-  assert.doesNotMatch(text('audioCarOffered'), /PCM/);
+  assert.match(text('audioNegotiationMessage'), /Stale \(last seen/);
+  assert.match(text('audioCarOffered'), /PCM/);
 });
 
 test('404, 503, invalid and network failures degrade to an honest unavailable message', async () => {

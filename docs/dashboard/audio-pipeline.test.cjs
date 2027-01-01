@@ -87,7 +87,7 @@ test('two measured PCM queues show accessible occupancy bars and no audio sample
   assert.equal(calls.length,2);
   assert.equal(cards.length,2);
 });
-test('unsupported/stale route clears prior queue details, hidden tab never requests',async()=>{
+test('unsupported route keeps prior queue details marked stale, hidden tab never requests',async()=>{
   const document=dom();let available=true,now=clock;
   const calls=[];
   const controller=pipeline.init(document,async(url)=>{calls.push(url);return available?{
@@ -95,20 +95,20 @@ test('unsupported/stale route clears prior queue details, hidden tab never reque
   await flush();
   assert.equal(document.getElementById('audioPipelineQueues').children.length,2);
   available=false;await controller.refresh();
-  assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
-  assert.equal(document.getElementById('audioPipelineStats').children.length,0);
-  assert.match(document.getElementById('audioPipelineMessage').textContent,/unavailable \(404\)/);
+  assert.equal(document.getElementById('audioPipelineQueues').children.length,2);
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/^Stale \(last seen.*unavailable \(404\)/);
   document.hidden=true;
   await controller.refresh();assert.equal(calls.length,2);
   document.events.get('visibilitychange')();
   assert.match(document.getElementById('audioPipelineMessage').textContent,/hidden/);
   document.hidden=false;available=true;now+=20000;
   await controller.refresh();
-  assert.equal(document.getElementById('audioPipelineQueues').children.length,0);
+  assert.equal(document.getElementById('audioPipelineQueues').children.length,2,'old device sample is shown');
+  assert.match(document.getElementById('audioPipelineMessage').textContent,/Stale \(last seen 23s ago\)/);
   assert.equal(calls.length,3);
 });
 
-test('source observation expires in visible tab without network polling; replacement cancels timer',async()=>{
+test('source observation turns stale in visible tab without network polling; replacement cancels timer',async()=>{
   const doc=dom(),timers=fakeTimers();let now=clock,calls=0;
   const session=pipeline.init(doc,async()=>{calls++;return response({...sample(),sampled_at:new Date(now-3000).toISOString()});},()=>now,timers);
   await flush();
@@ -119,9 +119,8 @@ test('source observation expires in visible tab without network polling; replace
   now+=2000;timers.advance(2000);
   assert.equal(queues.children.length,2,'old expiry canceled');
   now+=5000;timers.advance(5000);
-  assert.equal(queues.children.length,0);
-  assert.equal(doc.getElementById('audioPipelineStats').children.length,0);
-  assert.match(doc.getElementById('audioPipelineMessage').textContent,/expired/);
+  assert.equal(queues.children.length,2);
+  assert.match(doc.getElementById('audioPipelineMessage').textContent,/Stale \(last seen 10s ago\)/);
   assert.equal(calls,2,'no extra GET to expire');
   await session.refresh();assert.equal(queues.children.length,2);
 });

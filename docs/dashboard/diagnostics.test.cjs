@@ -167,7 +167,7 @@ test('optional same-origin diagnostics endpoints render actual values, no write 
   assert.equal(timer, null);
 });
 
-test('missing backend and stale data clear panels instead of retaining green metrics', async () => {
+test('missing backend and stale data keep panels, marked stale', async () => {
   const doc = document();
   let mode = 200;
   const network = async (url) => {
@@ -183,8 +183,9 @@ test('missing backend and stale data clear panels instead of retaining green met
     await reader.system();
     await reader.headunit();
     for (const id of ['systemDiagnostics', 'headunitDiagnostics']) {
-      assert.equal(doc.getElementById(id).children.length, 0);
-      assert.match(doc.getElementById(id+'Message').textContent, new RegExp(String(result)));
+      assert.ok(doc.getElementById(id).children.length > 0);
+      assert.match(doc.getElementById(id+'Message').textContent,
+        result === 'stale' ? /^Stale \(last seen/ : new RegExp(`^Stale.*${result}`));
     }
   }
   reader.stop();
@@ -225,8 +226,22 @@ test('epoch timestamps compare against response Date rather than browser clock',
   header = 'Thu, 01 Jan 1970 00:01:31 GMT';
   await reader.system();
   await reader.headunit();
-  assert.equal(doc.getElementById('systemDiagnostics').children.length, 0);
-  assert.equal(doc.getElementById('headunitDiagnostics').children.length, 0);
-  assert.match(doc.getElementById('systemDiagnosticsMessage').textContent, /stale/);
+  assert.ok(doc.getElementById('systemDiagnostics').children.length > 0);
+  assert.ok(doc.getElementById('headunitDiagnostics').children.length > 0);
+  assert.match(doc.getElementById('systemDiagnosticsMessage').textContent, /Stale \(last seen 91s ago\)/);
+  reader.stop();
+});
+
+test('a stale head-unit observation stays on the panel, marked, and is retained for export', async () => {
+  const shared = require('./device-response.js');
+  shared.forget();
+  const doc = document();
+  const old = { ...headunit(), car_observed_at: new Date(Date.now() - 120000).toISOString() };
+  const reader = init(doc, async (url) => response(JSON.stringify(url.endsWith('/system') ? system() : old)),
+    { setInterval: () => 1, clearInterval() {} });
+  await flush();
+  assert.ok(doc.getElementById('headunitDiagnostics').children.length > 0);
+  assert.match(doc.getElementById('headunitDiagnosticsMessage').textContent, /^Stale \(last seen 2m ago\)/);
+  assert.ok(shared.retained('headunit').ageMs >= 120000);
   reader.stop();
 });

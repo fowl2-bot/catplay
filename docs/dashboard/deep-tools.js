@@ -3,7 +3,7 @@
  * vehicle motion inference, external resources or generic command endpoints. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const LIMIT = 4096;
   const MAX_AGE = 60000;
@@ -256,16 +256,34 @@
     let clockShift = 0;
     const deviceNow = () => clock() + clockShift;
     const active = new Map();
-    const expiry = new Map();
+    const held = new Map();
     const messages = {};
     function message(kind, value) { messages[kind] ||= doc.getElementById(`${kind}DeepMessage`); messages[kind].textContent=value; }
+    const current = {};
+    function held_(kind) {
+      if(!held.has(kind))held.set(kind,holder(clock,timers,MAX_AGE,(stale,first)=>{
+        for(const id of [`${kind}DeepData`,`${kind}DeepVisual`])flag(doc.getElementById(id),stale);
+        const summary=doc.getElementById(`${kind}DeepSummary`);
+        if(summary&&current[kind])summary.textContent=(stale?'Stale: ':'')+current[kind].summary;
+        message(kind,stale??current[kind].message);
+        if(stale&&first&&kind==='audio')root.CatPlayGlitchTimelineSession?.audioUnavailable();
+      }));
+      return held.get(kind);
+    }
     function clear(kind) {
-      if(expiry.has(kind))timers.clearTimeout(expiry.get(kind));
-      expiry.delete(kind);
+      held.get(kind)?.reset();
+      delete current[kind];
       doc.getElementById(`${kind}DeepData`).replaceChildren();
       doc.getElementById(`${kind}DeepVisual`)?.replaceChildren();
       const summary=doc.getElementById(`${kind}DeepSummary`);
       if (summary)summary.textContent='No fresh measurements available.';
+    }
+    // Keep the last observation, marked stale, unless the device refuses access.
+    function lost(kind,text,error) {
+      if(error?.httpStatus!==403&&held.get(kind)?.mark(text))return;
+      if(kind==='audio')root.CatPlayGlitchTimelineSession?.audioUnavailable();
+      clear(kind);
+      message(kind,text);
     }
     async function get(kind, request) {
       const response=await transport(URLS[kind],{method:'GET',redirect:'error',cache:'no-store',credentials:'same-origin',signal:request.controller.signal});
@@ -275,18 +293,9 @@
       const raw=await readBounded(response);
       if(active.get(kind)!==request||request.controller.signal.aborted||doc.hidden===true)fail();
       const value=VALIDATORS[kind](raw);
-      requireFresh(when(value.sampled_at),deviceNow(),MAX_AGE);
+      requireFresh(when(value.sampled_at),deviceNow(),Infinity);
+      remember(kind,raw,when(value.sampled_at),deviceNow(),clock());
       return value;
-    }
-    function remaining(sampledAt,maxAge) {
-      return Math.max(0,Math.min(maxAge,maxAge-(deviceNow()-sampledAt)));
-    }
-    function scheduleExpiry(kind,data) {
-      if(expiry.has(kind))timers.clearTimeout(expiry.get(kind));
-      expiry.set(kind,timers.setTimeout(()=>{
-        clear(kind);
-        message(kind,`${friendly(kind)} observation expired. Refresh for current measurements.`);
-      },remaining(when(data.sampled_at),MAX_AGE)));
     }
     function renderPhones(data) {
       const area=doc.getElementById('phonesDeepData');area.replaceChildren();
@@ -315,14 +324,12 @@
       request.timeout=timers.setTimeout(()=>{
         if(active.get(kind)!==request)return;
         active.delete(kind);request.controller.abort();
-        if (kind==='audio') root.CatPlayGlitchTimelineSession?.audioUnavailable();
-        clear(kind);
-        message(kind,`${friendly(kind)} diagnostics unavailable. Request timed out. Refresh to retry.`);
+        lost(kind,`${friendly(kind)} diagnostics unavailable. Request timed out. Refresh to retry.`);
       },4000);
       try {
         const data=await get(kind,request);
         if(active.get(kind)!==request||doc.hidden===true)return;
-        if (kind==='audio') root.CatPlayGlitchTimelineSession?.audio(data);
+        if (kind==='audio' && deviceNow()-when(data.sampled_at)<=MAX_AGE) root.CatPlayGlitchTimelineSession?.audio(data);
         if (kind==='phones') renderPhones(data);
         else {
           drawRows(doc,doc.getElementById(`${kind}DeepData`),rows(kind,data));
@@ -339,12 +346,12 @@
         } else if (kind==='phones') {
           message('phones','Read-only phone session. Names and identifiers are only shown after an explicit request below; there are no switching controls.');
         } else message(kind,`Observed ${friendly(kind)} diagnostics · sampled ${data.sampled_at}`);
-        scheduleExpiry(kind,data);
+        current[kind]={message:doc.getElementById(`${kind}DeepMessage`).textContent,
+          summary:doc.getElementById(`${kind}DeepSummary`)?.textContent??''};
+        held_(kind).live(when(data.sampled_at),deviceNow());
       } catch (error) {
         if(active.get(kind)===request) {
-          if (kind==='audio') root.CatPlayGlitchTimelineSession?.audioUnavailable();
-          clear(kind);
-          message(kind,unavailable(`${friendly(kind)} diagnostics`,error));
+          lost(kind,unavailable(`${friendly(kind)} diagnostics`,error),error);
         }
       } finally {
         timers.clearTimeout(request.timeout);
@@ -357,13 +364,14 @@
     }
     // Feed existing status into read-only glanceable facts, with stale values
     // cleared by the existing status owner on failed/future/malformed reads.
-    function status(snapshot) {
+    function status(snapshot, stale = false) {
+      const suffix=stale?' (stale)':'';
       const usb=doc.getElementById('usbDeepFallback');
       const phone=doc.getElementById('phoneDeepFallback');
-      usb.textContent=`Head-unit USB link: ${show(snapshot?.links.car_usb)}`;
-      phone.textContent=`Phone session: ${show(snapshot?.links.phone_session)}`;
+      usb.textContent=`Head-unit USB link: ${show(snapshot?.links.car_usb)}${suffix}`;
+      phone.textContent=`Phone session: ${show(snapshot?.links.phone_session)}${suffix}`;
     }
-    function system(snapshot) {
+    function system(snapshot, stale = false) {
       const item=doc.getElementById('healthSystemFallback');
       if(!snapshot) {
         item.textContent='System load and memory measurements unavailable or stale.';
@@ -372,7 +380,7 @@
       const mem=snapshot.mem_total_bytes!==null && snapshot.mem_total_bytes>0 && snapshot.mem_available_bytes!==null && snapshot.mem_available_bytes<=snapshot.mem_total_bytes ?
         `${(100*(snapshot.mem_total_bytes-snapshot.mem_available_bytes)/snapshot.mem_total_bytes).toFixed(0)}% RAM used (estimate)`:'RAM use unknown';
       const load=snapshot.load_1===null?'Load average unknown':`1-minute load ${snapshot.load_1.toFixed(2)}`;
-      item.textContent=`Measured system: ${mem} · ${load}. This is not a thermal or watchdog reading.`;
+      item.textContent=`${stale?'Stale, last measured system':'Measured system'}: ${mem} · ${load}. This is not a thermal or watchdog reading.`;
     }
     if (typeof doc.addEventListener==='function')doc.addEventListener('visibilitychange',()=>{
       if(doc.hidden===true){
@@ -380,8 +388,8 @@
           active.delete(kind);timers.clearTimeout(request.timeout);request.controller.abort();
         }
         for(const kind of Object.keys(URLS)){
-          clear(kind);
-          message(kind,`${friendly(kind)} observations hidden. Refresh for current measurements.`);
+          const text=`${friendly(kind)} observations hidden. Refresh for current measurements.`;
+          if(!held.get(kind)?.mark(text))message(kind,text);
         }
       }
     });

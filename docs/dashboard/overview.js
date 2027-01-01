@@ -51,8 +51,11 @@
     return { title: 'Some signals are still unknown',
       detail: 'Unobserved capabilities are not treated as connected, failed or safe to use. Refresh after reconnecting.', tone: 'unknown', stages };
   }
-  function render(snapshot, doc) {
-    const result = plan(snapshot);
+  function render(snapshot, doc, stale = false) {
+    let result = plan(snapshot);
+    // A stale snapshot stays readable but never carries a live tone.
+    if (stale && snapshot) result = { title: `Last known (stale): ${result.title}`, detail: result.detail, tone: 'unknown',
+      stages: result.stages.map((s) => ({ label: `${s.label} (stale)`, tone: 'unknown' })) };
     doc.getElementById('connectionTitle').textContent = result.title;
     doc.getElementById('nextAction').textContent = result.detail;
     const badge = doc.getElementById('statusBadge');
@@ -63,7 +66,7 @@
       item.className = 'step tone-' + stage.tone;
       doc.getElementById(['stageEngineValue', 'stageUsbValue', 'stagePhoneValue', 'stageDisplayValue'][i]).textContent = stage.label;
     }
-    renderSession(snapshot, doc);
+    renderSession(snapshot, doc, stale);
     return result;
   }
   /* status-v1 has no RTSP or SETUP fields, so only Pair and Active can ever be
@@ -77,7 +80,7 @@
     if (phone === 'connected' && [snapshot.displays.main, snapshot.displays.alternate].includes('active')) return 'active';
     return null;
   }
-  function renderSession(snapshot, doc) {
+  function renderSession(snapshot, doc, stale = false) {
     const current = sessionStep(snapshot);
     for (const step of SESSION_STEPS) {
       const item = doc.getElementById('session-' + step);
@@ -85,8 +88,8 @@
       if (!item || !value) continue;
       // A connected session implies pairing happened, but Pair was not observed.
       const inferred = step === 'pair' && snapshot?.links.phone_session === 'connected';
-      item.className = 'step tone-' + (step === current ? 'good' : inferred ? 'muted' : 'unknown');
-      value.textContent = step === current ? 'Observed now'
+      item.className = 'step tone-' + (stale ? 'unknown' : step === current ? 'good' : inferred ? 'muted' : 'unknown');
+      value.textContent = step === current ? (stale ? 'Observed earlier (stale)' : 'Observed now')
         : inferred ? 'Inferred (session connected)'
         : !snapshot || step === 'pair' || step === 'active' ? 'Unknown' : 'Not reported';
     }

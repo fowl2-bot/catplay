@@ -15,7 +15,7 @@
  * PCM layout substitution, not to switching codecs. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const URL = '/api/v1/diagnostics/audio/negotiation';
   const MAX_AGE = 60000;
@@ -88,7 +88,7 @@
     exact(row, ['stream_type', 'audio_type', 'input', 'output']);
     roles(row); nullable(row.input, mask); nullable(row.output, mask);
   };
-  function validate(raw, now = Date.now()) {
+  function validate(raw, now = Date.now(), maxAge = MAX_AGE) {
     if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > MAX_BYTES) fail();
     let d;
     try { d = JSON.parse(raw); } catch { fail(); }
@@ -110,7 +110,7 @@
     list(d.filtered_formats, 12, formatRow);
     list(d.issues, 16, (i) => { exact(i, ['stream_type', 'audio_type', 'missing']); roles(i); if (!MISSING.includes(i.missing)) fail(); });
     list(d.recent_events, 8, (e) => { exact(e, ['at', 'event']); timestamp(e.at); oneOf(e.event, EVENTS); });
-    requireFresh(t, now, MAX_AGE);
+    requireFresh(t, now, maxAge);
     return d;
   }
 
@@ -135,9 +135,10 @@
     return 'PCM layout fallback was applied: a role had no strict format match, so CatPlay offered it one PCM layout the car advertised for the same stream.';
   }
   /* Six hops. Only observed report and status-v1 fields annotate them. */
-  function hops(d, status) {
+  function hops(d, status, statusStale = false) {
     const s = d?.active_stream ?? null;
-    const link = (name) => words(status?.links?.[name] === 'unknown' ? null : status?.links?.[name]);
+    const link = (name) => words(status?.links?.[name] === 'unknown' ? null : status?.links?.[name]) +
+      (statusStale && status ? ' (stale)' : '');
     return [
       ['iPhone RTP / AirPlay', `Stream: ${s ? `${words(s.stream_type)} / ${words(s.audio_type)}` : 'Unknown'}`],
       ['Wi-Fi / USB', `Phone session: ${link('phone_session')} · Wi-Fi: ${link('wifi')}`],
@@ -154,7 +155,8 @@
     let report = null;
     let status = null;
     let pending = null;
-    let expiry = null;
+    let statusStale = false;
+    let observed = '';
     const create = (tag, text = '', className = '') => {
       const node = doc.createElement(tag);
       node.textContent = text;
@@ -171,7 +173,7 @@
         [`Out: ${chipsText(r.output)}`, `In: ${chipsText(r.input)}`]))
       : [create('p', 'No formats reported.', 'micro')]);
     function renderHops() {
-      el('audioHops').replaceChildren(...hops(report, status).map(([title, note]) => {
+      el('audioHops').replaceChildren(...hops(report, status, statusStale).map(([title, note]) => {
         const node = create('li', '', 'audio-card');
         node.append(create('strong', title), create('span', note));
         return node;
@@ -198,15 +200,20 @@
         ...(d.issues.length ? d.issues.map((i) => create('li', explainIssue(i))) : [create('li', 'No negotiation issues reported.')]));
       el('audioEvents').replaceChildren(...d.recent_events.map((e) => create('li', `${e.at} · ${words(e.event)}`)));
     }
-    function cancelExpiry() {
-      if (expiry !== null) timers.clearTimeout(expiry);
-      expiry = null;
-    }
+    const held = holder(clock, timers, MAX_AGE, (stale) => {
+      for (const id of ['audioHops', 'audioCarOffered', 'audioFiltered', 'audioActive', 'audioWhy', 'audioEvents']) flag(el(id), stale);
+      message.textContent = stale ?? observed;
+    });
     function clear(text) {
-      cancelExpiry();
+      held.reset();
       report = null;
       renderReport();
       message.textContent = text;
+    }
+    // Keep the last report, marked stale, unless the device refuses access.
+    function lost(text, error) {
+      if (error?.httpStatus !== 403 && held.mark(text)) return;
+      clear(text);
     }
     async function refresh() {
       if (pending || doc.hidden === true) return;
@@ -217,7 +224,7 @@
         controller.abort();
         if (pending === request) {
           pending = null;
-          clear('Audio negotiation report unavailable. Request timed out. Refresh to retry.');
+          lost('Audio negotiation report unavailable. Request timed out. Refresh to retry.');
         }
       }, 4000);
       try {
@@ -230,19 +237,15 @@
         const raw = await bounded(reply);
         if (pending !== request || controller.signal.aborted || doc.hidden === true) return;
         const now = responseNow(reply, clock);
-        const d = validate(raw, now);
-        cancelExpiry();
+        const d = validate(raw, now, Infinity);
+        remember('audio_negotiation', raw, Date.parse(d.sampled_at), now, clock());
         report = d;
         renderReport();
-        message.textContent = `Audio negotiation observed at ${d.sampled_at}`;
-        const remaining = Math.max(0, Math.min(MAX_AGE, MAX_AGE - (now - Date.parse(d.sampled_at))));
-        expiry = timers.setTimeout(() => {
-          expiry = null;
-          clear('Audio negotiation report is stale. Refresh for a current report.');
-        }, remaining);
+        observed = `Audio negotiation observed at ${d.sampled_at}`;
+        held.live(Date.parse(d.sampled_at), now);
       } catch (error) {
-        if (pending === request) clear(unavailable('Audio negotiation report', error,
-          'No current negotiation report. Refresh after a phone session starts.'));
+        if (pending === request) lost(unavailable('Audio negotiation report', error,
+          'No current negotiation report. Refresh after a phone session starts.'), error);
       } finally {
         timers.clearTimeout(request.timeout);
         if (pending === request) pending = null;
@@ -256,12 +259,12 @@
           pending.controller.abort();
           pending = null;
         }
-        clear('Audio negotiation report hidden while the tab is not visible.');
-      } else clear('Audio negotiation report cleared. Refresh for a current report.');
+        lost('Audio negotiation report hidden while the tab is not visible.');
+      } else lost('Audio negotiation report paused. Refresh for a current report.');
     });
     renderReport();
     void refresh();
-    return { refresh, clear, status(snapshot) { status = snapshot; renderHops(); } };
+    return { refresh, clear, status(snapshot, stale = false) { status = snapshot; statusStale = stale; renderHops(); } };
   }
   const api = { URL, FORMATS, decodeAudioFormatMask, validate, explainIssue, explainFallback, hops, init };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

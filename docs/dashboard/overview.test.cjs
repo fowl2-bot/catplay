@@ -73,3 +73,16 @@ test('a connected session shows Pair as inferred rather than Unknown or observed
   render(d, doc);
   assert.equal(doc.getElementById('session-pair-value').textContent, 'Unknown');
 });
+
+test('a stale snapshot stays readable but never looks live', () => {
+  const api = require('./overview.js');
+  const snapshot = { source: { availability: 'available' }, links: { car_usb: 'connected', phone_session: 'connected' },
+    displays: { main: 'active', alternate: 'inactive' } };
+  const nodes = new Map();
+  const doc = { getElementById: (id) => { if (!nodes.has(id)) nodes.set(id, {}); return nodes.get(id); } };
+  api.render(snapshot, doc, true);
+  assert.match(nodes.get('connectionTitle').textContent, /^Last known \(stale\)/);
+  assert.equal(nodes.get('stageUsb').className, 'step tone-unknown');
+  assert.equal(nodes.get('stageUsbValue').textContent, 'Connected (stale)');
+  assert.equal(nodes.get('session-active-value').textContent, 'Observed earlier (stale)');
+});

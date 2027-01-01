@@ -36,11 +36,12 @@
     }
     return list;
   }
-  function render(snapshot, doc, value) {
+  function render(snapshot, doc, value, stale = false) {
     const list = doc.getElementById('guidedCheckList');
     const summary = doc.getElementById('guidedCheckSummary');
     if (!list) return [];
-    const items = checks(snapshot, value);
+    let items = checks(snapshot, value);
+    if (stale && snapshot) items = items.map((i) => ({ ...i, state: i.state === 'ok' ? 'unknown' : i.state, text: `Stale reading. ${i.text}` }));
     list.replaceChildren();
     const first = items.findIndex((i) => i.state !== 'ok');
     items.forEach((item, index) => {

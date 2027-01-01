@@ -47,7 +47,65 @@
     }
     return { cancel, schedule };
   }
-  const api = { requireOk, responseNow, requireFresh, unavailable, expiry };
+  function ageText(ms) {
+    const seconds = Math.floor(Math.max(0, ms) / 1000);
+    return seconds < 120 ? `${seconds}s` : seconds < 7200 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h`;
+  }
+  /* Tracks one on-screen observation. Expiry or a failed read never removes
+   * it: show() gets a "Stale (last seen ...)" label, refreshed as it ages.
+   * show(null) means the observation is current. Age is fixed against the
+   * device clock at receipt, then advances on the browser clock. */
+  function holder(clock, timers, maxAge, show) {
+    let held = null;
+    let timer;
+    let why = '';
+    let marked = false;
+    const age = () => held.age + Math.max(0, clock() - held.at);
+    const later = (fn, ms) => { timer = timers.setTimeout(fn, ms); timer?.unref?.(); };
+    function cancel() {
+      if (timer !== undefined) timers.clearTimeout(timer);
+      timer = undefined;
+    }
+    function reset() { cancel(); held = null; marked = false; why = ''; }
+    function mark(reason = why) {
+      if (!held) return false;
+      cancel();
+      why = reason;
+      const first = !marked;
+      marked = true;
+      const ms = age();
+      show(`Stale (last seen ${ageText(ms)} ago). ${why || 'Refresh for a current reading.'}`, first);
+      later(() => { mark(); }, ms < 120000 ? 10000 : 60000);
+      return true;
+    }
+    function live(sampledAt, deviceNow) {
+      reset();
+      held = { age: Math.max(0, deviceNow - sampledAt), at: clock() };
+      show(null);
+      if (held.age > maxAge) mark();
+      else later(() => { mark(); }, maxAge - held.age);
+    }
+    // For a hidden tab whose timers were delayed.
+    function check() { if (held && age() >= maxAge) mark(); }
+    return { live, mark, reset, check, isStale: () => marked };
+  }
+  function flag(element, stale) {
+    if (stale) element?.setAttribute?.('data-stale', 'true');
+    else element?.removeAttribute?.('data-stale');
+  }
+  /* Last valid raw observation per endpoint for the support export. Page memory
+   * only. Callers validate before remembering. */
+  const kept = new Map();
+  function remember(key, raw, observedAt, deviceNow, receivedAt = Date.now()) {
+    const age = deviceNow - observedAt;
+    if (Number.isFinite(age) && age >= -5000) kept.set(key, { raw, ageMs: Math.max(0, age), receivedAt });
+  }
+  function retained(key, at = Date.now()) {
+    const entry = kept.get(key);
+    return entry ? { raw: entry.raw, ageMs: entry.ageMs + Math.max(0, at - entry.receivedAt) } : null;
+  }
+  function forget() { kept.clear(); }
+  const api = { requireOk, responseNow, requireFresh, unavailable, expiry, ageText, holder, flag, remember, retained, forget };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayDeviceResponse = api;
 })(typeof window === 'undefined' ? globalThis : window);

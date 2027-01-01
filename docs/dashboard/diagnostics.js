@@ -3,7 +3,7 @@
  * closed as 'unavailable', never as fabricated measurements. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const SYSTEM_URL = '/api/v1/diagnostics/system';
   const HEADUNIT_URL = '/api/v1/diagnostics/headunit';
@@ -215,18 +215,25 @@
         return { raw: text, now: responseNow(response) };
       } finally { clearTimeout(timeout); }
     };
-    const systemExpiry = expiry();
-    const headunitExpiry = expiry();
-    function clearSystem(message) {
-      systemExpiry.cancel();
-      doc.getElementById('systemDiagnostics').replaceChildren();
-      root.CatPlayDeepToolsSession?.system(null);
-      msgSystem.textContent = message;
-    }
-    function clearHeadunit(message) {
-      headunitExpiry.cancel();
-      doc.getElementById('headunitDiagnostics').replaceChildren();
-      msgHeadunit.textContent = message;
+    const later = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) };
+    let lastSystem = null;
+    const systemHeld = holder(Date.now, later, 60000, (stale) => {
+      flag(doc.getElementById('systemDiagnostics'), stale);
+      root.CatPlayDeepToolsSession?.system(lastSystem, stale !== null);
+      msgSystem.textContent = stale ?? 'Live system measurements';
+    });
+    const headunitHeld = holder(Date.now, later, 60000, (stale) => {
+      flag(doc.getElementById('headunitDiagnostics'), stale);
+      msgHeadunit.textContent = stale ?? 'Head-unit capabilities from the current car session';
+    });
+    // A failed read keeps the last observation, marked stale. A 403 is a
+    // refusal, so nothing earlier stays on screen.
+    function failed(held, id, msg, error, text, clear) {
+      if (error?.httpStatus !== 403 && held.mark(text)) return;
+      held.reset();
+      doc.getElementById(id).replaceChildren();
+      clear?.();
+      msg.textContent = text;
     }
     let busySystem = false;
     let busyHeadunit = false;
@@ -237,13 +244,14 @@
         const { raw, now } = await get(SYSTEM_URL);
         const d = validateSystem(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, now);
+        requireFresh(sampledAt, now, Infinity);
+        remember('system', raw, sampledAt, now);
         renderSystem(d, doc);
-        root.CatPlayDeepToolsSession?.system(d);
-        msgSystem.textContent = 'Live system measurements';
-        systemExpiry.schedule(sampledAt, () => clearSystem('System measurements expired. Refresh to retry.'), 60000, now);
+        lastSystem = d;
+        systemHeld.live(sampledAt, now);
       } catch (error) {
-        clearSystem(unavailable('System diagnostics', error));
+        failed(systemHeld, 'systemDiagnostics', msgSystem, error, unavailable('System diagnostics', error),
+          () => root.CatPlayDeepToolsSession?.system(null));
       } finally { busySystem = false; }
     }
     async function headunit() {
@@ -253,12 +261,13 @@
         const { raw, now } = await get(HEADUNIT_URL);
         const d = validateHeadunit(raw);
         const sampledAt = timestamp(d.car_observed_at);
-        requireFresh(sampledAt, now);
+        requireFresh(sampledAt, now, Infinity);
+        remember('headunit', raw, sampledAt, now);
         renderHeadunit(d, doc);
-        msgHeadunit.textContent = 'Head-unit capabilities from the current car session';
-        headunitExpiry.schedule(sampledAt, () => clearHeadunit('Head-unit observation expired. Refresh to retry.'), 60000, now);
+        headunitHeld.live(sampledAt, now);
       } catch (error) {
-        clearHeadunit(unavailable('Head-unit diagnostics', error, 'No current head-unit observation. Connect the head unit and refresh.'));
+        failed(headunitHeld, 'headunitDiagnostics', msgHeadunit, error,
+          unavailable('Head-unit diagnostics', error, 'No current head-unit observation. Connect the head unit and refresh.'));
       } finally { busyHeadunit = false; }
     }
     doc.getElementById('reloadSystemDiagnostics').addEventListener('click', () => { void system(); });
@@ -266,7 +275,7 @@
     void system();
     void headunit();
     const timer = clocks.setInterval(() => { if (doc.hidden !== true && root.CatPlayPrefs?.isPaused?.() !== true) { void system(); void headunit(); } }, 15000);
-    return { system, headunit, stop() { clocks.clearInterval(timer); systemExpiry.cancel(); headunitExpiry.cancel(); } };
+    return { system, headunit, stop() { clocks.clearInterval(timer); systemHeld.reset(); headunitHeld.reset(); } };
   }
   const api = { validateSystem, validateHeadunit, renderSystem, renderHeadunit, init, MAX_RESPONSE };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

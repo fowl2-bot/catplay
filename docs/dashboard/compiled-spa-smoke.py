@@ -418,8 +418,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         pipeline_mode[0]='unavailable'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio/pipeline'):
             page.locator('#reloadAudioPipeline').click()
-        page.wait_for_function("() => document.querySelectorAll('#audioPipelineQueues .pcm-queue').length === 0")
-        assert page.locator('#audioPipelineStats .metric').count()==0
+        page.wait_for_function("() => document.querySelector('#audioPipelineMessage').textContent.startsWith('Stale (last seen')")
+        assert page.locator('#audioPipelineQueues .pcm-queue').count()==2, 'last sample must stay, marked stale'
+        assert page.locator('#audioPipelineStats .metric').count()>0
         assert 'unavailable' in page.locator('#audioPipelineMessage').inner_text()
         assert 'watchdog' in page.locator('#healthDeepVisual').inner_text().lower()
         assert 'Not Tested' in page.locator('#recoveryDeepVisual').inner_text()
@@ -436,10 +437,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                       'phones':'/api/v1/phones'}[kind]
             with page.expect_response(lambda r, endpoint=endpoint: urlsplit(r.url).path == endpoint):
                 page.locator('#reload'+kind.capitalize()+'Deep').click()
-            page.wait_for_function("k => document.getElementById(k+'DeepData')?.children.length === 0",arg=kind)
+            page.wait_for_function("k => document.getElementById(k+'DeepMessage')?.textContent.startsWith('Stale (last seen')",arg=kind)
+            assert page.locator('#'+kind+'DeepData').locator('.metric, .phone-slot').count()>0, 'last observation must stay'
             if kind in ('usb','audio','health','recovery'):
-                assert 'No fresh measurements' in page.locator('#'+kind+'DeepSummary').inner_text()
-                assert page.locator('#'+kind+'DeepVisual .evidence-node').count()==0, 'stale visual evidence must be erased'
+                assert page.locator('#'+kind+'DeepSummary').inner_text().startswith('Stale: ')
+                assert page.locator('#'+kind+'DeepVisual').get_attribute('data-stale')=='true'
         # Feature routes are strictly optional, and become useful when the
         # server explicitly advertises real measured data/commands.
         wifi_mode[0] = 'fresh'
@@ -480,8 +482,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator('#reloadWifi').click()
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
             page.locator('#reloadFirmware').click()
-        page.wait_for_function("() => document.querySelector('#wifiDetails')?.children.length === 0")
-        page.wait_for_function("() => document.querySelector('#firmwareDetails')?.children.length === 0")
+        for panel in ('wifiDetails', 'firmwareDetails'):
+            page.wait_for_function("id => document.getElementById(id+'Message').textContent.startsWith('Stale (last seen')", arg=panel)
+            assert page.locator('#'+panel+' .metric').count()>0, 'last observation must stay'
         # Phone identity: explicit, confirmed, inert, hideable, expiring, never stored.
         assert not identity_posts
         page.locator('#phoneIdentityDisclosure summary').click()
@@ -520,7 +523,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         downloaded = info.value
         export = json.loads(Path(downloaded.path()).read_text())
         assert export["report_version"] == 1 and export["status"]["engine"] == "available"
-        assert export["system"] is None and export["headunit"] is None
+        assert export["system"] is None and export["headunit"] is None, "never observed, so nothing to keep"
+        assert export["wifi"] is not None and export["freshness"]["wifi"]["stale"] is True
+        assert export["freshness"]["wifi"]["source"] == "page_memory"
         assert export["audio_negotiation"] is None, "404 endpoint must be exported as null"
         assert all(key not in json.dumps(export) for key in ("board_id", "revisions", "secret_not_for_dom"))
         page.locator("#supportMessage").get_by_text("Diagnostics report downloaded", exact=False).wait_for()
@@ -629,8 +634,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.locator("#settingsLocked").wait_for(state="visible")
         assert page.locator("#settings form.setting:visible").count() == 0
         assert not page.locator("#settingsEditor").is_visible()
-        # Both optional diagnostics work when present and fail closed again
-        # if a subsequent request is unavailable, without stale counters.
+        # Both optional diagnostics work when present, and keep the last values
+        # marked stale if a subsequent request is unavailable.
         diagnostics_mode[0] = "fresh"
         with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/system"):
             page.locator("#reloadSystemDiagnostics").click()
@@ -649,12 +654,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.locator("#reloadSystemDiagnostics").click()
         with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/headunit"):
             page.locator("#reloadHeadunitDiagnostics").click()
-        page.wait_for_function("() => document.querySelector('#systemDiagnostics').children.length === 0")
-        page.wait_for_function("() => document.querySelector('#headunitDiagnostics').children.length === 0")
+        for panel in ('systemDiagnostics', 'headunitDiagnostics'):
+            page.wait_for_function("id => document.getElementById(id+'Message').textContent.startsWith('Stale (last seen')", arg=panel)
+            assert page.locator('#'+panel).get_attribute('data-stale')=='true'
+            assert page.locator('#'+panel).evaluate("e => e.children.length") > 0
         def refresh_status(mode: str, healthy: bool):
             status_mode[0] = mode
             # Reset the status label so successive negative cases cannot pass
-            # solely because the preceding case already showed Unavailable.
+            # solely because the preceding case already showed Stale.
             page.locator("#statusMessage").evaluate("e => e.textContent = 'Pending test response'")
             with page.expect_response(
                 lambda response: urlsplit(response.url).path == "/api/v1/status",
@@ -662,24 +669,27 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             ) as reply:
                 page.locator("#reloadStatus").click()
             assert reply.value.status == (200 if mode != "unavailable" else 503)
-            expected = "Connected to status service" if healthy else "Live status unavailable"
+            expected = "Connected to status service" if healthy else "Stale (last seen"
             page.wait_for_function(
                 "expected => document.querySelector('#statusMessage')?.textContent.includes(expected)",
                 arg=expected,
                 timeout=7000,
             )
-            assert page.locator("#report").is_visible() == healthy, (mode, healthy)
+            # The last report stays on screen; only its label changes.
+            assert page.locator("#report").is_visible(), (mode, healthy)
+            assert (page.locator("#report").get_attribute("data-stale") is None) == healthy, (mode, healthy)
 
         refresh_status("unavailable", False)
         refresh_status("fresh", True)
         # Pause auto refresh, load a report that is 57 s old, and require the
-        # expiry timer (not a poll) to remove it and the guide's dependent state.
+        # expiry timer (not a poll) to mark it and the guide's dependent state.
         page.locator("#pref-paused").check()
         refresh_status("aging", True)
         status_hits = [0]
         page.on("request", lambda r: status_hits.__setitem__(0, status_hits[0] + (urlsplit(r.url).path == "/api/v1/status")))
         page.wait_for_function("() => document.querySelector('#statusBadge')?.textContent === 'Status stale'", timeout=9000)
-        assert page.locator("#report").is_hidden()
+        assert page.locator("#report").is_visible()
+        assert page.locator("#report").get_attribute("data-stale") == "true"
         assert status_hits[0] == 0, "expiry must not need a poll while paused"
         assert page.locator("#pref-paused").is_checked()
         page.locator("#pref-paused").uncheck()
@@ -735,7 +745,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert sum(method == "PUT" for method, _, _ in seen) == 5, seen
         assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) == 3, seen
         assert all(path == '/api/v1/phones/identifiers' for method, path, _ in seen if method == 'POST'), seen
-        print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, fail-closed status/recovery, no overflow/unknown URLs")
+        print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, stale-marked status/recovery, no overflow/unknown URLs")
         context.close()
 
 

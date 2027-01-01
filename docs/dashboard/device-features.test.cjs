@@ -47,7 +47,7 @@ test('firmware and Wi-Fi always display actual status-v1 fields or Unknown',()=>
   assert.equal(doc.getElementById('wifiLinkState').textContent,'Unknown');
   assert.equal(doc.getElementById('firmwareEngine').textContent,'Unknown');
 });
-test('optional Wi-Fi and firmware GETs render only fresh data and clear on failure',async()=>{
+test('optional Wi-Fi and firmware GETs keep the last data marked stale on failure',async()=>{
   const doc=fakeDoc();let mode=200;let current=now;const seen=[];
   const fetcher=async (url,options)=>{ seen.push([url,options.method,options.credentials,options.redirect]);
     return mode===200 ? {ok:true,text:async()=>JSON.stringify(url.includes('wifi')?wifi():firmware())} : {ok:false,status:mode}; };
@@ -72,13 +72,13 @@ test('optional Wi-Fi and firmware GETs render only fresh data and clear on failu
     await service.wifi();
     await service.firmware();
     for (const id of ['wifiDetails','firmwareDetails']) {
-      assert.equal(doc.getElementById(id).children.length,0);
-      assert.match(doc.getElementById(id+'Message').textContent,new RegExp(String(outcome)));
+      assert.ok(doc.getElementById(id).children.length>0);
+      assert.match(doc.getElementById(id+'Message').textContent,outcome==='stale'?/^Stale \(last seen 61s ago\)/:new RegExp(`^Stale.*${outcome}`));
     }
   }
 });
 
-test('Wi-Fi and firmware observations expire from the sampling time without polling',async()=>{
+test('Wi-Fi and firmware observations turn stale from the sampling time without polling',async()=>{
   const doc=fakeDoc();
   const scheduled=new Map();
   let reads=0, id=0;
@@ -92,12 +92,14 @@ test('Wi-Fi and firmware observations expire from the sampling time without poll
   },()=>now+55000,timers);
   await flush();
   assert.equal(scheduled.size,2);
-  for (const {callback,delay} of scheduled.values()) {
+  for (const {callback,delay} of [...scheduled.values()]) {
     assert.equal(delay,5000);
     callback();
   }
-  assert.equal(doc.getElementById('wifiDetails').children.length,0);
-  assert.equal(doc.getElementById('firmwareDetails').children.length,0);
+  assert.equal(doc.getElementById('wifiDetails').children.length,7);
+  assert.equal(doc.getElementById('firmwareDetails').children.length,6);
+  assert.match(doc.getElementById('wifiDetailsMessage').textContent,/^Stale/);
+  assert.match(doc.getElementById('firmwareDetailsMessage').textContent,/^Stale/);
   assert.equal(reads,2);
 });
 

@@ -2,7 +2,7 @@
  * supplies baseline Wi-Fi and version observations. No invented telemetry. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const WIFI_URL = '/api/v1/diagnostics/wifi';
   const FIRMWARE_URL = '/api/v1/firmware';
@@ -61,11 +61,12 @@
   }
   function text(doc, id, value) { doc.getElementById(id).textContent = value === null || value === undefined || value === '' ? 'Unknown' : String(value); }
   function formatBytes(value) { return value === null || value === undefined ? 'Unknown' : `${(value/1048576).toFixed(1)} MiB`; }
-  function status(snapshot, doc) {
-    text(doc,'wifiLinkState', snapshot?.links.wifi || 'Unknown');
-    text(doc,'firmwareEngine', snapshot?.revisions.engine || null);
-    text(doc,'firmwareSoc', snapshot?.platform.soc || null);
-    text(doc,'firmwareRam', formatBytes(snapshot?.platform.ram_bytes));
+  function status(snapshot, doc, stale = false) {
+    const put = (id, value) => text(doc, id, stale && value && value !== 'Unknown' ? `${value} (stale)` : value);
+    put('wifiLinkState', snapshot?.links.wifi || 'Unknown');
+    put('firmwareEngine', snapshot?.revisions.engine || null);
+    put('firmwareSoc', snapshot?.platform.soc || null);
+    put('firmwareRam', formatBytes(snapshot?.platform.ram_bytes));
   }
   async function get(url, fetcher, clock) {
     const controller = new AbortController();
@@ -81,19 +82,25 @@
     } finally { clearTimeout(timeout); }
   }
   function init(doc, fetcher = root.fetch, clock = Date.now, timers = root) {
-    const wifiExpiry = expiry(clock, timers);
-    const firmwareExpiry = expiry(clock, timers);
-    function clearWifi(message) {
-      wifiExpiry.cancel();
-      doc.getElementById('wifiDetails').replaceChildren();
-      root.CatPlayRadioHistorySession?.unavailable();
-      text(doc,'wifiDetailsMessage',message);
-    }
-    function clearFirmware(message) {
-      firmwareExpiry.cancel();
-      doc.getElementById('firmwareDetails').replaceChildren();
-      text(doc,'firmwareDetailsMessage',message);
-    }
+    const section = (id, fresh, onStale) => {
+      const held = holder(clock, timers, 60000, (stale, first) => {
+        flag(doc.getElementById(id), stale);
+        text(doc, `${id}Message`, stale ?? fresh);
+        if (stale && first) onStale?.();
+      });
+      // Keep the last observation, marked stale, unless the device refuses access.
+      const lost = (message, error) => {
+        if (error?.httpStatus !== 403 && held.mark(message)) return;
+        held.reset();
+        doc.getElementById(id).replaceChildren();
+        onStale?.();
+        text(doc, `${id}Message`, message);
+      };
+      return { held, lost };
+    };
+    const radio = section('wifiDetails', 'Observed radio diagnostics; client count comes from hostapd STATUS when available.',
+      () => root.CatPlayRadioHistorySession?.unavailable());
+    const build = section('firmwareDetails', 'Observed device build and storage metadata.');
     let busyWifi = false, busyFirmware = false;
     async function wifi() {
       if (busyWifi) return;
@@ -103,7 +110,8 @@
         const { raw, now } = await get(WIFI_URL, fetcher, clock);
         const d = validateWifi(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, now);
+        requireFresh(sampledAt, now, Infinity);
+        remember('wifi', raw, sampledAt, now, clock());
         const labels = [
           ['Mode', d.mode.toUpperCase()], ['Observed state', d.state],
           ['Channel', d.channel], ['Frequency', d.frequency_mhz === null ? null : `${d.frequency_mhz} MHz`],
@@ -117,13 +125,14 @@
           const field = doc.createElement('span'); field.className = 'value'; field.textContent = value === null ? 'Unknown' : String(value);
           row.append(label, field); area.append(row);
         }
-        root.CatPlayRadioHistorySession?.record(d);
-        root.CatPlayGlitchTimelineSession?.wifi(d);
-        text(doc,'wifiDetailsMessage','Observed radio diagnostics; client count comes from hostapd STATUS when available.');
-        wifiExpiry.schedule(sampledAt, () => clearWifi('Radio measurements expired. Refresh to retry.'), 60000, now);
+        if (now - sampledAt <= 60000) {
+          root.CatPlayRadioHistorySession?.record(d);
+          root.CatPlayGlitchTimelineSession?.wifi(d);
+        }
+        radio.held.live(sampledAt, now);
       } catch (error) {
         root.CatPlayGlitchTimelineSession?.wifiUnavailable();
-        clearWifi(unavailable('Detailed radio measurements', error));
+        radio.lost(unavailable('Detailed radio measurements', error), error);
       } finally { busyWifi = false; }
     }
     async function firmware() {
@@ -134,7 +143,8 @@
         const { raw, now } = await get(FIRMWARE_URL, fetcher, clock);
         const d = validateFirmware(raw);
         const sampledAt = timestamp(d.sampled_at);
-        requireFresh(sampledAt, now);
+        requireFresh(sampledAt, now, Infinity);
+        remember('firmware', raw, sampledAt, now, clock());
         const items = [
           ['Firmware version',d.firmware_version],['Kernel',d.kernel_release],
           ['Root filesystem',d.rootfs_version],['Build',d.build_id],
@@ -148,10 +158,9 @@
           const field = doc.createElement('span');field.className = 'value';field.textContent = value === null ? 'Unknown' : value;
           row.append(label,field);area.append(row);
         }
-        text(doc,'firmwareDetailsMessage','Observed device build and storage metadata.');
-        firmwareExpiry.schedule(sampledAt, () => clearFirmware('Build and storage details expired. Refresh to retry.'), 60000, now);
+        build.held.live(sampledAt, now);
       } catch (error) {
-        clearFirmware(unavailable('Build, storage and update details', error));
+        build.lost(unavailable('Build, storage and update details', error), error);
       } finally { busyFirmware = false; }
     }
     doc.getElementById('reloadWifi').addEventListener('click', () => { void wifi(); });

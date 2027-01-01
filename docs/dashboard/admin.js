@@ -3,7 +3,7 @@
  * This client is NOT authorization; the firmware server owns access control. */
 (function (root) {
   'use strict';
-  const { requireOk, responseNow, requireFresh, unavailable, expiry } = typeof module !== 'undefined' && module.exports
+  const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
   const catalog = typeof module !== 'undefined' && module.exports
     ? require('./settings-catalog.js') : root.CatPlaySettingsCatalog;
@@ -233,7 +233,8 @@
     let currentProps = null;
     let lastSnapshot = null;
     const shareProps = () => { if (prefs) prefs.setDevice(currentProps); };
-    const guide = () => root.CatPlayTroubleshoot?.render(lastSnapshot, doc, prefs ? prefs.deviceValue : undefined);
+    let statusStale = false;
+    const guide = () => root.CatPlayTroubleshoot?.render(lastSnapshot, doc, prefs ? prefs.deviceValue : undefined, statusStale);
     let pendingDiscard = false;
     let pendingWrites = 0;
     function forms() { return Array.from(doc.getElementById('settings').children).filter((item) => item.className?.startsWith('setting')); }
@@ -330,37 +331,44 @@
     }
     const recordActivity = root.CatPlayActivity?.createHistory?.(doc);
     let loadingStatus = false;
-    // The status report expires on a timer that does not depend on polling, so a
-    // pause, a long cadence or a hidden tab cannot keep an old report on screen.
-    // Remaining life is measured on the device clock (response Date header minus
-    // captured_at) and then counted down locally.
+    // The status report turns stale on a timer that does not depend on polling,
+    // so a pause, a long cadence or a hidden tab cannot pass an old report off as
+    // live. The report stays on screen, labelled. Remaining life is measured on
+    // the device clock (response Date header minus captured_at).
     const maxAge = root.CatPlayStatus?.FRESH_MS ?? 60000;
     const localNow = typeof clocks.now === 'function' ? () => clocks.now() : () => Date.now();
     const timerApi = typeof clocks.setTimeout === 'function' ? clocks : root;
-    const expiryTimer = expiry(localNow, timerApi);
-    let expiresAt = null; // local deadline of the report on screen
-    let generation = 0; // bumped by every new report or clear; stale callbacks do nothing
+    // Feed every status consumer. Identifiers and the activity recorder only
+    // ever see a current snapshot.
+    function share(snapshot, stale) {
+      lastSnapshot = snapshot;
+      statusStale = stale;
+      guide();
+      if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc, stale);
+      root.CatPlayDeepToolsSession?.status(snapshot, stale);
+      root.CatPlayAudioNegotiationSession?.status(snapshot, stale);
+      root.CatPlayPhoneIdentifiersSession?.status(stale ? null : snapshot);
+      if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc, stale);
+    }
+    const held = holder(localNow, timerApi, maxAge, (stale, first) => {
+      flag(doc.getElementById('report'), stale);
+      if (stale === null) return;
+      if (first) {
+        share(lastSnapshot, true);
+        if (recordActivity) recordActivity(null);
+        doc.getElementById('freshness').textContent = 'Stale';
+      }
+      doc.getElementById('age').textContent = stale.slice(0, stale.indexOf(')') + 1);
+      doc.getElementById('statusBadge').textContent = 'Status stale';
+      statusMsg.textContent = stale;
+    });
     function clearStatus(label, message) {
-      generation++;
-      expiresAt = null;
-      expiryTimer.cancel();
+      held.reset();
       doc.getElementById('report').hidden = true;
-      lastSnapshot = null; guide();
-      if (root.CatPlayOverview?.render) root.CatPlayOverview.render(null, doc);
-      root.CatPlayDeepToolsSession?.status(null);
-      root.CatPlayAudioNegotiationSession?.status(null);
-      root.CatPlayPhoneIdentifiersSession?.status(null);
-      if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(null, doc);
+      share(null, false);
       if (recordActivity) recordActivity(null);
       doc.getElementById('statusBadge').textContent = label;
       statusMsg.textContent = message;
-    }
-    const expireStatus = () => clearStatus('Status stale', 'Live status unavailable. The observation is stale. Refresh to retry.');
-    function armExpiry(capturedAt, deviceNow) {
-      const seen = generation;
-      const remaining = Math.max(0, Math.min(maxAge, maxAge - (deviceNow - capturedAt)));
-      expiresAt = localNow() + remaining;
-      expiryTimer.schedule(capturedAt, () => { if (seen === generation) expireStatus(); }, maxAge, deviceNow);
     }
     async function loadStatus() {
       if (loadingStatus) return;
@@ -370,30 +378,26 @@
         const { raw, now } = await fetcher('/api/v1/status', 'GET', undefined, MAX_STATUS_JSON);
         const snapshot = statusApi.validateSnapshot(raw);
         const capturedAt = Date.parse(snapshot.captured_at);
-        requireFresh(capturedAt, now, maxAge);
-        generation++;
+        requireFresh(capturedAt, now, Infinity);
+        remember('status', raw, capturedAt, now, localNow());
         statusApi.render(snapshot, doc, now);
-        lastSnapshot = snapshot; guide();
-        if (root.CatPlayOverview?.render) root.CatPlayOverview.render(snapshot, doc);
-        root.CatPlayDeepToolsSession?.status(snapshot);
-        root.CatPlayAudioNegotiationSession?.status(snapshot);
-        root.CatPlayPhoneIdentifiersSession?.status(snapshot);
-        if (root.CatPlayDeviceFeatures?.status) root.CatPlayDeviceFeatures.status(snapshot, doc);
-        if (recordActivity) recordActivity(snapshot);
-        armExpiry(capturedAt, now);
+        const current = now - capturedAt <= maxAge;
+        share(snapshot, !current);
+        if (recordActivity && current) recordActivity(snapshot);
         statusMsg.textContent = 'Connected to status service';
+        held.live(capturedAt, now);
       } catch (error) {
-        clearStatus(
-          error?.freshness === 'stale' ? 'Status stale' : 'Status unavailable',
-          unavailable('Live status', error, 'The device has no current status snapshot. Refresh to retry.'),
-        );
+        const message = unavailable('Live status', error, 'The device has no current status snapshot. Refresh to retry.');
+        if (error?.httpStatus === 403 || !held.mark(message)) {
+          clearStatus(error?.freshness === 'stale' ? 'Status stale' : 'Status unavailable', message);
+        }
       } finally { loadingStatus = false; }
     }
-    // A hidden tab may delay timers. On return, expire a report that outlived its
+    // A hidden tab may delay timers. On return, mark a report that outlived its
     // deadline, then refresh unless the user paused auto refresh.
     if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', () => {
       if (doc.hidden === true) return;
-      if (expiresAt !== null && localNow() >= expiresAt) expireStatus();
+      held.check();
       if (!(prefs && prefs.isPaused())) void loadStatus();
     });
     filterInput.addEventListener('input', applyFilter);
@@ -436,7 +440,7 @@
     }
     schedule();
     const unsubscribe = prefs ? prefs.onChange(schedule) : () => {};
-    return { loadSettings, loadStatus, save, stop: () => { expiryTimer.cancel(); unsubscribe(); if (timer !== null) clocks.clearInterval(timer); timer = null; } };
+    return { loadSettings, loadStatus, save, stop: () => { held.reset(); unsubscribe(); if (timer !== null) clocks.clearInterval(timer); timer = null; } };
   }
   const api = { validateProps, checkValue, endpoint, makeControl, renderProps, init };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

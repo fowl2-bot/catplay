@@ -6,6 +6,9 @@ const path = require('node:path');
 const { makeReport, init } = require('./support.js');
 const status = require('./viewer.js');
 const diagnostics = require('./diagnostics.js');
+const shared = require('./device-response.js');
+// Page memory must not leak between tests.
+test.beforeEach(() => shared.forget());
 const valid = () => {
   const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'),'utf8'));
   data.captured_at = '2026-11-23T08:00:00Z';
@@ -24,7 +27,7 @@ test('redacted support report excludes board identifiers, firmware revisions and
   const raw = JSON.stringify(report);
   assert.doesNotMatch(raw, /SERIAL_|SAFE_VERSION_SECRET|board_id|revisions|raw_log|password|SECRET/i);
 });
-test('invalid or stale input never gets copied into export', () => {
+test('invalid or future input never gets copied; stale input is labelled', () => {
   const raw = JSON.parse(valid());
   raw.private_note = 'PASSWORD-DO-NOT-SHARE';
   let report = makeReport({ status: JSON.stringify(raw), system: 'broken', headunit: '{"secret":"token"}' }, now, apis);
@@ -34,6 +37,12 @@ test('invalid or stale input never gets copied into export', () => {
   assert.doesNotMatch(JSON.stringify(report), /PASSWORD|token/);
   raw.captured_at = '2026-01-01T00:00:00Z';
   delete raw.private_note;
+  report = makeReport({ status: JSON.stringify(raw), system: null, headunit: null }, now, apis);
+  assert.equal(report.status.engine, 'available');
+  assert.equal(report.freshness.status.stale, true);
+  assert.equal(report.freshness.status.observed_at, '2026-01-01T00:00:00Z');
+  shared.forget();
+  raw.captured_at = '2026-11-24T00:00:00Z';
   report = makeReport({ status: JSON.stringify(raw), system: null, headunit: null }, now, apis);
   assert.equal(report.status, null);
 });
@@ -231,9 +240,10 @@ test('unavailable or invalid audio negotiation is null and the rest of the expor
     'invalid JSON': ok('{"schema_version":1,'),
     'oversized': ok(JSON.stringify(negotiation()) + ' '.repeat(8192)),
     'unknown field': ok(JSON.stringify({ ...negotiation(), private_note: 'SECRET' })),
-    'stale': ok(JSON.stringify({ ...negotiation(), sampled_at: '2026-11-23T07:00:00Z' })),
+    'future': ok(JSON.stringify({ ...negotiation(), sampled_at: '2026-11-23T09:00:00Z' })),
   };
   for (const [name, reply] of Object.entries(replies)) {
+    shared.forget();
     const report = await exportWith(reply);
     assert.equal(report.audio_negotiation, null, name);
     assert.equal(report.status.engine, 'available', name);
@@ -244,4 +254,84 @@ test('unavailable or invalid audio negotiation is null and the rest of the expor
 test('support export adds no browser storage or HTML sinks', () => {
   const source = fs.readFileSync(path.join(__dirname, 'support.js'), 'utf8');
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|document\.cookie|innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
+
+const headunitPayload = (observedAt) => JSON.stringify({
+  schema_version: 1, car_observed_at: observedAt,
+  displays: [{ width_px: 1920, height_px: 720, max_fps: 60, input: {
+    knob: true, low_fidelity_touch: false, high_fidelity_touch: true,
+    touchpad: false, primary_input_device: 'touch_screen' } }],
+  displays_truncated: false, hid_devices_count: 2, hid_devices_truncated: false,
+  car_enabled: { alt_screen: true, hevc: true, view_areas: true,
+    corner_masks: false, vehicle_state_protocol: false, session_management: false },
+  phone_negotiated: null,
+});
+const exported = (headunit, at = now, generatedAt = at) =>
+  makeReport({ status: null, system: null, headunit }, at, apis, generatedAt).headunit;
+
+test('head-unit capabilities older than 60 s stay in the export, labelled stale', () => {
+  const edge = exported(headunitPayload('2026-11-23T07:59:05Z'));
+  assert.equal(edge.observed_age_ms, 60000);
+  assert.equal(edge.stale, false);
+  const old = exported(headunitPayload('2026-11-23T07:00:05Z'));
+  assert.equal(old.observed_age_ms, 3600000);
+  assert.equal(old.stale, true);
+  assert.equal(old.source, 'current_response');
+  assert.equal(old.observed_at, '2026-11-23T07:00:05Z');
+  assert.equal(old.displays[0].width_px, 1920);
+  assert.equal(old.car_enabled.hevc, true);
+  assert.equal(old.displays_truncated, false);
+  assert.equal(old.hid_devices_truncated, false);
+});
+
+test('future-dated head-unit observations are neither exported nor retained', () => {
+  assert.equal(exported(headunitPayload('2026-11-23T09:00:00Z')), null);
+  assert.equal(exported(null), null);
+});
+
+test('the last valid observation is retained when the endpoint is gone or invalid', () => {
+  assert.equal(exported(headunitPayload('2026-11-23T08:00:00Z')).stale, false);
+  for (const reply of [null, '{"uuid":"PRIVATE"}']) {
+    const kept = exported(reply, now + 10000);
+    assert.equal(kept.source, 'page_memory');
+    assert.equal(kept.stale, true, 'a retained snapshot is never current');
+    assert.equal(kept.observed_age_ms, 15000);
+    assert.equal(kept.displays[0].height_px, 720);
+    assert.doesNotMatch(JSON.stringify(kept), /PRIVATE|uuid/);
+  }
+});
+
+test('retained age does not compare a 1970 device clock with the browser clock', () => {
+  shared.remember('headunit', headunitPayload('1970-01-01T00:00:00Z'), 0, 2000, now);
+  const kept = exported(null, now + 90000);
+  assert.equal(kept.observed_age_ms, 92000);
+  assert.equal(kept.stale, true);
+});
+
+test('every timestamped section is exported at any age and retained when its endpoint stops', () => {
+  const deepTools = require('./deep-tools.js');
+  const deviceFeatures = require('./device-features.js');
+  const all = { status, diagnostics, deepTools, deviceFeatures };
+  const at = '2026-11-23T07:00:05Z';
+  const raw = {
+    status: JSON.stringify({ ...JSON.parse(valid()), captured_at: at }),
+    usb: JSON.stringify({ schema_version: 1, sampled_at: at, role: 'device', enumeration: 'configured',
+      speed: 'high', vbus_present: true, advertised_ma: 500, resets: 0, disconnects: 0, protocol_errors: 0, last_failure: 'none' }),
+    wifi: JSON.stringify({ schema_version: 1, sampled_at: at, state: 'connected', mode: 'ap', channel: 36,
+      frequency_mhz: 5180, signal_dbm: null, client_count: 1, tx_retries: 0, disconnects: 0 }),
+    logs: JSON.stringify({ schema_version: 1, sampled_at: at,
+      catplay: { truncated: false, lines: ['ready'] }, dmesg: { truncated: false, lines: [] } }),
+  };
+  const first = makeReport(raw, now, all);
+  const later = makeReport({}, now + 1000, all);
+  for (const key of Object.keys(raw)) {
+    assert.ok(first[key], key);
+    assert.equal(first.freshness[key].stale, true, key);
+    assert.equal(first.freshness[key].source, 'current_response', key);
+    assert.deepEqual(later[key], first[key], key);
+    assert.equal(later.freshness[key].source, 'page_memory', key);
+    assert.equal(later.freshness[key].observed_age_ms, 3601000, key);
+  }
+  // Opting a section out also withholds the remembered copy.
+  assert.equal(makeReport({}, now, all, now, ['logs']).logs, null);
 });

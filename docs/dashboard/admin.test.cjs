@@ -161,7 +161,7 @@ test('live admin uses same-origin GETs and PUT; status endpoint is optional', as
   session.stop();
 });
 
-test('unavailable status immediately hides old green state; existing /props can still work', async () => {
+test('unavailable status keeps the last report marked stale; existing /props can still work', async () => {
   const doc = document();
   const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-status-v1.json'), 'utf8'));
   fixture.captured_at = new Date().toISOString();
@@ -172,8 +172,10 @@ test('unavailable status immediately hides old green state; existing /props can 
   assert.equal(doc.getElementById('report').hidden, false);
   works = false;
   await session.loadStatus();
-  assert.equal(doc.getElementById('report').hidden, true);
-  assert.match(doc.getElementById('statusMessage').textContent, /unavailable/);
+  assert.equal(doc.getElementById('report').hidden, false);
+  assert.equal(doc.getElementById('statusBadge').textContent, 'Status stale');
+  assert.equal(doc.getElementById('freshness').textContent, 'Stale');
+  assert.match(doc.getElementById('statusMessage').textContent, /^Stale \(last seen \d+s ago\).*unavailable/);
   assert.match(doc.getElementById('settings').children[0].textContent, /No properties/);
   session.stop();
 });
@@ -476,7 +478,7 @@ function expiryHarness(ageMs = 0) {
 }
 const advance = (state, ms) => { state.now += ms; for (const [id, job] of state.jobs) if (job.at <= state.now) { state.jobs.delete(id); job.fn(); } };
 
-test('report expires on a device-relative timer without any further poll', async () => {
+test('report turns stale on a device-relative timer without any further poll', async () => {
   const { doc, state, session } = expiryHarness();
   await flush();
   assert.equal(doc.getElementById('report').hidden, false);
@@ -484,9 +486,11 @@ test('report expires on a device-relative timer without any further poll', async
   advance(state, 59000);
   assert.equal(doc.getElementById('report').hidden, false, 'still fresh before the limit');
   advance(state, 1500);
-  assert.equal(doc.getElementById('report').hidden, true);
+  assert.equal(doc.getElementById('report').hidden, false, 'last report is kept');
   assert.equal(doc.getElementById('statusBadge').textContent, 'Status stale');
-  assert.match(doc.getElementById('statusMessage').textContent, /stale/);
+  assert.match(doc.getElementById('statusMessage').textContent, /Stale \(last seen 60s ago\)/);
+  advance(state, 120000);
+  assert.match(doc.getElementById('statusMessage').textContent, /Stale \(last seen [23]m ago\)/, 'age label advances');
   assert.equal(state.calls, calls, 'expiry itself makes no request');
   session.stop();
 });
@@ -498,11 +502,11 @@ test('expiry counts from the device capture time, not from receipt', async () =>
   advance(state, 9000);
   assert.equal(doc.getElementById('report').hidden, false);
   advance(state, 1100);
-  assert.equal(doc.getElementById('report').hidden, true);
+  assert.equal(doc.getElementById('statusBadge').textContent, 'Status stale');
   session.stop();
 });
 
-test('a newer report supersedes the old timer and a failure clears at once', async () => {
+test('a newer report supersedes the old timer and a failure marks it stale at once', async () => {
   const { doc, state, session } = expiryHarness();
   await flush();
   advance(state, 40000);
@@ -513,13 +517,13 @@ test('a newer report supersedes the old timer and a failure clears at once', asy
   assert.equal(doc.getElementById('report').hidden, false);
   state.statusOk = false;
   await session.loadStatus();
-  assert.equal(doc.getElementById('report').hidden, true);
-  assert.equal(state.jobs.size, 0, 'failure cancels the timer');
-  assert.equal(doc.getElementById('statusBadge').textContent, 'Status unavailable');
+  assert.equal(doc.getElementById('report').hidden, false);
+  assert.equal(state.jobs.size, 1, 'only the age-label timer remains');
+  assert.equal(doc.getElementById('statusBadge').textContent, 'Status stale');
   session.stop();
 });
 
-test('returning to a visible tab expires an overdue report even if the timer was throttled', async () => {
+test('returning to a visible tab marks an overdue report even if the timer was throttled', async () => {
   const { doc, listeners, state, session } = expiryHarness();
   await flush();
   doc.hidden = true;
@@ -529,7 +533,7 @@ test('returning to a visible tab expires an overdue report even if the timer was
   doc.hidden = false;
   const calls = state.calls;
   listeners.get('visibilitychange')();
-  assert.equal(doc.getElementById('report').hidden, true, 'overdue report removed immediately');
+  assert.match(doc.getElementById('statusMessage').textContent, /Stale \(last seen 2m ago\)/, 'overdue report marked immediately');
   await flush();
   assert.equal(state.calls, calls + 1, 'refresh is attempted when not paused');
   session.stop();
