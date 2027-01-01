@@ -15,6 +15,8 @@ mod iap2;
 #[cfg(target_os = "linux")]
 mod kernel;
 #[cfg(target_os = "linux")]
+mod metrics;
+#[cfg(target_os = "linux")]
 mod rfcomm_helper;
 
 #[cfg(target_os = "linux")]
@@ -33,6 +35,8 @@ pub use hci_mgmt::*;
 pub use hci_socket::*;
 #[cfg(target_os = "linux")]
 pub use iap2::*;
+#[cfg(target_os = "linux")]
+pub use metrics::*;
 #[cfg(target_os = "linux")]
 pub use rfcomm_helper::*;
 
