@@ -1,5 +1,6 @@
 use super::native_dashboard::{
     controller::{SESSION_MENU_RETURN, SessionButton, SessionMenuView, SessionView},
+    phones::PhonesView,
     presentation::{Tone, View},
 };
 use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderOp, TextAlign, UiRect, Unit};
@@ -46,6 +47,8 @@ pub enum UiState {
     NativeSessionHome(SessionView),
     /// Native dashboard opened from the session home; idle-only actions are absent.
     NativeSessionDashboard(SessionMenuView),
+    /// Phone picker, reachable idle and in a session.
+    NativePhones(PhonesView),
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
     /// Fallback prompt. `car_confirms` is true only when a key press on the car can accept.
@@ -74,6 +77,9 @@ impl UiState {
         if let Self::NativeSessionDashboard(menu) = self {
             return dashboard_ops_inner(&menu.view, Some(menu.back_focus), width, height, dpi);
         }
+        if let Self::NativePhones(view) = self {
+            return phone_picker_ops(view, width, height, dpi);
+        }
         if let Self::NativePairing { device, pin, .. } = self {
             return native_pairing_ops(device, *pin, width, height, dpi);
         }
@@ -88,6 +94,7 @@ impl UiState {
             UiState::NativeDashboard(_)
             | UiState::NativeSessionHome(_)
             | UiState::NativeSessionDashboard(_)
+            | UiState::NativePhones(_)
             | UiState::NativePairing { .. }
             | UiState::NativePairingSetup { .. }
             | UiState::Pairing { .. } => {
@@ -148,6 +155,7 @@ impl std::fmt::Debug for UiState {
             Self::NativePairingSetup { .. } => f.write_str("NativePairingSetup"),
             Self::NativeSessionHome(view) => f.debug_tuple("NativeSessionHome").field(&view.focus).finish(),
             Self::NativeSessionDashboard(menu) => f.debug_tuple("NativeSessionDashboard").field(menu).finish(),
+            Self::NativePhones(view) => f.debug_tuple("NativePhones").field(view).finish(),
         }
     }
 }
@@ -189,103 +197,7 @@ fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, heig
             // The idle footer hint is replaced by the return button below.
             continue;
         }
-        let Some((x, y, w, h)) = geometry.pixels(line.bounds) else {
-            continue;
-        };
-        let rect = DirtyRect { x, y, w, h };
-        let pad = (w / 25).max(1);
-        let focused = line.tone == Tone::Focus;
-        let card = matches!(line.tone, Tone::Normal | Tone::Focus);
-        if card {
-            ops.push(RenderOp::FillRect {
-                rect,
-                rgba: if focused { 0x214B4BFF } else { CARD_COLOR },
-            });
-            if focused {
-                ops.push(RenderOp::FillRect {
-                    rect: DirtyRect {
-                        x,
-                        y,
-                        w: (w / 90).max(2),
-                        h,
-                    },
-                    rgba: 0x80E3D5FF,
-                });
-            }
-        }
-        let color = match line.tone {
-            Tone::Title | Tone::Focus => 0xF5F8FCFF,
-            Tone::Normal => 0xE0E7EFFF,
-            Tone::Muted => 0xA6B3C2FF,
-        };
-        let content = DirtyRect {
-            x: x + pad,
-            y,
-            w: w.saturating_sub(2 * pad),
-            h,
-        };
-        if line.tone == Tone::Title {
-            // Compact logo badge at the right end of the header; the title keeps the rest.
-            let side = h.min(w / 4);
-            ops.push(logo_op(DirtyRect {
-                x: x + w - side,
-                y: y + (h - side) / 2,
-                w: side,
-                h: side,
-            }));
-            push_text(
-                &mut ops,
-                line.label,
-                DirtyRect {
-                    w: content.w.saturating_sub(side),
-                    ..content
-                },
-                dpi,
-                color,
-                type_scale.title,
-                TextAlign::Left,
-            );
-        } else if line.value.is_empty() {
-            push_text(
-                &mut ops,
-                line.label,
-                content,
-                dpi,
-                color,
-                if line.tone == Tone::Muted {
-                    type_scale.caption
-                } else {
-                    type_scale.label
-                },
-                TextAlign::Left,
-            );
-        } else {
-            // Separate label and value columns; no string concatenation or overlap.
-            let label_w = content.w * 55 / 100;
-            let gap = content.w / 25;
-            push_text(
-                &mut ops,
-                line.label,
-                DirtyRect { w: label_w, ..content },
-                dpi,
-                color,
-                type_scale.label,
-                TextAlign::Left,
-            );
-            push_text(
-                &mut ops,
-                line.value,
-                DirtyRect {
-                    x: content.x + label_w + gap,
-                    w: content.w - label_w - gap,
-                    ..content
-                },
-                dpi,
-                if focused { 0xB5F5ECFF } else { 0xA6B3C2FF },
-                type_scale.secondary,
-                TextAlign::Right,
-            );
-        }
+        draw_line(&mut ops, &geometry, line.bounds, line.label, line.value, line.tone, dpi, &type_scale);
     }
     if let Some(focused) = session_back
         && view.page == super::native_dashboard::menu::Page::Home
@@ -295,6 +207,139 @@ fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, heig
     // The logo stays cached: releasing it would decode the PNG on every focus move.
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
+}
+
+/// The phone picker. Names come from the paired phones, so this state is never
+/// logged except through the redacted `PhonesView` Debug.
+fn phone_picker_ops(view: &PhonesView, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    use super::native_dashboard::layout::Geometry;
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ops;
+    };
+    let Some(geometry) = Geometry::new(w, h, 0, 0, w, h) else {
+        return ops;
+    };
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return ops;
+    }
+    ops.extend_from_slice(&ASSET_OPS);
+    let type_scale = TypeScale::new(width, height);
+    for line in &view.lines {
+        draw_line(&mut ops, &geometry, line.bounds, &line.label, &line.value, line.tone, dpi, &type_scale);
+    }
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(
+    ops: &mut Vec<RenderOp>,
+    geometry: &super::native_dashboard::layout::Geometry,
+    bounds: super::native_dashboard::layout::Rect,
+    label: &str,
+    value: &str,
+    tone: Tone,
+    dpi: f32,
+    type_scale: &TypeScale,
+) {
+    let Some((x, y, w, h)) = geometry.pixels(bounds) else {
+        return;
+    };
+    let rect = DirtyRect { x, y, w, h };
+    let pad = (w / 25).max(1);
+    let focused = tone == Tone::Focus;
+    let card = matches!(tone, Tone::Normal | Tone::Focus);
+    if card {
+        ops.push(RenderOp::FillRect {
+            rect,
+            rgba: if focused { 0x214B4BFF } else { CARD_COLOR },
+        });
+        if focused {
+            ops.push(RenderOp::FillRect {
+                rect: DirtyRect {
+                    x,
+                    y,
+                    w: (w / 90).max(2),
+                    h,
+                },
+                rgba: 0x80E3D5FF,
+            });
+        }
+    }
+    let color = match tone {
+        Tone::Title | Tone::Focus => 0xF5F8FCFF,
+        Tone::Normal => 0xE0E7EFFF,
+        Tone::Muted => 0xA6B3C2FF,
+    };
+    let content = DirtyRect {
+        x: x + pad,
+        y,
+        w: w.saturating_sub(2 * pad),
+        h,
+    };
+    if tone == Tone::Title {
+        // Compact logo badge at the right end of the header; the title keeps the rest.
+        let side = h.min(w / 4);
+        ops.push(logo_op(DirtyRect {
+            x: x + w - side,
+            y: y + (h - side) / 2,
+            w: side,
+            h: side,
+        }));
+        push_text(
+            ops,
+            label,
+            DirtyRect {
+                w: content.w.saturating_sub(side),
+                ..content
+            },
+            dpi,
+            color,
+            type_scale.title,
+            TextAlign::Left,
+        );
+    } else if value.is_empty() {
+        push_text(
+            ops,
+            label,
+            content,
+            dpi,
+            color,
+            if tone == Tone::Muted {
+                type_scale.caption
+            } else {
+                type_scale.label
+            },
+            TextAlign::Left,
+        );
+    } else {
+        // Separate label and value columns; no string concatenation or overlap.
+        let label_w = content.w * 55 / 100;
+        let gap = content.w / 25;
+        push_text(
+            ops,
+            label,
+            DirtyRect { w: label_w, ..content },
+            dpi,
+            color,
+            type_scale.label,
+            TextAlign::Left,
+        );
+        push_text(
+            ops,
+            value,
+            DirtyRect {
+                x: content.x + label_w + gap,
+                w: content.w - label_w - gap,
+                ..content
+            },
+            dpi,
+            if focused { 0xB5F5ECFF } else { 0xA6B3C2FF },
+            type_scale.secondary,
+            TextAlign::Right,
+        );
+    }
 }
 
 /// Font sizes in pixels, shared by the dashboard and pairing screens. They follow
@@ -921,6 +966,7 @@ mod native_dashboard_visual_tests {
             projection: Availability::Unavailable,
             vehicle_data: Availability::Unavailable,
             kernel_pairing_window: Some(true),
+            phones_available: false,
         };
         for (w, h) in SIZES {
             for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {

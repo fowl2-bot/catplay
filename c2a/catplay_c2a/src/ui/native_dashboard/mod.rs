@@ -6,4 +6,5 @@ pub mod menu;
 pub mod render_policy;
 
 pub mod controller;
+pub mod phones;
 pub mod presentation;

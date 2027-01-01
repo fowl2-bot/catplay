@@ -6,6 +6,7 @@ mod homekit_manager;
 mod main_init;
 mod mfi_manager;
 mod phone_control;
+pub mod phone_picker;
 mod prod_gadget;
 pub mod proxy;
 mod ui;

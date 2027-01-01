@@ -430,7 +430,10 @@ impl CarManager {
         if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
             let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
             match dashboard {
-                Ok(dashboard) => overlay.set_dashboard(Some(dashboard)),
+                Ok(dashboard) => {
+                    overlay.set_dashboard(Some(dashboard));
+                    overlay.set_phone_bridge(crate::phone_picker::PhoneBridge::shared());
+                }
                 Err(reason) => warn!("Native dashboard unavailable: {reason:?}; using the waiting screen"),
             }
         }

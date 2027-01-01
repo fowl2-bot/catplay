@@ -3,8 +3,11 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+use macaddr::MacAddr6;
 
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverSink,
@@ -14,25 +17,77 @@ use catplay_carplay::{
 use catplay_carplay_rx_gadget::CarPlayWirelessGadget;
 use log::{info, warn};
 
+use crate::phone_picker::{
+    ActionKind, MAX_PHONES, Notice, PhoneAction, PhoneBridge, PhoneEntry, PhoneId, PhoneList, sanitize_name,
+};
+
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the picker's list is rebuilt while the picker is reachable.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
+/// The list is only kept fresh this long after the car UI last asked for it.
+const WANT_WINDOW: Duration = Duration::from_secs(10);
+/// A switch that has not connected by then is given up.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(45);
+const NOTICE_TTL: Duration = Duration::from_secs(10);
+
+/// A switch to one phone, in progress. The receiver holds the selection in
+/// memory; the configured priority list is never written for it.
+struct SwitchState {
+    target: MacAddr6,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchEnd {
+    Connected,
+    Abandoned,
+    Failed,
+}
 
 pub(crate) struct PhoneControlRunner {
     files: PhoneControlFiles,
     /// Must be the list the receiver itself uses.
     priority: PhonePriorityStore,
     next_poll: Instant,
+    bridge: Arc<PhoneBridge>,
+    bt_name: String,
+    switch: Option<SwitchState>,
+    notice: Option<(Notice, Instant)>,
+    next_snapshot: Instant,
+    /// Tests stand in for BlueZ: `Some(list)` is what it reports.
+    #[cfg(test)]
+    bonded: Option<Option<Vec<catplay_bt::PairedDevice>>>,
+    /// Tests stand in for the receiver's projection check.
+    #[cfg(test)]
+    projecting: Option<bool>,
+}
+
+/// One bonded phone as BlueZ reports it. Never printed.
+struct Bonded {
+    addr: MacAddr6,
+    name: Option<String>,
+    connected: bool,
 }
 
 impl PhoneControlRunner {
-    pub(crate) fn new(persist_dir: &Path) -> Self {
-        Self::with_store(persist_dir, PhonePriorityStore::default())
+    pub(crate) fn new(persist_dir: &Path, bridge: Arc<PhoneBridge>, bt_name: &str) -> Self {
+        Self::with_store(persist_dir, PhonePriorityStore::default(), bridge, bt_name)
     }
 
-    fn with_store(persist_dir: &Path, priority: PhonePriorityStore) -> Self {
+    fn with_store(persist_dir: &Path, priority: PhonePriorityStore, bridge: Arc<PhoneBridge>, bt_name: &str) -> Self {
         Self {
             files: PhoneControlFiles::new(persist_dir),
             priority,
             next_poll: Instant::now(),
+            bridge,
+            bt_name: sanitize_name(bt_name).unwrap_or_default(),
+            switch: None,
+            notice: None,
+            next_snapshot: Instant::now(),
+            #[cfg(test)]
+            bonded: None,
+            #[cfg(test)]
+            projecting: None,
         }
     }
 
@@ -49,8 +104,12 @@ impl PhoneControlRunner {
             return;
         }
         self.next_poll = Instant::now() + POLL_INTERVAL;
+        let mut refresh = false;
         match self.files.poll() {
             Some(Ok(request)) => {
+                // Another controller (the WebUI) decides from here on.
+                self.end_switch(SwitchEnd::Abandoned, gadget.as_deref_mut());
+                refresh = true;
                 let result = self.execute(request.command, gadget.as_deref_mut()).await;
                 info!("Phone control request {}: {:?}", request.id, result);
                 self.files.complete(Some(&request.id), result);
@@ -62,9 +121,222 @@ impl PhoneControlRunner {
             }
             None => {}
         }
+        if let Some(action) = self.bridge.take_action() {
+            self.run_action(action, gadget.as_deref_mut()).await;
+            refresh = true;
+        }
+        self.advance_switch(gadget.as_deref_mut()).await;
+        if self.notice.is_some_and(|(_, at)| at.elapsed() >= NOTICE_TTL) {
+            self.notice = None;
+            refresh = true;
+        }
+        let wanted = self.bridge.wanted_within(WANT_WINDOW);
+        if refresh || (wanted && Instant::now() >= self.next_snapshot) {
+            self.next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
+            self.publish_list(gadget.as_deref_mut()).await;
+        }
         let status = self.status(gadget.as_deref());
         if let Err(err) = self.files.publish(status) {
             warn!("Failed to write phone control status: {err}");
+        }
+    }
+
+    async fn bonded(&self, adapter: &str) -> Option<Vec<Bonded>> {
+        #[cfg(test)]
+        if let Some(fixed) = self.bonded.as_ref() {
+            return fixed.as_ref().map(|list| {
+                list.iter()
+                    .map(|d| Bonded {
+                        addr: d.addr,
+                        name: d.name.clone(),
+                        connected: d.connected,
+                    })
+                    .collect()
+            });
+        }
+        #[cfg(target_os = "linux")]
+        match catplay_bt::paired_devices(adapter).await {
+            Ok(list) => {
+                return list.map(|list| {
+                    list.into_iter()
+                        .map(|d| Bonded {
+                            addr: d.addr,
+                            name: d.name,
+                            connected: d.connected,
+                        })
+                        .collect()
+                });
+            }
+            Err(err) => warn!("Listing paired phones failed: {}", err.kind()),
+        }
+        let _ = adapter;
+        None
+    }
+
+    /// Rebuilds and publishes the picker's list. Returns its generation.
+    async fn publish_list<T: AirPlayReceiverSink>(&mut self, gadget: Option<&mut CarPlayWirelessGadget<T>>) -> Option<(u64, PhoneList)> {
+        let gadget = gadget?;
+        let adapter = gadget.bluetooth_adapter().to_owned();
+        let bonded = self.bonded(&adapter).await;
+        let bonds_unavailable = bonded.is_none();
+        // Only the bond database says which phones are paired. The priority
+        // list only orders them: it can name phones whose bond is gone, so
+        // without the database nothing is listed at all.
+        let bonded = bonded.unwrap_or_default();
+        let priority = self.priority.load().unwrap_or_default();
+        let mut order: Vec<MacAddr6> = priority
+            .iter()
+            .copied()
+            .filter(|mac| bonded.iter().any(|d| d.addr == *mac))
+            .collect();
+        for device in &bonded {
+            if !order.contains(&device.addr) {
+                order.push(device.addr);
+            }
+        }
+        order.truncate(MAX_PHONES);
+        let entries: Vec<PhoneEntry> = order
+            .iter()
+            .filter_map(|mac| bonded.iter().find(|d| d.addr == *mac))
+            .map(|device| PhoneEntry {
+                id: PhoneId(device.addr),
+                name: device.name.as_deref().and_then(sanitize_name),
+                connected: device.connected,
+            })
+            .collect();
+        let listed = |mac: MacAddr6| entries.iter().any(|e| e.id.0 == mac);
+        let active = gadget.active_phone();
+        let list = PhoneList {
+            active: active.filter(|mac| listed(*mac)).map(PhoneId),
+            linked: active.is_some(),
+            held: gadget.is_user_disconnected(),
+            switching: self.switch.as_ref().map(|sw| PhoneId(sw.target)).filter(|id| listed(id.0)),
+            notice: self.notice.map(|(notice, _)| notice),
+            bt_name: self.bt_name.clone(),
+            bonds_unavailable,
+            entries,
+        };
+        let generation = self.bridge.publish(list.clone());
+        Some((generation, list))
+    }
+
+    /// Runs one picker action, but only against a list rebuilt right now: an
+    /// action chosen on an older screen is dropped.
+    async fn run_action<T: AirPlayReceiverSink>(&mut self, action: PhoneAction, mut gadget: Option<&mut CarPlayWirelessGadget<T>>) {
+        let fresh = self.publish_list(gadget.as_deref_mut()).await;
+        let Some((generation, list)) = fresh else {
+            self.set_notice(Notice::ActionFailed);
+            return;
+        };
+        if generation != action.generation || !Self::still_offered(&action, &list) {
+            self.set_notice(Notice::Stale);
+            return;
+        }
+        let result = match (action.kind, action.id) {
+            (ActionKind::Switch, _) if self.switch.is_some() => Err(PhoneControlError::Failed),
+            (ActionKind::Switch, Some(PhoneId(mac))) => self.start_switch(mac, gadget.as_deref_mut()).await,
+            (ActionKind::Resume, _) => self.execute(PhoneCommand::Resume, gadget.as_deref_mut()).await,
+            (ActionKind::Disconnect, _) => {
+                self.end_switch(SwitchEnd::Abandoned, gadget.as_deref_mut());
+                self.execute(PhoneCommand::Disconnect, gadget.as_deref_mut()).await
+            }
+            (ActionKind::Forget, Some(PhoneId(mac))) => {
+                self.end_switch(SwitchEnd::Abandoned, gadget.as_deref_mut());
+                self.execute(PhoneCommand::Forget(mac), gadget.as_deref_mut()).await
+            }
+            // `still_offered` rejects these.
+            (ActionKind::Switch | ActionKind::Forget, None) => Err(PhoneControlError::Failed),
+        };
+        info!("Phone picker action {:?}: {:?}", action.kind, result);
+        match (result, action.kind) {
+            (Ok(()), _) => {}
+            (Err(_), ActionKind::Switch) => self.set_notice(Notice::SwitchFailed),
+            (Err(_), _) => self.set_notice(Notice::ActionFailed),
+        }
+    }
+
+    /// Whether the fresh list still offers the action. A switch or forget
+    /// needs a paired phone that is listed now; a resume needs the hold; a
+    /// disconnect needs no hold and either the listed phone or, with no
+    /// listing, some linked phone.
+    fn still_offered(action: &PhoneAction, list: &PhoneList) -> bool {
+        let listed = action.id.is_some_and(|id| list.entries.iter().any(|e| e.id == id));
+        match action.kind {
+            ActionKind::Switch | ActionKind::Forget => listed,
+            ActionKind::Resume => list.held && (listed || action.id.is_none()),
+            ActionKind::Disconnect => !list.held && (listed || (action.id.is_none() && list.linked)),
+        }
+    }
+
+    fn set_notice(&mut self, notice: Notice) {
+        self.notice = Some((notice, Instant::now()));
+    }
+
+    /// Moves to one phone once: the receiver is told to page and invite only
+    /// that phone, the current one is disconnected and connections resume.
+    /// Nothing is written to the priority list, so a power loss mid-switch
+    /// leaves the configured order as it was.
+    async fn start_switch<T: AirPlayReceiverSink>(
+        &mut self,
+        target: MacAddr6,
+        gadget: Option<&mut CarPlayWirelessGadget<T>>,
+    ) -> Result<(), PhoneControlError> {
+        let Some(gadget) = gadget else {
+            return Err(PhoneControlError::NoReceiver);
+        };
+        gadget.select_phone_once(target);
+        if let Err(err) = self.execute(PhoneCommand::Disconnect, Some(&mut *gadget)).await {
+            gadget.clear_phone_selection();
+            return Err(err);
+        }
+        gadget.resume_phone_connections();
+        self.switch = Some(SwitchState {
+            target,
+            deadline: Instant::now() + SWITCH_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    /// Ends the switch once the selected phone projects. A Bluetooth link to it
+    /// is not enough: the session must be its own.
+    async fn advance_switch<T: AirPlayReceiverSink>(&mut self, mut gadget: Option<&mut CarPlayWirelessGadget<T>>) {
+        let Some(target) = self.switch.as_ref().map(|sw| sw.target) else {
+            return;
+        };
+        let Some(rx) = gadget.as_deref_mut() else {
+            self.end_switch(SwitchEnd::Abandoned, None::<&mut CarPlayWirelessGadget<T>>);
+            return;
+        };
+        // A recreated receiver or a forget dropped the selection.
+        if rx.selected_phone() != Some(target) {
+            self.end_switch(SwitchEnd::Abandoned, gadget);
+            return;
+        }
+        #[cfg(test)]
+        let projecting = self.projecting.unwrap_or_else(|| rx.selected_phone_projecting());
+        #[cfg(not(test))]
+        let projecting = rx.selected_phone_projecting();
+        let timed_out = self.switch.as_ref().is_some_and(|sw| Instant::now() >= sw.deadline);
+        if projecting {
+            self.end_switch(SwitchEnd::Connected, gadget);
+        } else if timed_out {
+            self.end_switch(SwitchEnd::Failed, gadget);
+        }
+    }
+
+    /// Drops the receiver's one-time selection, so paging follows the
+    /// configured order again.
+    fn end_switch<T: AirPlayReceiverSink>(&mut self, end: SwitchEnd, gadget: Option<&mut CarPlayWirelessGadget<T>>) {
+        let Some(sw) = self.switch.take() else {
+            return;
+        };
+        if let Some(gadget) = gadget
+            && gadget.selected_phone() == Some(sw.target)
+        {
+            gadget.clear_phone_selection();
+        }
+        if end == SwitchEnd::Failed {
+            self.set_notice(Notice::SwitchFailed);
         }
     }
 
@@ -160,7 +432,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("catplay-phone-control-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store = PhonePriorityStore::new(dir.join("phone_priority.txt"));
-        let mut runner = PhoneControlRunner::with_store(&dir, store.clone());
+        let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), PhoneBridge::new(), "CatPlay");
         let mut rx = gadget();
         let disconnect = "v1\nid=1\ncommand=disconnect_phone\n";
 
@@ -205,5 +477,439 @@ mod tests {
             status("7", "error", "unknown_command", 0, 2)
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- phone picker authority ----
+
+    use catplay_bt::PairedDevice;
+    use catplay_carplay::phone_priority::PhonePriorityStore as Store;
+
+    fn mac(last: u8) -> MacAddr6 {
+        MacAddr6::new(2, 0x11, 0x22, 0x33, 0x44, last)
+    }
+
+    fn bonded(last: u8, connected: bool) -> PairedDevice {
+        PairedDevice {
+            addr: mac(last),
+            name: Some(format!("Phone {last}")),
+            connected,
+        }
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        runner: PhoneControlRunner,
+        store: Store,
+        bridge: Arc<PhoneBridge>,
+        rx: Reconciler<CarPlayWirelessGadget<CarPlayRxSession>>,
+    }
+
+    impl Fixture {
+        fn new(name: &str, priority: &[u8], devices: Vec<PairedDevice>) -> Self {
+            let dir = std::env::temp_dir().join(format!("catplay-picker-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let store = Store::new(dir.join("phone_priority.txt"));
+            let text: Vec<String> = priority.iter().map(|m| mac(*m).to_string()).collect();
+            store.set(&text).unwrap();
+            let bridge = PhoneBridge::new();
+            let mut runner = PhoneControlRunner::with_store(&dir, store.clone(), bridge.clone(), "CatPlay");
+            runner.bonded = Some(Some(devices));
+            bridge.want();
+            Self {
+                dir,
+                runner,
+                store,
+                bridge,
+                rx: gadget(),
+            }
+        }
+
+        async fn tick(&mut self) {
+            self.runner.next_poll = Instant::now();
+            self.runner.next_snapshot = Instant::now();
+            self.bridge.want();
+            self.runner.tick(Some(self.rx.child_mut())).await;
+        }
+
+        fn devices(&mut self, devices: Vec<PairedDevice>) {
+            self.runner.bonded = Some(Some(devices));
+        }
+
+        fn order(&self) -> Vec<MacAddr6> {
+            self.store.load().unwrap()
+        }
+
+        async fn act(&mut self, last: u8, kind: ActionKind, generation: u64) {
+            self.bridge
+                .submit(PhoneAction {
+                    generation,
+                    id: Some(PhoneId(mac(last))),
+                    kind,
+                })
+                .unwrap();
+            self.tick().await;
+        }
+
+        fn snapshot(&self) -> crate::phone_picker::Snapshot {
+            self.bridge.snapshot().expect("published")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn three() -> Vec<PairedDevice> {
+        vec![bonded(1, true), bonded(2, false), bonded(3, false)]
+    }
+
+    #[tokio::test]
+    async fn list_follows_the_priority_order_then_unlisted_bonds() {
+        let mut f = Fixture::new("order", &[2, 9], three());
+        f.tick().await;
+        let list = f.snapshot().list;
+        let ids: Vec<_> = list.entries.iter().map(|e| e.id.0).collect();
+        // 9 is in the priority file but not paired, so it is not offered.
+        assert_eq!(ids, vec![mac(2), mac(1), mac(3)]);
+        assert_eq!(list.entries[0].name.as_deref(), Some("Phone 2"));
+        assert!(list.entries[1].connected);
+        assert_eq!(list.bt_name, "CatPlay");
+        assert!(!list.held);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_published_until_the_picker_asks() {
+        let dir = std::env::temp_dir().join(format!("catplay-picker-idle-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = PhoneBridge::new();
+        let mut runner = PhoneControlRunner::with_store(&dir, Store::new(dir.join("p.txt")), bridge.clone(), "CatPlay");
+        runner.bonded = Some(Some(vec![bonded(1, false)]));
+        let mut rx = gadget();
+        runner.tick(Some(rx.child_mut())).await;
+        assert!(bridge.snapshot().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_and_many_lists_are_bounded() {
+        let mut f = Fixture::new("empty", &[], vec![]);
+        f.tick().await;
+        assert!(f.snapshot().list.entries.is_empty());
+        f.devices((1..=60).map(|i| bonded(i, false)).collect());
+        f.tick().await;
+        assert_eq!(f.snapshot().list.entries.len(), crate::phone_picker::MAX_PHONES);
+        let mut long = bonded(1, false);
+        long.name = Some("x".repeat(300));
+        f.devices(vec![long]);
+        f.tick().await;
+        assert_eq!(f.snapshot().list.entries[0].name.as_ref().unwrap().chars().count(), crate::phone_picker::MAX_NAME_CHARS);
+    }
+
+    #[tokio::test]
+    async fn without_a_bond_database_no_saved_phone_is_offered() {
+        let mut f = Fixture::new("kernel", &[4, 5], vec![]);
+        f.runner.bonded = Some(None);
+        f.tick().await;
+        let snapshot = f.snapshot();
+        assert!(snapshot.list.bonds_unavailable);
+        assert!(snapshot.list.entries.is_empty());
+        assert_eq!(snapshot.list.active, None);
+        let before = f.bytes();
+        // An action naming a saved priority entry is never carried out.
+        for kind in [ActionKind::Switch, ActionKind::Forget, ActionKind::Disconnect] {
+            f.act(4, kind, f.snapshot().generation).await;
+            assert_eq!(f.snapshot().list.notice, Some(Notice::Stale), "{kind:?}");
+            assert_eq!(f.selected(), None);
+            assert!(!f.rx.child_mut().is_user_disconnected());
+        }
+        assert_eq!(f.bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn without_a_bond_database_resume_and_disconnect_stay_reachable() {
+        let mut f = Fixture::new("kernel-hold", &[4], vec![]);
+        f.runner.bonded = Some(None);
+        // Nothing linked: a listless disconnect is not on offer.
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        f.bridge
+            .submit(PhoneAction { generation, id: None, kind: ActionKind::Disconnect })
+            .unwrap();
+        f.tick().await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+
+        // A deliberate disconnect from the WebUI is held; resume is offered.
+        send(&mut f.runner, &f.dir, Some(f.rx.child_mut()), "v1\nid=1\ncommand=disconnect_phone\n").await;
+        f.tick().await;
+        let snapshot = f.snapshot();
+        assert!(snapshot.list.held && snapshot.list.bonds_unavailable);
+        f.bridge
+            .submit(PhoneAction { generation: snapshot.generation, id: None, kind: ActionKind::Resume })
+            .unwrap();
+        f.tick().await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert!(!f.snapshot().list.held);
+    }
+
+    #[tokio::test]
+    async fn a_stale_priority_file_is_never_offered() {
+        // 4 and 5 were forgotten outside CatPlay; only 1 is still bonded.
+        let mut f = Fixture::new("stale-file", &[4, 5, 1], vec![bonded(1, false)]);
+        f.tick().await;
+        let list = f.snapshot().list;
+        assert!(!list.bonds_unavailable);
+        let ids: Vec<_> = list.entries.iter().map(|e| e.id.0).collect();
+        assert_eq!(ids, vec![mac(1)]);
+        f.switch_to(4).await;
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+    }
+
+    impl Fixture {
+        fn bytes(&self) -> Vec<u8> {
+            fs::read(self.store.path()).unwrap()
+        }
+
+        fn selected(&mut self) -> Option<MacAddr6> {
+            self.rx.child_mut().selected_phone()
+        }
+
+        async fn switch_to(&mut self, last: u8) {
+            let generation = self.snapshot().generation;
+            self.act(last, ActionKind::Switch, generation).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_never_writes_the_priority_file() {
+        let mut f = Fixture::new("switch", &[1, 2, 3], three());
+        f.tick().await;
+        let before = f.bytes();
+        f.switch_to(3).await;
+        // Disconnected once, connections resumed, only 3 paged and invited.
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.selected(), Some(mac(3)));
+        assert_eq!(f.bytes(), before);
+        assert_eq!(f.snapshot().list.switching, Some(PhoneId(mac(3))));
+        // BlueZ reports 3 connected, but no session of its own yet.
+        f.devices(vec![bonded(1, false), bonded(2, false), bonded(3, true)]);
+        f.tick().await;
+        assert!(f.runner.switch.is_some());
+        assert_eq!(f.bytes(), before);
+        f.runner.projecting = Some(true);
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.snapshot().list.switching, None);
+        assert_eq!(f.bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn a_full_list_keeps_all_sixteen_phones() {
+        let all: Vec<u8> = (1..=16).collect();
+        let mut f = Fixture::new("full", &all, all.iter().map(|i| bonded(*i, *i == 1)).collect());
+        f.tick().await;
+        let before = f.bytes();
+        f.switch_to(16).await;
+        assert_eq!(f.selected(), Some(mac(16)));
+        f.runner.projecting = Some(true);
+        f.tick().await;
+        assert_eq!(f.bytes(), before);
+        assert_eq!(f.order().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_never_projects_is_given_up_and_reported() {
+        let mut f = Fixture::new("failed", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let before = f.bytes();
+        f.switch_to(2).await;
+        // Bluetooth alone never counts.
+        f.devices(vec![bonded(1, false), bonded(2, true)]);
+        f.tick().await;
+        assert!(f.runner.switch.is_some());
+        f.runner.switch.as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.bytes(), before);
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, Some(Notice::SwitchFailed));
+    }
+
+    #[tokio::test]
+    async fn a_failed_disconnect_leaves_no_selection() {
+        let mut f = Fixture::new("nodisc", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let before = f.bytes();
+        let generation = f.snapshot().generation;
+        // No receiver: the switch cannot be done.
+        f.runner.next_poll = Instant::now();
+        f.bridge
+            .submit(PhoneAction {
+                generation,
+                id: Some(PhoneId(mac(2))),
+                kind: ActionKind::Switch,
+            })
+            .unwrap();
+        f.runner.tick::<CarPlayRxSession>(None).await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn a_webui_command_during_a_switch_ends_it() {
+        let mut f = Fixture::new("race", &[1, 2, 3], three());
+        f.tick().await;
+        f.switch_to(3).await;
+        assert!(f.runner.switch.is_some());
+        let request = "v1\nid=1\ncommand=set_phone_priority\nmac=02:11:22:33:44:02\nmac=02:11:22:33:44:01\n";
+        fs::write(f.dir.join(PHONE_CONTROL_FILE_NAME), request).unwrap();
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert_eq!(f.order(), vec![mac(2), mac(1)]);
+        f.runner.projecting = Some(true);
+        f.tick().await;
+        assert_eq!(f.order(), vec![mac(2), mac(1)]);
+    }
+
+    #[tokio::test]
+    async fn web_edits_of_the_file_during_a_switch_are_kept() {
+        let mut f = Fixture::new("edits", &[1, 2, 3], three());
+        f.tick().await;
+        f.switch_to(3).await;
+        // Several edits while the switch runs, each written straight to the file.
+        f.store.set(&[mac(2).to_string()]).unwrap();
+        f.tick().await;
+        f.store.set(&[mac(3).to_string(), mac(1).to_string()]).unwrap();
+        let edited = f.bytes();
+        f.tick().await;
+        assert!(f.runner.switch.is_some());
+        assert_eq!(f.bytes(), edited);
+        f.runner.projecting = Some(true);
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.bytes(), edited);
+        // An edit after the switch is not undone either.
+        f.store.set(&[mac(1).to_string()]).unwrap();
+        f.tick().await;
+        assert_eq!(f.order(), vec![mac(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_second_switch_waits_and_a_disconnect_cancels_the_first() {
+        let mut f = Fixture::new("second", &[1, 2, 3], three());
+        f.tick().await;
+        f.switch_to(2).await;
+        f.switch_to(3).await;
+        assert_eq!(f.selected(), Some(mac(2)));
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, Some(Notice::SwitchFailed));
+        let generation = f.snapshot().generation;
+        f.act(2, ActionKind::Disconnect, generation).await;
+        assert!(f.runner.switch.is_none());
+        assert_eq!(f.selected(), None);
+        assert!(f.rx.child_mut().is_user_disconnected());
+    }
+
+    #[tokio::test]
+    async fn a_lost_selection_ends_the_switch_without_a_failure() {
+        let mut f = Fixture::new("lost", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        f.switch_to(2).await;
+        // For example, the receiver was recreated.
+        f.rx.child_mut().clear_phone_selection();
+        f.tick().await;
+        assert!(f.runner.switch.is_none());
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, None);
+    }
+
+    #[tokio::test]
+    async fn an_action_from_an_older_list_is_dropped() {
+        let mut f = Fixture::new("stale", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        // A phone paired through the WebUI after the screen was drawn.
+        f.devices(vec![bonded(1, true), bonded(2, false), bonded(4, false)]);
+        f.act(2, ActionKind::Switch, generation).await;
+        assert_eq!(f.order(), vec![mac(1), mac(2)]);
+        assert!(f.runner.switch.is_none());
+        f.tick().await;
+        assert_eq!(f.snapshot().list.notice, Some(Notice::Stale));
+        // The bridge refuses it outright once the list has moved.
+        assert_eq!(
+            f.bridge.submit(PhoneAction {
+                generation,
+                id: Some(PhoneId(mac(2))),
+                kind: ActionKind::Switch
+            }),
+            Err(crate::phone_picker::SubmitError::Stale)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_action_for_a_forgotten_phone_is_dropped() {
+        let mut f = Fixture::new("gone", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        f.devices(vec![bonded(1, true), bonded(2, false)]);
+        f.act(5, ActionKind::Disconnect, generation).await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+    }
+
+    #[tokio::test]
+    async fn disconnect_holds_and_resume_releases() {
+        let mut f = Fixture::new("hold", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        f.act(1, ActionKind::Disconnect, generation).await;
+        assert!(f.rx.child_mut().is_user_disconnected());
+        f.tick().await;
+        let snapshot = f.snapshot();
+        assert!(snapshot.list.held);
+        f.act(1, ActionKind::Resume, snapshot.generation).await;
+        assert!(!f.rx.child_mut().is_user_disconnected());
+        assert_eq!(f.order(), vec![mac(1), mac(2)]);
+    }
+
+    #[tokio::test]
+    async fn forgetting_needs_bluetooth_and_never_happens_by_switching() {
+        let mut f = Fixture::new("forget", &[1, 2], vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let generation = f.snapshot().generation;
+        f.act(2, ActionKind::Forget, generation).await;
+        // The test receiver has no Bluetooth, so nothing was removed and the
+        // driver is told.
+        f.tick().await;
+        let list = f.snapshot().list;
+        assert_eq!(list.notice, Some(Notice::ActionFailed));
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(f.order(), vec![mac(1), mac(2)]);
+    }
+
+    #[tokio::test]
+    async fn a_repaired_phone_is_offered_again() {
+        let mut f = Fixture::new("repair", &[1, 2], vec![bonded(1, true)]);
+        f.tick().await;
+        assert_eq!(f.snapshot().list.entries.len(), 1);
+        f.devices(vec![bonded(1, true), bonded(2, false)]);
+        f.tick().await;
+        let ids: Vec<_> = f.snapshot().list.entries.iter().map(|e| e.id.0).collect();
+        assert_eq!(ids, vec![mac(1), mac(2)]);
+    }
+
+    #[tokio::test]
+    async fn runner_logs_and_debug_carry_no_phone_identity() {
+        let mut f = Fixture::new("debug", &[1], vec![bonded(1, true)]);
+        f.tick().await;
+        let text = format!("{:?}", f.snapshot());
+        assert!(!text.contains("Phone 1") && !text.to_lowercase().contains("44:01"));
     }
 }

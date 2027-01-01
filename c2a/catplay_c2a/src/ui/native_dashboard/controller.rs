@@ -9,8 +9,10 @@ use super::{
     hid::Decoder,
     layout::{Geometry, Rect},
     menu::{Context, Event, Input, Menu, Owner},
-    presentation::{PhoneState, Status, View},
+    phones::{Ctx, Outcome, Picker, PhonesView},
+    presentation::{DETAIL, PhoneState, Status, View},
 };
+use crate::phone_picker::{PhoneAction, Snapshot};
 use catplay_carplay::msg::{Display, DisplayFeature, HidDevice, PrimaryInputDevice, StreamType};
 use std::time::{Duration, Instant};
 
@@ -183,6 +185,7 @@ pub struct Controller {
     active: Option<Active>,
     epoch: u64,
     status: Status,
+    phones: Option<Snapshot>,
 }
 struct Active {
     decoder: Decoder,
@@ -198,9 +201,53 @@ struct Active {
     cancel_pressed: bool,
     pair_start_pressed: bool,
     session: Option<Session>,
+    picker: Option<Picker>,
+    /// Knob focus on Connections: the Phone row (true) or Back.
+    phone_focus: bool,
+    phone_pressed: bool,
 }
 
 impl Active {
+    /// Opens or closes the picker. Whatever was on the display is gone, so
+    /// nothing drawn before counts as seen and the decoder needs fresh input.
+    fn set_picker(&mut self, open: bool) {
+        self.picker = open.then(Picker::new);
+        self.phone_pressed = false;
+        self.phone_focus = true;
+        self.decoder.cancel();
+        self.visible = None;
+        self.visible_since = None;
+        self.page_since = None;
+        if let Some(s) = self.session.as_mut() {
+            s.pressed = None;
+            s.pressed_return = false;
+            s.visible = None;
+            s.visible_since = None;
+            s.menu_visible = None;
+            s.menu_visible_since = None;
+            s.menu_page_since = None;
+        }
+    }
+
+    /// Feeds one decoded input to the open picker.
+    fn route_picker(&mut self, snapshot: Option<&Snapshot>, status: Status, input: Input, t: Instant) -> Outcome {
+        let Some(snapshot) = snapshot else {
+            self.set_picker(false);
+            return Outcome::Close;
+        };
+        let ctx = Ctx {
+            snapshot,
+            phone: status.phone,
+            idle: self.session.is_none(),
+            pairing_window: status.kernel_pairing_window,
+        };
+        let outcome = self.picker.as_mut().map_or(Outcome::Close, |p| p.input(input, t, &ctx));
+        if outcome != Outcome::None {
+            self.set_picker(false);
+        }
+        outcome
+    }
+
     fn session_reset_menu_state(&mut self) {
         self.menu = Menu::new(self.context);
         self.decoder.cancel();
@@ -310,6 +357,7 @@ impl Controller {
                 phone: PhoneState::Disconnected,
                 ..Status::default()
             },
+            phones: None,
         })
     }
     /// The negotiated input device's uuid, only when it is a supported touch
@@ -377,6 +425,9 @@ impl Controller {
             cancel_pressed: false,
             pair_start_pressed: false,
             session: None,
+            picker: None,
+            phone_focus: true,
+            phone_pressed: false,
         });
     }
 
@@ -422,7 +473,13 @@ impl Controller {
         let (page, focus) = a.menu.view();
         let status = Status {
             kernel_pairing_window: None,
+            phones_available: self.phones.is_some(),
             ..self.status
+        };
+        let focus = if page == super::menu::Page::Connections && status.phones_available {
+            usize::from(!a.phone_focus)
+        } else {
+            focus
         };
         Some(SessionScreen::Menu(SessionMenuView {
             view: View::new(page, if s.back_focus { usize::MAX } else { focus }, status),
@@ -483,7 +540,12 @@ impl Controller {
             return None;
         };
         let t = timestamp?;
+        if a.picker.is_some() {
+            a.route_picker(self.phones.as_ref(), self.status, event.input, t);
+            return None;
+        }
         let mut fired = None;
+        let mut open_picker = false;
         if let Some(SessionScreen::Home(_)) = screen {
             let s = a.session.as_mut()?;
             // Select only counts against the view the driver could see. Touch is
@@ -543,7 +605,30 @@ impl Controller {
             let home = page == super::menu::Page::Home;
             let mut leave = false;
             let mut forward = Some(event.input);
+            let phones = page == super::menu::Page::Connections && self.phones.is_some();
             match event.input {
+                Input::Select if phones && a.phone_focus => {
+                    open_picker = true;
+                    forward = None;
+                }
+                Input::Next | Input::Previous if phones => {
+                    a.phone_focus = !a.phone_focus;
+                    forward = None;
+                }
+                Input::Down(x, y) if phones && DETAIL[0].contains(x, y) => {
+                    a.phone_pressed = true;
+                    s.back_focus = false;
+                    forward = Some(Input::Cancel);
+                }
+                Input::Move(x, y) if phones && a.phone_pressed => {
+                    a.phone_pressed &= DETAIL[0].contains(x, y);
+                    forward = Some(Input::Cancel);
+                }
+                Input::Up(x, y) if phones && a.phone_pressed => {
+                    open_picker = DETAIL[0].contains(x, y);
+                    a.phone_pressed = false;
+                    forward = None;
+                }
                 Input::Back | Input::Home if home => {
                     leave = true;
                     forward = None;
@@ -582,6 +667,7 @@ impl Controller {
                 Input::Down(..) => {
                     s.back_focus = false;
                     s.pressed_return = false;
+                    a.phone_pressed = false;
                 }
                 _ => s.pressed_return = false,
             }
@@ -590,6 +676,9 @@ impl Controller {
             }
             if leave {
                 a.session_close_menu();
+            }
+            if open_picker {
+                a.set_picker(true);
             }
         }
         if fired.is_some() {
@@ -678,8 +767,72 @@ impl Controller {
         if active.pairing.is_some() || active.session.is_some() {
             return None;
         }
+        if active.picker.is_some() {
+            return None;
+        }
         let (page, focus) = active.menu.view();
-        Some(View::new(page, focus, self.status))
+        let status = Status {
+            phones_available: self.phones.is_some(),
+            ..self.status
+        };
+        let focus = if page == super::menu::Page::Connections && status.phones_available {
+            usize::from(!active.phone_focus)
+        } else {
+            focus
+        };
+        Some(View::new(page, focus, status))
+    }
+
+    /// Latest phone list from the phone authority. `None` closes the picker.
+    pub fn set_phones(&mut self, phones: Option<Snapshot>) {
+        if self.phones == phones {
+            return;
+        }
+        self.phones = phones;
+        let Some(a) = self.active.as_mut() else { return };
+        match (self.phones.as_ref(), a.picker.as_mut()) {
+            (None, Some(_)) => a.set_picker(false),
+            (Some(snapshot), Some(picker)) => picker.sync(&Ctx {
+                snapshot,
+                phone: self.status.phone,
+                idle: a.session.is_none(),
+                pairing_window: self.status.kernel_pairing_window,
+            }),
+            _ => {}
+        }
+    }
+
+    /// The picker screen to draw, if it is open.
+    pub fn phones_view(&self) -> Option<PhonesView> {
+        let a = self.active.as_ref()?;
+        let snapshot = self.phones.as_ref()?;
+        Some(a.picker.as_ref()?.view(&Ctx {
+            snapshot,
+            phone: self.status.phone,
+            idle: a.session.is_none(),
+            pairing_window: self.status.kernel_pairing_window,
+        }))
+    }
+
+    pub fn phones_presented(&mut self, view: &PhonesView, now: Instant) {
+        let (Some(a), Some(snapshot)) = (self.active.as_mut(), self.phones.as_ref()) else {
+            return;
+        };
+        let ctx = Ctx {
+            snapshot,
+            phone: self.status.phone,
+            idle: a.session.is_none(),
+            pairing_window: self.status.kernel_pairing_window,
+        };
+        if let Some(p) = a.picker.as_mut() {
+            a.since.get_or_insert(now);
+            p.presented(view, &ctx, now);
+        }
+    }
+
+    /// A chosen phone action. Single use.
+    pub fn take_phone_action(&mut self) -> Option<PhoneAction> {
+        self.active.as_mut()?.picker.as_mut()?.take_action()
     }
     pub fn presented(&mut self, view: View, now: Instant) {
         if self.view() != Some(view) {
@@ -724,6 +877,15 @@ impl Controller {
     }
 
     pub fn input(&mut self, uuid: &str, report: &[u8], timestamp: Option<Instant>, now: Instant) -> bool {
+        if self.active.as_ref().is_some_and(|a| a.picker.is_some()) {
+            let Some(event) = self.decode_input(uuid, report, timestamp, now) else {
+                return false;
+            };
+            let (Some(a), Some(t)) = (self.active.as_mut(), timestamp) else {
+                return false;
+            };
+            return a.route_picker(self.phones.as_ref(), self.status, event.input, t) == Outcome::OpenPairing;
+        }
         let desired = self.view();
         if desired.is_none() {
             return false;
@@ -751,11 +913,43 @@ impl Controller {
                     Input::Next | Input::Previous | Input::Down(..) | Input::Move(..) | Input::Up(..)
                 ));
         if allowed {
-            let pair_action = desired.is_some_and(|v| v.page == super::menu::Page::Connections)
-                && self.status.kernel_pairing_window == Some(false);
-            let bounds = super::presentation::DETAIL[3];
+            let connections = desired.is_some_and(|v| v.page == super::menu::Page::Connections);
+            let phones = connections && self.phones.is_some();
+            let pair_action = connections && self.status.kernel_pairing_window == Some(false);
+            let bounds = DETAIL[3];
             let mut open = false;
-            if pair_action && current_view {
+            let mut open_picker = false;
+            let mut event = event;
+            if phones {
+                let phone_row = DETAIL[0];
+                match event.input {
+                    Input::Next | Input::Previous => {
+                        a.phone_focus = !a.phone_focus;
+                        event.input = Input::Cancel;
+                    }
+                    Input::Select if current_view => {
+                        if a.phone_focus {
+                            open_picker = true;
+                            event.input = Input::Cancel;
+                        } else {
+                            event.input = Input::Back;
+                        }
+                    }
+                    Input::Down(x, y) if current_page => {
+                        a.phone_pressed = phone_row.contains(x, y);
+                    }
+                    Input::Move(x, y) => a.phone_pressed &= phone_row.contains(x, y),
+                    Input::Up(x, y) => {
+                        open_picker = current_page && a.phone_pressed && phone_row.contains(x, y);
+                        a.phone_pressed = false;
+                        if open_picker {
+                            event.input = Input::Cancel;
+                        }
+                    }
+                    _ => a.phone_pressed = false,
+                }
+            }
+            if pair_action && current_view && !(phones && matches!(event.input, Input::Select)) {
                 match event.input {
                     Input::Select => { open = true; a.pair_start_pressed = false; }
                     Input::Down(x, y) => a.pair_start_pressed = bounds.contains(x, y),
@@ -770,6 +964,10 @@ impl Controller {
                 a.pair_start_pressed = false;
             }
             a.menu.apply(event);
+            if open_picker {
+                a.set_picker(true);
+                return false;
+            }
             if open {
                 // Force fresh neutral input before a subsequent action.
                 a.decoder.cancel();
@@ -1397,5 +1595,211 @@ mod session_tests {
         assert!(!r.c.session_engaged());
         assert_eq!(r.c.session_screen(), None);
         assert_eq!(r.c.session_input("dev", &SELECT, Some(r.t), r.t), None);
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    use crate::phone_picker::{ActionKind, PhoneId, sample_list, sample_mac};
+    use crate::ui::native_dashboard::menu::Page;
+
+    fn snapshot(generation: u64, phones: u8) -> Snapshot {
+        Snapshot {
+            generation,
+            list: sample_list(phones),
+        }
+    }
+
+    struct Rig {
+        c: Controller,
+        t: Instant,
+        uuid: &'static str,
+    }
+
+    impl Rig {
+        fn new(descriptor: Vec<u8>, session: bool) -> Self {
+            let display = Display {
+                uuid: "main".into(),
+                width_pixels: 800,
+                height_pixels: 480,
+                ..Default::default()
+            };
+            let device = HidDevice {
+                uuid: "dev".into(),
+                display_uuid: "main".into(),
+                hid_descriptor: descriptor.into(),
+                ..Default::default()
+            };
+            let mut c = Controller::negotiate(&display, &[device]).unwrap();
+            c.set_status(Status {
+                kernel_pairing_window: Some(false),
+                ..Status::default()
+            });
+            c.set_phones(Some(snapshot(1, 4)));
+            if session {
+                c.activate_session();
+            } else {
+                c.activate();
+            }
+            Self { c, t: Instant::now(), uuid: "dev" }
+        }
+        fn knob(session: bool) -> Self {
+            Self::new(catplay_hid::KnobMinimalReport::descriptor().into(), session)
+        }
+        fn touch() -> Self {
+            Self::new(catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into(), false)
+        }
+        fn tick(&mut self) -> Instant {
+            self.t += Duration::from_millis(5);
+            self.t
+        }
+        /// Delivers whatever the car screen should show now.
+        fn present(&mut self) {
+            let now = self.tick();
+            if let Some(view) = self.c.phones_view() {
+                self.c.phones_presented(&view, now);
+            } else if let Some(view) = self.c.view() {
+                self.c.presented(view, now);
+            } else if let Some(screen) = self.c.session_screen() {
+                self.c.session_presented(screen, now);
+            }
+            self.tick();
+        }
+        /// Returns true when the idle path asked to open kernel pairing.
+        fn send(&mut self, report: &[u8]) -> bool {
+            let t = self.tick();
+            if self.c.session_engaged() {
+                self.c.session_input(self.uuid, report, Some(t), t);
+                false
+            } else {
+                self.c.input(self.uuid, report, Some(t), t)
+            }
+        }
+        fn knob_press(&mut self, report: &[u8]) -> bool {
+            self.send(&[0, 0]);
+            let opened = self.send(report);
+            self.send(&[0, 0]);
+            opened
+        }
+        fn tap(&mut self, b: Rect) -> bool {
+            let px = |n: u16, span: u32| (u32::from(n) * span / 1000) as u16;
+            let (x, y) = (px(b.x + b.w / 2, 799), px(b.y + b.h / 2, 479));
+            self.send(&catplay_hid::TouchScreenSingleReport::new(false, 0, 0).to_bytes());
+            self.send(&catplay_hid::TouchScreenSingleReport::new(true, x, y).to_bytes());
+            self.send(&catplay_hid::TouchScreenSingleReport::new(false, x, y).to_bytes())
+        }
+        fn picker_open(&self) -> bool {
+            self.c.phones_view().is_some()
+        }
+        fn labels(&self) -> Vec<String> {
+            self.c.phones_view().unwrap().lines.iter().map(|l| l.label.clone()).collect()
+        }
+    }
+
+    const SELECT: [u8; 2] = [1, 0];
+    const NEXT: [u8; 2] = [0, 1];
+
+    /// Idle: Home -> Connections.
+    fn to_connections(r: &mut Rig) {
+        r.present();
+        r.knob_press(&SELECT);
+        r.present();
+        assert_eq!(r.c.view().unwrap().page, Page::Connections);
+    }
+
+    #[test]
+    fn idle_knob_opens_the_picker_and_a_switch_needs_fresh_confirmed_screens() {
+        let mut r = Rig::knob(false);
+        to_connections(&mut r);
+        assert!(!r.knob_press(&SELECT), "the phone row opens the picker, not kernel pairing");
+        assert!(r.picker_open());
+        assert_eq!(r.c.view(), None);
+        // The picker was not drawn yet: Select does nothing.
+        r.knob_press(&SELECT);
+        assert!(r.labels().contains(&"Phones".to_string()));
+        r.present();
+        r.knob_press(&SELECT); // phone 1
+        r.present();
+        assert_eq!(r.c.phones_view().unwrap().lines[0].label, "Phone 1");
+        r.knob_press(&SELECT); // Switch to this phone
+        r.present();
+        assert!(r.labels().contains(&"Switch phone?".to_string()));
+        r.knob_press(&NEXT);
+        // The focus moved but that picture was not drawn: no action yet.
+        r.knob_press(&SELECT);
+        assert_eq!(r.c.take_phone_action(), None);
+        r.present();
+        r.knob_press(&SELECT);
+        let action = r.c.take_phone_action().expect("switch");
+        assert_eq!((action.kind, action.id, action.generation), (ActionKind::Switch, Some(PhoneId(sample_mac(1))), 1));
+        assert_eq!(r.c.take_phone_action(), None, "single use");
+    }
+
+    #[test]
+    fn knob_can_leave_connections_without_opening_the_picker() {
+        let mut r = Rig::knob(false);
+        to_connections(&mut r);
+        r.knob_press(&NEXT);
+        r.present();
+        r.knob_press(&SELECT);
+        assert!(!r.picker_open());
+        assert_eq!(r.c.view().unwrap().page, Page::Home);
+    }
+
+    #[test]
+    fn a_new_list_under_a_confirmation_asks_again_and_no_list_closes_the_picker() {
+        let mut r = Rig::knob(false);
+        to_connections(&mut r);
+        r.knob_press(&SELECT);
+        r.present();
+        r.knob_press(&SELECT);
+        r.present();
+        r.knob_press(&SELECT);
+        r.present();
+        r.knob_press(&NEXT);
+        r.present();
+        // The phone list changed between the drawn confirmation and Select.
+        r.c.set_phones(Some(snapshot(2, 5)));
+        r.knob_press(&SELECT);
+        assert_eq!(r.c.take_phone_action(), None);
+        assert!(!r.labels().contains(&"Switch phone?".to_string()), "back on the phone's actions");
+        r.c.set_phones(None);
+        assert!(!r.picker_open());
+        assert!(r.c.view().is_some());
+    }
+
+    #[test]
+    fn touch_opens_the_picker_from_the_phone_row_and_pairing_stays_reachable() {
+        let mut r = Rig::touch();
+        r.present();
+        r.tap(DETAIL[0]); // Home: Connections row
+        r.present();
+        assert_eq!(r.c.view().unwrap().page, Page::Connections);
+        assert!(!r.tap(DETAIL[0]));
+        assert!(r.picker_open());
+        r.present();
+        assert!(r.tap(super::super::phones::PAIR), "Pair new phone opens kernel pairing");
+        assert!(!r.picker_open());
+    }
+
+    #[test]
+    fn in_a_session_the_picker_opens_without_pairing() {
+        let mut r = Rig::knob(true);
+        r.present();
+        r.knob_press(&NEXT); // Dashboard
+        r.present();
+        r.knob_press(&SELECT);
+        r.present();
+        r.knob_press(&SELECT); // Connections
+        r.present();
+        r.knob_press(&SELECT);
+        assert!(r.picker_open());
+        let labels = r.labels();
+        assert!(!labels.iter().any(|l| l == "Pair new phone" || l == "Pairing open"), "{labels:?}");
+        r.present();
+        r.knob_press(&SELECT);
+        r.present();
+        assert_eq!(r.c.phones_view().unwrap().lines[0].label, "Phone 1");
     }
 }

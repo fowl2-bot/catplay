@@ -951,3 +951,70 @@ fn pairing_states_never_debug_print_the_code() {
         assert!(!format!("{state:?}{state}{}", state.cache_hash()).contains("123456"));
     }
 }
+
+#[test]
+fn native_phone_picker_screens_draw_at_800x480_and_encode() {
+    use crate::phone_picker::{Notice, PhoneId, Snapshot, sample_list};
+    use crate::ui::native_dashboard::{
+        phones::{Ctx, preview_screens},
+        presentation::PhoneState,
+    };
+    let scenario = |n: u8, edit: &dyn Fn(&mut Snapshot)| {
+        let mut s = Snapshot {
+            generation: 1,
+            list: sample_list(n),
+        };
+        edit(&mut s);
+        s
+    };
+    let cases: Vec<(&str, Snapshot, bool)> = vec![
+        ("empty", scenario(0, &|_| {}), true),
+        (
+            "three",
+            scenario(3, &|s| {
+                s.list.entries[0].connected = true;
+                s.list.active = Some(s.list.entries[0].id);
+                s.list.switching = Some(s.list.entries[2].id);
+                s.list.entries[1].name = None;
+            }),
+            true,
+        ),
+        ("many", scenario(8, &|s| s.list.notice = Some(Notice::Stale)), true),
+        (
+            "session",
+            scenario(2, &|s| s.list.active = Some(PhoneId(s.list.entries[1].id.0))),
+            false,
+        ),
+        ("held", scenario(2, &|s| s.list.held = true), true),
+        (
+            "unavailable",
+            scenario(0, &|s| {
+                s.list.bonds_unavailable = true;
+                s.list.linked = true;
+            }),
+            true,
+        ),
+    ];
+    let mut drawn = 0;
+    for (case, snapshot, idle) in &cases {
+        let ctx = Ctx {
+            snapshot,
+            phone: PhoneState::Connected,
+            idle: *idle,
+            pairing_window: Some(false),
+        };
+        for (screen, view) in preview_screens(&ctx) {
+            let state = UiState::NativePhones(view);
+            let texts = session_texts(&state);
+            assert!(texts.iter().any(|t| t == "Back" || t == "Cancel"), "{case}/{screen}: {texts:?}");
+            assert_eq!(texts.iter().any(|t| t == "Pair new phone"), *idle && screen.starts_with("list"), "{case}/{screen}");
+            if *case == "unavailable" {
+                assert!(texts.iter().any(|t| t == "Paired phones unavailable"), "{texts:?}");
+                assert!(texts.iter().any(|t| t == "Disconnect phone"), "{texts:?}");
+            }
+            session_render_and_capture(state, &format!("phones-{case}-{screen}"));
+            drawn += 1;
+        }
+    }
+    assert!(drawn >= 15, "{drawn}");
+}

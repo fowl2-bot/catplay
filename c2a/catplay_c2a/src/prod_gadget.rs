@@ -140,7 +140,10 @@ impl ProdGadget {
     }
 
     pub(crate) fn new_with_status(cfg: ProdGadgetConfig, status: Option<crate::status::StatusPublisher>) -> Reconciler<Self> {
-        let phone_control = cfg.persist_dir.as_deref().map(PhoneControlRunner::new);
+        let phone_control = cfg
+            .persist_dir
+            .as_deref()
+            .map(|dir| PhoneControlRunner::new(dir, crate::phone_picker::PhoneBridge::shared(), &cfg.bt_name));
         Reconciler::new(
             Self {
                 phone_control,

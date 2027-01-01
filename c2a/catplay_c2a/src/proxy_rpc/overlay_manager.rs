@@ -2,6 +2,7 @@ use super::proxy_screen::ScreenProxyOp;
 use crate::{
     airplay::{Authority, DisplayOwnership, DisplayPhase, Error as MirrorError},
     airplay_bridge::AuthenticatedMirrorBridge,
+    phone_picker::PhoneBridge,
     proxy_rpc::OverlayPolicyDefault,
     ui::{
         UiRenderer, UiResult, UiState,
@@ -63,6 +64,8 @@ pub struct OverlayManager {
 
     policy: OverlayPolicyDefault,
     dashboard: Option<Controller>,
+    // The phone authority behind the picker. Absent: the picker is not offered.
+    phones: Option<Arc<PhoneBridge>>,
     pairing: Option<(u64, catplay_bt::PairingRequest)>,
     pairing_generation: u64,
     // Car-side confirmation given: phone name and the time the guidance screen ends.
@@ -99,6 +102,7 @@ impl OverlayManager {
 
             policy: OverlayPolicyDefault::new(hci),
             dashboard: None,
+            phones: None,
             pairing: None,
             pairing_generation: 0,
             pairing_setup: None,
@@ -258,6 +262,23 @@ impl OverlayManager {
         self.dashboard = dashboard;
     }
 
+    pub fn set_phone_bridge(&mut self, bridge: Arc<PhoneBridge>) {
+        self.phones = Some(bridge);
+    }
+
+    /// Hands a phone action chosen in the picker to the phone authority. The
+    /// authority validates it again against its own current list.
+    fn forward_phone_action(&mut self) {
+        let (Some(dashboard), Some(bridge)) = (self.dashboard.as_mut(), self.phones.as_ref()) else {
+            return;
+        };
+        if let Some(action) = dashboard.take_phone_action()
+            && let Err(err) = bridge.submit(action)
+        {
+            debug!("Phone action not accepted: {err:?}");
+        }
+    }
+
     /// The negotiated touch device's uuid, if the dashboard negotiated one.
     pub fn touch_device_uuid(&self) -> Option<&str> {
         self.dashboard.as_ref().and_then(|d| d.touch_device_uuid())
@@ -307,10 +328,13 @@ impl OverlayManager {
                     self.render_policy.hide(self.render_epoch);
                 }
             }
-            Some(UiState::NativeDashboard(_)) if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) => {
+            Some(UiState::NativeDashboard(_) | UiState::NativePhones(_))
+                if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) =>
+            {
                 if dashboard.input(uuid, report, timestamp, Instant::now()) {
                     self.policy.open_kernel_pairing();
                 }
+                self.forward_phone_action();
             }
             _ => dashboard.deactivate(),
         }
@@ -353,7 +377,7 @@ impl OverlayManager {
         self.session_home
             || matches!(
                 self.overlay_current,
-                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_))
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_) | UiState::NativePhones(_))
             )
     }
 
@@ -379,6 +403,7 @@ impl OverlayManager {
             .dashboard
             .as_mut()?
             .session_input(uuid, report, timestamp, Instant::now());
+        self.forward_phone_action();
         if action.is_some() {
             self.session_home = false;
         }
@@ -500,6 +525,11 @@ impl OverlayManager {
                                     {
                                         dashboard.presented(view, visible_at);
                                     }
+                                    if let Some(UiState::NativePhones(view)) = self.overlay_current.as_ref()
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        dashboard.phones_presented(view, visible_at);
+                                    }
                                     let session_screen = match self.overlay_current {
                                         Some(UiState::NativeSessionHome(view)) => Some(SessionScreen::Home(view)),
                                         Some(UiState::NativeSessionDashboard(menu)) => Some(SessionScreen::Menu(menu)),
@@ -587,6 +617,14 @@ impl OverlayManager {
             self.pairing_setup = None;
         }
         if let Some(dashboard) = self.dashboard.as_mut() {
+            if let Some(bridge) = self.phones.as_ref() {
+                if self.session_home || matches!(next, Some(UiState::WaitingForConnection)) {
+                    bridge.want();
+                    dashboard.set_phones(bridge.snapshot());
+                } else {
+                    dashboard.set_phones(None);
+                }
+            }
             dashboard.set_status(Status {
                 phone: phone_state.unwrap_or(if self.iphone_peer.is_some() {
                     PhoneState::Connected
@@ -608,7 +646,9 @@ impl OverlayManager {
             });
             if self.session_home {
                 self.pairing = None;
+                let phones = dashboard.phones_view();
                 match dashboard.session_screen() {
+                    _ if phones.is_some() => next = phones.map(UiState::NativePhones),
                     Some(SessionScreen::Home(view)) => next = Some(UiState::NativeSessionHome(view)),
                     Some(SessionScreen::Menu(menu)) => next = Some(UiState::NativeSessionDashboard(menu)),
                     None => {
@@ -668,6 +708,8 @@ impl OverlayManager {
                     dashboard.activate_menu();
                     if let Some(view) = dashboard.view() {
                         next = Some(UiState::NativeDashboard(view));
+                    } else if let Some(view) = dashboard.phones_view() {
+                        next = Some(UiState::NativePhones(view));
                     }
                 } else {
                     dashboard.deactivate();
@@ -777,10 +819,17 @@ impl OverlayManager {
         {
             return;
         }
+        if let Some(UiState::NativePhones(view)) = self.overlay_current.as_ref()
+            && !self.session_home
+            && (!matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
+                || self.dashboard.as_ref().and_then(Controller::phones_view).as_ref() != Some(view))
+        {
+            return;
+        }
         if let Some(iphone) = self.iphone_peer.as_ref()
             && !matches!(
                 self.overlay_current,
-                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_))
+                Some(UiState::NativeSessionHome(_) | UiState::NativeSessionDashboard(_) | UiState::NativePhones(_))
             )
         {
             iphone.request_keyframe();

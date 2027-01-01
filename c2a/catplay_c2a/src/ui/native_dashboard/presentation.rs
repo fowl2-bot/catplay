@@ -55,6 +55,8 @@ pub struct Status {
     pub projection: Availability,
     pub vehicle_data: Availability,
     pub kernel_pairing_window: Option<bool>,
+    /// The phone picker is reachable from the Connections page.
+    pub phones_available: bool,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -65,6 +67,7 @@ impl Default for Status {
             projection: Availability::Unknown,
             vehicle_data: Availability::Unknown,
             kernel_pairing_window: None,
+            phones_available: false,
         }
     }
 }
@@ -166,8 +169,13 @@ impl View {
                 lines[5] = Some(text(FOOTER, "Select a page", "", Tone::Muted));
             }
             Page::Connections => {
+                let phone_value = match (s.phones_available, s.phone) {
+                    (true, PhoneState::Connected) => "Connected - tap to switch",
+                    (true, _) => "Not connected - tap to choose",
+                    (false, phone) => phone.label(),
+                };
                 for (i, (label, value)) in [
-                    ("Phone", s.phone.label()),
+                    ("Phone", phone_value),
                     ("Pairing agent", s.bluetooth.label()),
                     ("Wi-Fi", s.wifi.label()),
                     ("Projection", s.projection.label()),
@@ -176,6 +184,13 @@ impl View {
                 .enumerate()
                 {
                     lines[i + 1] = Some(text(DETAIL[i], label, value, Tone::Normal));
+                }
+                if s.phones_available {
+                    lines[1] = Some(Line {
+                        target: None,
+                        tone: if focus == 0 { Tone::Focus } else { Tone::Normal },
+                        ..lines[1].unwrap_or(text(DETAIL[0], "Phone", "", Tone::Normal))
+                    });
                 }
                 if let Some(open) = s.kernel_pairing_window {
                     lines[4] = Some(text(DETAIL[3],
@@ -207,7 +222,7 @@ impl View {
                 bounds: BACK,
                 label: "Back",
                 value: "",
-                tone: Tone::Focus,
+                tone: if page == Page::Connections && s.phones_available && focus == 0 { Tone::Normal } else { Tone::Focus },
                 target: Some(Target::Back),
             });
         }
