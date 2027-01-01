@@ -3,6 +3,7 @@ pub mod cipher;
 pub mod clock;
 pub mod common;
 pub mod ctrl;
+pub mod device_time;
 pub mod events;
 pub mod keep_alive;
 pub mod modes;
