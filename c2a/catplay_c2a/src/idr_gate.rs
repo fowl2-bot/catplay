@@ -10,7 +10,7 @@
 //! no frames, so the caller must also call [`IdrGate::poll`] by
 //! [`IdrGate::next_deadline`]; otherwise nothing drives the timeout.
 //!
-//! The live proxy does not use this yet.
+//! The live proxy uses it for iPhone main-screen passthrough (`OverlayManager`).
 
 use std::time::{Duration, Instant};
 
@@ -85,7 +85,8 @@ pub enum IdrState {
         retried: bool,
         target_generation: u64,
     },
-    /// Left only by [`IdrGate::begin_switch`]; a late IDR does not recover.
+    /// Left only by [`IdrGate::begin_switch`] or [`IdrGate::cancel`]; a late IDR
+    /// offered to [`IdrGate::on_frame`] does not recover.
     Fallback { reason: FallbackReason },
 }
 
@@ -167,6 +168,12 @@ impl IdrGate {
             target_generation: self.generation,
         };
         (self.generation, self.request_keyframe())
+    }
+
+    /// Stop waiting or leave fallback: the source is gone, or it delivered an
+    /// IDR outside this gate. Counters and generation are unchanged.
+    pub fn cancel(&mut self) {
+        self.state = IdrState::Active;
     }
 
     /// Decide what to do with one frame of stream `generation`.
@@ -432,6 +439,21 @@ mod tests {
         assert_eq!(gate.poll(restart + RETRY), Some(IdrAction::RequestKeyframe));
         assert_eq!(gate.on_frame(generation, true, restart + RETRY), IdrAction::PassFrame);
         assert_eq!(gate.counters(), counters(3, 1, 1, 1));
+    }
+
+    #[test]
+    fn cancel_stops_a_wait_and_leaves_fallback() {
+        let (mut gate, generation, start) = waiting();
+        gate.cancel();
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(start + HARD), None);
+        assert_eq!(gate.counters(), counters(1, 0, 0, 0));
+        let (next, _) = gate.begin_switch(start);
+        assert!(next > generation);
+        assert!(matches!(gate.poll(start + HARD), Some(IdrAction::Fallback { .. })));
+        gate.cancel();
+        assert_eq!(gate.state(), IdrState::Active);
+        assert_eq!(gate.on_frame(next, false, start + HARD), IdrAction::PassFrame);
     }
 
     #[test]

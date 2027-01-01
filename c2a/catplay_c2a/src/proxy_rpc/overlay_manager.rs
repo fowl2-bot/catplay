@@ -2,6 +2,7 @@ use super::proxy_screen::ScreenProxyOp;
 use crate::{
     airplay::{Authority, CLIP_FPS, CLIP_HEIGHT, CLIP_WIDTH, DisplayOwnership, DisplayPhase, Error as MirrorError, IdleClip},
     airplay_bridge::AuthenticatedMirrorBridge,
+    idr_gate::{IdrAction, IdrGate, IdrState},
     phone_picker::PhoneBridge,
     proxy_rpc::OverlayPolicyDefault,
     ui::{
@@ -38,6 +39,9 @@ const FRAME_LEAD: Duration = Duration::from_millis(75);
 const CLIP_STALL: Duration = Duration::from_millis(500);
 /// How long the "continue on your phone" screen may stay up after the car confirmed.
 const PAIRING_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Quiet period after an IDR timeout before a dropped delta frame may start
+/// another bounded attempt, so a lost request cannot blank the screen for good.
+const IDR_REARM_AFTER: Duration = Duration::from_secs(5);
 
 /// One running preview. At most one picture is submitted per reconcile.
 struct Playback {
@@ -73,6 +77,9 @@ pub struct OverlayManager {
     iphone_screen_rx: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>,
     iphone_screen_active: bool,
     iphone_chain_discontinuous: bool,
+    // Bounds the keyframe requests while passthrough waits for the iPhone's IDR.
+    idr_gate: IdrGate,
+    idr_rearm_at: Instant,
 
     renderer: Option<Arc<Mutex<UiRenderer>>>,
 
@@ -115,6 +122,8 @@ impl OverlayManager {
             iphone_screen_rx: None,
             iphone_screen_active: false,
             iphone_chain_discontinuous: true,
+            idr_gate: IdrGate::default(),
+            idr_rearm_at: Instant::now(),
 
             renderer: None,
 
@@ -145,9 +154,9 @@ impl OverlayManager {
         // A new car screen stream (e.g. after the reverse camera hands the screen back) only accepts a keyframe
         // first. On a still CarPlay screen the iPhone may send nothing new on its own, leaving the car screen blank
         // while audio plays, so ask it for a keyframe now.
-        if let Some(iphone) = self.iphone_peer.as_mut() {
+        if self.iphone_peer.is_some() {
             info!("Car screen stream set up: asking the iPhone for a keyframe");
-            iphone.request_keyframe();
+            self.begin_idr_wait();
         }
     }
 
@@ -235,9 +244,7 @@ impl OverlayManager {
         }
         self.display_ownership.restored(epoch)?;
         self.invalidate_overlay();
-        if let Some(peer) = self.iphone_peer.as_mut() {
-            peer.request_keyframe();
-        }
+        self.begin_idr_wait();
         Ok(())
     }
 
@@ -267,9 +274,7 @@ impl OverlayManager {
             self.pairing_setup = None;
         }
         self.iphone_peer = iphone;
-        if let Some(peer) = self.iphone_peer.as_mut() {
-            peer.request_keyframe();
-        }
+        self.begin_idr_wait();
     }
 
     pub fn set_iphone_peer_screen(&mut self, screen: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>) {
@@ -277,9 +282,8 @@ impl OverlayManager {
         self.iphone_chain_discontinuous = true;
         self.iphone_screen_rx = screen;
         self.iphone_screen_active = false;
-        if let Some(peer) = self.iphone_peer.as_mut() {
-            peer.request_keyframe();
-        }
+        self.idr_gate.cancel();
+        self.begin_idr_wait();
     }
 
     pub fn set_dashboard(&mut self, dashboard: Option<Controller>) {
@@ -623,6 +627,7 @@ impl OverlayManager {
         // No handback here: the sink may be leaving. Callers that keep it do it first.
         self.stop_preview(false);
         self.iphone_chain_discontinuous = true;
+        self.idr_gate.cancel();
         self.render_epoch = self
             .render_epoch
             .checked_add(1)
@@ -647,7 +652,71 @@ impl OverlayManager {
         self.retry_after = Instant::now() + Duration::from_millis(200);
     }
 
+    /// Ask the iPhone for a keyframe and start the bounded wait for it.
+    fn begin_idr_wait(&mut self) {
+        if let Some(peer) = self.iphone_peer.clone() {
+            let (_, action) = self.idr_gate.begin_switch(Instant::now());
+            self.apply_idr_action(action, &peer);
+        }
+    }
+
+    fn apply_idr_action(&mut self, action: IdrAction, peer: &AirPlayReceiverHandleRef) {
+        match action {
+            IdrAction::RequestKeyframe => peer.request_keyframe(),
+            IdrAction::Fallback { reason } => {
+                self.idr_rearm_at = Instant::now() + IDR_REARM_AFTER;
+                warn!(
+                    "event=idr_fallback idr_timeouts={} reason={reason:?}: no iPhone keyframe, pausing requests",
+                    self.idr_gate.counters().idr_timeouts
+                );
+            }
+            IdrAction::PassFrame | IdrAction::DropUntilIdr => {}
+        }
+    }
+
+    /// Drive the retry and timeout even if the iPhone sends no frames.
+    fn poll_idr_gate(&mut self, now: Instant) {
+        if self.idr_gate.next_deadline().is_none() {
+            return;
+        }
+        let wanted = self.normal_screen_allowed()
+            && self.overlay_current.is_none()
+            && self.lazy_screen.is_some()
+            && self.iphone_screen_rx.is_some();
+        match self.iphone_peer.clone() {
+            Some(peer) if wanted => {
+                if let Some(action) = self.idr_gate.poll(now) {
+                    self.apply_idr_action(action, &peer);
+                }
+            }
+            _ => self.idr_gate.cancel(),
+        }
+    }
+
+    /// A delta frame was dropped because the car stream still needs an IDR.
+    fn on_idr_missing(&mut self, peer: &AirPlayReceiverHandleRef, now: Instant) {
+        let action = match self.idr_gate.state() {
+            IdrState::WaitingIdr { target_generation, .. } => self.idr_gate.on_frame(target_generation, false, now),
+            IdrState::Fallback { .. } if now < self.idr_rearm_at => return,
+            IdrState::Active | IdrState::Fallback { .. } => {
+                warn!("Dropping iPhone delta frame, requesting a keyframe");
+                self.idr_gate.begin_switch(now).1
+            }
+        };
+        self.apply_idr_action(action, peer);
+    }
+
+    /// The car stream accepted a frame, so its reference chain is intact again.
+    fn on_idr_delivered(&mut self, is_idr: bool, now: Instant) {
+        if let IdrState::WaitingIdr { target_generation, .. } = self.idr_gate.state() {
+            // The result is moot: the frame is already queued towards the car.
+            let _ = self.idr_gate.on_frame(target_generation, is_idr, now);
+        }
+        self.idr_gate.cancel();
+    }
+
     async fn reconcile_screen_iphone(&mut self) {
+        self.poll_idr_gate(Instant::now());
         let Some(op) = self.iphone_screen_rx.as_mut().and_then(|rx| rx.take()) else {
             return;
         };
@@ -672,15 +741,16 @@ impl OverlayManager {
                     lazy_screen.reset_reference_chain();
                 }
                 let pts = frame.pts;
+                let is_idr = frame.is_known_keyframe();
                 match lazy_screen.push_frame(frame).await {
                     Err((ScreenTransmitError::NeedsKeyframe, _frame)) => {
-                        warn!("Dropping iPhone delta frame, requesting a keyframe ASAP");
-                        handle.request_keyframe();
+                        self.on_idr_missing(&handle, Instant::now());
                     }
                     Err((err, _frame)) => {
                         warn!("Sink rejected iPhone frame?: {err}");
                     }
                     Ok(()) => {
+                        self.on_idr_delivered(is_idr, Instant::now());
                         debug!("Proxied iPhone frame at pts = {}", pts);
                     }
                 }
@@ -691,6 +761,7 @@ impl OverlayManager {
                 self.iphone_screen_active = true;
             }
             ScreenProxyOp::IphoneStreamFinish => {
+                self.idr_gate.cancel();
                 self.iphone_chain_discontinuous = true;
                 self.iphone_screen_active = false;
             }
@@ -946,9 +1017,7 @@ impl OverlayManager {
                 }
                 None => {
                     self.render_policy.hide(self.render_epoch);
-                    if let Some(iphone) = self.iphone_peer.as_mut() {
-                        iphone.request_keyframe();
-                    }
+                    self.begin_idr_wait();
                 }
             }
             self.overlay_current = next;
@@ -1086,6 +1155,10 @@ impl EventSleeper for OverlayManager {
             // An overdue picture means the sink is full: poll, do not spin.
             wake = wake.min(playback.due.max(now + Duration::from_millis(5)));
         }
+        if let Some(at) = self.idr_gate.next_deadline() {
+            // Same floor as above, in case nothing has polled an overdue gate yet.
+            wake = wake.min(at.max(now + Duration::from_millis(5)));
+        }
         event_select!(
             self.policy,
             self.overlay_render_queue,
@@ -1113,6 +1186,242 @@ pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idr_gate::{IdrCounters, IdrTimeouts};
+    use async_trait::async_trait;
+    use bytes::BytesMut;
+    use catplay_carplay::{
+        carplay_rx::{AirPlayReceiverHandle, sink::AirPlayReceiverHandleImpl},
+        clock::{MediaClockBox, TimingServer},
+        modes::{AirPlayModeState, AppState, ChangeModes, Resource},
+        msg::{Command, HidDevice},
+        rtsp_frame::{RtspError, RtspFuture, RtspResult},
+        screen::tx::ScreenTransmitOp,
+        video::{AvccConfig, AvccConfigExtended},
+    };
+    use catplay_util::{notify::Notify, oneshot};
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Phone handle that only counts keyframe requests.
+    struct Phone {
+        inner: AirPlayReceiverHandleRef,
+        keyframes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AirPlayReceiverHandle for Phone {
+        fn media_clock(&self) -> MediaClockBox {
+            self.inner.media_clock()
+        }
+        fn send_command(&self, cmd: Command) -> RtspResult<RtspFuture> {
+            self.inner.send_command(cmd)
+        }
+        fn send_command_and_forget(&self, _cmd: Command) {}
+        fn send_hid_report(&self, _ts: Instant, _device: &HidDevice, _report: &[u8]) {}
+        fn send_iap2(&self, _csm: catplay_csm::decoder::CsmPacketBox) {}
+        fn request_keyframe(&self) {
+            self.keyframes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn request_display_keyframe(&self, _uuid: &str) {}
+        fn request_ui(&self, _url: &str) {}
+        fn close(&self, _err: RtspError) {}
+        fn iface(&self) -> &str {
+            "lo"
+        }
+        fn is_wireless(&self) -> bool {
+            true
+        }
+        async fn change_modes(&self, _modes: ChangeModes) -> RtspResult<AirPlayModeState> {
+            Err(RtspError::NotSupported)
+        }
+        async fn change_resource_mode(&self, _resource: Resource) -> RtspResult<AirPlayModeState> {
+            Err(RtspError::NotSupported)
+        }
+        async fn change_app_state(&self, _app_state: AppState) -> RtspResult<AirPlayModeState> {
+            Err(RtspError::NotSupported)
+        }
+        fn is_car(&self) -> bool {
+            false
+        }
+        fn is_mirroring(&self) -> bool {
+            false
+        }
+    }
+
+    /// An overlay manager passing an iPhone screen through to a car sink.
+    struct Passthrough {
+        overlay: OverlayManager,
+        phone: Arc<Phone>,
+        frames: mpsc::UnboundedSender<ScreenProxyOp>,
+        car: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
+    }
+
+    impl Passthrough {
+        fn new() -> Self {
+            let (_, clock) = TimingServer::new();
+            let (tasks, _) = mpsc::unbounded();
+            let (close, _) = mpsc::channel(1);
+            let inner = Arc::new(AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close));
+            let phone = Arc::new(Phone {
+                inner,
+                keyframes: AtomicUsize::new(0),
+            });
+            let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
+            let sink = ScreenTransmitProxy::new(Duration::ZERO, car.clone(), Default::default(), Notify::new(), Notify::new(), 8);
+            let (frames, rx) = mpsc::unbounded();
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_car_peer(TeardownGuard::new(sink, || {}));
+            overlay.set_iphone_peer(Some(phone.clone()));
+            overlay.set_iphone_peer_screen(Some(rx));
+            Self {
+                overlay,
+                phone,
+                frames,
+                car,
+            }
+        }
+
+        async fn frame(&mut self, key: bool) {
+            let frame = EncodedVideoFrame {
+                pts: Instant::now().into(),
+                width: 800,
+                height: 480,
+                data: BytesMut::from(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }][..]),
+                config: Some(AvccConfigExtended {
+                    hevc: false,
+                    avcc: AvccConfig {
+                        nal_size_len: 4,
+                        sps_pps: vec![0, 0, 0, 1, 0x67],
+                    },
+                    video_latency: Duration::ZERO,
+                    width: 800,
+                    height: 480,
+                    respect_timestamps: true,
+                    view_rect: None,
+                }),
+                nal_offsets: None,
+                is_keyframe: Some(key),
+                header_buf: BytesMut::new(),
+                chacha_tag_buf: BytesMut::new(),
+            };
+            let (consumed, _) = oneshot::channel();
+            let _ = self.frames.unbounded_send(ScreenProxyOp::IphoneFrame {
+                frame,
+                handle: self.phone.clone(),
+                consumed,
+            });
+            self.overlay.iphone_screen_rx.as_mut().unwrap().sleep().await;
+            self.overlay.reconcile_screen_iphone().await;
+        }
+
+        fn requests(&self) -> usize {
+            self.phone.keyframes.load(Ordering::SeqCst)
+        }
+
+        fn counters(&self) -> IdrCounters {
+            self.overlay.idr_gate.counters()
+        }
+
+        /// Requests sent since the latest switch, ignoring the setup ones.
+        fn since_switch(&self, setup: usize) -> usize {
+            self.requests() - setup
+        }
+
+        fn car_frames(&self) -> usize {
+            self.car.lock().unwrap().iter().filter(|op| op.is_frame()).count()
+        }
+    }
+
+    #[tokio::test]
+    async fn idr_wait_retries_once_then_times_out_without_spamming() {
+        let mut p = Passthrough::new();
+        let setup = p.requests() - 1;
+        let start = Instant::now();
+        for _ in 0..10 {
+            p.frame(false).await;
+        }
+        assert_eq!(p.since_switch(setup), 1, "delta frames must not repeat the request");
+
+        p.overlay.poll_idr_gate(start + IdrTimeouts::DEFAULT_RETRY_AFTER);
+        p.overlay.poll_idr_gate(start + IdrTimeouts::DEFAULT_RETRY_AFTER * 2);
+        assert_eq!(p.since_switch(setup), 2);
+
+        p.overlay.poll_idr_gate(start + IdrTimeouts::DEFAULT_HARD_TIMEOUT);
+        for _ in 0..10 {
+            p.frame(false).await;
+        }
+        assert_eq!(p.since_switch(setup), 2);
+        assert_eq!(p.counters().idr_timeouts, 1);
+        assert_eq!(p.overlay.idr_gate.next_deadline(), None);
+        assert_eq!(p.car_frames(), 0);
+
+        // A late IDR still restores the picture.
+        p.frame(true).await;
+        p.frame(false).await;
+        assert_eq!(p.car_frames(), 2);
+        assert_eq!(p.overlay.idr_gate.state(), IdrState::Active);
+    }
+
+    #[tokio::test]
+    async fn idr_fallback_rearms_after_the_quiet_period() {
+        let mut p = Passthrough::new();
+        p.overlay.poll_idr_gate(Instant::now() + IdrTimeouts::DEFAULT_HARD_TIMEOUT);
+        let before = p.requests();
+        p.frame(false).await;
+        assert_eq!(p.requests(), before);
+        p.overlay.idr_rearm_at = Instant::now();
+        p.frame(false).await;
+        p.frame(false).await;
+        assert_eq!(p.requests(), before + 1);
+        assert!(matches!(p.overlay.idr_gate.state(), IdrState::WaitingIdr { .. }));
+    }
+
+    #[tokio::test]
+    async fn valid_idr_resets_the_wait() {
+        let mut p = Passthrough::new();
+        p.frame(false).await;
+        p.frame(true).await;
+        assert_eq!(p.overlay.idr_gate.state(), IdrState::Active);
+        assert_eq!(p.overlay.idr_gate.next_deadline(), None);
+        assert_eq!(p.counters().idr_handoffs_ok, 1);
+        let before = p.requests();
+        p.overlay.poll_idr_gate(Instant::now() + IdrTimeouts::DEFAULT_HARD_TIMEOUT);
+        p.frame(false).await;
+        assert_eq!(p.requests(), before);
+        assert_eq!(p.counters().idr_timeouts, 0);
+        assert_eq!(p.car_frames(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_silent_phone_cannot_hang_the_idr_wait() {
+        let mut p = Passthrough::new();
+        p.overlay.idr_gate = IdrGate::new(IdrTimeouts::new(Duration::from_millis(20), Duration::from_millis(60)).unwrap());
+        p.overlay.begin_idr_wait();
+        let before = p.requests();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while p.overlay.idr_gate.next_deadline().is_some() {
+                p.overlay.sleep().await;
+                p.overlay.reconcile_screen_iphone().await;
+            }
+        })
+        .await
+        .expect("the wait must end without frames");
+        assert!(matches!(p.overlay.idr_gate.state(), IdrState::Fallback { .. }));
+        assert!(p.requests() <= before + 1);
+        assert_eq!(p.counters().idr_timeouts, 1);
+    }
+
+    #[tokio::test]
+    async fn losing_the_screen_cancels_the_idr_wait() {
+        let mut p = Passthrough::new();
+        let before = p.requests();
+        drop(p.overlay.drop_car_peer());
+        p.overlay.poll_idr_gate(Instant::now() + IdrTimeouts::DEFAULT_HARD_TIMEOUT);
+        assert_eq!(p.requests(), before);
+        assert_eq!(p.counters().idr_timeouts, 0);
+    }
 
     #[test]
     fn idle_clips_need_a_matching_screen() {
