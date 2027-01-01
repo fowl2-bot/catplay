@@ -292,6 +292,8 @@ impl Active {
             // Touch can open a page without moving focus first; return to it.
             s.focus = button;
             s.pressed = None;
+            s.visible = None;
+            s.visible_since = None;
             s.menu_visible = None;
             s.menu_visible_since = None;
             s.menu_page_since = None;
@@ -306,6 +308,9 @@ impl Active {
             s.pressed = None;
             s.visible = None;
             s.visible_since = None;
+            s.menu_visible = None;
+            s.menu_visible_since = None;
+            s.menu_page_since = None;
         }
     }
 }
@@ -521,12 +526,15 @@ impl Controller {
         self.active.as_ref().is_some_and(|a| a.setup && a.since.is_some())
     }
 
+    /// True once the renderer has delivered the current session screen.
     #[cfg(test)]
     pub fn session_was_presented(&self) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|a| a.session.as_ref())
-            .is_some_and(|s| s.visible.is_some() || s.menu_visible.is_some())
+        let Some(s) = self.active.as_ref().and_then(|a| a.session.as_ref()) else { return false };
+        match self.session_screen() {
+            Some(SessionScreen::Home(view)) => s.visible == Some(view),
+            Some(SessionScreen::Page(view)) => s.menu_visible == Some(view),
+            None => false,
+        }
     }
 
     pub fn session_presented(&mut self, screen: SessionScreen, now: Instant) {
