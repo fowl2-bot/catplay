@@ -55,6 +55,12 @@ impl OverlayPolicyDefault {
         if self.peer != OverlayPeerState::Unconnected || expected.hci != self.hci {
             return false;
         }
+        // A code the car cannot show truthfully can only be rejected, never accepted.
+        if accept && !pairing_code_valid(expected) {
+            warn!("Rejecting pairing request with an out-of-range code");
+            self.resolve_pairing(expected, false);
+            return false;
+        }
         if self.kernel {
             return kernel_owner(&self.hci).is_some_and(|mgr| mgr.resolve_pairing(expected, accept));
         }
@@ -103,13 +109,23 @@ impl OverlayPolicyDefault {
     }
 }
 
+/// Just Works, or a numeric comparison code that fits six digits. Anything else
+/// is never displayed (no wrapping) and never accepted.
+pub(crate) fn pairing_code_valid(req: &catplay_bt::PairingRequest) -> bool {
+    code_in_range(req.is_just_works(), req.passkey)
+}
+
+fn code_in_range(just_works: bool, passkey: u32) -> bool {
+    just_works || passkey <= 999_999
+}
+
 impl OverlayPolicy for OverlayPolicyDefault {
     fn overlay(&mut self) -> Option<UiState> {
         if self.peer != OverlayPeerState::Unconnected {
             return None;
         }
 
-        if let Some(req) = self.pending_pairing()
+        if let Some(req) = self.pending_pairing().filter(pairing_code_valid)
         {
             let is_just_works = req.is_just_works();
             let device = req.remote_name.unwrap_or_else(|| if self.kernel { req.remote_mac.clone() } else { "unknown".into() });
@@ -117,11 +133,13 @@ impl OverlayPolicy for OverlayPolicyDefault {
                 return Some(UiState::Pairing {
                     device,
                     pin: "JUST WORKS (no MITM)".into(),
+                    car_confirms: !self.kernel,
                 });
             }
             return Some(UiState::Pairing {
                 device,
-                pin: format!("{}", req.passkey),
+                pin: format!("{:06}", req.passkey),
+                car_confirms: !self.kernel,
             });
         }
 
@@ -139,7 +157,8 @@ impl OverlayPolicy for OverlayPolicyDefault {
         if self.kernel { return true; }
         if let Some(req) = self.pending_pairing()
         {
-            req.accept();
+            // Legacy BlueZ: any key accepts, but only a request whose code was shown.
+            if pairing_code_valid(&req) { req.accept() } else { req.reject() }
             return false;
         }
 
@@ -175,5 +194,19 @@ impl EventSleeper for OverlayPolicyDefault {
         } else {
             event_select!(deadline_after(Duration::from_secs(1)))
         }
+    }
+}
+
+#[cfg(test)]
+mod code_range_tests {
+    use super::code_in_range;
+
+    #[test]
+    fn only_six_digit_codes_or_just_works_are_valid() {
+        assert!(code_in_range(false, 0));
+        assert!(code_in_range(false, 999_999));
+        assert!(!code_in_range(false, 1_000_000));
+        assert!(!code_in_range(false, u32::MAX));
+        assert!(code_in_range(true, u32::MAX));
     }
 }

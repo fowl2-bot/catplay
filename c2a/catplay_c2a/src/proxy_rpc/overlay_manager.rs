@@ -31,6 +31,8 @@ use std::{
 use tokio::task::spawn_blocking;
 
 const OVERLAY_REPEAT: Duration = Duration::from_millis(500);
+/// How long the "continue on your phone" screen may stay up after the car confirmed.
+const PAIRING_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct OverlayManager {
     width: u32,
@@ -63,6 +65,8 @@ pub struct OverlayManager {
     dashboard: Option<Controller>,
     pairing: Option<(u64, catplay_bt::PairingRequest)>,
     pairing_generation: u64,
+    // Car-side confirmation given: phone name and the time the guidance screen ends.
+    pairing_setup: Option<(String, Instant)>,
     // Session home (Resume / Back to car) requested and not yet resolved.
     session_home: bool,
     // stream_state: ResourceTransferType,
@@ -97,6 +101,7 @@ impl OverlayManager {
             dashboard: None,
             pairing: None,
             pairing_generation: 0,
+            pairing_setup: None,
             session_home: false,
             lazy_screen: None,
             display_ownership: DisplayOwnership::default(),
@@ -229,6 +234,11 @@ impl OverlayManager {
         }
         self.invalidate_overlay();
         self.iphone_chain_discontinuous = true;
+        // Projection starting or ending settles the setup guidance at once,
+        // even if no reconcile ran while the phone was connected.
+        if iphone.is_some() || self.iphone_peer.is_some() {
+            self.pairing_setup = None;
+        }
         self.iphone_peer = iphone;
         if let Some(peer) = self.iphone_peer.as_mut() {
             peer.request_keyframe();
@@ -281,7 +291,12 @@ impl OverlayManager {
                     return true;
                 }
                 if let Some(accept) = dashboard.pairing_input(*token, uuid, report, timestamp, Instant::now()) {
-                    self.policy.resolve_pairing(expected, accept);
+                    // Guide the user on only after the Bluetooth layer took the decision.
+                    let resolved = self.policy.resolve_pairing(expected, accept);
+                    if accept && resolved {
+                        let device = expected.remote_name.clone().unwrap_or_default();
+                        self.pairing_setup = Some((device, Instant::now() + PAIRING_SETUP_TIMEOUT));
+                    }
                     self.pairing = None;
                     self.overlay_last_keyframe = None;
                     self.render_policy.hide(self.render_epoch);
@@ -558,6 +573,14 @@ impl OverlayManager {
             info!("Session home no longer safe, returning the display");
             self.leave_session_home();
         }
+        // Projection started, the phone is gone from the screen or time ran out.
+        if self
+            .pairing_setup
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until || self.iphone_peer.is_some() || !owns_screen || self.session_home)
+        {
+            self.pairing_setup = None;
+        }
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.set_status(Status {
                 phone: phone_state.unwrap_or(if self.iphone_peer.is_some() {
@@ -589,10 +612,12 @@ impl OverlayManager {
                     }
                 }
             } else if matches!(next, Some(UiState::Pairing { .. })) && self.iphone_peer.is_none() {
+                // A new request replaces the guidance for the previous one.
+                self.pairing_setup = None;
                 if let Some(request) = self
                     .policy
                     .pending_pairing()
-                    .filter(|r| r.is_just_works() || r.passkey <= 999999)
+                    .filter(crate::proxy_rpc::overlay_default::pairing_code_valid)
                 {
                     if !self
                         .pairing
@@ -626,6 +651,12 @@ impl OverlayManager {
                     dashboard.deactivate();
                     next = None;
                 }
+            } else if let Some((device, _)) = self.pairing_setup.as_ref().filter(|_| {
+                matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none()
+            }) {
+                self.pairing = None;
+                dashboard.deactivate();
+                next = Some(UiState::NativePairingSetup { device: device.clone() });
             } else {
                 self.pairing = None;
                 if matches!(next, Some(UiState::WaitingForConnection)) && self.iphone_peer.is_none() {
@@ -864,6 +895,16 @@ mod tests {
     }
 
     #[test]
+    fn redundant_no_peer_update_keeps_pairing_setup_guidance() {
+        let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+        let arm = |o: &mut OverlayManager| o.pairing_setup = Some(("Demo".into(), Instant::now() + PAIRING_SETUP_TIMEOUT));
+        // A redundant "no peer" update must not end guidance for a phone that never connected.
+        arm(&mut overlay);
+        overlay.set_iphone_peer(None);
+        assert!(overlay.pairing_setup.is_some());
+    }
+
+    #[test]
     fn native_dashboard_overlay_pairing_state_supersedes_welcome() {
         let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
         let epoch = overlay.render_epoch;
@@ -874,6 +915,7 @@ mod tests {
         let pairing = UiState::Pairing {
             device: "fixture".into(),
             pin: "123456".into(),
+            car_confirms: true,
         };
         overlay.render_policy.request(epoch, pairing.clone());
         assert_eq!(overlay.render_policy.complete(welcome.ticket, true), Completion::Discard);

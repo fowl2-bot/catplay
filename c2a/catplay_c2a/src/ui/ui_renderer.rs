@@ -925,3 +925,29 @@ fn native_session_dashboard_pages_show_back_to_session_and_encode() {
         }
     }
 }
+
+#[test]
+fn pairing_screens_render_encode_and_capture_at_800x480() {
+    let native = |device: &str, pin| UiState::NativePairing { token: 1, device: device.into(), pin };
+    session_render_and_capture(native("Demo phone", Some(4271)), "pairing-code-leading-zeros");
+    session_render_and_capture(native("Demo phone with an extremely long display name", Some(123456)), "pairing-long-name");
+    session_render_and_capture(native("Lab phone", None), "pairing-no-code");
+    session_render_and_capture(UiState::NativePairingSetup { device: "Demo phone".into() }, "pairing-continue-on-phone");
+    session_render_and_capture(
+        UiState::Pairing { device: "Demo phone".into(), pin: "004271".into(), car_confirms: false },
+        "pairing-fallback-phone-confirms",
+    );
+    session_render_and_capture(
+        UiState::Pairing { device: "Demo phone".into(), pin: "004271".into(), car_confirms: true },
+        "pairing-fallback-any-key",
+    );
+}
+
+#[test]
+fn pairing_states_never_debug_print_the_code() {
+    let native = UiState::NativePairing { token: 1, device: "Demo".into(), pin: Some(123456) };
+    let fallback = UiState::Pairing { device: "Demo".into(), pin: "123456".into(), car_confirms: true };
+    for state in [native, fallback] {
+        assert!(!format!("{state:?}{state}{}", state.cache_hash()).contains("123456"));
+    }
+}

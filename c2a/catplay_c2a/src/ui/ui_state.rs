@@ -28,6 +28,8 @@ const ASSET_OPS: [RenderOp; 2] = [
 const THEME_BG: u32 = 0x0E1112FF;
 const CARD_COLOR: u32 = 0x1A1F21FF;
 
+/// Red marks unfinished debug screens. Pairing screens always use the theme so
+/// debug captures show what ships.
 #[cfg(not(debug_assertions))]
 const BG_COLOR: u32 = THEME_BG;
 #[cfg(debug_assertions)]
@@ -38,13 +40,16 @@ pub enum UiState {
     Hidden,
     NativeDashboard(View),
     NativePairing { token: u64, device: String, pin: Option<u32> },
+    /// The car side confirmed pairing. The phone still has to finish setup.
+    NativePairingSetup { device: String },
     /// Live phone session paused for the Resume / Back to car choice.
     NativeSessionHome(SessionView),
     /// Native dashboard opened from the session home; idle-only actions are absent.
     NativeSessionDashboard(SessionMenuView),
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
-    Pairing { device: String, pin: String },
+    /// Fallback prompt. `car_confirms` is true only when a key press on the car can accept.
+    Pairing { device: String, pin: String, car_confirms: bool },
 }
 
 impl UiState {
@@ -72,8 +77,11 @@ impl UiState {
         if let Self::NativePairing { device, pin, .. } = self {
             return native_pairing_ops(device, *pin, width, height, dpi);
         }
-        if let Self::Pairing { device, pin } = self {
-            return pairing_ops(device, pin, width, height, dpi);
+        if let Self::NativePairingSetup { device } = self {
+            return native_pairing_setup_ops(device, width, height, dpi);
+        }
+        if let Self::Pairing { device, pin, car_confirms } = self {
+            return pairing_ops(device, pin, *car_confirms, width, height, dpi);
         }
         match self {
             UiState::Hidden => ASSET_OPS.to_vec(),
@@ -81,6 +89,7 @@ impl UiState {
             | UiState::NativeSessionHome(_)
             | UiState::NativeSessionDashboard(_)
             | UiState::NativePairing { .. }
+            | UiState::NativePairingSetup { .. }
             | UiState::Pairing { .. } => {
                 unreachable!("handled above")
             }
@@ -136,6 +145,7 @@ impl std::fmt::Debug for UiState {
                 .finish_non_exhaustive(),
             Self::Pairing { .. } => f.write_str("Pairing([redacted])"),
             Self::NativePairing { token, .. } => f.debug_tuple("NativePairing").field(token).finish(),
+            Self::NativePairingSetup { .. } => f.write_str("NativePairingSetup"),
             Self::NativeSessionHome(view) => f.debug_tuple("NativeSessionHome").field(&view.focus).finish(),
             Self::NativeSessionDashboard(menu) => f.debug_tuple("NativeSessionDashboard").field(menu).finish(),
         }
@@ -290,7 +300,8 @@ fn dashboard_ops_inner(view: &View, session_back: Option<bool>, width: i32, heig
 /// Font sizes in pixels, shared by the dashboard and pairing screens. They follow
 /// the screen height (limited by width on narrow screens), never the text length.
 struct TypeScale {
-    pin: f32,
+    /// The six-digit pairing code on the native confirmation screen.
+    code: f32,
     title: f32,
     label: f32,
     secondary: f32,
@@ -301,7 +312,7 @@ impl TypeScale {
     fn new(width: i32, height: i32) -> Self {
         let base = (height as f32).min(width as f32 * 0.75);
         Self {
-            pin: base * 0.11,
+            code: base * 0.2,
             title: base * 0.095,
             label: base * 0.07,
             secondary: base * 0.056,
@@ -369,34 +380,69 @@ fn logo_op(rect: DirtyRect) -> RenderOp {
     }
 }
 
-fn pairing_ops(device: &str, pin: &str, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+/// Printable phone name capped at 32 characters. Control and bidi characters are
+/// dropped and a cut name ends in "...", so no name can alter the layout.
+fn bounded_name(device: &str) -> String {
+    const MAX: usize = 32;
+    let clean: String = device
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let clean = clean.trim();
+    if clean.chars().count() > MAX {
+        let cut: String = clean.chars().take(MAX - 3).collect();
+        format!("{}...", cut.trim_end())
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn pairing_ops(device: &str, pin: &str, car_confirms: bool, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     let mut ops = ASSET_OPS.to_vec();
-    ops.push(RenderOp::SetBackground { rgba: BG_COLOR });
+    ops.push(RenderOp::SetBackground { rgba: THEME_BG });
     if !dpi.is_finite() || dpi <= 0.0 || width <= 0 || height <= 0 {
         return ops;
     }
     let (w, h) = (width as u32, height as u32);
     let at = |permille: u32| h * permille / 1000;
-    let logo = at(400).min(w * 2 / 5);
+    let logo = at(300).min(w * 2 / 5);
     ops.push(logo_op(DirtyRect {
         x: (w - logo) / 2,
-        y: at(70),
+        y: at(40),
         w: logo,
         h: logo,
     }));
 
-    let pin_line = if !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit()) {
-        format!("PIN: {pin}")
+    // A digits-only value longer than six characters is invalid, not "no code".
+    if pin.len() > 6 && pin.chars().all(|c| c.is_ascii_digit()) {
+        return ops;
+    }
+    let has_code = !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit());
+    let code_line = if has_code {
+        format!("{pin:0>6}")
     } else {
-        pin.to_owned()
+        "No code to compare".to_owned()
     };
+    let instruction = match (car_confirms, has_code) {
+        (true, true) => "Check the code on your phone, then press any key",
+        (true, false) => "Unverified pairing: press any key only if you started it",
+        (false, true) => "Check the code on your phone. Accept only there",
+        (false, false) => "Unverified pairing: accept only on your phone",
+    };
+    let name = bounded_name(device);
     let type_scale = TypeScale::new(width, height);
     let lines = [
-        ("Press any key to pair:", at(510), at(80), type_scale.secondary),
-        (device, at(600), at(100), type_scale.label),
-        (pin_line.as_str(), at(720), at(150), type_scale.pin),
+        (instruction, at(400), at(90), type_scale.secondary, 0xA6B3C2FF),
+        (name.as_str(), at(500), at(100), type_scale.label, 0xF5F8FCFF),
+        (
+            code_line.as_str(),
+            at(620),
+            at(230),
+            if has_code { type_scale.code } else { type_scale.label },
+            0xFFFFFFFF,
+        ),
     ];
-    for (text, y, line_h, size_px) in lines {
+    for (text, y, line_h, size_px, color) in lines {
         if text.is_empty() {
             continue;
         }
@@ -406,7 +452,7 @@ fn pairing_ops(device: &str, pin: &str, width: i32, height: i32, dpi: f32) -> Ve
             w: w - 2 * (w / 20),
             h: line_h,
         };
-        push_text(&mut ops, text, rect, dpi, 0xFFFFFFFF, size_px, TextAlign::Center);
+        push_text(&mut ops, text, rect, dpi, color, size_px, TextAlign::Center);
     }
     ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
@@ -489,10 +535,61 @@ fn session_home_ops(view: &SessionView, width: i32, height: i32, dpi: f32) -> Ve
     ops
 }
 
+/// Fills one touch target and centers its label. `accent` marks the primary action.
+fn push_pair_button(
+    ops: &mut Vec<RenderOp>,
+    geometry: &super::native_dashboard::layout::Geometry,
+    bounds: super::native_dashboard::layout::Rect,
+    text: &str,
+    accent: bool,
+    dpi: f32,
+    size_px: f32,
+) {
+    let Some((x, y, w, h)) = geometry.pixels(bounds) else {
+        return;
+    };
+    let rect = DirtyRect { x, y, w, h };
+    ops.push(RenderOp::FillRect {
+        rect,
+        rgba: if accent { 0x214B4BFF } else { CARD_COLOR },
+    });
+    // Accent stripe on the left edge of Pair, neutral grey on Cancel.
+    ops.push(RenderOp::FillRect {
+        rect: DirtyRect { w: (w / 60).max(2), ..rect },
+        rgba: if accent { 0x80E3D5FF } else { 0x5A6670FF },
+    });
+    push_text(
+        ops,
+        text,
+        DirtyRect { x: x + 4, w: w.saturating_sub(8), ..rect },
+        dpi,
+        0xF5F8FCFF,
+        size_px,
+        TextAlign::Center,
+    );
+}
+
+/// One centered full-width line inside a 1000x1000 normalized row.
+fn push_pair_line(
+    ops: &mut Vec<RenderOp>,
+    geometry: &super::native_dashboard::layout::Geometry,
+    y: u16,
+    h: u16,
+    text: &str,
+    color: u32,
+    size_px: f32,
+    dpi: f32,
+) {
+    use super::native_dashboard::layout::Rect;
+    if let Some((x, y, w, h)) = geometry.pixels(Rect { x: 60, y, w: 880, h }) {
+        push_text(ops, text, DirtyRect { x, y, w, h }, dpi, color, size_px, TextAlign::Center);
+    }
+}
+
 fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
     use super::native_dashboard::{
-        controller::PAIR_CONFIRM,
-        layout::{Geometry, Rect},
+        controller::{PAIR_CANCEL, PAIR_CONFIRM},
+        layout::Geometry,
     };
     let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
@@ -504,110 +601,55 @@ fn native_pairing_ops(device: &str, pin: Option<u32>, width: i32, height: i32, d
     if !dpi.is_finite() || dpi <= 0.0 {
         return ops;
     }
-    // Bounded printable name, without control/bidi characters or layout injection.
-    let name: String = device
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(32)
-        .collect();
-    let (title, detail, action) = if let Some(pin) = pin {
-        (
-            "Confirm Bluetooth pairing".to_owned(),
-            format!("Match code: {pin:06}"),
-            "> Confirm matching code".to_owned(),
-        )
-    } else {
-        (
-            "Lab Just Works pairing".to_owned(),
-            "No numeric code; no MITM protection".to_owned(),
-            "> Accept this pairing request".to_owned(),
-        )
-    };
+    // An out-of-range code is never shown as a different number: draw nothing actionable.
+    if pin.is_some_and(|pin| pin > 999_999) {
+        return ops;
+    }
+    let name = bounded_name(device);
+    let name = if name.is_empty() { "Unknown phone".to_owned() } else { name };
     let type_scale = TypeScale::new(width, height);
-    let code_size = if pin.is_some() { type_scale.pin } else { type_scale.secondary };
-    let lines = [
-        (
-            Rect {
-                x: 60,
-                y: 290,
-                w: 880,
-                h: 120,
-            },
-            title,
-            0xF5F8FCFF,
-            type_scale.title,
-        ),
-        (
-            Rect {
-                x: 60,
-                y: 420,
-                w: 880,
-                h: 80,
-            },
-            format!("Device: {}", if name.is_empty() { "Unknown" } else { &name }),
-            0xA6B3C2FF,
-            type_scale.secondary,
-        ),
-        (
-            Rect {
-                x: 60,
-                y: 510,
-                w: 880,
-                h: 140,
-            },
-            detail,
-            0xF5F8FCFF,
-            code_size,
-        ),
-        (PAIR_CONFIRM, action, 0x80E3D5FF, type_scale.label),
-    ];
     ops.extend_from_slice(&ASSET_OPS);
-    if let Some((x, y, w, h)) = geometry.pixels(Rect {
-        x: 60,
-        y: 40,
-        w: 880,
-        h: 230,
-    }) {
-        let side = h.min(w);
-        ops.push(logo_op(DirtyRect {
-            x: x + (w - side) / 2,
-            y,
-            w: side,
-            h: side,
-        }));
+    push_pair_line(&mut ops, &geometry, 30, 110, "Pair with this phone?", 0xA6B3C2FF, type_scale.secondary, dpi);
+    push_pair_line(&mut ops, &geometry, 140, 110, &name, 0xF5F8FCFF, type_scale.title, dpi);
+    if let Some(pin) = pin {
+        // Always six digits: a code such as 004271 must keep its leading zeros.
+        push_pair_line(&mut ops, &geometry, 260, 250, &format!("{:06}", pin), 0xFFFFFFFF, type_scale.code, dpi);
+        push_pair_line(&mut ops, &geometry, 520, 100, "Pair only if this code matches your phone", 0xA6B3C2FF, type_scale.secondary, dpi);
+    } else {
+        push_pair_line(&mut ops, &geometry, 290, 150, "No code to compare", 0xFFFFFFFF, type_scale.title, dpi);
+        push_pair_line(&mut ops, &geometry, 460, 160, "Unverified pairing. Pair only if you started it on this phone", 0xA6B3C2FF, type_scale.secondary, dpi);
     }
-    for (bounds, text, color, size_px) in lines {
-        let Some((x, y, w, h)) = geometry.pixels(bounds) else {
-            continue;
-        };
-        let rect = DirtyRect { x, y, w, h };
-        if bounds == PAIR_CONFIRM {
-            ops.push(RenderOp::FillRect { rect, rgba: 0x214B4BFF });
-            ops.push(RenderOp::FillRect {
-                rect: DirtyRect {
-                    w: (w / 90).max(2),
-                    ..rect
-                },
-                rgba: 0x80E3D5FF,
-            });
-        }
-        let pad = (w / 25).max(1);
-        push_text(
-            &mut ops,
-            &text,
-            DirtyRect {
-                x: x + pad,
-                w: w.saturating_sub(2 * pad),
-                ..rect
-            },
-            dpi,
-            color,
-            size_px,
-            TextAlign::Center,
-        );
-    }
-    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    push_pair_button(&mut ops, &geometry, PAIR_CANCEL, "Cancel", false, dpi, type_scale.title);
+    push_pair_button(&mut ops, &geometry, PAIR_CONFIRM, "Pair", true, dpi, type_scale.title);
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
+    ops
+}
+
+/// After the car confirmed: the pairing is not complete until the phone finishes.
+fn native_pairing_setup_ops(device: &str, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    use super::native_dashboard::layout::Geometry;
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ops;
+    };
+    let Some(geometry) = Geometry::new(w, h, 0, 0, w, h) else {
+        return ops;
+    };
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return ops;
+    }
+    let name = bounded_name(device);
+    let name = if name.is_empty() { "your phone".to_owned() } else { name };
+    let type_scale = TypeScale::new(width, height);
+    ops.extend_from_slice(&ASSET_OPS);
+    push_pair_line(&mut ops, &geometry, 80, 140, "Confirmed on the car", 0xF5F8FCFF, type_scale.title, dpi);
+    push_pair_line(&mut ops, &geometry, 240, 120, &name, 0x80E3D5FF, type_scale.title, dpi);
+    push_pair_line(&mut ops, &geometry, 400, 120, "Continue setup on your phone", 0xF5F8FCFF, type_scale.label, dpi);
+    push_pair_line(&mut ops, &geometry, 540, 110, "Accept any prompt there and connect CarPlay", 0xA6B3C2FF, type_scale.secondary, dpi);
+    push_pair_line(&mut ops, &geometry, 700, 100, "Waiting for the phone...", 0xA6B3C2FF, type_scale.secondary, dpi);
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops.push(RenderOp::ReleaseAsset { id: "logo".into() });
     ops
 }
 
@@ -664,6 +706,7 @@ mod native_dashboard_visual_tests {
         let state = UiState::Pairing {
             device: "iPhone van Bas with a long device name".into(),
             pin: "459608".into(),
+            car_confirms: true,
         };
         for (w, h, dpi) in [(800, 480, 160.0), (320, 240, 160.0), (1920, 720, 168.0)] {
             let ops = state.as_ops(w, h, dpi);
@@ -676,7 +719,11 @@ mod native_dashboard_visual_tests {
                 .collect();
             assert_eq!(
                 texts,
-                ["Press any key to pair:", "iPhone van Bas with a long device name", "PIN: 459608"]
+                [
+                    "Check the code on your phone, then press any key",
+                    "iPhone van Bas with a long de...",
+                    "459608"
+                ]
             );
 
             let mut renderer = Renderer::new(w, h, dpi);
@@ -765,20 +812,103 @@ mod native_dashboard_visual_tests {
     }
 
     #[test]
-    fn native_pairing_shows_logo_within_bounds() {
+    fn native_pairing_layouts_stay_within_bounds_without_overlap() {
         for (w, h) in SIZES {
-            for pin in [Some(123456), None] {
-                for device in ["Demo phone", &"W".repeat(64), ""] {
+            for pin in [Some(123456), Some(4271), Some(0), None] {
+                for device in ["Demo phone", &"W".repeat(64), "", "Bas\u{202e}\n\u{0}phone"] {
                     let state = UiState::NativePairing {
                         token: 1,
                         device: device.into(),
                         pin,
                     };
-                    assert_eq!(logo_count(&state.as_ops(w, h, 160.0)), 1);
                     assert_layout(&state, w, h);
                 }
             }
+            let setup = UiState::NativePairingSetup { device: "W".repeat(64) };
+            assert_layout(&setup, w, h);
         }
+    }
+
+    fn draw_texts(state: &UiState) -> Vec<String> {
+        state
+            .as_ops(800, 480, 160.0)
+            .into_iter()
+            .filter_map(|op| match op {
+                RenderOp::DrawText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_pairing_shows_name_zero_padded_code_and_both_targets() {
+        let state = UiState::NativePairing { token: 7, device: "Bas iPhone".into(), pin: Some(4271) };
+        let texts = draw_texts(&state);
+        assert!(texts.contains(&"Bas iPhone".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"004271".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"Pair".to_owned()) && texts.contains(&"Cancel".to_owned()), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Confirmed") || t.contains("paired")), "{texts:?}");
+        // Both touch targets are drawn at full size and do not overlap.
+        let buttons: Vec<_> = state
+            .as_ops(800, 480, 160.0)
+            .into_iter()
+            .filter_map(|op| match op {
+                RenderOp::FillRect { rect, rgba } if rect.w > 100 => Some((rect, rgba)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert!(buttons.iter().all(|(r, _)| r.w >= 300 && r.h >= 100), "{:?}", buttons.iter().map(|b| (b.0.w, b.0.h)).collect::<Vec<_>>());
+        assert!(buttons[0].0.x + buttons[0].0.w <= buttons[1].0.x);
+    }
+
+    #[test]
+    fn native_pairing_without_code_is_honest() {
+        let state = UiState::NativePairing { token: 7, device: "Lab".into(), pin: None };
+        let texts = draw_texts(&state);
+        assert!(texts.iter().any(|t| t == "No code to compare"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Unverified pairing")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.chars().filter(char::is_ascii_digit).count() >= 6), "{texts:?}");
+    }
+
+    #[test]
+    fn out_of_range_codes_are_rejected_not_wrapped() {
+        let native = UiState::NativePairing { token: 7, device: "Lab".into(), pin: Some(1_234_567) };
+        assert!(draw_texts(&native).is_empty(), "{:?}", draw_texts(&native));
+        let wrapped = UiState::NativePairing { token: 7, device: "Lab".into(), pin: Some(1_000_001) };
+        assert!(draw_texts(&wrapped).is_empty());
+        let fallback = UiState::Pairing { device: "Lab".into(), pin: "1234567".into(), car_confirms: true };
+        assert!(draw_texts(&fallback).is_empty(), "{:?}", draw_texts(&fallback));
+        let max = UiState::NativePairing { token: 7, device: "Lab".into(), pin: Some(999_999) };
+        assert!(draw_texts(&max).iter().any(|t| t == "999999"));
+    }
+
+    #[test]
+    fn native_pairing_name_is_bounded_and_printable() {
+        let state = UiState::NativePairing { token: 7, device: format!("{}\u{202e}\n", "W".repeat(80)), pin: Some(1) };
+        let texts = draw_texts(&state);
+        let name = texts.iter().find(|t| t.starts_with('W')).expect("name drawn");
+        assert_eq!(name.chars().count(), 32);
+        assert!(name.ends_with("..."));
+        assert_eq!(bounded_name("\u{202e}\u{0}"), "");
+    }
+
+    #[test]
+    fn setup_screen_does_not_claim_pairing_is_complete() {
+        let texts = draw_texts(&UiState::NativePairingSetup { device: "Bas iPhone".into() });
+        assert!(texts.iter().any(|t| t == "Confirmed on the car"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Continue setup on your phone"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.to_lowercase().contains("paired") || t.contains("Connected")), "{texts:?}");
+    }
+
+    #[test]
+    fn fallback_without_code_or_car_confirmation_is_honest() {
+        let state = UiState::Pairing { device: "Lab".into(), pin: "JUST WORKS (no MITM)".into(), car_confirms: false };
+        let texts = draw_texts(&state);
+        assert!(texts.iter().any(|t| t == "No code to compare"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("press any key")), "{texts:?}");
+        let state = UiState::Pairing { device: "Lab".into(), pin: "42".into(), car_confirms: true };
+        assert!(draw_texts(&state).contains(&"000042".to_owned()));
     }
 
     #[test]
@@ -798,20 +928,53 @@ mod native_dashboard_visual_tests {
                 assert_eq!(logo_count(&state.as_ops(w, h, 160.0)), 1);
                 assert_layout(&state, w, h);
             }
-            let state = UiState::Pairing {
-                device: "iPhone van Bas with a long device name".into(),
-                pin: "459608".into(),
-            };
-            assert_layout(&state, w, h);
+            for car_confirms in [true, false] {
+                let state = UiState::Pairing {
+                    device: "iPhone van Bas with a long device name".into(),
+                    pin: "459608".into(),
+                    car_confirms,
+                };
+                assert_layout(&state, w, h);
+            }
         }
     }
 
     #[test]
     fn theme_is_dark_charcoal() {
         assert_eq!(THEME_BG.to_be_bytes(), [0x0E, 0x11, 0x12, 0xFF]);
-        // Debug builds keep their red marker; release builds use the theme.
+        // Debug builds keep their red marker on non-pairing screens; release builds use the theme.
         #[cfg(not(debug_assertions))]
         assert_eq!(BG_COLOR, THEME_BG);
+    }
+
+    /// Fallback pairing screens paint the charcoal theme in debug and release
+    /// builds alike, with no visible logo box.
+    #[test]
+    fn fallback_pairing_screens_render_charcoal_background() {
+        let states = [
+            UiState::Pairing { device: "Demo".into(), pin: "004271".into(), car_confirms: true },
+            UiState::Pairing { device: "Demo".into(), pin: "004271".into(), car_confirms: false },
+            UiState::Pairing { device: "Demo".into(), pin: "JUST WORKS (no MITM)".into(), car_confirms: true },
+            UiState::Pairing { device: "Demo".into(), pin: "JUST WORKS (no MITM)".into(), car_confirms: false },
+        ];
+        for state in states {
+            let ops = state.as_ops(800, 480, 160.0);
+            let set: Vec<u32> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    RenderOp::SetBackground { rgba } => Some(*rgba),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(set, [THEME_BG], "{:?}", draw_texts(&state));
+            let mut r = Renderer::new(800, 480, 160.0);
+            r.execute(&ops).unwrap();
+            let px = r.framebuffer().rgba();
+            for (x, y) in [(0usize, 0usize), (799, 0), (0, 479), (799, 479), (330, 20), (470, 20), (400, 470)] {
+                let i = (y * 800 + x) * 4;
+                assert_eq!(px[i..i + 4], THEME_BG.to_be_bytes(), "pixel {x},{y}");
+            }
+        }
     }
 
     #[test]

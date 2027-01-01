@@ -14,11 +14,19 @@ use super::{
 use catplay_carplay::msg::{Display, DisplayFeature, HidDevice, PrimaryInputDevice, StreamType};
 use std::time::{Duration, Instant};
 
-pub const PAIR_CONFIRM: Rect = Rect {
+/// Pairing buttons in the 1000x1000 normalized layout. At 800x480 each is
+/// 336x125 px. Cancel is left, Pair is right.
+pub const PAIR_CANCEL: Rect = Rect {
     x: 60,
-    y: 670,
-    w: 880,
-    h: 210,
+    y: 700,
+    w: 420,
+    h: 260,
+};
+pub const PAIR_CONFIRM: Rect = Rect {
+    x: 520,
+    y: 700,
+    w: 420,
+    h: 260,
 };
 
 /// Session-home buttons in the 1000x1000 normalized layout. At 800x480 each is
@@ -187,6 +195,7 @@ struct Active {
     page_since: Option<Instant>,
     pairing: Option<u64>,
     confirm_pressed: bool,
+    cancel_pressed: bool,
     pair_start_pressed: bool,
     session: Option<Session>,
 }
@@ -342,6 +351,7 @@ impl Controller {
             page_since: None,
             pairing: None,
             confirm_pressed: false,
+            cancel_pressed: false,
             pair_start_pressed: false,
             session: None,
         });
@@ -608,15 +618,20 @@ impl Controller {
             Input::Back => Some(false),
             Input::Down(x, y) => {
                 a.confirm_pressed = PAIR_CONFIRM.contains(x, y);
+                a.cancel_pressed = PAIR_CANCEL.contains(x, y);
                 None
             }
+            // Sliding off the pressed button abandons the press; it never decides.
             Input::Move(x, y) => {
                 a.confirm_pressed &= PAIR_CONFIRM.contains(x, y);
+                a.cancel_pressed &= PAIR_CANCEL.contains(x, y);
                 None
             }
             Input::Up(x, y) if a.confirm_pressed && PAIR_CONFIRM.contains(x, y) => Some(true),
+            Input::Up(x, y) if a.cancel_pressed && PAIR_CANCEL.contains(x, y) => Some(false),
             _ => {
                 a.confirm_pressed = false;
+                a.cancel_pressed = false;
                 None
             }
         };
@@ -672,6 +687,7 @@ impl Controller {
             // or movement. Cancel capture; require neutral again.
             a.decoder.cancel();
             a.confirm_pressed = false;
+            a.cancel_pressed = false;
             a.pair_start_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
@@ -1009,12 +1025,57 @@ mod tests {
             .enumerate()
         {
             let when = t + Duration::from_millis(i as u64 + 1);
-            let report = catplay_hid::TouchScreenSingleReport::new(down, 100, y).to_bytes();
+            let report = catplay_hid::TouchScreenSingleReport::new(down, 650, y).to_bytes();
             assert_eq!(
                 c.pairing_input(1, "knob", &report, Some(when), when),
                 if i == 5 { Some(true) } else { None }
             );
         }
+    }
+    #[test]
+    fn pairing_touch_cancel_and_slide_off_decisions() {
+        let (display, mut device) = fixture();
+        device.hid_descriptor = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+        let mut c = Controller::negotiate(&display, &[device]).unwrap();
+        let t = Instant::now();
+        let n = std::cell::Cell::new(0u64);
+        let send = |c: &mut Controller, down: bool, x: u16, y: u16| {
+            n.set(n.get() + 1);
+            let when = t + Duration::from_millis(n.get());
+            let report = catplay_hid::TouchScreenSingleReport::new(down, x, y).to_bytes();
+            c.pairing_input(1, "knob", &report, Some(when), when)
+        };
+        c.activate_pairing(1);
+        c.pairing_presented(1, t);
+        // Cancel (left, y 350 is in the button row) needs press and release inside.
+        assert_eq!(send(&mut c, false, 150, 350), None);
+        assert_eq!(send(&mut c, true, 150, 350), None);
+        assert_eq!(send(&mut c, false, 150, 350), Some(false));
+        // Another release for the same token after the decision does nothing.
+        assert_eq!(send(&mut c, false, 150, 350), None);
+        // A wrong device uuid is ignored even inside the Pair button.
+        let when = t + Duration::from_millis(50);
+        let pair_down = catplay_hid::TouchScreenSingleReport::new(true, 650, 350).to_bytes();
+        assert_eq!(c.pairing_input(1, "other", &pair_down, Some(when), when), None);
+        c.activate_pairing(1);
+        c.pairing_presented(1, t + Duration::from_millis(100));
+        // Slide Cancel -> Pair and release: no decision. Slide Pair -> Cancel likewise.
+        n.set(100);
+        assert_eq!(send(&mut c, false, 150, 350), None);
+        assert_eq!(send(&mut c, true, 150, 350), None);
+        assert_eq!(send(&mut c, true, 650, 350), None);
+        assert_eq!(send(&mut c, false, 650, 350), None);
+        assert_eq!(send(&mut c, true, 650, 350), None);
+        assert_eq!(send(&mut c, true, 150, 350), None);
+        assert_eq!(send(&mut c, false, 150, 350), None);
+        // Press outside both buttons and release on Cancel: no decision.
+        assert_eq!(send(&mut c, true, 150, 100), None);
+        assert_eq!(send(&mut c, true, 150, 350), None);
+        assert_eq!(send(&mut c, false, 150, 350), None);
+        // A stale token never decides.
+        let when = t + Duration::from_millis(500);
+        let report = catplay_hid::TouchScreenSingleReport::new(true, 150, 350).to_bytes();
+        assert_eq!(c.pairing_input(9, "knob", &report, Some(when), when), None);
     }
     #[test]
     fn delayed_select_cannot_activate_newly_submitted_focus() {
@@ -1043,7 +1104,7 @@ mod tests {
         let when = |n| t + Duration::from_millis(n);
         c.activate_pairing(1);
         c.pairing_presented(1, t);
-        let r = |down, y| catplay_hid::TouchScreenSingleReport::new(down, 100, y).to_bytes();
+        let r = |down, y| catplay_hid::TouchScreenSingleReport::new(down, 650, y).to_bytes();
         c.pairing_input(1, "knob", &r(false, 350), Some(t), t);
         c.pairing_input(1, "knob", &r(true, 350), Some(when(1)), when(1));
         c.pairing_input(1, "knob", &r(true, 100), None, when(2));
