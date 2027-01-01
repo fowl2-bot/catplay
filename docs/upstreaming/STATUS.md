@@ -1,27 +1,90 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2027-01-01 from Orch issue #1167, based on `main` =
-`a1003f43850609d61381aae508a8e4cad2d8db2e` and `catplay-firmware`
+Snapshot refreshed 2027-01-02 from Orch issue #1181, based on `main` =
+`aa5f71a1b188dbcec78edf676d74465e361f84a3` and `catplay-firmware`
 `port/v851se-i2c` = `6edf2fe46e5a67effceeee751b184066006920dc`. Earlier
-snapshots: 2027-01-01 (#1160, `main` = `360ccf28`), 2026-12-31 (#1128,
-`main` = `a75c8c5d`) and 2026-12-23 (`main` = `3dd1c76c`).
+snapshots: 2027-01-01 (#1167, `main` = `a1003f43`), 2027-01-01 (#1160,
+`main` = `360ccf28`), 2026-12-31 (#1128, `main` = `a75c8c5d`) and
+2026-12-23 (`main` = `3dd1c76c`).
 Tracking issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
 push/submission, no hardware/live actions. This refresh did not fetch the
 upstream `catplay-labs/catplay` remote.
 
-## Current state (2027-01-01)
+## Current state (2027-01-02)
 
-- **`main`:** `a1003f43850609d61381aae508a8e4cad2d8db2e`, pushed to
-  `fowl2-bot/catplay` on GitHub.
+- **`main`:** `aa5f71a1b188dbcec78edf676d74465e361f84a3`, hub
+  `refs/heads/main` (this offline refresh did not push to GitHub).
 - **Firmware `port/v851se-i2c`:**
-  `6edf2fe46e5a67effceeee751b184066006920dc`, pushed to
-  `fowl2-bot/catplay-firmware` on GitHub. The firmware work below is
-  host-verified offline only. BitBake FIT build, flashing and Hyundai /
-  Geely EX5 hardware checks are still pending.
+  `6edf2fe46e5a67effceeee751b184066006920dc`, unchanged from the previous
+  snapshot and previously pushed to `fowl2-bot/catplay-firmware` on GitHub.
+  The firmware work below is host-verified offline only. BitBake FIT build,
+  flashing and Hyundai / Geely EX5 hardware checks are still pending.
 
-Merged on `main` since `360ccf28`:
+Merged on `main` between `a1003f43` and `aa5f71a1`:
+
+- Proportional `split_strip` max: up to half the display axis, even-aligned
+  (#1166, PR #1004, `d03582d1`). On `1920x720` that is 960 side / 360 bottom;
+  on `2560x1600`, 1280 side / 800 bottom. Defaults stay quarter-capped at
+  480 side / 240 bottom.
+- Bounded `idr_gate` now wired into both live stream switches: main-screen
+  passthrough (`OverlayManager`) (#1134, PR #1006, `c274dfe1`) and
+  `AltScreenManager` (#1173, PR #1008, `935f38d4`). Drops until the target
+  IDR, requests a keyframe at most twice per switch and falls back on the
+  hard timeout.
+- Opt-in Now Playing wireless iAP2 producer behind `CATPLAY_NOW_PLAYING=1`
+  (#1130, PR #1007, `b1b68685`). Adds one tunnelled wireless CarPlay iAP2
+  session (text/timing only), feeds `NowPlayingStore` (30 s stale/confirm)
+  and exports `now-playing-v1.json`; off by default, with no hardware session
+  qualification yet. Album art, transport controls and UI wiring remain on
+  #1169 / #1130.
+- Native UI day/night theme driven by the car's `night_mode` / `SetNightMode`
+  (#1172, PR #1009, `93523a34`). Night is the existing charcoal palette and
+  is also used when unreported; Day recolours finished render ops so layout
+  and hit areas cannot differ. A live switch repaints without dropping focus
+  or a held touch, and keyframes cache per theme.
+- In-app clock from iAP2 `DeviceTimeUpdate` (`0x4E0B`) (#1174, PR #1011,
+  `7a4c948a`): bounded 2020..2100 timestamp validation, time zone +/-14 h and
+  DST +/-2 h, advancing on the monotonic clock with no RTC. Producer is opt-in
+  with `CATPLAY_DEVICE_TIME=1`; system clock write is opt-in with
+  `CATPLAY_SYNC_OS_CLOCK=1` (`CAP_SYS_TIME`).
+- Passive `CallStateUpdate` (`0x4155`) store and call-end transition (#1170,
+  PR #1010, `1cf4c1a9`): bounded to 4 concurrent calls, display name sanitized
+  and redacted from `Debug`, call packets never logged. On the
+  `CATPLAY_NOW_PLAYING=1` session, the last call ending triggers a 120 ms
+  raised-cosine fade-in for resuming music PCM.
+- Atomic `[split_screen]` persistence for the layout designer's Apply (#1171,
+  PR #1012, `a42fd2d5`): writes the loaded config (`./c2a.toml`, else
+  `/etc/catplay/catplay.conf`) via temp file, sync and rename, preserving
+  comments, other keys, owner/mode and symlinks. Failure keeps the in-memory
+  layout and shows "Not saved"; video is still not changed.
+- Passive NMEA `LocationInformation` (`0xFFFB`) parser/store (#1175, PR #1013,
+  `386edeae`): GGA/RMC/HDT sentences, 96-byte input bound, checksum and range
+  validation, coordinates redacted in `Debug`. Standalone; not yet wired into
+  the live session or UI.
+- `PowerUpdate` (`0xAE01`) and `CommunicationsUpdate` (`0x4158`) bounded state
+  stores (#1176, PR #1014, `9bd85bec`): battery/charging/charger and current
+  budgets; signal bars/registration/airplane mode/mute/carrier/call and
+  voicemail counts/call-control capabilities. Carrier name sanitized and
+  redacted; standalone, not yet wired into the live session/UI.
+- Paged split-screen strip model (#1178, PR #1015, `7e6e6432`):
+  `catplay_raster::WidgetStripPager` with 8 widget kinds, up to 5 cards per
+  page, bounded side/left/bottom layouts, prev/next control band, touch
+  hit-testing and rotary paging. Standalone model; not yet wired to rendering
+  or the live path.
+- `RouteGuidanceUpdate` (`0x5201`) +
+  `RouteGuidanceManeuverInformation` (`0x5202`) state store with EV fields
+  (#1177, PR #1016, `aa5f71a1`): bounded maneuvers (32), current list (8),
+  lane guidance, ETA/distance, charging stations (8) and arrival/departure/
+  completed-trip battery levels; text sanitized/capped and redacted from
+  `Debug`; `NoRouteSet` clears route state. Standalone; not yet wired into the
+  live session or UI.
+- Master telemetry backlog #1169 tracks the remaining work (album art and
+  transport controls, live subscription/UI wiring for the passive stores, car
+  display/view-area fields, phone device info and more).
+
+Merged on `main` between `360ccf28` and `a1003f43`:
 
 - Support export and panels keep old diagnostics, labelled stale; HTTP 403
   clears them and turning log export off evicts logs (#1161, PR #996,
@@ -37,9 +100,9 @@ Merged on `main` since `360ccf28`:
   removed (#1162/#1163, PR #999 `e54566b0` and PR #1000 `79299748`). The kept
   fields have not been checked against real car captures.
 - On-screen split-screen layout designer behind `CATPLAY_LAYOUT_DESIGNER=1`
-  (and `CATPLAY_NATIVE_DASHBOARD=1`) (#1164, PR #1002, `a1003f43`). Apply is
-  in memory only and does not change the video. #1171 later saves it to the
-  loaded config file.
+  (and `CATPLAY_NATIVE_DASHBOARD=1`) (#1164, PR #1002, `a1003f43`). Apply
+  does not change the video; atomic persistence to the loaded config file was
+  added in #1171 (PR #1012, `a42fd2d5`).
 
 Merged on `main` between `a75c8c5d` and `360ccf28` (main items):
 
@@ -70,7 +133,8 @@ negotiation falls back to `NV12` (#1133, PR #995, `56bf40e0`). This is a
 kernel patch change with no kernel build or hardware run. #889 stays open for a
 guarded hardware re-enable.
 
-The layout designer (#1164) is not packaged on firmware.
+The layout designer (#1164/#1171) and all `main`-only work merged after
+`a1003f43` are not packaged on firmware; firmware stays at `6edf2fe4`.
 
 Open work:
 
@@ -79,10 +143,17 @@ Open work:
 - #889: guarded hardware check before re-enabling Cedrus `RGBA32`.
 - #1123: live wiring of single-phone split screen (decoder with NV12 output,
   live-rate encoder, viewport negotiation, touch routing and strip renderer;
-  see `../SPLIT-SCREEN-OFFLINE-QUALIFICATION.md`).
-- #1130 (Now Playing bridge), #1131 (input tester) and #1134 (IDR-wait gate):
-  the model, ring and state machine are on `main`, but none is wired into a
-  live path.
+  see `../SPLIT-SCREEN-OFFLINE-QUALIFICATION.md`). The proportional strip max
+  (#1166) and paged widget strip model (#1178) are on `main`, but rendering
+  and touch routing are still pending.
+- #1130: Now Playing bridge. The opt-in wireless producer is on `main`; album
+  art, transport controls and live UI integration remain, coordinated with
+  #1169.
+- #1131: head-unit input tester (ring and synthetic events on `main`; not
+  wired to live HID or HTTP).
+- #1169: master telemetry backlog. The clock, call, NMEA, power/comms and
+  route/EV stores are merged on `main`, but they still need live iAP2
+  subscription/UI wiring and PII review.
 
 Upstream HEAD note: `catplay-labs/catplay` HEAD is recorded as
 `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
@@ -113,8 +184,9 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `a1003f43850609d61381aae508a8e4cad2d8db2e` |
-| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
+| `refs/heads/main` (hub, 2027-01-02) | commit | `aa5f71a1b188dbcec78edf676d74465e361f84a3` |
+| `refs/heads/main` (previous snapshot, 2027-01-01) | commit | `a1003f43850609d61381aae508a8e4cad2d8db2e` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01; unchanged 2027-01-02) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
 | `refs/heads/main` (origin, 2026-12-31) | commit | `a75c8c5d451a346035b75ea790d228b8f52e52de` |
 | upstream `catplay-labs/catplay` HEAD note | commit | `e1cf6b04bc2ffba7033274e017ecca68106352ae` (3 past v0.40.0) |
 | `refs/heads/main` (hub and local, 2026-12-23) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
@@ -150,6 +222,10 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 - v0.40.0 is present locally and is an ancestor of `main`:
   `git merge-base main bcbc40e1` returns `bcbc40e1`.
+- At the 2027-01-02 snapshot, `main` (`aa5f71a1`) contains the first-parent
+  merges `d03582d1`, `c274dfe1`, `935f38d4`, `b1b68685`, `93523a34`,
+  `7a4c948a`, `1cf4c1a9`, `a42fd2d5`, `386edeae`, `9bd85bec`, `7e6e6432` and
+  `aa5f71a1` after `a1003f43`; `catplay-firmware` remains at `6edf2fe4`.
 - The v0.38/v0.39 -> v0.40.0 band `f348f3d1..bcbc40e1` is
   `415 files changed, 69451 insertions(+), 41385 deletions(-)`.
 - Local delta `f348f3d1..46455a9e` (local tip): 957 files changed; the

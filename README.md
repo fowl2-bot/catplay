@@ -4,7 +4,7 @@
 >
 > Upstream `master` (`catplay-labs/catplay` mirror) is kept untouched for clean syncs. Active fork work lives on **`main`**. Companion firmware repo: [`fowl2-bot/catplay-firmware` (`port/v851se-i2c`)](https://github.com/fowl2-bot/catplay-firmware).
 >
-> Snapshot 2027-01-01: `main` = `a1003f43`, firmware `port/v851se-i2c` = `6edf2fe4`, both pushed to `fowl2-bot` on GitHub. Work listed below is verified on the host only: the BitBake FIT build, flashing and Hyundai / Geely EX5 hardware checks are still pending.
+> Snapshot 2027-01-02: `main` = `aa5f71a1`, firmware `port/v851se-i2c` = `6edf2fe4`. Work listed below is verified on the host only: the BitBake FIT build, flashing and Hyundai / Geely EX5 hardware checks are still pending.
 >
 > | Area | Status | Notes |
 > | --- | --- | --- |
@@ -21,7 +21,17 @@
 > | **Support export & stale panels** | `main` `f3d709ce` (`#1161`, PR #996) | Old diagnostics stay in the export and panels, labelled stale; HTTP 403 clears them, and turning log export off evicts logs |
 > | **Head-unit `/info` inventory** | `main` `e54566b0` + `79299748` (`#1162`/`#1163`, PR #999/#1000); firmware patch `0025` | Redacted, write-once, keyed by content hash; at most 10 × 64 KiB; no RTC needed; per-session view-area fields removed. Not checked against real car captures |
 > | **Blender idle clip preview** | `main` `97368552` (`#1149`, PR #998); firmware patch `0024` | Opt-in, manual, interruptible `Pickup`/`Play`/`Charge.h264`; clips are not in the repo; head-unit acceptance of the stream unchecked ([docs](docs/NATIVE-DASHBOARD.md#idle-clip-preview-1149)) |
-> | **Split-screen layout designer** | `main` `a1003f43` (`#1164`, PR #1002) | `CATPLAY_LAYOUT_DESIGNER=1` inside `CATPLAY_NATIVE_DASHBOARD=1`, default off; Apply saves `[split_screen]` to the loaded config (`#1171`) and does not change video. Not ported to firmware |
+> | **Split-screen layout designer** | `main` `a1003f43` + `a42fd2d5` (`#1164`/`#1171`, PR #1002/#1012) | `CATPLAY_LAYOUT_DESIGNER=1` inside `CATPLAY_NATIVE_DASHBOARD=1`, default off; Apply atomically writes `[split_screen]` to the loaded config (`./c2a.toml` or `/etc/catplay/catplay.conf`), preserving comments, other keys, mode and symlink, and still does not change video. Not ported to firmware |
+> | **Split-screen strip max** | `main` `d03582d1` (`#1166`, PR #1004) | `split_strip` max is proportional: up to 50% of the display axis, even-aligned (`1920x720` 960 side / 360 bottom; `2560x1600` 1280 side / 800 bottom). Default stays quarter-capped at 480/240 |
+> | **Bounded IDR gate** | `main` `c274dfe1` (`#1134`, PR #1006) + `935f38d4` (`#1173`, PR #1008) | `idr_gate` is wired into both main-screen passthrough (`OverlayManager`) and `AltScreenManager`: drops until IDR, at most two keyframe requests per switch, bounded fallback |
+> | **Now Playing producer** | `main` `b1b68685` (`#1130`, PR #1007) | Opt-in wireless iAP2 producer with `CATPLAY_NOW_PLAYING=1`; text-only `NowPlayingStore` (30 s stale/confirm) and `now-playing-v1.json` status export. No album art or transport controls yet; default off |
+> | **Day/night native UI theme** | `main` `93523a34` (`#1172`, PR #1009) | Driven by the car's `night_mode` / `SetNightMode`; Night charcoal default (also when unreported), Day light-grey. Recolours finished render ops so layout and hit areas cannot differ; live switch keeps focus and held touch |
+> | **In-app clock from phone** | `main` `7a4c948a` (`#1174`, PR #1011) | `DeviceTimeUpdate` (`0x4E0B`) feeds a bounded in-app clock with time zone/DST; producer via `CATPLAY_DEVICE_TIME=1`, opt-in system clock write via `CATPLAY_SYNC_OS_CLOCK=1` (`CAP_SYS_TIME`). No RTC needed |
+> | **Call state & hangup fade-in** | `main` `1cf4c1a9` (`#1170`, PR #1010) | Passive `CallStateUpdate` (`0x4155`) store on the `CATPLAY_NOW_PLAYING=1` session; bounded, redacted, no call-packet logs. Last call end triggers a 120 ms raised-cosine fade-in for resuming music |
+> | **NMEA location parser** | `main` `386edeae` (`#1175`, PR #1013) | Passive `LocationInformation` (`0xFFFB`) NMEA parser/store for GGA/RMC/HDT, bounded and checksummed, coordinates redacted in `Debug`. Not yet wired into the live session/UI |
+> | **Power & communications stores** | `main` `9bd85bec` (`#1176`, PR #1014) | Bounded `PowerUpdate` (`0xAE01`) and `CommunicationsUpdate` (`0x4158`) stores (battery/charging/USB current; signal/registration/airplane/mute/carrier/call and voicemail counts/call controls); carrier redacted. Not yet wired into the live session/UI |
+> | **Paged widget strip model** | `main` `7e6e6432` (`#1178`, PR #1015) | `catplay_raster::WidgetStripPager`: 8 widget kinds, up to 5 cards per page, bounded side/left/bottom strip, prev/next controls, touch hit-test and rotary paging. Not yet wired to rendering or the live path |
+> | **Route guidance & EV stores** | `main` `aa5f71a1` (`#1177`, PR #1016) | Bounded `RouteGuidanceUpdate` (`0x5201`) + `RouteGuidanceManeuverInformation` (`0x5202`) store: next maneuver, roads, lanes, ETA/distance, charging stations and arrival/departure/completed-trip battery levels; `NoRouteSet` clears route data. Not yet wired into the live session/UI |
 > | **Cedrus E230 RGBA input** | Firmware `56bf40e0` (`#1133`, PR #995) | `RGBA32` no longer advertised; format negotiation falls back to `NV12`. `#889` stays open for a guarded hardware re-enable |
 > | **Firmware recipe patches** | Firmware `6edf2fe4` (`#1165`, PR #1001) | Adds `0024` (`#1149`) and `0025` (`#1162`/`#1163`); `0001`–`0025` apply with `patch -p1 -F0` (no fuzz or rejects) |
 > | **WebUI Audio Cockpit** | Merged on `main` (`37368f69`) | Live hop diagram, bitmask decoder for `/api/v1/diagnostics/audio/negotiation`, collapsible `<details>` protocol notes, session strip, settings catalog |
@@ -31,10 +41,10 @@
 > **Open work**
 > - `#1148`: WebUI live audio path (PR #991, changes requested)
 > - `#889`: guarded hardware check before re-enabling Cedrus `RGBA32`
-> - `#1123`: wire split screen into the live video and touch path
-> - `#1130`: Now Playing bridge (metadata model on `main`; no producer or endpoint yet)
+> - `#1123`: wire split screen into the live video and touch path (strip max and widget strip model are on `main`; renderer and touch routing still pending)
+> - `#1130`: Now Playing bridge (opt-in producer is on `main`; album art, transport controls and UI integration still open with `#1169`)
 > - `#1131`: head-unit input tester (ring and synthetic events on `main`; not wired to live HID or HTTP)
-> - `#1134`: IDR-wait gate (state machine on `main`; not wired into the live proxy)
+> - `#1169`: master telemetry backlog; clock, call, NMEA, power/comms and route/EV stores are on `main` but still need live subscription/UI wiring and PII review
 >
 > **Upstreaming Index (4-wave plan, see [`docs/upstreaming/STATUS.md`](docs/upstreaming/STATUS.md))**
 > - **Wave 1 (tiny fixes):** `audio-discontinuity-reset`, `iap2-packet-length`, `iap2-ident-retry`, `iap2-client-shutdown`, `hap-pairing-revocation`, `iap2-transport-tests`, `annexb`, `hid-multi`, `ncm-ntb`, `nv12-compose`, plus test results for upstream audio v2 (`#84`/`#77`) and PR #44/#86
