@@ -41,7 +41,7 @@ const CLIP_STALL: Duration = Duration::from_millis(500);
 const PAIRING_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Quiet period after an IDR timeout before a dropped delta frame may start
 /// another bounded attempt, so a lost request cannot blank the screen for good.
-const IDR_REARM_AFTER: Duration = Duration::from_secs(5);
+pub(super) const IDR_REARM_AFTER: Duration = Duration::from_secs(5);
 
 /// One running preview. At most one picture is submitted per reconcile.
 struct Playback {
@@ -1184,7 +1184,7 @@ pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::idr_gate::{IdrCounters, IdrTimeouts};
     use async_trait::async_trait;
@@ -1204,10 +1204,25 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    /// Phone handle that only counts keyframe requests.
-    struct Phone {
+    /// Phone handle that only records keyframe requests.
+    pub(in crate::proxy_rpc) struct Phone {
         inner: AirPlayReceiverHandleRef,
         keyframes: AtomicUsize,
+        pub(in crate::proxy_rpc) display_keyframes: Mutex<Vec<String>>,
+    }
+
+    impl Phone {
+        pub(in crate::proxy_rpc) fn new() -> Arc<Self> {
+            let (_, clock) = TimingServer::new();
+            let (tasks, _) = mpsc::unbounded();
+            let (close, _) = mpsc::channel(1);
+            let inner = Arc::new(AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close));
+            Arc::new(Self {
+                inner,
+                keyframes: AtomicUsize::new(0),
+                display_keyframes: Default::default(),
+            })
+        }
     }
 
     #[async_trait]
@@ -1224,7 +1239,9 @@ mod tests {
         fn request_keyframe(&self) {
             self.keyframes.fetch_add(1, Ordering::SeqCst);
         }
-        fn request_display_keyframe(&self, _uuid: &str) {}
+        fn request_display_keyframe(&self, uuid: &str) {
+            self.display_keyframes.lock().unwrap().push(uuid.into());
+        }
         fn request_ui(&self, _url: &str) {}
         fn close(&self, _err: RtspError) {}
         fn iface(&self) -> &str {
@@ -1260,14 +1277,7 @@ mod tests {
 
     impl Passthrough {
         fn new() -> Self {
-            let (_, clock) = TimingServer::new();
-            let (tasks, _) = mpsc::unbounded();
-            let (close, _) = mpsc::channel(1);
-            let inner = Arc::new(AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close));
-            let phone = Arc::new(Phone {
-                inner,
-                keyframes: AtomicUsize::new(0),
-            });
+            let phone = Phone::new();
             let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
             let sink = ScreenTransmitProxy::new(Duration::ZERO, car.clone(), Default::default(), Notify::new(), Notify::new(), 8);
             let (frames, rx) = mpsc::unbounded();

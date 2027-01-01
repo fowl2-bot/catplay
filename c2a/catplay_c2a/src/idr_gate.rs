@@ -10,7 +10,8 @@
 //! no frames, so the caller must also call [`IdrGate::poll`] by
 //! [`IdrGate::next_deadline`]; otherwise nothing drives the timeout.
 //!
-//! The live proxy uses it for iPhone main-screen passthrough (`OverlayManager`).
+//! The live proxy uses it for iPhone main-screen passthrough (`OverlayManager`)
+//! and the alt screen (`AltScreenManager`).
 
 use std::time::{Duration, Instant};
 
