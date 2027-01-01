@@ -433,6 +433,10 @@ impl CarManager {
                 Ok(dashboard) => {
                     overlay.set_dashboard(Some(dashboard));
                     overlay.set_phone_bridge(crate::phone_picker::PhoneBridge::shared());
+                    // Opt-in: unset means no preview and no file access.
+                    if let Some(dir) = std::env::var_os("CATPLAY_IDLE_CLIPS_DIR").filter(|d| !d.is_empty()) {
+                        overlay.set_idle_clips(crate::airplay::IdleClip::load_dir(std::path::Path::new(&dir)));
+                    }
                 }
                 Err(reason) => warn!("Native dashboard unavailable: {reason:?}; using the waiting screen"),
             }
@@ -1791,6 +1795,7 @@ impl CarManager {
             }
             Command::RequestUI(_) => {
                 warn!("requestUI during overlay!");
+                self.overlay.stop_preview(true);
                 self.modes.request_ui();
                 self.modes.mark_dirty();
 

@@ -1,6 +1,6 @@
 use super::proxy_screen::ScreenProxyOp;
 use crate::{
-    airplay::{Authority, DisplayOwnership, DisplayPhase, Error as MirrorError},
+    airplay::{Authority, CLIP_FPS, CLIP_HEIGHT, CLIP_WIDTH, DisplayOwnership, DisplayPhase, Error as MirrorError, IdleClip},
     airplay_bridge::AuthenticatedMirrorBridge,
     phone_picker::PhoneBridge,
     proxy_rpc::OverlayPolicyDefault,
@@ -32,8 +32,22 @@ use std::{
 use tokio::task::spawn_blocking;
 
 const OVERLAY_REPEAT: Duration = Duration::from_millis(500);
+/// Same presentation lead as the static overlay frames.
+const FRAME_LEAD: Duration = Duration::from_millis(75);
+/// A clip that falls this far behind is abandoned for the static screen.
+const CLIP_STALL: Duration = Duration::from_millis(500);
 /// How long the "continue on your phone" screen may stay up after the car confirmed.
 const PAIRING_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One running preview. At most one picture is submitted per reconcile.
+struct Playback {
+    clip: Arc<IdleClip>,
+    next: usize,
+    /// Presentation time of picture 0. Moved forward after a late wakeup.
+    start: Instant,
+    /// When picture `next` is to be submitted, or when the last one ends.
+    due: Instant,
+}
 
 pub struct OverlayManager {
     width: u32,
@@ -72,6 +86,10 @@ pub struct OverlayManager {
     pairing_setup: Option<(String, Instant)>,
     // Session home (Resume / Back to car) requested and not yet resolved.
     session_home: bool,
+    // Opt-in idle clips; empty unless configured.
+    clips: Vec<Arc<IdleClip>>,
+    next_clip: usize,
+    playback: Option<Playback>,
     // stream_state: ResourceTransferType,
 }
 
@@ -107,6 +125,9 @@ impl OverlayManager {
             pairing_generation: 0,
             pairing_setup: None,
             session_home: false,
+            clips: Vec::new(),
+            next_clip: 0,
+            playback: None,
             lazy_screen: None,
             display_ownership: DisplayOwnership::default(),
             mirror_bridge: None,
@@ -236,6 +257,8 @@ impl OverlayManager {
         if iphone.is_some() && !self.normal_screen_allowed() {
             self.revoke_mirror();
         }
+        // Before invalidation drops the cached static picture.
+        self.stop_preview(true);
         self.invalidate_overlay();
         self.iphone_chain_discontinuous = true;
         // Projection starting or ending settles the setup guidance at once,
@@ -250,6 +273,7 @@ impl OverlayManager {
     }
 
     pub fn set_iphone_peer_screen(&mut self, screen: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>) {
+        self.stop_preview(true);
         self.iphone_chain_discontinuous = true;
         self.iphone_screen_rx = screen;
         self.iphone_screen_active = false;
@@ -260,6 +284,118 @@ impl OverlayManager {
 
     pub fn set_dashboard(&mut self, dashboard: Option<Controller>) {
         self.dashboard = dashboard;
+    }
+
+    /// Offered only when the car screen matches the clips and can keep their rate.
+    pub fn set_idle_clips(&mut self, clips: Vec<Arc<IdleClip>>) {
+        let compatible = (self.width, self.height) == (CLIP_WIDTH, CLIP_HEIGHT) && self.fps >= CLIP_FPS;
+        self.clips = if compatible { clips } else { Vec::new() };
+    }
+
+    /// The current static picture was delivered and its presentation time passed.
+    #[cfg(test)]
+    pub fn static_visible(&self) -> bool {
+        self.overlay_last_keyframe.as_ref().is_some_and(|f| f.pts.0 <= Instant::now())
+    }
+
+    #[cfg(test)]
+    pub fn preview_playing(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    /// Starts the next clip over the idle About page that requested it.
+    fn start_preview(&mut self) {
+        let idle = self.playback.is_none()
+            && self.normal_screen_allowed()
+            && self.iphone_peer.is_none()
+            && self.iphone_screen_rx.is_none()
+            && !self.session_home
+            && self.pairing_setup.is_none()
+            && self.policy.pending_pairing().is_none()
+            && self.policy.kernel_pairing_window() != Some(true)
+            && self.overlay_last_keyframe.is_some()
+            && matches!(self.overlay_current, Some(UiState::NativeDashboard(_)));
+        if !idle || self.clips.is_empty() {
+            return;
+        }
+        let Some(sink) = self.lazy_screen.as_mut() else { return };
+        sink.reset_reference_chain();
+        let clip = self.clips[self.next_clip % self.clips.len()].clone();
+        self.next_clip = self.next_clip.wrapping_add(1);
+        let now = Instant::now();
+        self.playback = Some(Playback {
+            clip,
+            next: 0,
+            start: now,
+            due: now,
+        });
+        self.next_overlay_repeat = Deadline::Never;
+    }
+
+    /// Ends a preview. With `handback` the cached static picture is submitted at
+    /// once; if the sink cannot take it now, the next reconcile repeats it.
+    pub fn stop_preview(&mut self, handback: bool) {
+        if self.playback.take().is_none() {
+            return;
+        }
+        let Some(sink) = self.lazy_screen.as_mut() else { return };
+        sink.reset_reference_chain();
+        self.next_overlay_repeat = deadline_after(Duration::ZERO);
+        if handback
+            && self.render_policy.cached().is_some()
+            && let Some(mut frame) = self.overlay_last_keyframe.clone()
+        {
+            frame.pts = (Instant::now() + FRAME_LEAD).into();
+            if let Some(Ok(())) = sink.push_frame(frame).now_or_never() {
+                self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+            }
+        }
+    }
+
+    /// Submits the next due picture. Never waits for the sink.
+    fn advance_preview(&mut self) {
+        let now = Instant::now();
+        let Some(playback) = self.playback.as_mut() else { return };
+        if now < playback.due {
+            return;
+        }
+        let Some(sink) = self.lazy_screen.as_mut().filter(|_| self.display_ownership.normal_allowed()) else {
+            self.playback = None;
+            return;
+        };
+        let late = now.duration_since(playback.due);
+        // The clip has one IDR: any loss of the reference chain ends it.
+        if playback.next >= playback.clip.len()
+            || late >= CLIP_STALL
+            || (playback.next > 0 && sink.needs_keyframe())
+        {
+            self.stop_preview(true);
+            return;
+        }
+        if sink.is_full() {
+            // Retry shortly; `due` is kept so a stuck sink reaches the stall limit.
+            return;
+        }
+        // Delta pictures cannot be skipped, so shift the schedule instead of bursting.
+        if late > IdleClip::offset(1) {
+            playback.start += late;
+            playback.due = now;
+        }
+        let pts = playback.start + IdleClip::offset(playback.next) + FRAME_LEAD;
+        let Some(frame) = playback.clip.frame(playback.next, pts, Duration::from_millis(25)) else {
+            self.stop_preview(true);
+            return;
+        };
+        match sink.push_frame(frame).now_or_never() {
+            Some(Ok(())) => {
+                playback.next += 1;
+                playback.due = playback.start + IdleClip::offset(playback.next);
+            }
+            _ => {
+                warn!("Sink rejected idle clip picture, returning to the static screen");
+                self.stop_preview(true);
+            }
+        }
     }
 
     pub fn set_phone_bridge(&mut self, bridge: Arc<PhoneBridge>) {
@@ -299,6 +435,13 @@ impl OverlayManager {
         if !owns_screen || self.lazy_screen.is_none() || self.iphone_peer.is_some() {
             dashboard.deactivate();
             self.pairing = None;
+            return true;
+        }
+        if self.playback.is_some() {
+            // The input that ends a preview does nothing else.
+            if dashboard.preview_interrupted(uuid, report) {
+                self.stop_preview(true);
+            }
             return true;
         }
         match self.overlay_current.as_ref() {
@@ -344,7 +487,11 @@ impl OverlayManager {
                 if dashboard.input(uuid, report, timestamp, Instant::now()) {
                     self.policy.open_kernel_pairing();
                 }
+                let preview = dashboard.take_preview();
                 self.forward_phone_action();
+                if preview {
+                    self.start_preview();
+                }
             }
             _ => dashboard.deactivate(),
         }
@@ -473,6 +620,8 @@ impl OverlayManager {
     }
 
     fn invalidate_overlay(&mut self) {
+        // No handback here: the sink may be leaving. Callers that keep it do it first.
+        self.stop_preview(false);
         self.iphone_chain_discontinuous = true;
         self.render_epoch = self
             .render_epoch
@@ -622,6 +771,11 @@ impl OverlayManager {
             }
         }
 
+        if self.playback.is_some() {
+            // The clip owns the sink; no static repeats in between.
+            self.advance_preview();
+            return;
+        }
         if self.overlay_current.is_none() {
             if self.overlay_render_queue.len() == 0 {
                 self.release_renderer();
@@ -688,6 +842,7 @@ impl OverlayManager {
                     None => Availability::Unknown,
                 },
                 kernel_pairing_window: self.policy.kernel_pairing_window(),
+                preview_available: !self.clips.is_empty() && self.lazy_screen.is_some(),
                 projection: if self.iphone_screen_active {
                     Availability::Ready
                 } else {
@@ -765,6 +920,13 @@ impl OverlayManager {
                 } else {
                     dashboard.deactivate();
                 }
+            }
+        }
+        if self.playback.is_some() {
+            let pairing = self.policy.pending_pairing().is_some() || self.policy.kernel_pairing_window() == Some(true);
+            let connecting = matches!(phone_state, Some(PhoneState::Connecting | PhoneState::Connected));
+            if !owns_screen || pairing || connecting || self.iphone_peer.is_some() || self.overlay_current != next {
+                self.stop_preview(owns_screen);
             }
         }
         if self.overlay_current != next {
@@ -853,6 +1015,11 @@ impl OverlayManager {
             self.revoke_mirror();
             return;
         }
+        if self.playback.is_some() {
+            // The clip has a single IDR, so only the static picture can answer.
+            self.stop_preview(true);
+            return;
+        }
         if let Some(UiState::NativePairing { token, .. }) = self.overlay_current.as_ref()
             && !self.pairing.as_ref().is_some_and(|(bound, expected)| {
                 bound == token
@@ -900,12 +1067,18 @@ impl OverlayManager {
 impl EventSleeper for OverlayManager {
     async fn sleep(&mut self) -> Option<EventToken> {
         let interval = if self.normal_screen_allowed() { 200 } else { 10 };
+        let now = Instant::now();
+        let mut wake = now + Duration::from_millis(interval);
+        if let Some(playback) = self.playback.as_ref() {
+            // An overdue picture means the sink is full: poll, do not spin.
+            wake = wake.min(playback.due.max(now + Duration::from_millis(5)));
+        }
         event_select!(
             self.policy,
             self.overlay_render_queue,
             self.iphone_screen_rx,
             self.next_overlay_repeat,
-            deadline(Instant::now() + Duration::from_millis(interval))
+            deadline(wake)
         )
     }
 }
@@ -927,6 +1100,22 @@ pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_clips_need_a_matching_screen() {
+        let clip = Arc::new(IdleClip::parse(&crate::airplay::test_clip::stream(2)).unwrap());
+        for (width, height, fps, kept) in [
+            (800, 480, 24, 1),
+            (800, 480, 60, 1),
+            (800, 480, 20, 0),
+            (1280, 720, 30, 0),
+            (800, 481, 30, 0),
+        ] {
+            let mut overlay = OverlayManager::new(width, height, fps, 160.0, None, "unused");
+            overlay.set_idle_clips(vec![clip.clone()]);
+            assert_eq!(overlay.clips.len(), kept, "{width}x{height}@{fps}");
+        }
+    }
 
     #[test]
     fn native_dashboard_overlay_peer_invalidation_discards_running_work() {

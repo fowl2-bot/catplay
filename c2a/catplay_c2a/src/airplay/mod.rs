@@ -11,6 +11,7 @@ mod authority_feed;
 mod clock;
 mod h264;
 mod handoff;
+mod idle_clip;
 mod ingress;
 mod ipc;
 mod mirror;
@@ -30,6 +31,9 @@ pub use audio_timeline::{AudioHandoff, AudioTimeline, PcmFormat, TimedPcm};
 pub use clock::VideoClock;
 pub use h264::{ConfigGate, Configuration, VideoFrame};
 pub use handoff::{HandoffQueue, Invalidation};
+pub use idle_clip::{CLIP_FPS, CLIP_HEIGHT, CLIP_NAMES, CLIP_WIDTH, IdleClip, MAX_CLIP_BYTES, MAX_CLIP_FRAMES};
+#[cfg(test)]
+pub(crate) use idle_clip::test_clip;
 pub use ingress::{TimedFrame, VideoIngress};
 pub use ipc::{FramedRtp, ReadEvent};
 pub use mirror::{MirrorDecoder, MirrorRecord};

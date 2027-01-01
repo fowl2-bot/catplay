@@ -985,6 +985,7 @@ mod native_dashboard_visual_tests {
     fn dashboard_and_pairing_layouts_stay_within_bounds() {
         use super::super::native_dashboard::presentation::{Availability, PhoneState};
         let status = Status {
+            preview_available: false,
             phone: PhoneState::Disconnected,
             bluetooth: Availability::Unavailable,
             wifi: Availability::Unavailable,

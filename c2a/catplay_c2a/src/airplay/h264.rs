@@ -265,7 +265,7 @@ fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<(u32, PictureIdentity), Err
 
 /// Immutable validated SPS/PPS header subset shared across picture frames.
 /// This is not a decoder-conformance or negotiated-head-unit capability check.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Configuration {
     profile: u8,
     level: u8,

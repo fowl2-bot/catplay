@@ -24,7 +24,7 @@
 >
 > **Open work**
 > - `#1148`: WebUI live audio path (PR #991, changes requested)
-> - `#1149`: Blender idle clips (`Pickup.h264`, `Play.h264`, `Charge.h264`)
+> - `#1149`: Blender idle clips (opt-in preview in review; offline tests only, see [`docs/NATIVE-DASHBOARD.md`](docs/NATIVE-DASHBOARD.md#idle-clip-preview-1149))
 > - `#1150`: offline qualification of single-phone split screen
 > - `#1130`: Now Playing bridge (metadata model on `main`; no producer or endpoint yet)
 > - `#1131`: head-unit input tester (ring and synthetic events on `main`; not wired to live HID or HTTP)
