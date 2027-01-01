@@ -8,13 +8,15 @@ use crate::{
     },
 };
 use macaddr::MacAddr6;
+use serde::Serialize;
 use std::{
     collections::HashMap,
     io,
     sync::{Mutex, OnceLock},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BluetoothBackend {
     Bluez,
     Kernel,
