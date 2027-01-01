@@ -43,6 +43,7 @@ pub use now_playing_source::device_time_snapshot;
 /// Passive call state, fed by the same session as Now Playing.
 pub use catplay_carplay::call_state;
 pub mod proxy_rpc;
+pub mod layout_config;
 pub mod split_screen;
 pub mod status;
 pub mod status_export;

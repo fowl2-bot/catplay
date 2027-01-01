@@ -234,10 +234,23 @@ the widget cells and their pixel sizes.
 - Swap moves the strip right, left, then bottom.
 - Reset returns to the last applied layout. Cancel and Back discard the draft.
 
-**Apply does not change the video.** It keeps a validated `SplitConfig` in the
-dashboard controller until the receiver restarts. It does not write
-`catplay.conf`, and the proxy video path does not read it. See
-`SPLIT-SCREEN-OFFLINE-QUALIFICATION.md` for what live split screen still needs.
+**Apply does not change the video.** The proxy video path does not read the
+layout. See `SPLIT-SCREEN-OFFLINE-QUALIFICATION.md` for what live split screen
+still needs.
+
+Apply saves the layout to `[split_screen]` in the config file the receiver loaded
+(`./c2a.toml`, else `/etc/catplay/catplay.conf`), and the dashboard starts from it
+after a restart (#1171). Cancel and Back write nothing.
+
+- It writes `split_mode` and `split_strip` (the key is removed for the default
+  thickness), plus `split_widgets` only when the file's list cannot produce the
+  applied layout. All other bytes, including comments, stay as they were.
+- The new document goes to a temporary file beside the config, is synced and is
+  renamed over it. Owner and permissions are kept, and a symlink stays a symlink.
+- If the file is missing, read-only or on a read-only filesystem, or cannot be
+  edited safely (invalid TOML, an inline `split_screen` table that lacks a key),
+  nothing is written. The layout stays in memory, and the "Layout designer" row
+  shows "Not saved: ..." until a later Apply succeeds. The log has the cause.
 
 To save PNGs of every preset at 800x480, 1920x720 and 2560x1600:
 
