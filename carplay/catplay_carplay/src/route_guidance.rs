@@ -12,6 +12,13 @@
 //! `<redacted>`). The maneuver list and charging station list are capped. Nothing
 //! here is persisted or logged, and clearing, resetting or dropping the store
 //! discards everything for all readers.
+//!
+//! A [`RouteGuidanceState::NoRouteSetARouteIsNotSet`] update discards all
+//! route-specific state (destination, roads, maneuvers, charging stations and EV
+//! fields) and keeps only that state. [`RouteGuidanceState::ReroutingRecalculatingTheRoute`]
+//! is an ordinary delta: existing fields and maneuvers are kept until the phone
+//! updates or clears them, because apps keep sending updates and may reuse
+//! maneuver indexes while recalculating.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -309,7 +316,7 @@ impl RouteGuidanceSnapshot {
         self.completed_trip_battery_level
     }
 
-    /// All stored maneuvers, oldest update first.
+    /// All stored maneuvers in insertion order.
     pub fn maneuvers(&self) -> &[ManeuverSnapshot] {
         &self.maneuvers
     }
@@ -439,6 +446,13 @@ fn apply_maneuver_delta(maneuver: &mut ManeuverSnapshot, update: &RouteGuidanceM
 }
 
 fn apply_route_update(snapshot: &mut RouteGuidanceSnapshot, update: &RouteGuidanceUpdate) {
+    if update.route_guidance_state == Some(RouteGuidanceState::NoRouteSetARouteIsNotSet) {
+        // No route: discard everything route-specific, including stale maneuvers
+        // that a later route could otherwise inherit by reusing an index.
+        *snapshot = RouteGuidanceSnapshot::default();
+        snapshot.route_guidance_state = update.route_guidance_state;
+        return;
+    }
     if let Some(value) = update.route_guidance_state {
         snapshot.route_guidance_state = Some(value);
     }
@@ -523,6 +537,9 @@ fn apply_route_update(snapshot: &mut RouteGuidanceSnapshot, update: &RouteGuidan
     if let Some(value) = update.completed_trip_battery_level {
         snapshot.completed_trip_battery_level = Some(value);
     }
+    if update.destination_charging_info == Some(DestinationChargingInfo::NotAChargingStation) {
+        snapshot.charging_stations.clear();
+    }
 }
 
 fn apply_maneuver(snapshot: &mut RouteGuidanceSnapshot, update: &RouteGuidanceManeuverInformation) {
@@ -531,7 +548,16 @@ fn apply_maneuver(snapshot: &mut RouteGuidanceSnapshot, update: &RouteGuidanceMa
         return;
     }
     if snapshot.maneuvers.len() == MAX_MANEUVERS {
-        snapshot.maneuvers.remove(0);
+        // Never evict a maneuver the current maneuver list still points at.
+        let protected = &snapshot.maneuver_current_list;
+        let Some(position) = snapshot
+            .maneuvers
+            .iter()
+            .position(|maneuver| !protected.contains(&maneuver.index))
+        else {
+            return;
+        };
+        snapshot.maneuvers.remove(position);
     }
     let mut maneuver = ManeuverSnapshot { index: update.index, ..Default::default() };
     apply_maneuver_delta(&mut maneuver, update);
@@ -557,7 +583,10 @@ impl RouteGuidanceStore {
         RouteGuidanceReader { state: self.state.clone() }
     }
 
-    /// Applies a `RouteGuidanceUpdate` delta. Fields absent from the update stay unchanged.
+    /// Applies a `RouteGuidanceUpdate` delta. Fields absent from the update stay
+    /// unchanged, except a `NoRouteSet` state which discards all route-specific
+    /// state. `Rerouting` is an ordinary delta and keeps existing state until the
+    /// phone updates or clears it.
     pub fn apply(&self, update: &RouteGuidanceUpdate) {
         apply_route_update(&mut lock(&self.state), update);
     }
@@ -835,6 +864,122 @@ mod tests {
     }
 
     #[test]
+    fn never_evicts_a_current_maneuver_when_full() {
+        let store = RouteGuidanceStore::new();
+        let reader = store.reader();
+        store.apply(&RouteGuidanceUpdate {
+            route_guidance_maneuver_current_list: Some(CsmPacked::from(vec![0u16])),
+            ..Default::default()
+        });
+        for index in 0..=(MAX_MANEUVERS as u16) {
+            store.apply_maneuver(&RouteGuidanceManeuverInformation {
+                index,
+                maneuver_description: Some(format!("Maneuver {index}")),
+                ..Default::default()
+            });
+        }
+        let s = reader.snapshot();
+        assert_eq!(s.maneuvers().len(), MAX_MANEUVERS);
+        assert!(s.maneuver(0).is_some(), "protected maneuver must survive");
+        assert_eq!(s.current_maneuver().unwrap().index(), 0);
+        assert_eq!(s.current_maneuver().unwrap().maneuver_description(), Some("Maneuver 0"));
+        assert_eq!(s.maneuver(MAX_MANEUVERS as u16).unwrap().index(), MAX_MANEUVERS as u16);
+
+        // Every index still in the current list stays protected when a new
+        // maneuver evicts the oldest unprotected entry.
+        let protected: Vec<u16> = s
+            .maneuvers()
+            .iter()
+            .take(MAX_CURRENT_MANEUVERS)
+            .map(|m| m.index())
+            .collect();
+        store.apply(&RouteGuidanceUpdate {
+            route_guidance_maneuver_current_list: Some(CsmPacked::from(protected.clone())),
+            ..Default::default()
+        });
+        store.apply_maneuver(&RouteGuidanceManeuverInformation {
+            index: MAX_MANEUVERS as u16 + 10,
+            maneuver_description: Some("New maneuver".into()),
+            ..Default::default()
+        });
+        let s = reader.snapshot();
+        assert_eq!(s.maneuvers().len(), MAX_MANEUVERS);
+        assert!(s.maneuver(MAX_MANEUVERS as u16 + 10).is_some());
+        for index in protected {
+            assert!(s.maneuver(index).is_some(), "protected index {index} was evicted");
+        }
+        assert!(s.maneuver(9).is_none(), "oldest unprotected entry is evicted");
+        assert_eq!(s.current_maneuver().unwrap().index(), 0);
+    }
+
+    #[test]
+    fn no_route_set_discards_route_data_and_rerouting_is_a_delta() {
+        let store = RouteGuidanceStore::new();
+        let reader = store.reader();
+        store.apply(&full_route_update());
+        store.apply_maneuver(&full_maneuver_update(1));
+
+        // Rerouting is an ordinary delta: held route data stays readable until
+        // the phone updates or clears it.
+        store.apply(&RouteGuidanceUpdate {
+            route_guidance_state: Some(RouteGuidanceState::ReroutingRecalculatingTheRoute),
+            ..Default::default()
+        });
+        let s = reader.snapshot();
+        assert_eq!(s.route_guidance_state(), Some(RouteGuidanceState::ReroutingRecalculatingTheRoute));
+        assert_eq!(s.destination_name(), Some("Synthetic Secret Destination"));
+        assert_eq!(s.arrival_battery_level(), Some(62_000));
+        assert_eq!(s.maneuvers().len(), 1);
+
+        // NoRouteSet discards all route-specific data, even fields present in the
+        // same update.
+        store.apply(&RouteGuidanceUpdate {
+            route_guidance_state: Some(RouteGuidanceState::NoRouteSetARouteIsNotSet),
+            destination_name: Some("Stale Destination".into()),
+            current_road_name: Some("Stale Road".into()),
+            route_guidance_maneuver_current_list: Some(CsmPacked::from(vec![1u16])),
+            charging_station_info_group: vec![ChargingStationInfoGroup {
+                connector_type: ChargingConnectorTypes::Ccs2,
+                voltage: 400,
+                power: 150_000,
+            }],
+            arrival_battery_level: Some(10_000),
+            departure_battery_level: Some(20_000),
+            completed_trip_battery_level: Some(30_000),
+            ..Default::default()
+        });
+        let s = reader.snapshot();
+        assert_eq!(s.route_guidance_state(), Some(RouteGuidanceState::NoRouteSetARouteIsNotSet));
+        assert_eq!(s.destination_name(), None);
+        assert_eq!(s.current_road_name(), None);
+        assert!(s.maneuvers().is_empty());
+        assert!(s.maneuver_current_list().is_empty());
+        assert!(s.charging_stations().is_empty());
+        assert_eq!(s.arrival_battery_level(), None);
+        assert_eq!(s.departure_battery_level(), None);
+        assert_eq!(s.completed_trip_battery_level(), None);
+        assert_eq!(s.destination_charging_info(), None);
+
+        // A later route reusing maneuver index 1 must not inherit stale fields.
+        store.apply(&RouteGuidanceUpdate {
+            route_guidance_state: Some(RouteGuidanceState::RouteSetARouteIsSet),
+            route_guidance_maneuver_current_list: Some(CsmPacked::from(vec![1u16])),
+            ..Default::default()
+        });
+        store.apply_maneuver(&RouteGuidanceManeuverInformation {
+            index: 1,
+            maneuver_description: Some("Fresh maneuver".into()),
+            ..Default::default()
+        });
+        let fresh = reader.snapshot();
+        let m = fresh.maneuver(1).unwrap();
+        assert_eq!(m.maneuver_description(), Some("Fresh maneuver"));
+        assert_eq!(m.maneuver_type(), None);
+        assert_eq!(m.after_maneuver_road_name(), None);
+        assert_eq!(m.exit_info(), None);
+    }
+
+    #[test]
     fn applies_ev_fields_when_present() {
         let store = RouteGuidanceStore::new();
         let reader = store.reader();
@@ -880,6 +1025,19 @@ mod tests {
         assert_eq!(s.arrival_battery_level(), Some(0));
         assert_eq!(s.departure_battery_level(), Some(64_000));
         assert_eq!(s.completed_trip_battery_level(), Some(55_000));
+
+        // Destination no longer a charging station clears the station list.
+        store.apply(&RouteGuidanceUpdate {
+            destination_charging_info: Some(DestinationChargingInfo::NotAChargingStation),
+            ..Default::default()
+        });
+        let s = reader.snapshot();
+        assert_eq!(
+            s.destination_charging_info(),
+            Some(DestinationChargingInfo::NotAChargingStation)
+        );
+        assert!(s.charging_stations().is_empty());
+        assert_eq!(s.arrival_battery_level(), Some(0), "unrelated EV fields stay");
     }
 
     #[test]
@@ -977,6 +1135,19 @@ mod tests {
         for private in ["Secret", "xxxx", "Private"] {
             assert!(!maneuver_debug.contains(private), "{maneuver_debug}");
         }
+
+        // A multibyte character straddling the byte limit is dropped whole.
+        let straddling = format!("{}é", "a".repeat(MAX_TEXT_BYTES - 1));
+        store.apply(&RouteGuidanceUpdate {
+            current_road_name: Some(straddling),
+            ..Default::default()
+        });
+        let truncated = reader.snapshot();
+        assert_eq!(
+            truncated.current_road_name(),
+            Some("a".repeat(MAX_TEXT_BYTES - 1).as_str())
+        );
+        assert_eq!(truncated.current_road_name().unwrap().len(), MAX_TEXT_BYTES - 1);
     }
 
     #[test]
