@@ -170,3 +170,45 @@ RequestUI, the keyframe timing on Resume, and whether a touch still held
 across Resume reaches the phone as a stale contact are unverified. The
 800x480 evidence is synthetic renders only. The 10 s timeout failure path
 has no dedicated test.
+
+## Idle clip preview (#1149)
+A one-shot preview of a short H.264 clip on the idle dashboard. Off by default.
+No hardware run or head-unit decoder check has been done.
+
+Configuration (both are needed):
+
+- `CATPLAY_NATIVE_DASHBOARD=1`
+- `CATPLAY_IDLE_CLIPS_DIR=<directory>` containing any of `Pickup.h264`,
+  `Play.h264` and `Charge.h264`. Unset or empty means no file access. Files are
+  read once per car session; an unusable file is logged and skipped. The clips
+  are not part of this repository.
+
+Trigger: open About and press Select on the knob, or tap "Preview animation".
+Each trigger plays one clip once, in the order above, then shows the About page
+again. Nothing starts on its own: there is no parked signal to gate it.
+
+Restrictions:
+
+- Car display exactly 800x480 with a frame rate of at least 24.
+- Raw Annex-B, Baseline profile, 800x480, one SPS/PPS for the whole file, first
+  picture IDR, one slice per picture, at most 240 pictures and 4 MiB. SPS/PPS
+  are sent as stream configuration. Picture NAL units are sent unmodified,
+  without transcoding. Timing is a fixed 24 fps; timing data in the file is
+  ignored.
+- The dashboard's negotiated screen stream must accept these H.264 pictures.
+  This has not been checked on a head unit.
+
+The preview ends, and the static page follows with a new keyframe, on any car
+input (that input does nothing else), a phone or phone screen arriving, a phone
+connecting, a pairing request or window, a car RequestUI or keyframe request, a
+change of the dashboard page content, a stall of 500 ms or a sink that needs a
+keyframe. Losing the screen or a mirror reservation ends it without sending
+anything further. The animation does not indicate a connection.
+
+Playback submits at most one picture per reconcile and never waits for the sink.
+After a short delay the schedule shifts, because delta pictures cannot be
+dropped.
+
+Tests: `cargo test --offline -p catplay_c2a --lib idle`. To check the real
+clips, run the `project_clips` test with `-- --ignored` and
+`CATPLAY_IDLE_CLIPS_DIR` set.

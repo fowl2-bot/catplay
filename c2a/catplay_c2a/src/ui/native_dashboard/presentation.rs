@@ -57,6 +57,8 @@ pub struct Status {
     pub kernel_pairing_window: Option<bool>,
     /// The phone picker is reachable from the Connections page.
     pub phones_available: bool,
+    /// An idle clip can be previewed from the About page.
+    pub preview_available: bool,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -68,6 +70,7 @@ impl Default for Status {
             vehicle_data: Availability::Unknown,
             kernel_pairing_window: None,
             phones_available: false,
+            preview_available: false,
         }
     }
 }
@@ -215,6 +218,9 @@ impl View {
             Page::About => {
                 lines[1] = Some(text(DETAIL[0], "CatPlay", "Native dashboard", Tone::Normal));
                 lines[2] = Some(text(DETAIL[1], "Local display", "Read-only", Tone::Normal));
+                if s.preview_available {
+                    lines[4] = Some(text(DETAIL[3], "Preview animation", "Select or tap", Tone::Focus));
+                }
             }
         }
         if page != Page::Home {
@@ -222,7 +228,13 @@ impl View {
                 bounds: BACK,
                 label: "Back",
                 value: "",
-                tone: if page == Page::Connections && s.phones_available && focus == 0 { Tone::Normal } else { Tone::Focus },
+                tone: if (page == Page::Connections && s.phones_available && focus == 0)
+                    || (page == Page::About && s.preview_available)
+                {
+                    Tone::Normal
+                } else {
+                    Tone::Focus
+                },
                 target: Some(Target::Back),
             });
         }

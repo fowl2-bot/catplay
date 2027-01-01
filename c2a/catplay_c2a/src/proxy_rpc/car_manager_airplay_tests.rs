@@ -1743,7 +1743,7 @@ mod session_home {
         let mut f = fixture().await;
         enable_dashboard(&mut f);
         let _screen = normal_screen(&mut f).await;
-        f.manager.overlay.arm_pairing_setup("Demo phone", Duration::from_millis(300));
+        f.manager.overlay.arm_pairing_setup("Demo phone", Duration::from_secs(1));
         present_setup(&mut f).await;
         let deadline = tokio::time::Instant::now() + LIMIT;
         while f.manager.overlay.pairing_setup_active() {
@@ -1990,5 +1990,208 @@ mod session_home {
         // The phone was sent nothing for it, and the car was asked exactly once.
         assert!(phone.take().iter().all(|e| *e == ToPhone::Keyframe));
         drop(held);
+    }
+
+    use crate::airplay::{IdleClip, test_clip};
+    use crate::ui::UiState;
+
+    const PICTURES: usize = 24;
+    const CHACHA_TAG: usize = 16;
+
+    /// Wire sizes of the video packets the head unit received, in order.
+    fn watch_video(mut screen: TcpStream) -> Arc<Mutex<Vec<usize>>> {
+        use tokio::io::AsyncReadExt;
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        tokio::spawn(async move {
+            let mut header = [0; 128];
+            while screen.read_exact(&mut header).await.is_ok() {
+                let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+                let mut body = vec![0; size];
+                if screen.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if header[4] == 0 {
+                    seen.lock().unwrap().push(size);
+                }
+            }
+        });
+        sizes
+    }
+
+    fn clip_sizes(pictures: usize) -> Vec<usize> {
+        let clip = IdleClip::parse(&test_clip::stream(pictures)).unwrap();
+        (0..clip.len())
+            .map(|i| clip.frame(i, Instant::now(), Duration::ZERO).unwrap().data.len() + CHACHA_TAG)
+            .collect()
+    }
+
+    async fn run_for(f: &mut Fixture, window: Duration) {
+        if let Some(req) = next_car_request(f, window).await {
+            panic!("unexpected car request {:?}", req.command);
+        }
+    }
+
+    /// Input only acts on a page that is visible.
+    async fn visible(f: &mut Fixture) {
+        let deadline = tokio::time::Instant::now() + LIMIT * 5;
+        loop {
+            run_for(f, Duration::from_millis(30)).await;
+            if f.manager.overlay.static_visible() {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "page never shown");
+        }
+    }
+
+    async fn step(f: &mut Fixture, report: [u8; 2]) {
+        visible(f).await;
+        assert!(press(f, report).await.is_none());
+    }
+
+    struct Preview {
+        f: Fixture,
+        video: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Preview {
+        /// Dashboard on its About page, over a real normal screen.
+        async fn about(enabled: bool) -> Self {
+            let mut f = fixture().await;
+            enable_dashboard(&mut f);
+            if enabled {
+                let clip = IdleClip::parse(&test_clip::stream(PICTURES)).unwrap();
+                f.manager.overlay.set_idle_clips(vec![std::sync::Arc::new(clip)]);
+            }
+            let video = watch_video(normal_screen(&mut f).await);
+            for report in [NEXT, NEXT, SELECT] {
+                step(&mut f, report).await;
+            }
+            visible(&mut f).await;
+            assert!(!f.manager.overlay.preview_playing(), "nothing plays on its own");
+            Self { f, video }
+        }
+
+        async fn start() -> Self {
+            let mut p = Self::about(true).await;
+            p.video.lock().unwrap().clear();
+            car_knob(&mut p.f, NEUTRAL).await;
+            car_knob(&mut p.f, SELECT).await;
+            car_knob(&mut p.f, NEUTRAL).await;
+            assert!(p.f.manager.overlay.preview_playing());
+            run_for(&mut p.f, Duration::from_millis(200)).await;
+            assert!(p.f.manager.overlay.preview_playing());
+            p
+        }
+
+        /// The clip was cut short and the static picture followed it at once.
+        async fn assert_handed_back(&mut self) {
+            assert!(!self.f.manager.overlay.preview_playing());
+            run_for(&mut self.f, Duration::from_millis(200)).await;
+            let video = self.video.lock().unwrap().clone();
+            let clip = clip_sizes(PICTURES);
+            let played = video.iter().zip(&clip).take_while(|(a, b)| a == b).count();
+            assert!(played > 0 && played < PICTURES, "{played} of {video:?}");
+            assert!(video.len() > played, "no static picture after the clip");
+            assert!(video[played..].iter().all(|size| !clip.contains(size)), "{video:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_preview_plays_once_at_clip_rate_then_restores_the_page() {
+        let mut p = Preview::about(true).await;
+        p.video.lock().unwrap().clear();
+        car_knob(&mut p.f, NEUTRAL).await;
+        let started = Instant::now();
+        car_knob(&mut p.f, SELECT).await;
+        car_knob(&mut p.f, NEUTRAL).await;
+        assert!(p.f.manager.overlay.preview_playing());
+        while p.f.manager.overlay.preview_playing() {
+            assert!(started.elapsed() < LIMIT * 2, "preview never ended");
+            run_for(&mut p.f, Duration::from_millis(5)).await;
+        }
+        assert!(started.elapsed() >= IdleClip::offset(PICTURES), "{:?}", started.elapsed());
+        run_for(&mut p.f, Duration::from_millis(700)).await;
+        assert!(!p.f.manager.overlay.preview_playing(), "one-shot");
+        let video = p.video.lock().unwrap().clone();
+        let clip = clip_sizes(PICTURES);
+        assert_eq!(video[..PICTURES], clip[..], "every picture once, in order");
+        assert!(video.len() > PICTURES);
+        assert!(video[PICTURES..].iter().all(|size| !clip.contains(size)), "{video:?}");
+    }
+
+    #[tokio::test]
+    async fn idle_preview_is_off_without_clips() {
+        let mut p = Preview::about(false).await;
+        p.video.lock().unwrap().clear();
+        step(&mut p.f, SELECT).await;
+        assert!(!p.f.manager.overlay.preview_playing());
+        let clip = clip_sizes(PICTURES);
+        assert!(p.video.lock().unwrap().iter().all(|size| !clip.contains(size)));
+    }
+
+    #[tokio::test]
+    async fn idle_preview_stops_on_input_and_the_input_does_nothing_else() {
+        let mut p = Preview::start().await;
+        // Select would start a preview again if it reached the page.
+        car_knob(&mut p.f, SELECT).await;
+        p.assert_handed_back().await;
+        assert!(matches!(p.f.manager.overlay.overlay_state(), Some(UiState::NativeDashboard(_))));
+        // Controls work normally afterwards.
+        step(&mut p.f, SELECT).await;
+        assert!(p.f.manager.overlay.preview_playing());
+    }
+
+    #[tokio::test]
+    async fn idle_preview_stops_when_a_phone_arrives() {
+        let mut p = Preview::start().await;
+        let _phone = connect(&mut p.f).await;
+        assert!(!p.f.manager.overlay.preview_playing());
+    }
+
+    #[tokio::test]
+    async fn idle_preview_stops_for_car_requests() {
+        let mut p = Preview::start().await;
+        let (queue, drain) = CommandQueue::new();
+        let run = tokio::spawn(async move { queue.run(Command::ForceKeyFrame(Default::default())).await });
+        let pending = timeout(LIMIT, async {
+            loop {
+                if let Some(pending) = drain.pop() {
+                    return pending;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        p.f.manager.dispatch_car_command(pending).await;
+        run.await.unwrap().unwrap();
+        p.assert_handed_back().await;
+    }
+
+    #[tokio::test]
+    async fn idle_preview_stops_for_connecting_phones_and_lost_screen_ownership() {
+        use crate::ui::native_dashboard::presentation::PhoneState;
+        let mut p = Preview::start().await;
+        p.f.manager.overlay.reconcile(true, Some(PhoneState::Connecting)).await;
+        p.assert_handed_back().await;
+
+        let mut p = Preview::start().await;
+        p.f.manager.overlay.reconcile(false, None).await;
+        assert!(!p.f.manager.overlay.preview_playing());
+    }
+
+    #[tokio::test]
+    async fn idle_preview_yields_to_a_mirror_reservation() {
+        let mut p = Preview::start().await;
+        let (_source, admission, _publisher) = source().await;
+        let mut port = p.f.manager.attach_airplay_owner().unwrap();
+        let _reply = port.try_admit(admission).unwrap();
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while p.f.manager.overlay.normal_screen_allowed() {
+            assert!(tokio::time::Instant::now() < deadline, "never reserved");
+            tick(&mut p.f.manager).await;
+        }
+        assert!(!p.f.manager.overlay.preview_playing());
     }
 }

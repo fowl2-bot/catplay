@@ -223,6 +223,8 @@ struct Active {
     confirm_pressed: bool,
     cancel_pressed: bool,
     pair_start_pressed: bool,
+    preview_pressed: bool,
+    preview_requested: bool,
     session: Option<Session>,
     picker: Option<Picker>,
     /// Knob focus on Connections: the Phone row (true) or Back.
@@ -459,6 +461,8 @@ impl Controller {
             confirm_pressed: false,
             cancel_pressed: false,
             pair_start_pressed: false,
+            preview_pressed: false,
+            preview_requested: false,
             session: None,
             picker: None,
             phone_focus: true,
@@ -510,6 +514,7 @@ impl Controller {
         let status = Status {
             kernel_pairing_window: None,
             phones_available: self.phones.is_some(),
+            preview_available: false,
             ..self.status
         };
         let focus = if page == super::menu::Page::Connections && status.phones_available {
@@ -925,6 +930,7 @@ impl Controller {
             a.confirm_pressed = false;
             a.cancel_pressed = false;
             a.pair_start_pressed = false;
+            a.preview_pressed = false;
             a.setup_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
@@ -978,6 +984,7 @@ impl Controller {
             let phones = connections && self.phones.is_some();
             let pair_action = connections && self.status.kernel_pairing_window == Some(false);
             let bounds = DETAIL[3];
+            let preview_action = desired.is_some_and(|v| v.page == super::menu::Page::About) && self.status.preview_available;
             let mut open = false;
             let mut open_picker = false;
             let mut event = event;
@@ -1024,7 +1031,22 @@ impl Controller {
             } else {
                 a.pair_start_pressed = false;
             }
+            if preview_action && current_view {
+                match event.input {
+                    Input::Select => a.preview_requested = true,
+                    Input::Down(x, y) => a.preview_pressed = bounds.contains(x, y),
+                    Input::Move(x, y) => a.preview_pressed &= bounds.contains(x, y),
+                    Input::Up(x, y) => a.preview_requested = std::mem::take(&mut a.preview_pressed) && bounds.contains(x, y),
+                    _ => a.preview_pressed = false,
+                }
+            } else {
+                a.preview_pressed = false;
+            }
             a.menu.apply(event);
+            if a.preview_requested {
+                // Force fresh neutral input before a subsequent action.
+                a.decoder.cancel();
+            }
             if open_picker {
                 a.set_picker(true);
                 return false;
@@ -1036,6 +1058,7 @@ impl Controller {
             }
         } else {
             a.pair_start_pressed = false;
+            a.preview_pressed = false;
             a.menu.apply(Event {
                 context: a.context,
                 input: Input::Cancel,
@@ -1044,6 +1067,37 @@ impl Controller {
         false
     }
 
+    /// A preview the driver asked for on the About page. Single use.
+    pub fn take_preview(&mut self) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| std::mem::take(&mut a.preview_requested))
+    }
+
+    /// One report received while a preview plays. Returns false only for a
+    /// release/idle report of the bound device. Anything else is user input: the
+    /// clip must stop, and the report must not act on the hidden page.
+    pub fn preview_interrupted(&mut self, uuid: &str, report: &[u8]) -> bool {
+        let Some(a) = self.active.as_mut() else { return true };
+        let idle = uuid == self.device.uuid
+            && if a.decoder.is_touch() {
+                report.len() == 5 && report[0] == 0
+            } else {
+                !report.is_empty() && report.iter().all(|b| *b == 0)
+            };
+        if idle {
+            // Arms the decoder; an idle report never yields an action.
+            a.decoder
+                .decode(a.context, uuid, &self.device.display_uuid, report);
+            return false;
+        }
+        a.decoder.cancel();
+        a.menu.apply(Event {
+            context: a.context,
+            input: Input::Cancel,
+        });
+        true
+    }
 }
 #[cfg(test)]
 mod tests {
