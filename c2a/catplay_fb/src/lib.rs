@@ -14,6 +14,7 @@ mod surface;
 mod annexb;
 mod h264;
 pub mod nv12_composition;
+pub mod video_codec;
 
 pub use annexb::*;
 pub use asset_cache::*;
@@ -23,3 +24,4 @@ pub use h264::*;
 pub use layout::*;
 pub use renderer::*;
 pub use surface::*;
+pub use video_codec::*;
