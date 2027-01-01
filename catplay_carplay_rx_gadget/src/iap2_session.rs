@@ -72,6 +72,9 @@ pub struct CarPlaySessionIdentity {
     /// Whether NowPlaying should be subscribed; useless for a temporary Bluetooth connection during CarPlay pairing.
     pub wants_now_playing: bool,
 
+    /// Declare that `DeviceTimeUpdate` is accepted and publish it as a session event.
+    pub wants_device_time: bool,
+
     /// This iAP2 session is tunnelled over wireless CarPlay (AirPlay RTSP). Declares the wireless CarPlay
     /// transport without Wi-Fi credentials and subscribes to text-only Now Playing (no file transfers).
     pub over_wireless_carplay: bool,
@@ -96,6 +99,7 @@ impl Default for CarPlaySessionIdentity {
             is_usb_transport: false,
             has_gps: false,
             wants_now_playing: false,
+            wants_device_time: false,
             over_wireless_carplay: false,
         }
     }
@@ -124,6 +128,9 @@ pub enum CarPlayServerSessionEventTx {
     ///
     /// Empty buffer may mean "no cover art available" or that it's being fetched from the internet and a real one will follow.
     CoverArt(Vec<u8>),
+
+    /// The phone's clock and time zone. Published only with [`CarPlaySessionIdentity::wants_device_time`].
+    DeviceTimeUpdate(DeviceTimeUpdate),
 }
 
 pub enum CarPlayServerSessionEventRx {
@@ -327,6 +334,7 @@ impl CarPlayServerSession {
                     ListUpdate::PACKET_ID,
                 ][..],
             ),
+            (identity.wants_device_time, &[DeviceTimeUpdate::PACKET_ID][..]),
             /* Illegal if GPS is not declared */
             (
                 identity.has_gps,
@@ -491,6 +499,10 @@ impl CsmSession for CarPlayServerSession {
 
         if let Some(np) = packet.cast::<NowPlayingUpdate>() {
             self.on_now_playing(np.clone());
+        }
+
+        if self.identity.wants_device_time && let Some(time) = packet.cast::<DeviceTimeUpdate>() {
+            self.publish(CarPlayServerSessionEventTx::DeviceTimeUpdate(time.clone()));
         }
 
         if self.identity.has_gps && let Some(start_location) = packet.cast::<StartLocationInformation>() {
@@ -790,6 +802,38 @@ mod tests {
         }
         drop(session);
         assert!(matches!(rx.try_next(), Ok(None)));
+    }
+
+    #[test]
+    fn device_time_is_declared_and_published_only_when_wanted() {
+        use catplay_csm::decoder::CsmPacketRegistry;
+
+        let registry = CsmPacketRegistry::static_registry();
+        let update = DeviceTimeUpdate {
+            seconds_since_reference_date: 1_767_225_600,
+            time_zone_offset_minutes: -300,
+            daylight_savings_offset_minutes: 60,
+        };
+        let bytes = registry.encode(&CsmPacketBox::from(update)).expect("encode");
+        for wants_device_time in [false, true] {
+            let identity = CarPlaySessionIdentity { wants_device_time, ..tunnel_identity() };
+            let declared = CarPlayServerSession::id(&identity).messages_received_from_device;
+            let expected = IdentificationInformation::pack_ids(&[DeviceTimeUpdate::PACKET_ID]);
+            assert_eq!(declared.windows(expected.len()).any(|id| id == &expected[..]), wants_device_time);
+
+            let (mut session, _tx, mut rx) = CarPlayServerSession::new(None, identity);
+            respond(&mut session, registry.decode(&bytes).expect("decode"), FakeHandle::new());
+            match next_event(&mut rx) {
+                Some(CarPlayServerSessionEventTx::DeviceTimeUpdate(time)) => {
+                    assert!(wants_device_time);
+                    assert_eq!(time.seconds_since_reference_date, 1_767_225_600);
+                    assert_eq!(time.time_zone_offset_minutes, -300);
+                    assert_eq!(time.daylight_savings_offset_minutes, 60);
+                }
+                None => assert!(!wants_device_time),
+                _ => panic!("unexpected event"),
+            }
+        }
     }
 
     #[test]
