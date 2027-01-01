@@ -4,13 +4,31 @@
 >
 > Upstream `master` (`catplay-labs/catplay` mirror) is kept untouched for clean syncs. Active fork work lives on **`main`**. Companion firmware repo: [`fowl2-bot/catplay-firmware` (`port/v851se-i2c`)](https://github.com/fowl2-bot/catplay-firmware).
 >
+> Snapshot 2027-01-01: `main` = `360ccf28`, firmware `port/v851se-i2c` = `6b9607ac`, both pushed to `fowl2-bot` on GitHub. Firmware work listed below is verified on the host only: the BitBake build, flash and parked Hyundai acceptance are still pending.
+>
 > | Area | Status | Notes |
 > | --- | --- | --- |
-> | **Upstream base** | `v0.40.0` (`bcbc40e1`) merged | Upstream HEAD is 3 commits ahead (`e1cf6b04`) |
+> | **Upstream base** | `v0.40.0` (`bcbc40e1`) merged | Also contains recorded upstream HEAD `e1cf6b04`, 3 commits past v0.40.0 (upstream not re-fetched) |
 > | **Audio negotiation v2 & knobs** | Integrated in firmware `e4b7f222` | Upstream v2 patch (`#84`/`#77`), PR #44 (75 ms `MainHighAudio`), PR #86 (RTP PLC clamp), runtime switches `audio_codec_profile` / `audio_fallback` / `audio_buffer_ms` |
+> | **Adaptive music queue & interruption smoothing** | `main` `8464e147`; firmware `18a72a9b` (`#1151`) | Opt-in, music only; 60–400 ms adaptive backlog target and 5 ms fade-in after a pause/stop discard. Firmware switch `music_adaptive_queue` (default off) applies at the next music SETUP |
+> | **Phone controls & charcoal idle screen** | Firmware `e67e401b` (`#1147`) | Packages phone disconnect/resume/priority/forget, device name, radio validation, logo and `#0E1112` background |
+> | **Native dashboard entry from CarPlay** | `main` `552cb3b4` (`#1153`); firmware `d89b3653` (`#1157`) | The CarPlay icon opens a native home during a session. Opt-in (`CATPLAY_NATIVE_DASHBOARD=1` on `main`, `native_dashboard` in firmware), default off |
+> | **Pairing redesign & setup progress** | `main` `91682739` (`#1154`); firmware `d89b3653` (`#1157`) | 800x480 Pair/Cancel screen, six-digit code validation, "continue setup on your phone" screen |
+> | **Connections phone picker** | `main` `5f575ea8` (`#1155`, PR #989) | One-time switch that leaves the saved priority list unchanged |
+> | **Dismissible setup guidance** | `main` `f1c0a3a4` (`#1158`, PR #990) | `Back to CatPlay` button; fallback pairing explains how to decline on the phone |
+> | **Single session home** | `main` `360ccf28` (`#1159`, PR #992) | `Connections`, `Diagnostics`, `About`, `Resume CarPlay`, `Back to car` |
+> | **Firmware packaging of picker, dismissal & home** | Firmware `6b9607ac` (`#1156`, PR #993) | Patches `0021`–`0023` on top of `#1157` (`d89b3653`); host tests only, not built or run on a device |
 > | **WebUI Audio Cockpit** | Merged on `main` (`37368f69`) | Live hop diagram, bitmask decoder for `/api/v1/diagnostics/audio/negotiation`, collapsible `<details>` protocol notes, session strip, settings catalog |
 > | **Phone priority & control IPC** | Merged on `main` (`6b464ae5`) | Upstream PR #88 (`/persist/phone_priority.txt`), disconnect/forget/resume file IPC (`phone_control.txt`, 16-id replay protection), `device_name.txt`, anti-lockout radio validator |
-> | **Single-phone split screen** | Merged on `main` (`6b464ae5`) | `no_std` `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12` (no dual phone, no safe areas; live video proxy wiring pending) |
+> | **Single-phone split screen** | Helpers merged on `main` (`6b464ae5`) | `no_std` `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12` (no dual phone, no safe areas; live video proxy wiring pending) |
+>
+> **Open work**
+> - `#1148`: WebUI live audio path (PR #991, changes requested)
+> - `#1149`: Blender idle clips (`Pickup.h264`, `Play.h264`, `Charge.h264`)
+> - `#1150`: offline qualification of single-phone split screen
+> - `#1130`: Now Playing bridge (metadata model on `main`; no producer or endpoint yet)
+> - `#1131`: head-unit input tester (ring and synthetic events on `main`; not wired to live HID or HTTP)
+> - `#1134`: IDR-wait gate (state machine on `main`; not wired into the live proxy)
 >
 > **Upstreaming Index (4-wave plan, see [`docs/upstreaming/STATUS.md`](docs/upstreaming/STATUS.md))**
 > - **Wave 1 (tiny fixes):** `audio-discontinuity-reset`, `iap2-packet-length`, `iap2-ident-retry`, `iap2-client-shutdown`, `hap-pairing-revocation`, `iap2-transport-tests`, `annexb`, `hid-multi`, `ncm-ntb`, `nv12-compose`, plus test results for upstream audio v2 (`#84`/`#77`) and PR #44/#86

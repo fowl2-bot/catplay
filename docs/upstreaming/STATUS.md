@@ -1,36 +1,66 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2026-12-31 from Orch issue #1128 (checkout `chk-3192-9rz9zj`,
-branch `orch/ws-3227-qywa8j`), based on `origin/main` =
-`a75c8c5d451a346035b75ea790d228b8f52e52de`. The 2026-12-23 snapshot was based
-on `main` = `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` (local hub `dawnha`).
-Tracking issue: Orch #1064 (continues #1050); this refresh is tracked on #1128.
+Snapshot refreshed 2027-01-01 from Orch issue #1160, based on `main` =
+`360ccf28b23bcc4c85ee98171bccc6fc7bc9c124` and `catplay-firmware`
+`port/v851se-i2c` = `6b9607ac0e05b07ab4404351712ad6a7eb18c25f`. Earlier
+snapshots: 2026-12-31 (#1128, `main` = `a75c8c5d`) and 2026-12-23 (`main` =
+`3dd1c76c`). Tracking issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
-push/submission, no hardware/live actions. The 2026-12-31 refresh read
-`origin` only and did not fetch the upstream `catplay-labs/catplay` remote.
+push/submission, no hardware/live actions. This refresh did not fetch the
+upstream `catplay-labs/catplay` remote.
 
-## Current state (2026-12-31)
+## Current state (2027-01-01)
 
-- **`main`:** `a75c8c5d451a346035b75ea790d228b8f52e52de` (origin default
-  branch). It replaces `3dd1c76c` as the main SHA for this snapshot.
-- **PR #963 (merged, merge commit `37368f69`):** integrates #1117 (WebUI audio
-  cockpit, aligned with the #1116 contract), #1118 (preferred iPhone order,
-  deliberate disconnect and forget, device name, radio validation) and #1119
-  (`no_std` single-phone split-screen layout and touch state engine).
-- **PR #966 (merged, merge commit `6b464ae5`):** integrates #1122 (file-based
-  `phone_control` IPC with 16-id replay protection and radio validation) and
-  #1123 (`SplitScreenRuntime`, `compose_split_nv12`, and the #1119 review
-  fixes).
-- **PR #968 (merged, `a75c8c5d`):** adds the fork status board and a 4-wave
-  upstreaming index to `README.md`.
-- **Upstream HEAD note:** `catplay-labs/catplay` HEAD is recorded as
-  `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
-  `bcbc40e1d76dd493d4c9472a28f20911f4b95c46`: `f41a6522` (g_iphone accepts
-  undeclared HID output reports), `be01b572` (Ford Fiesta SYNC 3 compatibility
-  matrix) and `e1cf6b04` (merge of PR #87). The fork already contains
-  `e1cf6b04` through merge `5ffe3fec`. This note comes from the fork history,
-  not from a fresh fetch of the upstream remote.
+- **`main`:** `360ccf28b23bcc4c85ee98171bccc6fc7bc9c124`, pushed to
+  `fowl2-bot/catplay` on GitHub.
+- **Firmware `port/v851se-i2c`:**
+  `6b9607ac0e05b07ab4404351712ad6a7eb18c25f`, pushed to
+  `fowl2-bot/catplay-firmware` on GitHub. The firmware work below is
+  host-verified offline only. BitBake build, flash and parked Hyundai
+  acceptance are still pending.
+
+Merged on `main` since `a75c8c5d` (main items):
+
+- Adaptive music backlog target and 5 ms handoff fade-in (#1146, `8464e147`),
+  opt-in and music only.
+- Native session home from the CarPlay icon (#1153, `552cb3b4`), opt-in with
+  `CATPLAY_NATIVE_DASHBOARD=1`.
+- Pairing redesign and setup progress (#1154, `91682739`).
+- Native Connections phone picker with one-time switch (#1155, PR #989,
+  `5f575ea8`).
+- Dismissible setup guidance (`Back to CatPlay`) and truthful fallback decline
+  text (#1158, PR #990, `f1c0a3a4`).
+- One session home with `Connections`, `Diagnostics`, `About`,
+  `Resume CarPlay` and `Back to car` (#1159, PR #992, `360ccf28`).
+
+Packaged on firmware (recipe patches on runtime pin `8fba0bf4`):
+
+| Commit | Issue | Content |
+| --- | --- | --- |
+| `e67e401b` | #1147 | Phone controls and charcoal idle screen (`0015`, `0016`) |
+| `18a72a9b` | #1151 | Adaptive music queue and `music_adaptive_queue` switch, default off (`0017`, `0018`) |
+| `d89b3653` | #1157 | Native session home and pairing screen (`0019`, `0020`) |
+| `6b9607ac` | #1156, PR #993 | Phone picker, dismissible setup guidance and single session home (`0021`–`0023`) |
+
+Open work:
+
+- #1148: WebUI live audio path (PR #991, changes requested). #1152 then embeds
+  the reviewed dashboard in the firmware.
+- #1149: Blender idle clips (`Pickup.h264`, `Play.h264`, `Charge.h264`).
+- #1150: offline end-to-end qualification of single-phone split screen; live
+  wiring is tracked on #1123.
+- #1130 (Now Playing bridge), #1131 (input tester) and #1134 (IDR-wait gate):
+  the model, ring and state machine are on `main`, but none is wired into a
+  live path.
+
+Upstream HEAD note: `catplay-labs/catplay` HEAD is recorded as
+`e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
+`bcbc40e1d76dd493d4c9472a28f20911f4b95c46`: `f41a6522` (g_iphone accepts
+undeclared HID output reports), `be01b572` (Ford Fiesta SYNC 3 compatibility
+matrix) and `e1cf6b04` (merge of PR #87). The fork already contains `e1cf6b04`
+through merge `5ffe3fec`. This note comes from the fork history, not from a
+fresh fetch of the upstream remote.
 
 ## Upstreaming plan (4 waves)
 
@@ -53,6 +83,8 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 | ref | object | commit |
 | --- | --- | --- |
+| `refs/heads/main` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `360ccf28b23bcc4c85ee98171bccc6fc7bc9c124` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01) | commit | `6b9607ac0e05b07ab4404351712ad6a7eb18c25f` |
 | `refs/heads/main` (origin, 2026-12-31) | commit | `a75c8c5d451a346035b75ea790d228b8f52e52de` |
 | upstream `catplay-labs/catplay` HEAD note | commit | `e1cf6b04bc2ffba7033274e017ecca68106352ae` (3 past v0.40.0) |
 | `refs/heads/main` (hub and local, 2026-12-23) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
