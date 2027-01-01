@@ -258,6 +258,11 @@ impl OverlayManager {
         self.dashboard = dashboard;
     }
 
+    /// The negotiated touch device's uuid, if the dashboard negotiated one.
+    pub fn touch_device_uuid(&self) -> Option<&str> {
+        self.dashboard.as_ref().and_then(|d| d.touch_device_uuid())
+    }
+
     pub fn dashboard_enabled(&self) -> bool {
         self.dashboard.is_some()
     }

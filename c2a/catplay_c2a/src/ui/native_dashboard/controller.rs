@@ -312,6 +312,29 @@ impl Controller {
             },
         })
     }
+    /// The negotiated input device's uuid, only when it is a supported touch
+    /// device (its descriptor decodes as touch). A knob, or a touch device that
+    /// lost negotiation, yields `None`.
+    pub fn touch_device_uuid(&self) -> Option<&str> {
+        let geometry = Geometry::new(self.width, self.height, 0, 0, self.width, self.height)?;
+        let context = Context {
+            owner: Owner::Dashboard,
+            epoch: 0,
+            display: 0,
+            device: 0,
+        };
+        let decoder = Decoder::new(
+            context,
+            &self.device.uuid,
+            &self.device.display_uuid,
+            self.device.hid_descriptor.as_ref(),
+            self.width,
+            self.height,
+            geometry,
+        )?;
+        decoder.is_touch().then_some(self.device.uuid.as_str())
+    }
+
     pub fn activate(&mut self) {
         if self.active.is_some() {
             return;

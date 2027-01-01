@@ -1587,7 +1587,9 @@ impl CarManager {
 
         let peer = self.iphone_peer.as_mut().expect("iPhone peer missing");
         let phone = peer.iphone.clone();
-        if let Command::HidSendReport(hid) = cmd.command() {
+        if let Command::HidSendReport(hid) = cmd.command()
+            && self.overlay.touch_device_uuid() == Some(hid.uuid.as_str())
+        {
             Self::track_phone_contact(&mut self.phone_contact, &hid.uuid, hid.hid_report.as_ref());
         }
         if let Command::HidSendReport(hid) = cmd.command_mut() {
@@ -1659,6 +1661,8 @@ impl CarManager {
 
     /// Remembers whether the phone last saw a touch-down on a device. Only the
     /// 5-byte touch report (bit 0 = contact, then x and y) can leave contact open.
+    /// The caller passes only reports from the negotiated touch device: a
+    /// five-byte report from any other device is not a touch.
     fn track_phone_contact(contact: &mut Option<(String, [u8; 5])>, uuid: &str, report: &[u8]) {
         match <[u8; 5]>::try_from(report) {
             Ok(r) if r[0] & 1 != 0 => *contact = Some((uuid.to_owned(), r)),

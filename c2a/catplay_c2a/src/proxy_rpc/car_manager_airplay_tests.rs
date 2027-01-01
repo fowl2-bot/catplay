@@ -1415,6 +1415,23 @@ mod session_home {
         f.manager.overlay.set_dashboard(Some(Controller::negotiate(&display, &[device]).unwrap()));
     }
 
+    /// Negotiates a touch screen ("touch") as the dashboard input.
+    fn enable_touch_dashboard(f: &mut Fixture) {
+        let display = Display {
+            uuid: "fixture".into(),
+            width_pixels: 800,
+            height_pixels: 480,
+            ..Default::default()
+        };
+        let device = HidDevice {
+            uuid: "touch".into(),
+            display_uuid: "fixture".into(),
+            hid_descriptor: catplay_hid::TouchScreenSingleReport::descriptor(999, 999).into(),
+            ..Default::default()
+        };
+        f.manager.overlay.set_dashboard(Some(Controller::negotiate(&display, &[device]).unwrap()));
+    }
+
     async fn connect(f: &mut Fixture) -> Phone {
         let (_, clock) = TimingServer::new();
         let (tasks, _tasks_rx) = mpsc::unbounded();
@@ -1797,7 +1814,7 @@ mod session_home {
     #[tokio::test]
     async fn takeover_during_a_forwarded_touch_sends_the_phone_a_clean_release() {
         let mut f = fixture().await;
-        enable_dashboard(&mut f);
+        enable_touch_dashboard(&mut f);
         let _screen = normal_screen(&mut f).await;
         let phone = connect(&mut f).await;
         phone.take();
@@ -1823,7 +1840,7 @@ mod session_home {
     #[tokio::test]
     async fn takeover_after_a_completed_touch_sends_no_release() {
         let mut f = fixture().await;
-        enable_dashboard(&mut f);
+        enable_touch_dashboard(&mut f);
         let _screen = normal_screen(&mut f).await;
         let phone = connect(&mut f).await;
         car_report(&mut f, "touch", &TOUCH_DOWN).await;
@@ -1834,6 +1851,50 @@ mod session_home {
         timeout(LIMIT, rx).await.unwrap().unwrap();
         assert!(f.manager.overlay.captures_hid());
         assert_eq!(phone.take_hids(), vec![]);
+    }
+
+    /// A five-byte report with bit 0 set is not proof of a touch screen. Only the
+    /// negotiated touch device is tracked, and only it is ever sent a release.
+    async fn foreign_five_byte_report_is_not_a_contact(negotiate: fn(&mut Fixture), foreign: &str) {
+        let mut f = fixture().await;
+        negotiate(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        phone.take();
+        car_report(&mut f, foreign, &TOUCH_DOWN).await;
+        settle(&mut f).await;
+        // Still forwarded to the phone untouched.
+        assert_eq!(phone.take_hids(), vec![(foreign.to_string(), TOUCH_DOWN.to_vec())]);
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        assert!(f.manager.overlay.captures_hid());
+        assert_eq!(phone.take_hids(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn foreign_five_byte_report_on_another_device_is_not_released() {
+        foreign_five_byte_report_is_not_a_contact(enable_touch_dashboard, "other").await;
+    }
+
+    #[tokio::test]
+    async fn five_byte_report_is_not_released_when_the_negotiated_device_is_a_knob() {
+        foreign_five_byte_report_is_not_a_contact(enable_dashboard, "touch").await;
+    }
+
+    #[tokio::test]
+    async fn foreign_report_does_not_end_or_replace_the_touch_contact() {
+        let mut f = fixture().await;
+        enable_touch_dashboard(&mut f);
+        let _screen = normal_screen(&mut f).await;
+        let phone = connect(&mut f).await;
+        car_report(&mut f, "touch", &TOUCH_DOWN).await;
+        car_report(&mut f, "other", &[1, 0, 0, 0, 0]).await;
+        car_report(&mut f, "other", &[0, 0, 0, 0, 0]).await;
+        settle(&mut f).await;
+        phone.take_hids();
+        let rx = phone_command(&mut f, &phone, request_ui(None));
+        timeout(LIMIT, rx).await.unwrap().unwrap();
+        assert_eq!(phone.take_hids(), vec![("touch".to_string(), TOUCH_UP.to_vec())]);
     }
 
     #[test]
