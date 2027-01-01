@@ -81,6 +81,7 @@ fn every_split_is_even_bounded_and_tiles_the_display() {
             for count in 1..=MAX_WIDGETS {
                 for mode in [SplitMode::Side, SplitMode::Bottom] {
                     let cfg = SplitConfig {
+                        strip: None,
                         mode,
                         widgets: WidgetId::ALL.into_iter().take(count).collect(),
                     };

@@ -8,9 +8,10 @@
 //! size of [`SplitLayout::carplay_rect`]. Split rectangles are even-aligned so
 //! they can be copied into NV12 surfaces.
 //!
-//! Persisted settings are two strings, `split_mode` (`off`, `side`, `bottom`)
-//! and `split_widgets` (comma-separated widget IDs in priority order). Anything
-//! invalid or unsupported yields [`LayoutMode::Fullscreen`].
+//! Persisted settings are two strings, `split_mode` (`off`, `side` for a strip on
+//! the right, `left`, `bottom`) and `split_widgets` (comma-separated widget IDs
+//! in priority order), plus an optional `split_strip` thickness in pixels.
+//! Anything invalid or unsupported yields [`LayoutMode::Fullscreen`].
 
 use core::fmt;
 
@@ -28,7 +29,8 @@ pub const MIN_SIDE_CELL_HEIGHT: u32 = 64;
 /// Smallest widget cell width in the bottom strip.
 pub const MIN_BOTTOM_CELL_WIDTH: u32 = 120;
 
-// The strip takes a quarter of the split axis, within these limits.
+// Unless configured, the strip takes a quarter of the split axis. Any strip
+// thickness stays within these limits.
 const SIDE_STRIP_WIDTH: (u32, u32) = (160, 480);
 const BOTTOM_STRIP_HEIGHT: (u32, u32) = (96, 240);
 
@@ -135,7 +137,10 @@ impl fmt::Display for WidgetList {
 pub enum SplitMode {
     #[default]
     Off,
+    /// Widget strip on the right.
     Side,
+    /// Widget strip on the left.
+    Left,
     Bottom,
 }
 
@@ -144,12 +149,13 @@ impl SplitMode {
         match self {
             Self::Off => "off",
             Self::Side => "side",
+            Self::Left => "left",
             Self::Bottom => "bottom",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        [Self::Off, Self::Side, Self::Bottom]
+        [Self::Off, Self::Side, Self::Left, Self::Bottom]
             .into_iter()
             .find(|mode| mode.as_str() == value)
     }
@@ -166,6 +172,37 @@ pub enum ConfigError {
 pub struct SplitConfig {
     pub mode: SplitMode,
     pub widgets: WidgetList,
+    /// Strip width (side) or height (bottom) in pixels; `None` for the default.
+    pub strip: Option<u32>,
+}
+
+/// Allowed strip thickness for one mode on one display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripRange {
+    pub min: u32,
+    pub max: u32,
+    /// Used when [`SplitConfig::strip`] is `None`. Exceeds `max` on a display
+    /// too small for the default, which then stays fullscreen.
+    pub default: u32,
+}
+
+impl StripRange {
+    /// `None` for [`SplitMode::Off`] and when no thickness leaves a usable
+    /// CarPlay viewport. Only meaningful for even display dimensions.
+    pub fn of(mode: SplitMode, width: u32, height: u32) -> Option<Self> {
+        let (axis, (min, max), carplay) = match mode {
+            SplitMode::Off => return None,
+            SplitMode::Side | SplitMode::Left => (width, SIDE_STRIP_WIDTH, MIN_CARPLAY_WIDTH),
+            SplitMode::Bottom => (height, BOTTOM_STRIP_HEIGHT, MIN_CARPLAY_HEIGHT),
+        };
+        let default = (axis / 4).clamp(min, max) & !1;
+        let max = max.min(axis.saturating_sub(carplay)) & !1;
+        (max >= min).then(|| Self {
+            min,
+            max,
+            default,
+        })
+    }
 }
 
 impl SplitConfig {
@@ -174,6 +211,7 @@ impl SplitConfig {
         Ok(Self {
             mode: SplitMode::parse(split_mode.trim()).ok_or(ConfigError::UnknownMode)?,
             widgets: WidgetList::parse(split_widgets)?,
+            strip: None,
         })
     }
 
@@ -224,6 +262,8 @@ pub enum FullscreenReason {
     UnsupportedDisplay,
     /// The viewport or the first widget cell would be below its minimum.
     TooSmall,
+    /// The configured strip thickness is odd or outside its limits.
+    InvalidStrip,
     /// The caller reported a runtime fault.
     Fault,
 }
@@ -273,11 +313,11 @@ impl SplitLayout {
     /// Lay out a `width` x `height` display. If not every configured widget
     /// fits, the ones listed first are kept.
     pub fn compute(config: &SplitConfig, width: u32, height: u32) -> Self {
-        use FullscreenReason::{Disabled, NoWidgets, TooSmall, UnsupportedDisplay};
+        use FullscreenReason::{Disabled, InvalidStrip, NoWidgets, TooSmall, UnsupportedDisplay};
         let full = |reason| Self::fullscreen(width, height, reason);
         let side = match config.mode {
             SplitMode::Off => return full(Disabled),
-            SplitMode::Side => true,
+            SplitMode::Side | SplitMode::Left => true,
             SplitMode::Bottom => false,
         };
         if config.widgets.as_slice().is_empty() {
@@ -288,18 +328,20 @@ impl SplitLayout {
             return full(UnsupportedDisplay);
         }
 
-        let (axis, (min, max)) = if side {
-            (width, SIDE_STRIP_WIDTH)
-        } else {
-            (height, BOTTOM_STRIP_HEIGHT)
+        let Some(range) = StripRange::of(config.mode, width, height) else {
+            return full(TooSmall);
         };
-        let thickness = (axis / 4).clamp(min, max) & !1;
+        let thickness = config.strip.unwrap_or(range.default);
+        if config.strip.is_some() && (thickness & 1 != 0 || !(range.min..=range.max).contains(&thickness)) {
+            return full(InvalidStrip);
+        }
         let (carplay, strip, cell_axis, min_cell) = if side {
-            let w = width.saturating_sub(thickness);
-            let strip = SplitRect::new(w, 0, thickness, height);
-            (SplitRect::new(0, 0, w, height), strip, height, MIN_SIDE_CELL_HEIGHT)
+            let w = width - thickness;
+            let (carplay_x, strip_x) = if config.mode == SplitMode::Left { (thickness, 0) } else { (0, w) };
+            let strip = SplitRect::new(strip_x, 0, thickness, height);
+            (SplitRect::new(carplay_x, 0, w, height), strip, height, MIN_SIDE_CELL_HEIGHT)
         } else {
-            let h = height.saturating_sub(thickness);
+            let h = height - thickness;
             let strip = SplitRect::new(0, h, width, thickness);
             (SplitRect::new(0, 0, width, h), strip, width, MIN_BOTTOM_CELL_WIDTH)
         };

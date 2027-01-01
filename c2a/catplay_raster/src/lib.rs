@@ -2,6 +2,7 @@
 
 mod canvas;
 pub mod demoscene;
+pub mod layout_designer;
 mod dirty_rect;
 mod pixel_ops;
 mod raster;

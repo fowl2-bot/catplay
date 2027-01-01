@@ -725,6 +725,11 @@ impl OverlayManager {
                                     {
                                         dashboard.phones_presented(view, visible_at);
                                     }
+                                    if let Some(UiState::NativeLayoutDesigner(view)) = self.overlay_current
+                                        && let Some(dashboard) = self.dashboard.as_mut()
+                                    {
+                                        dashboard.designer_presented(&view, visible_at);
+                                    }
                                     let session_screen = match self.overlay_current {
                                         Some(UiState::NativeSessionHome(view)) => Some(SessionScreen::Home(view)),
                                         Some(UiState::NativeSessionPage(view)) => Some(SessionScreen::Page(view)),
@@ -916,6 +921,8 @@ impl OverlayManager {
                         next = Some(UiState::NativeDashboard(view));
                     } else if let Some(view) = dashboard.phones_view() {
                         next = Some(UiState::NativePhones(view));
+                    } else if let Some(view) = dashboard.designer_view() {
+                        next = Some(UiState::NativeLayoutDesigner(view));
                     }
                 } else {
                     dashboard.deactivate();
@@ -1041,6 +1048,12 @@ impl OverlayManager {
             && !self.session_home
             && (!matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
                 || self.dashboard.as_ref().and_then(Controller::phones_view).as_ref() != Some(view))
+        {
+            return;
+        }
+        if let Some(UiState::NativeLayoutDesigner(view)) = self.overlay_current
+            && (!matches!(self.policy.overlay(), Some(UiState::WaitingForConnection))
+                || self.dashboard.as_ref().and_then(Controller::designer_view) != Some(view))
         {
             return;
         }

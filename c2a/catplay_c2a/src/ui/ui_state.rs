@@ -1,5 +1,6 @@
 use super::native_dashboard::{
     controller::{SETUP_BACK, SessionButton, SessionView},
+    designer::{self, DesignerView},
     menu::Page,
     phones::PhonesView,
     presentation::{Status, Tone, View},
@@ -50,6 +51,8 @@ pub enum UiState {
     NativeSessionPage(View),
     /// Phone picker, reachable idle and in a session.
     NativePhones(PhonesView),
+    /// Opt-in idle split layout designer; a schematic only, no live resizing.
+    NativeLayoutDesigner(DesignerView),
     WaitingForConnection,
     Connecting { device: String, ticks: usize },
     /// Fallback prompt. `car_confirms` is true only when a key press on the car can accept.
@@ -78,6 +81,9 @@ impl UiState {
         if let Self::NativeSessionPage(view) = self {
             return dashboard_ops(view, width, height, dpi);
         }
+        if let Self::NativeLayoutDesigner(view) = self {
+            return layout_designer_ops(view, width, height, dpi);
+        }
         if let Self::NativePhones(view) = self {
             return phone_picker_ops(view, width, height, dpi);
         }
@@ -96,6 +102,7 @@ impl UiState {
             | UiState::NativeSessionHome(_)
             | UiState::NativeSessionPage(_)
             | UiState::NativePhones(_)
+            | UiState::NativeLayoutDesigner(_)
             | UiState::NativePairing { .. }
             | UiState::NativePairingSetup { .. }
             | UiState::Pairing { .. } => {
@@ -157,6 +164,7 @@ impl std::fmt::Debug for UiState {
             Self::NativeSessionHome(view) => f.debug_tuple("NativeSessionHome").field(&view.focus).finish(),
             Self::NativeSessionPage(view) => f.debug_tuple("NativeSessionPage").field(view).finish(),
             Self::NativePhones(view) => f.debug_tuple("NativePhones").field(view).finish(),
+            Self::NativeLayoutDesigner(view) => f.debug_tuple("NativeLayoutDesigner").field(view).finish(),
         }
     }
 }
@@ -216,6 +224,131 @@ fn phone_picker_ops(view: &PhonesView, width: i32, height: i32, dpi: f32) -> Vec
     }
     ops.push(RenderOp::ReleaseFont { id: "font".into() });
     ops
+}
+
+/// The layout designer: a miniature of the head unit display to scale, the
+/// pixel sizes it would produce and the buttons that change it.
+fn layout_designer_ops(view: &DesignerView, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
+    use super::native_dashboard::layout::Geometry;
+    let mut ops = vec![RenderOp::SetBackground { rgba: THEME_BG }];
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return ops;
+    };
+    let Some(geometry) = Geometry::new(w, h, 0, 0, w, h) else {
+        return ops;
+    };
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return ops;
+    }
+    ops.extend_from_slice(&ASSET_OPS);
+    let type_scale = TypeScale::new(width, height);
+    let text = |ops: &mut Vec<RenderOp>, value: &str, bounds, color, size, align| {
+        if let Some((x, y, w, h)) = geometry.pixels(bounds) {
+            push_text(ops, value, DirtyRect { x, y, w, h }, dpi, color, size, align);
+        }
+    };
+    text(&mut ops, "Layout designer", designer::HEADER, 0xF5F8FCFF, type_scale.label, TextAlign::Left);
+    text(
+        &mut ops,
+        "Preview only - video unchanged",
+        designer::NOTICE,
+        0xA6B3C2FF,
+        type_scale.caption,
+        TextAlign::Right,
+    );
+
+    let carplay = view.layout.carplay_rect();
+    let mut summary = format!("{} - CarPlay {}x{}", view.preset.name(), carplay.width, carplay.height);
+    if let Some(strip) = view.layout.strip_rect() {
+        summary.push_str(&format!(" - Widgets {}x{}", strip.width, strip.height));
+    }
+    text(&mut ops, &summary, designer::SUMMARY, 0xE0E7EFFF, type_scale.secondary, TextAlign::Center);
+    schematic_ops(&mut ops, view, &geometry, dpi, &type_scale);
+
+    for (i, (bounds, label, action)) in designer::BUTTONS.iter().enumerate() {
+        let focused = view.focus == i;
+        let selected = matches!(action, catplay_fb::layout_designer::Action::Preset(p) if *p == view.preset);
+        if view.enabled[i] || selected {
+            push_button(&mut ops, &geometry, *bounds, label, focused, dpi, type_scale.caption);
+            // The active preset is underlined, independent of knob focus.
+            if selected && let Some((x, y, w, h)) = geometry.pixels(*bounds) {
+                let line = (h / 10).max(2);
+                ops.push(RenderOp::FillRect {
+                    rect: DirtyRect { x, y: y + h - line, w, h: line },
+                    rgba: 0x80E3D5FF,
+                });
+            }
+        } else if let Some((x, y, w, h)) = geometry.pixels(*bounds) {
+            // Unavailable: no card, dim label.
+            let pad = (w / 25).max(1);
+            let content = DirtyRect { x: x + pad, y, w: w.saturating_sub(2 * pad), h };
+            push_text(&mut ops, label, content, dpi, 0x56616DFF, type_scale.caption, TextAlign::Center);
+        }
+    }
+    ops.push(RenderOp::ReleaseFont { id: "font".into() });
+    ops
+}
+
+/// The display miniature: the CarPlay viewport and each widget cell, scaled by
+/// the same factor on both axes and centered in the preview area.
+fn schematic_ops(
+    ops: &mut Vec<RenderOp>,
+    view: &DesignerView,
+    geometry: &super::native_dashboard::layout::Geometry,
+    dpi: f32,
+    type_scale: &TypeScale,
+) {
+    let Some((ax, ay, aw, ah)) = geometry.pixels(designer::PREVIEW) else {
+        return;
+    };
+    let (dw, dh) = view.display;
+    if dw == 0 || dh == 0 {
+        return;
+    }
+    let scale = (aw as f64 / dw as f64).min(ah as f64 / dh as f64);
+    let (pw, ph) = ((dw as f64 * scale) as u32, (dh as f64 * scale) as u32);
+    let (ox, oy) = (ax + (aw - pw) / 2, ay + (ah - ph) / 2);
+    // Scaling both edges keeps neighbours touching without gaps or overlap.
+    let map = |x: u32, y: u32, w: u32, h: u32| {
+        let px = |n: u32, d: u32, size: u32| (u64::from(n) * u64::from(size) / u64::from(d)) as u32;
+        let (left, top) = (px(x, dw, pw), px(y, dh, ph));
+        DirtyRect {
+            x: ox + left,
+            y: oy + top,
+            w: px(x + w, dw, pw) - left,
+            h: px(y + h, dh, ph) - top,
+        }
+    };
+    let c = view.layout.carplay_rect();
+    let viewport = map(c.x, c.y, c.width, c.height);
+    ops.push(RenderOp::FillRect { rect: viewport, rgba: 0x214B4BFF });
+    let half = viewport.h / 2;
+    let upper = DirtyRect { y: viewport.y + half / 2, h: half / 2, ..viewport };
+    let lower = DirtyRect { y: viewport.y + half, h: half / 2, ..viewport };
+    push_text(ops, "CarPlay", upper, dpi, 0xF5F8FCFF, type_scale.label, TextAlign::Center);
+    let size = format!("{}x{}", c.width, c.height);
+    push_text(ops, &size, lower, dpi, 0xB5F5ECFF, type_scale.secondary, TextAlign::Center);
+
+    for widget in view.layout.widget_rects() {
+        let r = widget.rect;
+        let cell = map(r.x, r.y, r.width, r.height);
+        // A one pixel seam separates the cards.
+        let card = DirtyRect { x: cell.x + 1, y: cell.y + 1, w: cell.w.saturating_sub(2), h: cell.h.saturating_sub(2) };
+        ops.push(RenderOp::FillRect { rect: card, rgba: 0x2A3236FF });
+        let content = DirtyRect { x: card.x + 2, w: card.w.saturating_sub(4), ..card };
+        push_text(ops, widget_label(widget.id), content, dpi, 0xE0E7EFFF, type_scale.caption, TextAlign::Center);
+    }
+}
+
+fn widget_label(id: catplay_fb::split_screen::WidgetId) -> &'static str {
+    use catplay_fb::split_screen::WidgetId;
+    match id {
+        WidgetId::Clock => "Clock",
+        WidgetId::Connection => "Link",
+        WidgetId::Audio => "Audio",
+        WidgetId::Media => "Media",
+        WidgetId::Network => "Network",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,6 +1115,30 @@ mod native_dashboard_visual_tests {
     }
 
     #[test]
+    fn layout_designer_screens_stay_within_bounds_without_overlap() {
+        use super::super::native_dashboard::designer::Designer;
+        use catplay_fb::layout_designer::Preset;
+        use catplay_fb::split_screen::SplitConfig;
+        let saved = [
+            ("off", ""),
+            ("side", "clock,connection,audio,media,network"),
+            ("left", "clock,connection,audio,media,network"),
+            ("bottom", "clock,connection,audio,media,network"),
+        ];
+        for (w, h) in SIZES.into_iter().chain([(2560, 1600)]) {
+            for (mode, widgets) in saved {
+                let view = Designer::new(SplitConfig::parse(mode, widgets), w as u32, h as u32).view();
+                if w >= 800 {
+                    assert_eq!(view.preset, Preset::of(SplitConfig::parse(mode, widgets).mode), "{w}x{h}");
+                }
+                let state = UiState::NativeLayoutDesigner(view);
+                assert_layout(&state, w, h);
+                assert!(draw_texts(&state).iter().any(|t| t == "Preview only - video unchanged"));
+            }
+        }
+    }
+
+    #[test]
     fn dashboard_and_pairing_layouts_stay_within_bounds() {
         use super::super::native_dashboard::presentation::{Availability, PhoneState};
         let status = Status {
@@ -993,6 +1150,7 @@ mod native_dashboard_visual_tests {
             vehicle_data: Availability::Unavailable,
             kernel_pairing_window: Some(true),
             phones_available: false,
+            layout_designer: None,
         };
         for (w, h) in SIZES {
             for page in [Page::Home, Page::Connections, Page::Diagnostics, Page::About] {

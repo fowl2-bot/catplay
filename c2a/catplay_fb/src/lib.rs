@@ -1,5 +1,5 @@
 mod asset_cache;
-pub use catplay_raster::{Canvas, DirtyRect, RasterCanvas, RasterError, split_screen};
+pub use catplay_raster::{Canvas, DirtyRect, RasterCanvas, RasterError, layout_designer, split_screen};
 pub use catplay_yuv::{Yuv420Buffer, Yuv420Layout, YuvShadowBuffer, YuvShadowBufferError};
 #[cfg(feature = "export")]
 mod export;

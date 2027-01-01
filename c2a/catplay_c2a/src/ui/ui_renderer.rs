@@ -823,6 +823,33 @@ fn video_proxied_rejects_malformed_packets_end_to_end() {
 }
 
 #[cfg(test)]
+mod layout_designer_capture_tests {
+    use super::*;
+    use crate::ui::native_dashboard::designer::Designer;
+    use catplay_fb::split_screen::SplitConfig;
+
+    /// Renders every preset at the i30 and two big-screen geometries and, when
+    /// `CATPLAY_NATIVE_PREVIEW_DIR` is set, saves the framebuffers as PNG.
+    #[test]
+    fn layout_designer_renders_every_preset_on_each_display() {
+        for (w, h) in [(800, 480), (1920, 720), (2560, 1600)] {
+            for (name, mode) in [("fullscreen", "off"), ("widgets-right", "side"), ("widgets-left", "left"), ("bottom-strip", "bottom")] {
+                let config = SplitConfig::parse(mode, "clock,connection,audio,media,network");
+                let state = UiState::NativeLayoutDesigner(Designer::new(config, w, h).view());
+                let mut renderer = UiRenderer::new(w as i32, h as i32, 30, 160.0, None).unwrap();
+                let frame = renderer.render_and_encode_frame(state, Duration::ZERO, false).unwrap();
+                assert!(!frame.data.is_empty());
+                if let Some(dir) = std::env::var_os("CATPLAY_NATIVE_PREVIEW_DIR") {
+                    renderer
+                        .export_img_to_disk(PathBuf::from(dir).join(format!("designer-{name}-{w}x{h}.png")))
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn session_fill_rects(state: &UiState) -> Vec<(u32, u32, u32, u32, u32)> {
     state
         .as_ops(800, 480, 160.0)

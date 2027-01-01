@@ -432,7 +432,11 @@ impl CarManager {
         if std::env::var("CATPLAY_NATIVE_DASHBOARD").as_deref() == Ok("1") && info.displays.len() == 1 {
             let dashboard = crate::ui::native_dashboard::controller::Controller::negotiate(screen, &info.hid_devices);
             match dashboard {
-                Ok(dashboard) => {
+                Ok(mut dashboard) => {
+                    // The single opt-in for experimental layout features, default off.
+                    if std::env::var("CATPLAY_LAYOUT_DESIGNER").as_deref() == Ok("1") {
+                        dashboard.enable_layout_designer();
+                    }
                     overlay.set_dashboard(Some(dashboard));
                     overlay.set_phone_bridge(crate::phone_picker::PhoneBridge::shared());
                     // Opt-in: unset means no preview and no file access.
