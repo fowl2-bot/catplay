@@ -270,6 +270,7 @@ fn rbsp_from_ebsp(ebsp: &[u8]) -> Result<Vec<u8>, ParseError> {
     for &byte in ebsp {
         if !escaped && zeros >= 2 && byte == 0x03 {
             escaped = true;
+            zeros = 0;
             continue;
         }
         if !escaped && zeros >= 2 && byte <= 0x02 {
@@ -297,6 +298,7 @@ fn ebsp_from_rbsp(rbsp: &[u8]) -> Result<Vec<u8>, ParseError> {
     for &byte in rbsp {
         if zeros >= 2 && byte <= 0x03 {
             ebsp.push(0x03);
+            zeros = 0;
         }
         ebsp.push(byte);
         if byte == 0 {
@@ -1068,15 +1070,14 @@ fn parse_slice_with_parameter_sets(
                         break;
                     }
                     match mmco {
-                        1 | 2 | 3 | 6 => {
+                        1 | 2 | 4 | 6 => {
                             let _ = reader.read_ue()?;
                         }
-                        4 => {
+                        3 => {
+                            let _ = reader.read_ue()?;
                             let _ = reader.read_ue()?;
                         }
-                        5 => {
-                            let _ = reader.read_ue()?;
-                        }
+                        5 => {}
                         _ => return Err(ParseError::InvalidValue),
                     }
                 }
@@ -1348,7 +1349,8 @@ fn recommendation_for(
 /// Max frame size (in macroblocks) from ITU-T H.264 Annex A Table A-1.
 fn max_frame_size_mbs(level_idc: u8) -> Option<u32> {
     match level_idc {
-        10 | 11 | 12 | 13 => Some(396),
+        9 | 10 => Some(99),
+        11 | 12 | 13 => Some(396),
         20 => Some(396),
         21 => Some(792),
         22 => Some(1620),
@@ -1357,7 +1359,8 @@ fn max_frame_size_mbs(level_idc: u8) -> Option<u32> {
         32 => Some(5120),
         40 | 41 => Some(8192),
         42 => Some(8704),
-        50 | 51 | 52 => Some(36864),
+        50 => Some(22080),
+        51 | 52 => Some(36864),
         60 | 61 | 62 => Some(139264),
         _ => None,
     }
@@ -1601,7 +1604,8 @@ pub fn splice_bottom_strip(top_access_unit: &[u8], widget_access_unit: &[u8]) ->
         push_reason(&mut reasons, SpliceIncompatReason::ExceedsLevelFrameSize);
         return Err(reasons);
     };
-    if max_frame_size_mbs(top_sps.level_idc).is_some_and(|max_fs| total_mbs > max_fs) {
+    // An unknown level has no known limit, so it is rejected as well.
+    if !max_frame_size_mbs(top_sps.level_idc).is_some_and(|max_fs| total_mbs <= max_fs) {
         push_reason(&mut reasons, SpliceIncompatReason::ExceedsLevelFrameSize);
     }
     let Some(widget_first_mb) = top_sps.pic_width_in_mbs.checked_mul(top_height_mbs) else {
@@ -1981,6 +1985,64 @@ mod tests {
     }
 
     #[test]
+    fn emulation_prevention_restarts_the_zero_run_after_0x03() {
+        for (rbsp, ebsp) in [
+            (&[0u8, 0, 0, 0, 0x80][..], &[0u8, 0, 3, 0, 0, 0x80][..]),
+            (&[0, 0, 0, 1], &[0, 0, 3, 0, 1]),
+            (&[0, 0, 0, 3], &[0, 0, 3, 0, 3]),
+        ] {
+            assert_eq!(ebsp_from_rbsp(rbsp).unwrap(), ebsp);
+            assert_eq!(rbsp_from_ebsp(ebsp).unwrap(), rbsp);
+        }
+    }
+
+    #[test]
+    fn rejects_level_overflow_and_unknown_level() {
+        // 20x20 + 20x4 = 480 MBs: over level 1.0 (99) and 2.0 (396).
+        for level_idc in [10, 20, 99] {
+            let unit = |height_mbs| {
+                annex_b(&[
+                    synthetic_sps(SyntheticSps { level_idc, ..SyntheticSps::simple(20, height_mbs) }),
+                    synthetic_pps(SyntheticPps::default()),
+                    synthetic_slice_nal(SyntheticSlice::default()),
+                ])
+            };
+            let reasons = splice_bottom_strip(&unit(20), &unit(4)).unwrap_err();
+            assert_eq!(reasons, vec![SpliceIncompatReason::ExceedsLevelFrameSize], "level {level_idc}");
+        }
+    }
+
+    #[test]
+    fn parses_mmco_operand_counts_before_deblocking_idc() {
+        // (operation, number of ue(v) operands)
+        for (mmco, operands) in [(3, 2), (5, 0)] {
+            let mut w = BitWriter::new();
+            w.write_ue(0).unwrap(); // first_mb_in_slice
+            w.write_ue(SLICE_TYPE_I).unwrap();
+            w.write_ue(0).unwrap(); // pic_parameter_set_id
+            w.write_bits(0, 4).unwrap(); // frame_num
+            w.write_bits(0, 4).unwrap(); // pic_order_cnt_lsb
+            w.write_bit(true).unwrap(); // adaptive_ref_pic_marking_mode_flag
+            w.write_ue(mmco).unwrap();
+            for _ in 0..operands {
+                w.write_ue(0).unwrap();
+            }
+            w.write_ue(0).unwrap(); // end of operations
+            w.write_ue(0).unwrap(); // slice_qp_delta
+            w.write_ue(1).unwrap(); // disable_deblocking_filter_idc
+            finish_rbsp(&mut w);
+            let unit = annex_b(&[
+                synthetic_sps(SyntheticSps::simple(20, 20)),
+                synthetic_pps(SyntheticPps::default()),
+                make_nal(0x41, &w.into_bytes()),
+            ]);
+            let diagnostic = analyze_access_unit(&unit);
+            assert!(diagnostic.compatible, "mmco {mmco}: {:?}", diagnostic.reasons);
+            assert_eq!(diagnostic.deblocking_idc, Some(1));
+        }
+    }
+
+    #[test]
     fn rejects_truncated_and_malformed_nals_without_panicking() {
         let valid = synthetic_access_unit(20, 20, SyntheticPps::default(), SyntheticSlice::default());
         for cut in [0, 1, 3, 4, 8, valid.len() / 3, valid.len() / 2, valid.len() - 1] {
@@ -2021,7 +2083,7 @@ mod tests {
             assert!(!(window == [0x00, 0x00, 0x01] || window == [0x00, 0x00, 0x02]));
         }
         let zeros_then_one = ebsp_from_rbsp(&[0, 0, 0, 0, 1]).unwrap();
-        assert_eq!(zeros_then_one, vec![0, 0, 3, 0, 3, 0, 3, 1]);
+        assert_eq!(zeros_then_one, vec![0, 0, 3, 0, 0, 3, 1]);
         assert_eq!(rbsp_from_ebsp(&zeros_then_one).unwrap(), vec![0, 0, 0, 0, 1]);
     }
 
