@@ -71,6 +71,24 @@ plist_enum! {
     }
 }
 
+/// Single opt-in switch for experimental controller-feature passthrough.
+///
+/// Default off. Only `1` or `true` arms it; every other value (including
+/// unset) keeps the default `[AltScreen, ViewAreas]` allowlist unchanged.
+pub const EXPERIMENTAL_FEATURES_ENV: &str = "CATPLAY_EXPERIMENTAL_FEATURES";
+
+/// Per-feature proxy decision, exhaustive over [`ControllerFeature`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureProxyDecision {
+    /// Proxied whenever both the phone offers it and the car enabled it.
+    Proxied,
+    /// Proxied only when [`EXPERIMENTAL_FEATURES_ENV`] is armed AND the car's
+    /// `/info` satisfies the feature's structure requirements.
+    Experimental,
+    /// Not proxied: CatPlay lacks the protocol consumer or structure relay.
+    Deferred,
+}
+
 impl ControllerFeature {
     /// Every real protocol feature in a stable order, excluding the `Invalid` serde catch-all.
     pub const ALL: [ControllerFeature; 14] = [
@@ -90,8 +108,8 @@ impl ControllerFeature {
         ControllerFeature::VideoPlayback,
     ];
 
-    /// The per-feature allowlist: controller features CatPlay intentionally proxies between
-    /// the car and the iPhone, in the order they are enabled towards the phone.
+    /// The default per-feature allowlist: controller features CatPlay proxies between the
+    /// car and the iPhone with no opt-in, in the order they are enabled towards the phone.
     ///
     /// A feature may only be added here once a consumer for its proxied messages exists in
     /// CatPlay; keep [`ControllerFeature::is_proxied`] in sync, it is the exhaustive
@@ -102,48 +120,154 @@ impl ControllerFeature {
     /// - multi-display support is tracked in #572.
     pub const PROXIED: [ControllerFeature; 2] = [ControllerFeature::AltScreen, ControllerFeature::ViewAreas];
 
-    /// Whether CatPlay intentionally proxies this controller feature between the car and the iPhone.
+    /// Features enabled only behind [`EXPERIMENTAL_FEATURES_ENV`] (`CATPLAY_EXPERIMENTAL_FEATURES=1`).
     ///
-    /// This is the exhaustive per-feature decision table backing the [`ControllerFeature::PROXIED`]
-    /// allowlist: every variant must be listed explicitly, so adding a feature to the protocol
-    /// forces a conscious allow/deny decision here. A feature may only be allowed once a
-    /// consumer for its proxied messages exists in CatPlay.
-    pub const fn is_proxied(self) -> bool {
+    /// Audit (default off avoids expanding the test matrix):
+    /// - `H264Level51`: capability token only; no new stream/command or `/info`
+    ///   structure. The existing screen proxy re-wraps arbitrary H.264 NALs.
+    /// - `Hevc`: screen proxy already decodes hvcC/Annex-B, marks keyframes and
+    ///   re-serializes hvcC; the Toggle is still gated on the car's `/info`
+    ///   carrying `hevcInfo`, and that key is forwarded only while `Hevc` is
+    ///   actually enabled.
+    /// - `CornerMasks`: `/info` display `cornerMasks` is already relayed. The
+    ///   phone's optional `topLeftCornerMask` is ignored by CatPlay's screen
+    ///   SETUP and absent on the car's SETUP is explicitly legal (full-bleed).
+    ///   Eligible only when the car's `/info` declares `cornerMasks` on at least
+    ///   one display without a mutually-exclusive `safeArea`.
+    ///
+    /// Explicitly deferred (not here) because CatPlay lacks the required wire
+    /// consumers and advertising them would fail session activation or stall:
+    /// - `VideoPlayback`: needs `/info videoPlaybackInfo`, RTSP stream type 130
+    ///   playback objects and `/command` player/queue messages; none are modeled.
+    /// - `MainBuffered`: needs `/info mainBufferedInfo`, stream type 103, APAP
+    ///   framing and GETANCHOR/SETRATE/FLUSH BUFFERED methods.
+    /// - `FocusTransfer`: needs `viewAreaSupportsFocusTransfer` structures that
+    ///   the display/view-area relay drops.
+    /// - `VehicleStateProtocol`: needs `/info vehicleStateProtocolInfo` and the
+    ///   vehicle-data channel.
+    /// - `UiContext`, `EnhancedSiri`, `SessionManagement`, `LogTransfer`,
+    ///   `IApChannel`: each needs `/info` structures and/or commands/channels
+    ///   not modeled by the proxy.
+    pub const EXPERIMENTAL_PROXIED: [ControllerFeature; 3] = [
+        ControllerFeature::H264Level51,
+        ControllerFeature::Hevc,
+        ControllerFeature::CornerMasks,
+    ];
+
+    /// All protocol features intentionally not forwarded yet, kept explicit so
+    /// adding a protocol variant forces a conscious decision.
+    pub const DEFERRED_FEATURES: [ControllerFeature; 9] = [
+        ControllerFeature::UiContext,
+        ControllerFeature::FocusTransfer,
+        ControllerFeature::MainBuffered,
+        ControllerFeature::EnhancedSiri,
+        ControllerFeature::SessionManagement,
+        ControllerFeature::LogTransfer,
+        ControllerFeature::IApChannel,
+        ControllerFeature::VehicleStateProtocol,
+        ControllerFeature::VideoPlayback,
+    ];
+
+    /// Exhaustive per-feature decision table.
+    ///
+    /// Every variant must be listed explicitly so adding a protocol feature
+    /// forces an allow/experimental/defer decision here.
+    pub const fn proxy_decision(self) -> FeatureProxyDecision {
         match self {
             // Proxied as-is; consumers exist in catplay_c2a (proxy_rpc/car_manager.rs).
-            ControllerFeature::AltScreen | ControllerFeature::ViewAreas => true,
+            ControllerFeature::AltScreen | ControllerFeature::ViewAreas => FeatureProxyDecision::Proxied,
 
-            // No consumer yet: not forwarded, not advertised.
+            // Verified passthrough behind the single experimental opt-in.
+            ControllerFeature::H264Level51 | ControllerFeature::Hevc | ControllerFeature::CornerMasks => {
+                FeatureProxyDecision::Experimental
+            }
+
+            // No consumer/structure relay yet: not forwarded, not advertised.
             ControllerFeature::UiContext
-            | ControllerFeature::CornerMasks
             | ControllerFeature::FocusTransfer
-            | ControllerFeature::H264Level51
             | ControllerFeature::MainBuffered
             | ControllerFeature::EnhancedSiri
-            | ControllerFeature::Hevc
             | ControllerFeature::SessionManagement
             | ControllerFeature::LogTransfer
             | ControllerFeature::IApChannel
             | ControllerFeature::VehicleStateProtocol
-            | ControllerFeature::VideoPlayback => false,
+            | ControllerFeature::VideoPlayback => FeatureProxyDecision::Deferred,
 
             // Serde catch-all for unknown features, never proxied.
-            ControllerFeature::Invalid => false,
+            ControllerFeature::Invalid => FeatureProxyDecision::Deferred,
         }
     }
+
+    /// Whether CatPlay intentionally proxies this controller feature between the car and the iPhone
+    /// without any experimental opt-in.
+    pub const fn is_proxied(self) -> bool {
+        matches!(self.proxy_decision(), FeatureProxyDecision::Proxied)
+    }
+
+    /// Whether this feature is verified safe to proxy behind [`EXPERIMENTAL_FEATURES_ENV`].
+    pub const fn is_experimental_proxied(self) -> bool {
+        matches!(self.proxy_decision(), FeatureProxyDecision::Experimental)
+    }
+
+    /// Whether this feature is intentionally deferred (unverified or unsupported proxy path).
+    pub const fn is_deferred(self) -> bool {
+        matches!(self.proxy_decision(), FeatureProxyDecision::Deferred)
+    }
+}
+
+/// Pure parser for the experimental opt-in value.
+pub fn experimental_features_enabled_in(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true"))
+}
+
+/// Reads [`EXPERIMENTAL_FEATURES_ENV`]; default off.
+pub fn experimental_features_enabled() -> bool {
+    experimental_features_enabled_in(std::env::var(EXPERIMENTAL_FEATURES_ENV).ok().as_deref())
+}
+
+/// Controller features CatPlay offers to the car during initial SETUP.
+///
+/// The car's response is still intersected with the phone offer and this list
+/// by the proxy; experimental features are offered only when opted in so a car
+/// that advertises them is observable without changing default-off behavior.
+pub fn offered_controller_features(experimental: bool) -> Vec<ControllerFeature> {
+    let mut features = ControllerFeature::PROXIED.to_vec();
+    if experimental {
+        features.extend(ControllerFeature::EXPERIMENTAL_PROXIED);
+    }
+    features
+}
+
+/// Returns the controller features to enable towards the phone with default (opt-in off) policy.
+pub fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[ControllerFeature]) -> Vec<ControllerFeature> {
+    negotiate_proxied_features_with(offered, car_enabled, false)
 }
 
 /// Returns the controller features to enable towards the phone.
 ///
-/// Features are negotiated as the intersection of the intentional per-feature allowlist
-/// ([`ControllerFeature::PROXIED`]), what the phone offers and what the car enabled, in
-/// allowlist order. Features without a proxied consumer are never enabled, regardless of
-/// what both sides advertise.
-pub fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[ControllerFeature]) -> Vec<ControllerFeature> {
-    ControllerFeature::PROXIED
+/// Features are negotiated as the intersection of CatPlay's per-feature
+/// allowlist (default [`ControllerFeature::PROXIED`], plus
+/// [`ControllerFeature::EXPERIMENTAL_PROXIED`] only when `experimental` is
+/// true), what the phone offers and what the car enabled, in allowlist order.
+/// Features without a proxied consumer are never enabled, regardless of what
+/// both sides advertise.
+pub fn negotiate_proxied_features_with(
+    offered: &[ControllerFeature],
+    car_enabled: &[ControllerFeature],
+    experimental: bool,
+) -> Vec<ControllerFeature> {
+    let mut enabled: Vec<ControllerFeature> = ControllerFeature::PROXIED
         .into_iter()
         .filter(|feature| offered.contains(feature) && car_enabled.contains(feature))
-        .collect()
+        .collect();
+    if experimental {
+        enabled.extend(
+            ControllerFeature::EXPERIMENTAL_PROXIED
+                .into_iter()
+                .filter(|feature| offered.contains(feature) && car_enabled.contains(feature)),
+        );
+    }
+    enabled
 }
 
 plist_enum! {
@@ -275,5 +399,158 @@ mod tests {
                 "mismatch for car_enabled subset mask {mask:#x} ({car_enabled:?})"
             );
         }
+    }
+
+    const EXPERIMENTAL_ALLOWED: [ControllerFeature; 3] = [
+        ControllerFeature::H264Level51,
+        ControllerFeature::Hevc,
+        ControllerFeature::CornerMasks,
+    ];
+
+    #[test]
+    fn decision_table_partitions_every_protocol_feature() {
+        let mut classified = Vec::new();
+        classified.extend(ControllerFeature::PROXIED);
+        classified.extend(ControllerFeature::EXPERIMENTAL_PROXIED);
+        classified.extend(ControllerFeature::DEFERRED_FEATURES);
+        assert_eq!(classified.len(), ControllerFeature::ALL.len());
+        for feature in ControllerFeature::ALL {
+            assert_eq!(
+                classified.iter().filter(|f| **f == feature).count(),
+                1,
+                "{feature:?} must appear exactly once in the decision table"
+            );
+        }
+        for feature in ControllerFeature::PROXIED {
+            assert_eq!(feature.proxy_decision(), FeatureProxyDecision::Proxied);
+            assert!(feature.is_proxied());
+            assert!(!feature.is_experimental_proxied());
+            assert!(!feature.is_deferred());
+        }
+        for feature in EXPERIMENTAL_ALLOWED {
+            assert_eq!(feature.proxy_decision(), FeatureProxyDecision::Experimental);
+            assert!(feature.is_experimental_proxied());
+            assert!(!feature.is_proxied());
+            assert!(!feature.is_deferred());
+        }
+        for feature in ControllerFeature::DEFERRED_FEATURES {
+            assert_eq!(feature.proxy_decision(), FeatureProxyDecision::Deferred);
+            assert!(feature.is_deferred());
+            assert!(!feature.is_proxied());
+            assert!(!feature.is_experimental_proxied());
+        }
+        assert_eq!(ControllerFeature::EXPERIMENTAL_PROXIED, EXPERIMENTAL_ALLOWED);
+        assert!(ControllerFeature::Invalid.is_deferred());
+    }
+
+    #[test]
+    fn experimental_env_is_single_opt_in_default_off() {
+        for value in [None, Some(""), Some("0"), Some("false"), Some("TRUE"), Some("yes"), Some("2")] {
+            assert!(!experimental_features_enabled_in(value), "{value:?} must not arm experimental features");
+        }
+        for value in [Some("1"), Some("true")] {
+            assert!(experimental_features_enabled_in(value), "{value:?} must arm experimental features");
+        }
+        assert_eq!(offered_controller_features(false), ControllerFeature::PROXIED.to_vec());
+        assert_eq!(
+            offered_controller_features(true),
+            [ControllerFeature::AltScreen, ControllerFeature::ViewAreas, ControllerFeature::H264Level51, ControllerFeature::Hevc, ControllerFeature::CornerMasks]
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn opt_in_enables_only_verified_safe_features_when_both_sides_advertise() {
+        let both = ControllerFeature::ALL;
+
+        assert_eq!(
+            negotiate_proxied_features_with(&both, &both, false),
+            vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas]
+        );
+        assert_eq!(
+            negotiate_proxied_features_with(&both, &both, true),
+            vec![
+                ControllerFeature::AltScreen,
+                ControllerFeature::ViewAreas,
+                ControllerFeature::H264Level51,
+                ControllerFeature::Hevc,
+                ControllerFeature::CornerMasks,
+            ]
+        );
+
+        // Even with opt-in, a feature needs both the phone offer and the car enable.
+        assert!(negotiate_proxied_features_with(&EXPERIMENTAL_ALLOWED, &[], true).is_empty());
+        assert!(negotiate_proxied_features_with(&[], &EXPERIMENTAL_ALLOWED, true).is_empty());
+
+        let offered = [ControllerFeature::Hevc, ControllerFeature::CornerMasks];
+        let car_enabled = [ControllerFeature::CornerMasks, ControllerFeature::H264Level51];
+        assert_eq!(
+            negotiate_proxied_features_with(&offered, &car_enabled, true),
+            vec![ControllerFeature::CornerMasks]
+        );
+    }
+
+    #[test]
+    fn opt_in_never_enables_deferred_or_unknown_features() {
+        let deferred = ControllerFeature::DEFERRED_FEATURES;
+        assert_eq!(
+            negotiate_proxied_features_with(&deferred, &deferred, true),
+            Vec::<ControllerFeature>::new()
+        );
+        assert_eq!(
+            negotiate_proxied_features_with(&[ControllerFeature::Invalid], &[ControllerFeature::Invalid], true),
+            Vec::<ControllerFeature>::new()
+        );
+        // VideoPlayback is explicitly deferred: it requires /info videoPlaybackInfo,
+        // stream type 130 and playback /command messages that CatPlay does not proxy.
+        assert!(!ControllerFeature::VideoPlayback.is_proxied());
+        assert!(!ControllerFeature::VideoPlayback.is_experimental_proxied());
+        assert!(ControllerFeature::VideoPlayback.is_deferred());
+    }
+
+    #[test]
+    fn experimental_feature_requires_matching_car_info_structures() {
+        use crate::msg::{Display, HevcInfo, InfoMessageResponse, SafeArea, ViewArea};
+
+        let mut info = InfoMessageResponse::default();
+        assert!(info.supports_experimental_feature(ControllerFeature::H264Level51));
+        assert!(!info.supports_experimental_feature(ControllerFeature::Hevc));
+        assert!(!info.supports_experimental_feature(ControllerFeature::CornerMasks));
+        assert!(!info.supports_experimental_feature(ControllerFeature::VideoPlayback));
+
+        info.hevc_info = Some(HevcInfo::default());
+        assert!(info.supports_experimental_feature(ControllerFeature::Hevc));
+
+        let mut display = Display {
+            corner_masks: Some(true.into()),
+            ..Default::default()
+        };
+        info.displays = vec![display.clone()];
+        assert!(info.supports_experimental_feature(ControllerFeature::CornerMasks));
+
+        display.view_areas = Some(vec![ViewArea {
+            origin_x_pixels: 0,
+            origin_y_pixels: 0,
+            width_pixels: 800,
+            height_pixels: 480,
+            safe_area: Some(SafeArea {
+                origin_x_pixels: 0,
+                origin_y_pixels: 0,
+                width_pixels: 800,
+                height_pixels: 480,
+            }),
+            view_area_status_bar_edge: None,
+            view_area_transition_control: None,
+        }]);
+        info.displays.push(display.clone());
+        assert!(
+            !info.supports_experimental_feature(ControllerFeature::CornerMasks),
+            "a valid masked display must not hide a conflicting one"
+        );
+        info.displays = vec![display];
+        assert!(
+            !info.supports_experimental_feature(ControllerFeature::CornerMasks),
+            "cornerMasks plus safeArea is a hard iPhone validator failure"
+        );
     }
 }
