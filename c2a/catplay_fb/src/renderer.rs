@@ -1,5 +1,5 @@
 use core::fmt;
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use ab_glyph::InvalidFont;
 use log::{debug, warn};
@@ -46,6 +46,16 @@ pub enum RenderOp {
         rect: UiRect,
     },
 
+    /// Draw tightly packed, straight RGBA8 pixels (`width * height * 4` bytes)
+    /// scaled into `rect` and alpha-composited over the framebuffer. The
+    /// renderer validates the buffer length and clips to the framebuffer.
+    BlitRgba {
+        rect: DirtyRect,
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+    },
+
     SetTextColor {
         argb: u32,
     },
@@ -86,6 +96,18 @@ impl fmt::Debug for RenderOp {
                 .field("id", id)
                 .field("rect", rect)
                 .finish(),
+            Self::BlitRgba {
+                rect,
+                width,
+                height,
+                pixels,
+            } => f
+                .debug_struct("BlitRgba")
+                .field("rect", rect)
+                .field("width", width)
+                .field("height", height)
+                .field("byte_len", &pixels.len())
+                .finish(),
             Self::SetTextColor { argb } => f.debug_struct("SetTextColor").field("argb", argb).finish(),
             Self::DrawText {
                 text,
@@ -124,6 +146,8 @@ pub struct Renderer {
 pub enum RenderError {
     #[error("Invalid font: {0}")]
     InvalidFont(#[from] InvalidFont),
+    #[error("Invalid RGBA buffer")]
+    InvalidRgba,
     #[error("IO: {0}")]
     Io(#[from] std::io::Error),
     #[error("Unknown font: {0}")]
@@ -233,6 +257,20 @@ impl Renderer {
                     debug!("Blit asset dirty: {rect:?}");
                     self.fb.add_dirty(rect);
                 }
+                RenderOp::BlitRgba {
+                    rect,
+                    width,
+                    height,
+                    pixels,
+                } => {
+                    let expected = (*width as usize)
+                        .checked_mul(*height as usize)
+                        .and_then(|n| n.checked_mul(4));
+                    if expected != Some(pixels.len()) || *width == 0 || *height == 0 {
+                        return Err(RenderError::InvalidRgba);
+                    }
+                    blend_rgba_scaled(&mut self.fb, *rect, *width, *height, pixels)?;
+                }
                 RenderOp::SetTextColor { argb } => {
                     self.current_text_rgb = *argb;
                     self.fb.set_pen_color(*argb);
@@ -310,6 +348,95 @@ impl Renderer {
     }
 }
 
+fn blend_rgba_scaled(fb: &mut Surface, rect: DirtyRect, src_w: u32, src_h: u32, pixels: &[u8]) -> Result<(), RenderError> {
+    let fb_w = fb.width.max(0) as u32;
+    let fb_h = fb.height.max(0) as u32;
+    let left = rect.x.min(fb_w);
+    let top = rect.y.min(fb_h);
+    let right = rect.x.saturating_add(rect.w).min(fb_w);
+    let bottom = rect.y.saturating_add(rect.h).min(fb_h);
+    if right <= left || bottom <= top || rect.w == 0 || rect.h == 0 || src_w == 0 || src_h == 0 {
+        return Ok(());
+    }
+
+    // Sample source pixels at destination centers with bilinear filtering.
+    let src_w_f = src_w as f32;
+    let src_h_f = src_h as f32;
+    let dst_w_f = rect.w as f32;
+    let dst_h_f = rect.h as f32;
+    let max_x = src_w.saturating_sub(1);
+    let max_y = src_h.saturating_sub(1);
+    let width = fb_w as usize;
+    let framebuffer = fb.as_rgba();
+
+    for y in top..bottom {
+        let fy = ((y - rect.y) as f32 + 0.5) * src_h_f / dst_h_f - 0.5;
+        let fy = if fy.is_finite() { fy.clamp(0.0, max_y as f32) } else { 0.0 };
+        let y0 = (fy.floor() as usize).min(max_y as usize);
+        let y1 = (y0 + 1).min(max_y as usize);
+        let ty = fy - y0 as f32;
+        for x in left..right {
+            let fx = ((x - rect.x) as f32 + 0.5) * src_w_f / dst_w_f - 0.5;
+            let fx = if fx.is_finite() { fx.clamp(0.0, max_x as f32) } else { 0.0 };
+            let x0 = (fx.floor() as usize).min(max_x as usize);
+            let x1 = (x0 + 1).min(max_x as usize);
+            let tx = fx - x0 as f32;
+
+            let mut rgba = [0u8; 4];
+            for channel in 0..4 {
+                let p00 = sample_channel(pixels, src_w as usize, x0, y0, channel);
+                let p10 = sample_channel(pixels, src_w as usize, x1, y0, channel);
+                let p01 = sample_channel(pixels, src_w as usize, x0, y1, channel);
+                let p11 = sample_channel(pixels, src_w as usize, x1, y1, channel);
+                let top_val = p00 as f32 + (p10 as f32 - p00 as f32) * tx;
+                let bot_val = p01 as f32 + (p11 as f32 - p01 as f32) * tx;
+                rgba[channel] = (top_val + (bot_val - top_val) * ty)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+
+            let src_a = rgba[3] as u32;
+            if src_a == 0 {
+                continue;
+            }
+            let index = ((y as usize) * width + x as usize) * 4;
+            let Some(dst) = framebuffer.get_mut(index..index.saturating_add(4)) else {
+                continue;
+            };
+            if src_a == 255 {
+                dst.copy_from_slice(&rgba);
+                continue;
+            }
+            let inv = 255 - src_a;
+            let dst_a = dst[3] as u32;
+            let out_a = src_a + (dst_a * inv + 127) / 255;
+            let out_a = out_a.min(255);
+            for channel in 0..3 {
+                let blended = (rgba[channel] as u32 * src_a + dst[channel] as u32 * inv + 127) / 255;
+                dst[channel] = blended.min(255) as u8;
+            }
+            dst[3] = out_a as u8;
+        }
+    }
+    fb.add_dirty(DirtyRect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    });
+    Ok(())
+}
+
+#[inline(always)]
+fn sample_channel(pixels: &[u8], stride: usize, x: usize, y: usize, channel: usize) -> u8 {
+    let index = y
+        .saturating_mul(stride)
+        .saturating_add(x)
+        .saturating_mul(4)
+        .saturating_add(channel);
+    pixels.get(index).copied().map_or(0, |value| value)
+}
+
 /// Convert non-premultiplied RGBA (`r << 24 | g << 16 | b << 8 | a`) into the
 /// premultiplied little-endian pixel word used by the raster canvas.
 #[inline(always)]
@@ -383,10 +510,7 @@ mod tests {
         for width in [240, 480, 800] {
             let (min, max) = ink_columns(width, wide);
             assert!(min >= 1, "text starts outside left edge on {width}px screen: {min}");
-            assert!(
-                max + 1 < width as usize,
-                "text runs past right edge on {width}px screen: {max}"
-            );
+            assert!(max + 1 < width as usize, "text runs past right edge on {width}px screen: {max}");
             let max_ink = (width as f32 * TEXT_MAX_SCREEN_FRACTION).ceil() as usize + 2;
             assert!(
                 max - min + 1 <= max_ink,

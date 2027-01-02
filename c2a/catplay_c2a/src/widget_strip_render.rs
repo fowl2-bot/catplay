@@ -19,7 +19,8 @@ use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderError, RenderOp
 use catplay_raster::widget_strip::{MAX_CARDS_PER_PAGE, PAGE_CONTROL_EXTENT};
 
 pub use crate::ui::native_dashboard::theme::Theme;
-use crate::widget_cards::{WidgetCard, WidgetCardContent, WidgetCardPage};
+use crate::widget_album_art::{ALBUM_ART_THUMBNAIL_EDGE, AlbumArtThumbnail, cached_album_art_thumbnail};
+use crate::widget_cards::{WidgetCard, WidgetCardContent, WidgetCardPage, supports_album_art};
 
 const ASSET_FONT: &[u8] = include_bytes!("../assets/Exo2-Light.otf");
 const FONT_ID: &str = "widget-strip-font";
@@ -113,10 +114,11 @@ fn draw_card(ops: &mut Vec<RenderOp>, card: &WidgetCard, strip: SplitRect, dpi: 
     if content.w == 0 || content.h == 0 {
         return;
     }
-    draw_card_content(ops, &card.content, content, dpi);
+    draw_card_content(ops, card, content, dpi);
 }
 
-fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect: DirtyRect, dpi: f32) {
+fn draw_card_content(ops: &mut Vec<RenderOp>, card: &WidgetCard, rect: DirtyRect, dpi: f32) {
+    let content = &card.content;
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
     if w < 4 || h < 4 {
         return;
@@ -137,50 +139,58 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect:
         let end_y = y.saturating_add(text_h);
         let header_h = (text_h.saturating_mul(18) / 100).max(1);
         let header_y = y;
-        let primary_h = (text_h.saturating_mul(34) / 100).max(1);
-        let primary_y = header_y.saturating_add(header_h).saturating_add(gap);
-        let primary_h = primary_h.min(end_y.saturating_sub(primary_y));
-        let secondary_h = (text_h.saturating_mul(24) / 100).max(1);
-        let secondary_y = primary_y.saturating_add(primary_h).saturating_add(gap);
-        let secondary_h = secondary_h.min(end_y.saturating_sub(secondary_y));
 
         draw_card_header(ops, content, x, header_y, w, header_h, gap, dpi);
 
-        if primary_h >= 3 && !content.primary.is_empty() {
-            let primary_px = ((w as f32 * 0.16).min(primary_h as f32 * 0.82)).clamp(MIN_FONT_PX, 30.0);
-            push_text(
+        let thumbnail = if supports_album_art(card.kind) {
+            card.album_art.as_ref().and_then(cached_album_art_thumbnail)
+        } else {
+            None
+        };
+        let body_y = header_y.saturating_add(header_h).saturating_add(gap);
+        let body_h = end_y.saturating_sub(body_y);
+        let art_edge = body_h
+            .min(w.saturating_mul(45) / 100)
+            .min(ALBUM_ART_THUMBNAIL_EDGE);
+        let mut drew_art = false;
+        if let Some(thumbnail) = thumbnail.as_ref()
+            && art_edge >= 32
+            && body_h >= 32
+            && w >= 64
+        {
+            draw_album_art_thumbnail(
                 ops,
-                &content.primary,
+                thumbnail,
                 DirtyRect {
                     x,
-                    y: primary_y,
-                    w,
-                    h: primary_h,
+                    y: body_y,
+                    w: art_edge,
+                    h: art_edge,
                 },
-                dpi,
-                TEXT_BRIGHT,
-                primary_px,
-                TextAlign::Left,
             );
+            let gap_x = gap.max(4);
+            let text_x = x.saturating_add(art_edge).saturating_add(gap_x);
+            let text_w = x.saturating_add(w).saturating_sub(text_x);
+            if text_w >= 8 {
+                let primary_h = (art_edge.saturating_mul(42) / 100).max(1);
+                let primary_y = body_y;
+                let secondary_y = primary_y.saturating_add(primary_h).saturating_add(gap);
+                let secondary_h = body_y.saturating_add(art_edge).saturating_sub(secondary_y);
+                push_primary_text(ops, content, text_x, primary_y, text_w, primary_h, dpi);
+                push_secondary_text(ops, content, text_x, secondary_y, text_w, secondary_h, dpi);
+            }
+            drew_art = true;
         }
-        if secondary_h >= 3 && !content.secondary.is_empty() {
-            let secondary_px = ((w as f32 * 0.12).min(secondary_h as f32 * 0.82)).clamp(MIN_SECONDARY_FONT_PX, 18.0);
-            push_wrapped_text(
-                ops,
-                &content.secondary,
-                DirtyRect {
-                    x,
-                    y: secondary_y,
-                    w,
-                    h: secondary_h,
-                },
-                dpi,
-                TEXT_BODY,
-                secondary_px,
-                MIN_SECONDARY_FONT_PX,
-                MAX_SECONDARY_LINES,
-                TextAlign::Left,
-            );
+
+        if !drew_art {
+            let primary_h = (text_h.saturating_mul(34) / 100).max(1);
+            let primary_y = body_y;
+            let primary_h = primary_h.min(end_y.saturating_sub(primary_y));
+            let secondary_h = (text_h.saturating_mul(24) / 100).max(1);
+            let secondary_y = primary_y.saturating_add(primary_h).saturating_add(gap);
+            let secondary_h = secondary_h.min(end_y.saturating_sub(secondary_y));
+            push_primary_text(ops, content, x, primary_y, w, primary_h, dpi);
+            push_secondary_text(ops, content, x, secondary_y, w, secondary_h, dpi);
         }
     }
 
@@ -199,6 +209,71 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect:
             });
         }
     }
+}
+
+fn push_primary_text(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, x: u32, y: u32, w: u32, h: u32, dpi: f32) {
+    if h < 3 || content.primary.is_empty() {
+        return;
+    }
+    let primary_px = ((w as f32 * 0.16).min(h as f32 * 0.82)).clamp(MIN_FONT_PX, 30.0);
+    push_text(
+        ops,
+        &content.primary,
+        DirtyRect { x, y, w, h },
+        dpi,
+        TEXT_BRIGHT,
+        primary_px,
+        TextAlign::Left,
+    );
+}
+
+fn push_secondary_text(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, x: u32, y: u32, w: u32, h: u32, dpi: f32) {
+    if h < 3 || content.secondary.is_empty() {
+        return;
+    }
+    let secondary_px = ((w as f32 * 0.12).min(h as f32 * 0.82)).clamp(MIN_SECONDARY_FONT_PX, 18.0);
+    push_wrapped_text(
+        ops,
+        &content.secondary,
+        DirtyRect { x, y, w, h },
+        dpi,
+        TEXT_BODY,
+        secondary_px,
+        MIN_SECONDARY_FONT_PX,
+        MAX_SECONDARY_LINES,
+        TextAlign::Left,
+    );
+}
+
+fn draw_album_art_thumbnail(ops: &mut Vec<RenderOp>, thumbnail: &AlbumArtThumbnail, rect: DirtyRect) {
+    if rect.w < 4 || rect.h < 4 || thumbnail.edge() == 0 {
+        return;
+    }
+    let border = u32::from(rect.w >= 16 && rect.h >= 16);
+    let image_rect = if border > 0 {
+        ops.push(RenderOp::FillRect { rect, rgba: FRAME_COLOR });
+        let matte = inset_rect(rect, 1);
+        if matte.w == 0 || matte.h == 0 {
+            return;
+        }
+        ops.push(RenderOp::FillRect {
+            rect: matte,
+            rgba: CARD_COLOR,
+        });
+        let inset = inset_rect(rect, 2);
+        if inset.w < 2 || inset.h < 2 {
+            return;
+        }
+        inset
+    } else {
+        rect
+    };
+    ops.push(RenderOp::BlitRgba {
+        rect: image_rect,
+        width: thumbnail.edge(),
+        height: thumbnail.edge(),
+        pixels: thumbnail.pixels_arc(),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,7 +753,9 @@ fn push_wrapped_text(
     let line_pitch = |size: f32| (size * 1.18).ceil();
     let capacity = |size: f32| -> usize {
         let pitch = line_pitch(size);
-        (((rect.h as f32 - size).max(0.0) + pitch) / pitch).floor().max(1.0) as usize
+        (((rect.h as f32 - size).max(0.0) + pitch) / pitch)
+            .floor()
+            .max(1.0) as usize
     };
     let mut chosen: Option<(f32, Vec<String>)> = None;
     let mut size_px = max_size;
@@ -726,6 +803,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, UNIX_EPOCH};
 
+    use catplay_carplay::album_art::AlbumArtStore;
     use catplay_carplay::call_state::CallStateStore;
     use catplay_carplay::comms_status::CommsStatusStore;
     use catplay_carplay::device_time::DeviceTimeSnapshot;
@@ -745,6 +823,7 @@ mod tests {
 
     use super::*;
     use crate::ui::native_dashboard::theme::DAY_BACKGROUND;
+    use crate::widget_album_art::test_support::{synthetic_jpeg_gray, synthetic_png};
     use crate::widget_cards::{WidgetCard, WidgetCardContext, format_pager_page};
 
     const SIDE_800X480: SplitRect = SplitRect {
@@ -998,6 +1077,7 @@ mod tests {
                     badge: "→ Turn right".into(),
                     progress: None,
                 },
+                album_art: None,
             }],
         };
         let ops = widget_strip_ops(&page, strip, SplitMode::Side, 160.0, Theme::Night);
@@ -1006,10 +1086,7 @@ mod tests {
         let mut all_texts = Vec::new();
         for op in &ops {
             if let RenderOp::DrawText {
-                text,
-                font_size_pt,
-                color,
-                ..
+                text, font_size_pt, color, ..
             } = op
             {
                 let px = font_size_pt * 160.0 / 72.0;
@@ -1031,7 +1108,9 @@ mod tests {
             "long secondary text must wrap or end with ellipsis: {secondary_lines:?}"
         );
         assert!(
-            all_texts.iter().any(|text| text.starts_with('>') && text.contains("Turn right")),
+            all_texts
+                .iter()
+                .any(|text| text.starts_with('>') && text.contains("Turn right")),
             "right-turn arrow should use a font-supported ASCII glyph: {all_texts:?}"
         );
         assert!(!all_texts.iter().any(|text| text.contains('→')), "{all_texts:?}");
@@ -1101,6 +1180,7 @@ mod tests {
                     badge: "Playing".into(),
                     progress,
                 },
+                album_art: None,
             }],
         };
         let ops = widget_strip_ops(&page(Some(2.5)), strip, SplitMode::Side, 160.0, Theme::Night);
@@ -1197,6 +1277,7 @@ mod tests {
                         height: u32::MAX,
                     },
                     content: WidgetCardContent::new("Clock", "12:00", "2027-01-01", "UTC", Some(0.5)),
+                    album_art: None,
                 },
                 WidgetCard {
                     kind: WidgetKind::Battery,
@@ -1207,6 +1288,7 @@ mod tests {
                         height: 3,
                     },
                     content: WidgetCardContent::new("Power", "87%", "On battery", "Charging", Some(0.87)),
+                    album_art: None,
                 },
             ],
         };
@@ -1246,6 +1328,183 @@ mod tests {
         let path = dir.join(name);
         renderer.export_to_disk(path.clone()).unwrap();
         path
+    }
+
+    fn context_with_art(bytes: &[u8]) -> WidgetCardContext {
+        let store = AlbumArtStore::new();
+        let generation = store.begin_track(Some(7));
+        let snapshot = store.accept_artwork(7, generation, bytes).unwrap();
+        populated_context().with_album_art(snapshot)
+    }
+
+    fn page_for_context(mode: SplitMode, strip: SplitRect, widgets: &[WidgetKind], page: usize, ctx: &WidgetCardContext) -> WidgetCardPage {
+        let mut pager = WidgetStripPager::new(mode, strip, widgets);
+        pager.set_page(page);
+        format_pager_page(&pager, ctx)
+    }
+
+    #[test]
+    fn media_card_renders_album_art_for_png_and_jpeg() {
+        let widgets = [WidgetKind::Media, WidgetKind::Clock];
+        for bytes in [synthetic_png(48, 32), synthetic_jpeg_gray()] {
+            let ctx = context_with_art(&bytes);
+            let with_art = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &ctx);
+            let media = with_art
+                .cards
+                .iter()
+                .find(|card| card.kind == WidgetKind::Media)
+                .expect("media card");
+            assert!(media.album_art.is_some());
+            let ops = widget_strip_ops(&with_art, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night);
+            let blits: Vec<DirtyRect> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    RenderOp::BlitRgba { rect, width, height, .. } => {
+                        assert_eq!(*width, ALBUM_ART_THUMBNAIL_EDGE);
+                        assert_eq!(*height, ALBUM_ART_THUMBNAIL_EDGE);
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(blits.len(), 1, "only the Media card shows artwork");
+            assert!(blits[0].x >= media.rect.x);
+            assert!(blits[0].y >= media.rect.y);
+            assert!(blits[0].x.saturating_add(blits[0].w) <= media.rect.x.saturating_add(media.rect.width));
+            assert!(blits[0].y.saturating_add(blits[0].h) <= media.rect.y.saturating_add(media.rect.height));
+            let frame = render_display(800, 480, SIDE_800X480, SplitMode::Side, &with_art, Theme::Night);
+            let no_art = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &populated_context());
+            let baseline = render_display(800, 480, SIDE_800X480, SplitMode::Side, &no_art, Theme::Night);
+            assert_ne!(frame, baseline, "rendered thumbnail must change the Media card pixels");
+        }
+    }
+
+    #[test]
+    fn absent_and_corrupt_art_keep_the_clean_text_card() {
+        let widgets = [WidgetKind::Media, WidgetKind::Clock];
+        let no_art = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &populated_context());
+        let baseline_night = render_display(800, 480, SIDE_800X480, SplitMode::Side, &no_art, Theme::Night);
+        let baseline_day = render_display(800, 480, SIDE_800X480, SplitMode::Side, &no_art, Theme::Day);
+        assert!(
+            !widget_strip_ops(&no_art, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night)
+                .iter()
+                .any(|op| matches!(op, RenderOp::BlitRgba { .. }))
+        );
+
+        let corrupt = context_with_art(&{
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend_from_slice(b"SECRET_CORRUPT_ART");
+            bytes
+        });
+        let corrupt_page = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &corrupt);
+        assert!(
+            !widget_strip_ops(&corrupt_page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night)
+                .iter()
+                .any(|op| matches!(op, RenderOp::BlitRgba { .. }))
+        );
+        let corrupt_night = render_display(800, 480, SIDE_800X480, SplitMode::Side, &corrupt_page, Theme::Night);
+        let corrupt_day = render_display(800, 480, SIDE_800X480, SplitMode::Side, &corrupt_page, Theme::Day);
+        assert_eq!(
+            corrupt_night, baseline_night,
+            "corrupt art must fall back exactly to the clean card"
+        );
+        assert_eq!(corrupt_day, baseline_day);
+    }
+
+    #[test]
+    fn album_art_render_ops_do_not_leak_track_metadata_or_pixels_in_debug() {
+        let ctx = context_with_art(&synthetic_png(20, 20));
+        let page = page_for_context(SplitMode::Side, SIDE_800X480, &[WidgetKind::Media], 0, &ctx);
+        let ops = widget_strip_ops(&page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night);
+        for op in &ops {
+            if let RenderOp::BlitRgba { pixels, .. } = op {
+                let debug = format!("{op:?}");
+                assert!(debug.contains("byte_len"));
+                assert!(!debug.contains("SECRET"));
+                assert_eq!(pixels.len(), (ALBUM_ART_THUMBNAIL_EDGE * ALBUM_ART_THUMBNAIL_EDGE * 4) as usize);
+            }
+        }
+        let card_debug = format!("{:?}", page);
+        assert!(!card_debug.contains("Midnight Drive"));
+        assert!(!card_debug.contains("Synthetic Artist"));
+        assert!(!card_debug.contains("Test Album"));
+    }
+
+    fn export_art_preview(
+        dir: &Path,
+        name: &str,
+        width: u32,
+        height: u32,
+        strip: SplitRect,
+        mode: SplitMode,
+        widgets: &[WidgetKind],
+        ctx: &WidgetCardContext,
+        theme: Theme,
+    ) -> PathBuf {
+        let card_page = page_for_context(mode, strip, widgets, 0, ctx);
+        let renderer = preview_renderer(width, height, strip, mode, &card_page, theme);
+        let path = dir.join(name);
+        renderer.export_to_disk(path.clone()).unwrap();
+        path
+    }
+
+    #[test]
+    #[ignore = "writes PNG previews to /data/home/CatPlay-previews/Widgets"]
+    fn export_album_art_previews() {
+        let dir = PathBuf::from("/data/home/CatPlay-previews/Widgets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context_with_art(&synthetic_png(96, 64));
+        let widgets = [WidgetKind::Media, WidgetKind::Clock];
+        let files = [
+            export_art_preview(
+                &dir,
+                "widgets-album-art-800x480-side-night.png",
+                800,
+                480,
+                SIDE_800X480,
+                SplitMode::Side,
+                &widgets,
+                &ctx,
+                Theme::Night,
+            ),
+            export_art_preview(
+                &dir,
+                "widgets-album-art-800x480-side-day.png",
+                800,
+                480,
+                SIDE_800X480,
+                SplitMode::Side,
+                &widgets,
+                &ctx,
+                Theme::Day,
+            ),
+            export_art_preview(
+                &dir,
+                "widgets-album-art-800x480-bottom-day.png",
+                800,
+                480,
+                BOTTOM_800X480,
+                SplitMode::Bottom,
+                &widgets,
+                &ctx,
+                Theme::Day,
+            ),
+            export_art_preview(
+                &dir,
+                "widgets-album-art-1920x720-side-night.png",
+                1920,
+                720,
+                SIDE_1920X720,
+                SplitMode::Side,
+                &widgets,
+                &ctx,
+                Theme::Night,
+            ),
+        ];
+        for path in files {
+            assert!(path.is_file(), "missing preview {}", path.display());
+            assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        }
     }
 
     #[test]

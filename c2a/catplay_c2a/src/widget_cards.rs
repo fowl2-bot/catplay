@@ -18,6 +18,7 @@
 use std::fmt;
 use std::time::UNIX_EPOCH;
 
+use catplay_carplay::album_art::AlbumArtSnapshot;
 use catplay_carplay::call_state::{CallDirection, CallStateSnapshot, CallStatus};
 use catplay_carplay::comms_status::{CommsStatusSnapshot, MAX_SIGNAL_BARS, RegistrationStatus};
 use catplay_carplay::device_time::DeviceTimeSnapshot;
@@ -104,6 +105,10 @@ pub struct WidgetCard {
     pub kind: WidgetKind,
     pub rect: SplitRect,
     pub content: WidgetCardContent,
+    /// In-memory album art for the Media / Now Playing card. Raw bytes are
+    /// never printed by `Debug`; the renderer decodes it through the bounded
+    /// thumbnail cache.
+    pub album_art: Option<AlbumArtSnapshot>,
 }
 
 impl fmt::Debug for WidgetCard {
@@ -112,8 +117,14 @@ impl fmt::Debug for WidgetCard {
             .field("kind", &self.kind)
             .field("rect", &self.rect)
             .field("content", &self.content)
+            .field("album_art", &self.album_art)
             .finish()
     }
+}
+
+/// True for the Now Playing cards that may display album artwork.
+pub fn supports_album_art(kind: WidgetKind) -> bool {
+    matches!(kind, WidgetKind::Media | WidgetKind::Audio)
 }
 
 /// One rendered page of cards from [`WidgetStripPager`]. `cards.len()` is at
@@ -153,6 +164,9 @@ pub struct WidgetCardContext {
     /// Usable battery capacity in Wh, used to turn an EV arrival Wh value into
     /// a percentage. When absent, arrivals above 100 are shown as kWh.
     pub ev_battery_capacity_wh: Option<u32>,
+    /// In-memory artwork for the Media / Now Playing card. `None` keeps the
+    /// existing clean text-only card.
+    pub album_art: Option<AlbumArtSnapshot>,
 }
 
 impl WidgetCardContext {
@@ -209,6 +223,11 @@ impl WidgetCardContext {
         self.ev_battery_capacity_wh = Some(capacity_wh);
         self
     }
+
+    pub fn with_album_art(mut self, snapshot: AlbumArtSnapshot) -> Self {
+        self.album_art = Some(snapshot);
+        self
+    }
 }
 
 /// Format the card for one [`WidgetKind`].
@@ -243,6 +262,9 @@ pub fn format_pager_page(pager: &WidgetStripPager, ctx: &WidgetCardContext) -> W
             kind: card.kind,
             rect: card.rect,
             content: format_widget_card(card.kind, ctx),
+            album_art: supports_album_art(card.kind)
+                .then(|| ctx.album_art.clone())
+                .flatten(),
         });
     }
     WidgetCardPage {
