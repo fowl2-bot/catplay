@@ -23,13 +23,14 @@ use catplay_carplay::album_art::{AlbumArtSnapshot, MAX_ARTWORK_BYTES};
 use catplay_fb::{AssetCache, Canvas};
 
 /// Largest accepted source edge (pixels) before decoding.
-pub const MAX_ALBUM_ART_SOURCE_DIMENSION: u32 = 2048;
-/// Largest accepted source pixel count (`2048 * 2048`).
-pub const MAX_ALBUM_ART_SOURCE_PIXELS: u64 = 2048 * 2048;
-/// Largest accepted decoded RGBA allocation (`2048 * 2048 * 4` bytes).
+pub const MAX_ALBUM_ART_SOURCE_DIMENSION: u32 = 1024;
+/// Largest accepted source pixel count (`1024 * 1024`).
+pub const MAX_ALBUM_ART_SOURCE_PIXELS: u64 = 1024 * 1024;
+/// Largest accepted decoded RGBA allocation (`1024 * 1024 * 4` bytes, 4 MiB).
 pub const MAX_ALBUM_ART_DECODE_BYTES: u64 = MAX_ALBUM_ART_SOURCE_PIXELS * 4;
 /// Cached square thumbnail edge. Large enough for the largest widget card
-/// layout while keeping the cache under 150 KiB.
+/// layout. A cached entry holds at most the 256 KiB source snapshot plus this
+/// 192x192 RGBA thumbnail (~144 KiB): about 400 KiB worst-case.
 pub const ALBUM_ART_THUMBNAIL_EDGE: u32 = 192;
 
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
@@ -72,6 +73,7 @@ enum DecodeError {
     TooLarge,
     UnsupportedMime,
     InvalidHeader,
+    UnsupportedJpegSubsampling,
     DimensionLimit,
     DecodeFailed,
 }
@@ -143,13 +145,59 @@ impl fmt::Debug for AlbumArtCache {
     }
 }
 
+/// Persistent render-session cache for decoded widget album art.
+///
+/// The native renderer keeps one of these for its whole lifetime so every
+/// active widget strip reuses the same single-entry cache across frames.
+/// Unchanged artwork is decoded once; failed decodes are cached too.
+#[derive(Default)]
+pub struct WidgetAlbumArtCache {
+    inner: AlbumArtCache,
+}
+
+impl WidgetAlbumArtCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of decode attempts made by this cache (including failed ones).
+    pub fn decode_count(&self) -> usize {
+        self.inner.decode_count()
+    }
+
+    /// Return the cached thumbnail for `snapshot`, decoding only on a miss.
+    pub fn thumbnail(&mut self, snapshot: &AlbumArtSnapshot) -> Option<Arc<AlbumArtThumbnail>> {
+        self.inner.thumbnail(snapshot)
+    }
+}
+
+impl fmt::Debug for WidgetAlbumArtCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WidgetAlbumArtCache")
+            .field("has_entry", &self.inner.last.is_some())
+            .field("decode_count", &self.inner.decode_count)
+            .finish()
+    }
+}
+
 thread_local! {
-    static GLOBAL_ALBUM_ART_CACHE: RefCell<AlbumArtCache> = RefCell::new(AlbumArtCache::new());
+    static GLOBAL_ALBUM_ART_CACHE: RefCell<WidgetAlbumArtCache> = RefCell::new(WidgetAlbumArtCache::new());
+}
+
+/// Run `f` with the render-thread fallback cache. Production renderers hold a
+/// persistent [`WidgetAlbumArtCache`] in the session; this fallback keeps the
+/// standalone `widget_strip_ops`/`render_widget_strip` helpers usable for
+/// previews and tests.
+pub fn with_global_album_art_cache<R>(f: impl FnOnce(&mut WidgetAlbumArtCache) -> R) -> R {
+    GLOBAL_ALBUM_ART_CACHE.with(|cache| match cache.try_borrow_mut() {
+        Ok(mut cache) => f(&mut cache),
+        Err(_) => f(&mut WidgetAlbumArtCache::new()),
+    })
 }
 
 /// Render-thread cache lookup used by `widget_strip_render`.
 pub fn cached_album_art_thumbnail(snapshot: &AlbumArtSnapshot) -> Option<Arc<AlbumArtThumbnail>> {
-    GLOBAL_ALBUM_ART_CACHE.with(|cache| cache.try_borrow_mut().ok()?.thumbnail(snapshot))
+    with_global_album_art_cache(|cache| cache.thumbnail(snapshot))
 }
 
 fn decode_thumbnail(snapshot: &AlbumArtSnapshot) -> Result<AlbumArtThumbnail, DecodeError> {
@@ -165,7 +213,11 @@ fn decode_thumbnail(snapshot: &AlbumArtSnapshot) -> Result<AlbumArtThumbnail, De
             if !bytes.starts_with(&JPEG_MAGIC) {
                 return Err(DecodeError::InvalidHeader);
             }
-            jpeg_dimensions(bytes).ok_or(DecodeError::InvalidHeader)?
+            let info = jpeg_info(bytes).ok_or(DecodeError::InvalidHeader)?;
+            if !info.supported_subsampling {
+                return Err(DecodeError::UnsupportedJpegSubsampling);
+            }
+            (info.width, info.height)
         }
         "image/png" => {
             if !bytes.starts_with(&PNG_MAGIC) {
@@ -221,8 +273,17 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), DecodeError> {
     Ok(())
 }
 
-/// Probe just enough JPEG markers to read SOF dimensions without allocating.
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+struct JpegInfo {
+    width: u32,
+    height: u32,
+    supported_subsampling: bool,
+}
+
+/// Probe just enough JPEG markers to read SOF dimensions and sampling without
+/// allocating. Baseline 8-bit grayscale, 4:4:4 and 4:2:0 are accepted; SOF1,
+/// progressive SOF2 and other sampling layouts are reported as unsupported so
+/// the caller can fall back to the text-only card without logging or decoding.
+fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
     if !bytes.starts_with(&JPEG_MAGIC) {
         return None;
     }
@@ -258,10 +319,43 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
             let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
-            return Some((width, height));
+            let supported_subsampling = marker == 0xC0 && payload[0] == 8 && jpeg_sampling_supported(payload);
+            return Some(JpegInfo {
+                width,
+                height,
+                supported_subsampling,
+            });
         }
         pos = end;
     }
+}
+
+/// `catplay_jpeg` decodes baseline 8-bit grayscale and YCbCr in 4:4:4 or 4:2:0.
+fn jpeg_sampling_supported(payload: &[u8]) -> bool {
+    let Some(&count) = payload.get(5) else {
+        return false;
+    };
+    let components = usize::from(count);
+    if components != 1 && components != 3 {
+        return false;
+    }
+    if payload.len() < 6 + components.saturating_mul(3) {
+        return false;
+    }
+    if components == 1 {
+        return true;
+    }
+    let sampling = |index: usize| {
+        let offset = 6 + index * 3;
+        let value = payload.get(offset + 1).copied().unwrap_or(0);
+        (value >> 4, value & 0x0F)
+    };
+    let luma = sampling(0);
+    (luma == (1, 1) || luma == (2, 2)) && (1..components).all(|index| sampling(index) == (1, 1))
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    jpeg_info(bytes).map(|info| (info.width, info.height))
 }
 
 /// Probe the PNG signature and IHDR dimensions without allocating.
@@ -389,13 +483,32 @@ pub(crate) mod test_support {
     /// Tiny synthetic baseline grayscale JPEG (8x8, mid-gray) generated in
     /// memory. It is valid input for `catplay_jpeg` and has no real content.
     pub(crate) fn synthetic_jpeg_gray() -> Vec<u8> {
+        synthetic_jpeg_with_sof(0xC0, &[1, 1, 0x11, 0])
+    }
+
+    /// Synthetic progressive (SOF2) JPEG header for the unsupported-sampling
+    /// fallback regression test. The decoder rejects it at the header check.
+    pub(crate) fn synthetic_jpeg_progressive() -> Vec<u8> {
+        synthetic_jpeg_with_sof(0xC2, &[1, 1, 0x11, 0])
+    }
+
+    /// Synthetic baseline 4:2:2 (Y h=2 v=1) JPEG header for the unsupported
+    /// subsampling fallback regression test.
+    pub(crate) fn synthetic_jpeg_yuv422() -> Vec<u8> {
+        synthetic_jpeg_with_sof(0xC0, &[3, 1, 0x21, 0, 2, 0x11, 0, 3, 0x11, 0])
+    }
+
+    fn synthetic_jpeg_with_sof(marker: u8, components: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&[0xFF, 0xD8]);
         let mut dqt = vec![0u8];
         dqt.extend_from_slice(&[1u8; 64]);
         push_jpeg_segment(&mut out, 0xDB, &dqt);
-        let sof = [8u8, 0, 8, 0, 8, 1, 1, 0x11, 0];
-        push_jpeg_segment(&mut out, 0xC0, &sof);
+        let mut sof = vec![8u8, 0, 8, 0, 8];
+        let count = components.first().copied().unwrap_or(0);
+        sof.push(count);
+        sof.extend_from_slice(components.get(1..).unwrap_or(&[]));
+        push_jpeg_segment(&mut out, marker, &sof);
         let mut dht_dc = vec![0x00u8];
         dht_dc.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         dht_dc.push(0);
@@ -588,11 +701,11 @@ mod tests {
         assert!(cache.thumbnail(&corrupt_jpeg).is_none());
         assert_eq!(cache.decode_count(), 2);
 
-        // Header claims dimensions beyond the 2048x2048 guard.
+        // Header claims dimensions beyond the 1024x1024 guard.
         let mut oversized = PNG_MAGIC.to_vec();
         oversized.extend_from_slice(&[0, 0, 0, 13]);
         oversized.extend_from_slice(b"IHDR");
-        oversized.extend_from_slice(&2049u32.to_be_bytes());
+        oversized.extend_from_slice(&1025u32.to_be_bytes());
         oversized.extend_from_slice(&1u32.to_be_bytes());
         oversized.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let oversized_snapshot = artwork_snapshot(&oversized);
@@ -611,11 +724,32 @@ mod tests {
         assert!(png_dimensions(b"not a png").is_none());
         assert!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00]).is_none());
         assert!(png_dimensions(&[0x89, 0x50, 0x4E, 0x47]).is_none());
-        assert_eq!(validate_dimensions(2048, 2048), Ok(()));
-        assert_eq!(validate_dimensions(2049, 1), Err(DecodeError::DimensionLimit));
-        assert_eq!(validate_dimensions(1, 2049), Err(DecodeError::DimensionLimit));
+        assert_eq!(validate_dimensions(1024, 1024), Ok(()));
+        assert_eq!(validate_dimensions(1025, 1), Err(DecodeError::DimensionLimit));
+        assert_eq!(validate_dimensions(1, 1025), Err(DecodeError::DimensionLimit));
         assert_eq!(validate_dimensions(0, 1), Err(DecodeError::InvalidHeader));
         assert_eq!(build_thumbnail(&[], 0, 0, ALBUM_ART_THUMBNAIL_EDGE), None);
+    }
+
+    #[test]
+    fn progressive_and_422_jpeg_are_rejected_calmly_with_cached_fallback() {
+        let mut cache = WidgetAlbumArtCache::new();
+        for bytes in [synthetic_jpeg_progressive(), synthetic_jpeg_yuv422()] {
+            let snapshot = artwork_snapshot(&bytes);
+            assert_eq!(decode_thumbnail(&snapshot), Err(DecodeError::UnsupportedJpegSubsampling));
+            assert!(cache.thumbnail(&snapshot).is_none());
+            // Failed decode remains cached: unchanged artwork is not retried.
+            assert!(cache.thumbnail(&snapshot).is_none());
+        }
+        assert_eq!(cache.decode_count(), 2);
+    }
+
+    #[test]
+    fn decode_caps_are_bounded_for_64_mib_devices() {
+        assert_eq!(MAX_ALBUM_ART_SOURCE_DIMENSION, 1024);
+        assert_eq!(MAX_ALBUM_ART_SOURCE_PIXELS, 1_048_576);
+        assert_eq!(MAX_ALBUM_ART_DECODE_BYTES, 4 * 1024 * 1024);
+        assert_eq!(validate_dimensions(1024, 1024), Ok(()));
     }
 
     #[test]

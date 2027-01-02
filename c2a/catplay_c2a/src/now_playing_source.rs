@@ -74,6 +74,28 @@ pub fn album_art_snapshot() -> Option<AlbumArtSnapshot> {
     AlbumArtHub::shared().snapshot()
 }
 
+/// Build the native widget card context from the live in-memory stores.
+///
+/// Album artwork is read directly from the current session's
+/// [`AlbumArtHub`]/`AlbumArtStore` snapshot via [`WidgetCardContext::with_album_art`];
+/// raw bytes and track metadata are never logged or persisted.
+pub fn live_widget_card_context() -> crate::widget_cards::WidgetCardContext {
+    use crate::widget_cards::WidgetCardContext;
+
+    let mut context = WidgetCardContext::new()
+        .with_now_playing(now_playing_snapshot())
+        .with_route(route_guidance_snapshot())
+        .with_power(power_status_snapshot())
+        .with_comms(comms_status_snapshot());
+    if let Some(device_time) = device_time_snapshot() {
+        context = context.with_device_time(device_time);
+    }
+    if let Some(album_art) = AlbumArtHub::shared().snapshot() {
+        context = context.with_album_art(album_art);
+    }
+    context
+}
+
 /// The paired phone's clock, or `None` until the current session has sent one.
 pub fn device_time_snapshot() -> Option<DeviceTimeSnapshot> {
     DeviceTimeHub::shared().snapshot()
@@ -732,6 +754,28 @@ mod tests {
         drop(events);
         task.await.unwrap();
         assert!(hub.snapshot().is_none());
+    }
+
+    #[test]
+    fn live_widget_card_context_carries_album_art_hub_snapshot() {
+        let store = AlbumArtStore::new();
+        let generation = store.begin_track(Some(7));
+        let bytes = crate::widget_album_art::test_support::synthetic_png(16, 16);
+        store
+            .accept_artwork(7, generation, &bytes)
+            .expect("synthetic artwork accepted");
+        AlbumArtHub::shared().attach(store.reader());
+
+        let context = live_widget_card_context();
+        let art = context
+            .album_art
+            .as_ref()
+            .expect("live hub artwork reaches card context");
+        assert_eq!(art.transfer_id(), 7);
+        assert_eq!(art.bytes().len(), bytes.len());
+
+        drop(store);
+        assert!(live_widget_card_context().album_art.is_none());
     }
 
     #[tokio::test]

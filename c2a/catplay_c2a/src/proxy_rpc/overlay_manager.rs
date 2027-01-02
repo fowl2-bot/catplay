@@ -322,6 +322,7 @@ impl OverlayManager {
         let _ = self.split.set_config(config, |_, _, _| {});
         self.split_config = config;
         self.reconcile_split_state();
+        self.sync_renderer_split_widgets();
     }
 
     /// Switch split mode programmatically, keeping the current widgets/strip.
@@ -340,18 +341,21 @@ impl OverlayManager {
     pub fn set_split_backend(&mut self, backend: Option<Box<dyn SplitVideoBackend>>) {
         self.split_backend = backend;
         self.reconcile_split_state();
+        self.sync_renderer_split_widgets();
     }
 
     /// Record a runtime backend fault; any split falls back to fullscreen.
     pub fn report_split_fault(&mut self) {
         self.split_faulted = true;
         self.reconcile_split_state();
+        self.sync_renderer_split_widgets();
     }
 
     /// Clear a previously reported split fault and re-evaluate capabilities.
     pub fn clear_split_fault(&mut self) {
         self.split_faulted = false;
         self.reconcile_split_state();
+        self.sync_renderer_split_widgets();
     }
 
     pub fn split_status(&self) -> SplitRuntimeStatus {
@@ -376,6 +380,15 @@ impl OverlayManager {
 
     pub fn split_layout(&self) -> &SplitLayout {
         self.split.layout()
+    }
+
+    fn sync_renderer_split_widgets(&mut self) {
+        let config = (self.split_effective != SplitMode::Off).then_some(self.split_config);
+        if let Some(renderer) = self.renderer.as_ref()
+            && let Ok(mut renderer) = renderer.lock()
+        {
+            renderer.set_split_widget_config(config);
+        }
     }
 
     fn reconcile_split_state(&mut self) {
@@ -1245,6 +1258,7 @@ impl OverlayManager {
             return;
         };
         let renderer = self.init_renderer();
+        let split_widget_config = (self.split_effective != SplitMode::Off).then_some(self.split_config);
         let latency = Duration::from_millis(25);
         let task = async move {
             let result = spawn_blocking(move || {
@@ -1253,6 +1267,7 @@ impl OverlayManager {
                     .map_err(|_| std::io::Error::other("overlay renderer poisoned"))?;
                 let (theme, state) = job.view;
                 renderer.set_theme(theme);
+                renderer.set_split_widget_config(split_widget_config);
                 renderer.render_and_encode_frame(state, latency, false)
             })
             .await
