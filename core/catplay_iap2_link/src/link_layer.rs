@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use catplay_util::{ModSeq, ModSeq8};
-use core::{cmp::Ordering, fmt, time::Duration};
+use core::{cmp::Ordering, time::Duration};
 use log::{debug, trace};
 
 #[cfg(test)]
@@ -75,11 +75,13 @@ pub enum LinkEvent {
 }
 
 /// Link-log view of a packet that never prints payload bytes or decoded payload text.
+#[cfg(any(feature = "tracing", debug_assertions))]
 #[derive(Clone, Copy)]
 struct PacketSummary<'a>(&'a PacketOrDetect);
 
-impl fmt::Display for PacketSummary<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+#[cfg(any(feature = "tracing", debug_assertions))]
+impl core::fmt::Display for PacketSummary<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 {
             PacketOrDetect::Detect => f.write_str("DETECT"),
             PacketOrDetect::Packet(packet) => write!(
@@ -232,26 +234,27 @@ impl LinkLayer {
     }
 
     fn trace_packet(&mut self, outgoing: bool, packet: &PacketOrDetect) {
-        let summary = alloc::format!("{}", PacketSummary(packet));
-
         #[cfg(feature = "tracing")]
         {
-            let tracing_summary = summary.clone();
+            let summary = alloc::format!("{}", PacketSummary(packet));
             if outgoing {
-                catplay_tracing::strace!(self.tracer, "Link -> {}", tracing_summary);
+                catplay_tracing::strace!(self.tracer, "Link -> {}", summary);
             } else {
-                catplay_tracing::strace!(self.tracer, "Link <- {}", tracing_summary);
+                catplay_tracing::strace!(self.tracer, "Link <- {}", summary);
             }
         }
 
         #[cfg(debug_assertions)]
         {
             if outgoing {
-                debug!(target: self.logger, "Link -> {}", summary);
+                debug!(target: self.logger, "Link -> {}", PacketSummary(packet));
             } else {
-                debug!(target: self.logger, "Link <- {}", summary);
+                debug!(target: self.logger, "Link <- {}", PacketSummary(packet));
             }
         }
+
+        #[cfg(not(any(feature = "tracing", debug_assertions)))]
+        let _ = (outgoing, packet);
     }
 
     fn change_state(&mut self, state: LinkStatus) {

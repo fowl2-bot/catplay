@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use catplay_csm::{
-    decoder::{AsCsmPacket, CsmFlag, CsmPacked, CsmPacketBox, CsmPacketId, CsmPacketUtil},
+    decoder::{AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPacked},
     files::FileTransferSetupMetaType,
     msg::*,
 };
@@ -32,12 +32,21 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
     (!ids.is_empty()).then(|| ids.into())
 }
 
+/// Redacted packet log summary: message ID and payload length only, never payload bytes.
+fn packet_log_summary(packet: &dyn CsmPacket) -> String {
+    let bytes = packet.measure();
+    match CsmPacketRegistry::static_registry().id_of(packet) {
+        Some(id) => format!("id=0x{id:04x} bytes={bytes}"),
+        None => format!("unknown bytes={bytes}"),
+    }
+}
+
 impl CarPlayClientSession {
     pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
         warn!(
-            "<- Outgoing packet @ {:?}: {:?}",
+            "<- Outgoing packet @ {:?}: {}",
             Instant::now() - self.start.unwrap(),
-            packet.as_csm()
+            packet_log_summary(packet.as_csm())
         );
 
         handle.send(packet)
@@ -708,7 +717,11 @@ impl CsmSession for CarPlayClientSession {
         if self.start.is_none() {
             self.start.replace(Instant::now());
         }
-        warn!("-> Incoming packet @ {:?}: {:?}", Instant::now() - self.start.unwrap(), packet);
+        warn!(
+            "-> Incoming packet @ {:?}: {}",
+            Instant::now() - self.start.unwrap(),
+            packet_log_summary(&*packet)
+        );
 
         if let Some(id) = IdentificationInformation::cast(&packet) {
             if id.wants_tx(CarPlayStartSession::PACKET_ID) {
@@ -837,8 +850,8 @@ impl CsmSession for CarPlayClientSession {
             // })?;
         };
 
-        if let Some(awci) = packet.cast::<AccessoryWiFiConfigurationInformation>() {
-            debug!("Got Wi-Fi details: {awci:?}");
+        if packet.cast::<AccessoryWiFiConfigurationInformation>().is_some() {
+            debug!("Got Wi-Fi configuration details (redacted)");
         }
 
         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
@@ -959,9 +972,9 @@ impl CsmSession for CarPlayClientSession {
             )?;
         }
 
-        if let Some(cpss) = CarPlayStartSession::cast(&packet) {
+        if CarPlayStartSession::cast(&packet).is_some() {
             // TODO: trigger connection to CarPlay server now
-            debug!("Got modern CarPlay handshake: {cpss:?}");
+            debug!("Got modern CarPlay handshake (redacted)");
         }
 
         Ok(())

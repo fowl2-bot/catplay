@@ -169,8 +169,8 @@ impl CarPlayServerSession {
         let _ = self.events_tx.unbounded_send(event);
     }
 
-    /// Packets carrying private metadata, carrier text, precise location or route/destination
-    /// text are never packet-debug logged, regardless of transport.
+    /// Packets carrying private telemetry, personal metadata, device identifiers or
+    /// credentials are never packet-debug logged, regardless of transport.
     fn is_private_packet(packet: &CsmPacketBox) -> bool {
         packet.cast::<NowPlayingUpdate>().is_some()
             || packet.cast::<CallStateUpdate>().is_some()
@@ -179,6 +179,34 @@ impl CarPlayServerSession {
             || packet.cast::<LocationInformation>().is_some()
             || packet.cast::<RouteGuidanceUpdate>().is_some()
             || packet.cast::<RouteGuidanceManeuverInformation>().is_some()
+            || packet.cast::<AccessoryWiFiConfigurationInformation>().is_some()
+            || packet.cast::<WiFiInformation>().is_some()
+            || packet.cast::<CarPlayStartSession>().is_some()
+            || packet.cast::<AuthenticationCertificate>().is_some()
+            || packet.cast::<AuthenticationResponse>().is_some()
+            || packet.cast::<AccessoryAuthenticationSerialNumber>().is_some()
+            || packet.cast::<RequestAuthenticationChallengeResponse>().is_some()
+            || packet.cast::<InitiateCall>().is_some()
+            || packet.cast::<AcceptCall>().is_some()
+            || packet.cast::<EndCall>().is_some()
+            || packet.cast::<OOBBTPairingLinkKeyInformation>().is_some()
+            || packet.cast::<BluetoothPairingAccessoryInformation>().is_some()
+            || packet.cast::<AccessoryBluetoothLowEnergyPairingInformation>().is_some()
+            || packet.cast::<DeviceBluetoothLowEnergyPairingInformation>().is_some()
+            || packet.cast::<DeviceBluetoothLowEnergyPairingData>().is_some()
+            || packet.cast::<AccessoryBluetoothLowEnergyPairingData>().is_some()
+            || packet.cast::<ListUpdate>().is_some()
+            || packet.cast::<DestinationInformation>().is_some()
+            || packet.cast::<MediaLibraryInformation>().is_some()
+            || packet.cast::<MediaLibraryUpdate>().is_some()
+            || packet.cast::<DeviceInformationUpdate>().is_some()
+            || packet.cast::<DeviceUUIDUpdate>().is_some()
+            || packet.cast::<DeviceTransportIdentifierNotification>().is_some()
+            || packet.cast::<IdentificationInformation>().is_some()
+            || packet.cast::<IdentificationInformationUpdate>().is_some()
+            || packet.cast::<AvailableDigitalCarKeys>().is_some()
+            || packet.cast::<MatchedDigitalCarKeys>().is_some()
+            || packet.cast::<VehicleStatusUpdate>().is_some()
     }
 
     /// The tunnelled session exists for private metadata, so its packets are never printed.
@@ -1107,6 +1135,14 @@ mod tests {
             }),
             CsmPacketBox::from(RouteGuidanceUpdate::default()),
             CsmPacketBox::from(RouteGuidanceManeuverInformation::default()),
+            CsmPacketBox::from(AccessoryWiFiConfigurationInformation {
+                wifi_ssid: "Synthetic Secret Wi-Fi SSID".into(),
+                passphrase: Some("Synthetic Secret Wi-Fi Passphrase".into()),
+                ..Default::default()
+            }),
+            CsmPacketBox::from(AuthenticationResponse {
+                authentication_response: vec![0x42; 32].into(),
+            }),
         ];
         for packet in private {
             assert!(!session.should_log_packet(&packet));
@@ -1139,6 +1175,15 @@ mod tests {
                 maneuver_description: Some("Synthetic Secret Maneuver".into()),
                 ..Default::default()
             },
+            handle.clone(),
+        );
+        respond(
+            &mut session,
+            AccessoryWiFiConfigurationInformation {
+                wifi_ssid: "Synthetic Secret Wi-Fi SSID".into(),
+                passphrase: Some("Synthetic Secret Wi-Fi Passphrase".into()),
+                ..Default::default()
+            },
             handle,
         );
         let logs = CAPTURED_LOGS
@@ -1149,6 +1194,8 @@ mod tests {
             "Synthetic Secret Destination",
             "Synthetic Secret Road",
             "Synthetic Secret Maneuver",
+            "Synthetic Secret Wi-Fi SSID",
+            "Synthetic Secret Wi-Fi Passphrase",
             "4807.038",
         ] {
             assert!(
