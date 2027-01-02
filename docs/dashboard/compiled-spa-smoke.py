@@ -5,7 +5,7 @@ Requires a development-host playwright Python package and Chromium. Routes
 are fulfilled entirely from immutable bytes or synthetic local fixtures: no
 listener, dongle, physical network, credential, or firmware write is involved.
 
-Build first: npm run build
+Build first: pnpm run build
 Run: python3 compiled-spa-smoke.py [--engine chromium|webkit] [--firmware-assets /path/to/web/assets]
 Optional: --screenshots /tmp/catplay-e2e
 """

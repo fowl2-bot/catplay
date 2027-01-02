@@ -306,7 +306,7 @@ property HTML is generated independently in Rust and has not been replaced.
 
 The firmware-hosted SPA now builds **off device** with pinned Vite+ 1.7.0,
 Vite/Rolldown, TypeScript entry, Oxlint/Oxfmt/type-check and Vitest. The
-existing UI runtime remains framework-free vanilla JS. `npm run build`
+existing UI runtime remains framework-free vanilla JS. `pnpm run build`
 emits static minified `dist/` assets and `scripts/precompress.mjs` generates
 Brotli-11, gzip-9 and identity variants with a SHA-256/MIME/size manifest.
 The firmware must not run Node or recompress responses; it will need fixed
@@ -345,7 +345,7 @@ start an HTTP listener, connect to hardware, or use a real device status.
 
 ```bash
 # First build with Node >=22.18 and pinned Vite+.
-npm ci && npm run build
+pnpm install --frozen-lockfile && pnpm run build
 python3 -m unittest compiled_spa_assets_test.py
 python3 compiled-spa-smoke.py --check-assets-only
 # Optional browser phase on a developer machine with Playwright + Chromium:

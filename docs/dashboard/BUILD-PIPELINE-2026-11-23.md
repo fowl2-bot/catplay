@@ -8,7 +8,7 @@ package.** Our new web UI has not been installed/enabled on the dongle.
 ## Build and development
 
 - Local project toolchain **Vite+ 1.7.0**, Vite 8/Rolldown, Vitest, Oxlint,
-  Oxfmt and type-aware checks, pinned in `package-lock.json`.
+  Oxfmt and type-aware checks, pinned in `pnpm-lock.yaml`.
 - **TypeScript build entry** `spa-entry.ts` imports the existing vanilla JS
   `viewer.js`, `admin.js`, and `diagnostics.js` in that order. No React/Vue,
   hydration, router runtime or framework shipped. The existing IIFEs remain
@@ -25,15 +25,15 @@ package.** Our new web UI has not been installed/enabled on the dongle.
 From `docs/dashboard` on a **development/build host** with Node 22.18+:
 
 ```bash
-npm ci
-npm run check
+pnpm install --frozen-lockfile
+pnpm run check
 npm test
-npm run build
-npm run verify:assets
-npm run benchmark:wire
+pnpm run build
+pnpm run verify:assets
+pnpm run benchmark:wire
 ```
 
-`npm run build` invokes Vite+ (`vp build`) and the deterministic
+`pnpm run build` invokes Vite+ (`vp build`) and the deterministic
 `scripts/precompress.mjs` postbuild step. The script uses Node's built-in
 zlib to generate Brotli-11 **and** gzip-9 variants of HTML/JS/CSS/SVG while
 retaining the identity original. `dist/asset-manifest.json` records names,
@@ -83,7 +83,7 @@ static bytes and a fixed MIME per entry, not arbitrary files or routes.
 
 ## Do binary diagnostics help here?
 
-`npm run benchmark:wire` performs a reproducible, **developer-side only**
+`pnpm run benchmark:wire` performs a reproducible, **developer-side only**
 CBOR vs compact JSON comparison of the committed redacted status-v1 fixture.
 `cbor-x` is a pinned **development dependency**, not imported by the SPA and
 not shipped to the dongle. Standard CBOR map encoding (no shared tables):

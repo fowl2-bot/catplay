@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Off-device build tools for CatPlay's tiny firmware-hosted admin SPA",
-  "packageManager": "npm@10.9.4",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=22.18.0"
   },
