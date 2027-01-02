@@ -583,16 +583,27 @@ impl OverlayManager {
         if self.playback.take().is_none() {
             return;
         }
-        let Some(sink) = self.lazy_screen.as_mut() else { return };
-        sink.reset_reference_chain();
-        self.next_overlay_repeat = deadline_after(Duration::ZERO);
-        if handback
-            && self.render_policy.cached().is_some()
-            && let Some(mut frame) = self.overlay_last_keyframe.clone()
-        {
-            frame.pts = (Instant::now() + FRAME_LEAD).into();
-            if let Some(Ok(())) = sink.push_frame(frame).now_or_never() {
-                self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+        let handback_pushed = {
+            let Some(sink) = self.lazy_screen.as_mut() else { return };
+            sink.reset_reference_chain();
+            if handback
+                && self.render_policy.cached().is_some()
+                && let Some(mut frame) = self.overlay_last_keyframe.clone()
+            {
+                frame.pts = (Instant::now() + FRAME_LEAD).into();
+                matches!(sink.push_frame(frame).now_or_never(), Some(Ok(())))
+            } else {
+                false
+            }
+        };
+        // Always bounded: a past SleepUntil or Deadline::Now would keep
+        // OverlayManager::sleep immediately ready and starve the event loop.
+        self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+        if handback && !handback_pushed {
+            if let Some(state) = self.overlay_current.clone() {
+                let view = self.render_view(state);
+                self.render_policy.request(self.render_epoch, view);
+                self.retry_after = Instant::now();
             }
         }
     }
@@ -2343,6 +2354,110 @@ pub(super) mod tests {
                 overlay.sleep().now_or_never().is_none(),
                 "hiding before delivery must not make the overlay immediately ready"
             );
+        }
+
+        fn handback_frame() -> EncodedVideoFrame {
+            EncodedVideoFrame {
+                pts: Instant::now().into(),
+                width: 800,
+                height: 480,
+                data: BytesMut::from(&[0, 0, 0, 1, 0x65][..]),
+                config: Some(AvccConfigExtended {
+                    hevc: false,
+                    avcc: AvccConfig {
+                        nal_size_len: 4,
+                        sps_pps: vec![0, 0, 0, 1, 0x67],
+                    },
+                    video_latency: Duration::ZERO,
+                    width: 800,
+                    height: 480,
+                    respect_timestamps: true,
+                    view_rect: None,
+                }),
+                nal_offsets: None,
+                is_keyframe: Some(true),
+                header_buf: BytesMut::new(),
+                chacha_tag_buf: BytesMut::new(),
+            }
+        }
+
+        fn handback_overlay(closed: bool) -> OverlayManager {
+            let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
+            let sink = ScreenTransmitProxy::new(
+                Duration::ZERO,
+                car,
+                Arc::new(Mutex::new(closed)),
+                Notify::new(),
+                Notify::new(),
+                8,
+            );
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_car_peer(TeardownGuard::new(sink, || {}));
+            overlay
+        }
+
+        fn start_playing(overlay: &mut OverlayManager) {
+            let clip = Arc::new(IdleClip::parse(&crate::airplay::test_clip::stream(2)).unwrap());
+            let now = Instant::now();
+            overlay.playback = Some(Playback {
+                clip,
+                next: 0,
+                start: now,
+                due: now,
+            });
+        }
+
+        fn assert_stop_preview_not_spinning(overlay: &mut OverlayManager, case: &str) {
+            assert!(!overlay.preview_playing(), "{case}: playback must stop");
+            assert!(
+                !matches!(overlay.next_overlay_repeat, Deadline::Now),
+                "{case}: stop_preview must not leave a permanent deadline"
+            );
+            assert!(
+                overlay.sleep().now_or_never().is_none(),
+                "{case}: stop_preview must not make the overlay immediately ready"
+            );
+        }
+
+        #[tokio::test]
+        async fn stop_preview_handback_never_spins_when_delivery_fails_or_is_unavailable() {
+            // Handback push fails (closed car sink).
+            let mut overlay = handback_overlay(true);
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay
+                .render_policy
+                .request(overlay.render_epoch, test_view(UiState::WaitingForConnection));
+            let job = overlay.render_policy.next().unwrap();
+            assert_eq!(overlay.render_policy.complete(job.ticket, true), Completion::Present);
+            assert!(overlay.render_policy.delivered(job.ticket));
+            overlay.overlay_last_keyframe = Some(handback_frame());
+            start_playing(&mut overlay);
+            overlay.stop_preview(true);
+            assert!(overlay.retry_after <= Instant::now(), "failed handback retries promptly");
+            assert_stop_preview_not_spinning(&mut overlay, "push failed");
+
+            // No cached frame to hand back, but a visible overlay: schedule a repaint.
+            let mut overlay = handback_overlay(false);
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay.overlay_last_keyframe = None;
+            start_playing(&mut overlay);
+            overlay.stop_preview(true);
+            assert!(overlay.retry_after <= Instant::now(), "missing cache retries promptly");
+            assert!(
+                overlay.render_policy.next().is_some(),
+                "missing handback frame must request a repaint"
+            );
+            assert_stop_preview_not_spinning(&mut overlay, "no cached frame");
+
+            // The overlay hides before handback: no spin and no repaint scheduled.
+            let mut overlay = handback_overlay(false);
+            overlay.overlay_current = None;
+            overlay.overlay_last_keyframe = None;
+            start_playing(&mut overlay);
+            overlay.stop_preview(true);
+            overlay.reconcile_overlay_next(false, None).await;
+            assert!(overlay.overlay_current.is_none());
+            assert_stop_preview_not_spinning(&mut overlay, "overlay hidden");
         }
     }
 
