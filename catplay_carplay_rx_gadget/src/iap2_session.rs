@@ -78,6 +78,10 @@ pub struct CarPlaySessionIdentity {
     /// Whether to subscribe to `CallStateUpdate`. Set only when the session events are consumed.
     pub wants_call_state: bool,
 
+    /// Whether to subscribe to Power, Communications, NMEA Location and Route Guidance updates.
+    /// Telemetry is private: packet debug logs are suppressed whenever these updates are present.
+    pub wants_telemetry: bool,
+
     /// This iAP2 session is tunnelled over wireless CarPlay (AirPlay RTSP). Declares the wireless CarPlay
     /// transport without Wi-Fi credentials and subscribes to text-only Now Playing (no file transfers).
     pub over_wireless_carplay: bool,
@@ -104,6 +108,7 @@ impl Default for CarPlaySessionIdentity {
             wants_now_playing: false,
             wants_device_time: false,
             wants_call_state: false,
+            wants_telemetry: false,
             over_wireless_carplay: false,
         }
     }
@@ -137,6 +142,19 @@ pub enum CarPlayServerSessionEventTx {
 
     /// The phone's clock and time zone. Published only with [`CarPlaySessionIdentity::wants_device_time`].
     DeviceTimeUpdate(DeviceTimeUpdate),
+
+    /// Phone power status. Published only with [`CarPlaySessionIdentity::wants_telemetry`].
+    PowerUpdate(PowerUpdate),
+    /// Phone communications status. Contains carrier text: never print it.
+    CommunicationsUpdate(CommunicationsUpdate),
+    /// Car-to-phone NMEA sentences received through [`CarPlayServerSessionEventRx::FeedGpsNmea`].
+    /// Contains precise coordinates: never print them. No production car-side NMEA producer is
+    /// connected to the wireless tunnel yet.
+    LocationInformation(LocationInformation),
+    /// Route guidance state. Contains destination and road text: never print it.
+    RouteGuidanceUpdate(RouteGuidanceUpdate),
+    /// Route guidance maneuver information. Contains road and maneuver text: never print it.
+    RouteGuidanceManeuverInformation(RouteGuidanceManeuverInformation),
 }
 
 pub enum CarPlayServerSessionEventRx {
@@ -149,6 +167,23 @@ pub enum CarPlayServerSessionEventRx {
 impl CarPlayServerSession {
     fn publish(&mut self, event: CarPlayServerSessionEventTx) {
         let _ = self.events_tx.unbounded_send(event);
+    }
+
+    /// Packets carrying private metadata, carrier text, precise location or route/destination
+    /// text are never packet-debug logged, regardless of transport.
+    fn is_private_packet(packet: &CsmPacketBox) -> bool {
+        packet.cast::<NowPlayingUpdate>().is_some()
+            || packet.cast::<CallStateUpdate>().is_some()
+            || packet.cast::<PowerUpdate>().is_some()
+            || packet.cast::<CommunicationsUpdate>().is_some()
+            || packet.cast::<LocationInformation>().is_some()
+            || packet.cast::<RouteGuidanceUpdate>().is_some()
+            || packet.cast::<RouteGuidanceManeuverInformation>().is_some()
+    }
+
+    /// The tunnelled session exists for private metadata, so its packets are never printed.
+    fn should_log_packet(&self, packet: &CsmPacketBox) -> bool {
+        !self.identity.over_wireless_carplay && !Self::is_private_packet(packet)
     }
 
     fn gps_request_accepts_sentence(start: &StartLocationInformation, is_gpgga: bool) -> bool {
@@ -172,6 +207,10 @@ impl CarPlayServerSession {
                 }
             }
             CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
+                // Passive telemetry tap for car->phone NMEA; forwarding remains gated below.
+                if self.identity.wants_telemetry {
+                    self.publish(CarPlayServerSessionEventTx::LocationInformation(packet.clone()));
+                }
                 if !self.gps_sub {
                     warn!("Ignoring NMEA because GPS sub is inactive");
                     return;
@@ -322,6 +361,27 @@ impl CarPlayServerSession {
                     PowerSourceUpdate::PACKET_ID,
                 ][..],
             ),
+            /* Opt-in passive telemetry subscribes without changing the USB power negotiation path. */
+            (
+                identity.wants_telemetry && !identity.is_usb_transport,
+                &[
+                    StartPowerUpdates::PACKET_ID,
+                    StopPowerUpdates::PACKET_ID,
+                    StartCommunicationsUpdates::PACKET_ID,
+                    StopCommunicationsUpdates::PACKET_ID,
+                    StartRouteGuidanceUpdates::PACKET_ID,
+                    StopRouteGuidanceUpdates::PACKET_ID,
+                ][..],
+            ),
+            (
+                identity.wants_telemetry && identity.is_usb_transport,
+                &[
+                    StartCommunicationsUpdates::PACKET_ID,
+                    StopCommunicationsUpdates::PACKET_ID,
+                    StartRouteGuidanceUpdates::PACKET_ID,
+                    StopRouteGuidanceUpdates::PACKET_ID,
+                ][..],
+            ),
             /* Illegal if Wi-Fi capability is not declared */
             (
                 identity.wifi_ssid.is_some(),
@@ -341,6 +401,15 @@ impl CarPlayServerSession {
                 ][..],
             ),
             (identity.wants_device_time, &[DeviceTimeUpdate::PACKET_ID][..]),
+            (
+                identity.wants_telemetry,
+                &[
+                    PowerUpdate::PACKET_ID,
+                    CommunicationsUpdate::PACKET_ID,
+                    RouteGuidanceUpdate::PACKET_ID,
+                    RouteGuidanceManeuverInformation::PACKET_ID,
+                ][..],
+            ),
             /* Illegal if GPS is not declared */
             (
                 identity.has_gps,
@@ -389,6 +458,20 @@ impl CarPlayServerSession {
             });
         }
 
+        if identity.wants_telemetry {
+            id.route_guidance_display_component = vec![RouteGuidanceDisplayComponent {
+                identifier: 1,
+                name: "ROUTE_GUIDANCE".into(),
+                max_current_road_name_length: Some(64),
+                max_destination_name_length: Some(64),
+                max_after_maneuver_road_name_length: Some(64),
+                max_maneuver_description_length: Some(64),
+                max_guidance_maneuver_storage_capacity: Some(32),
+                max_lane_guidance_description_length: Some(64),
+                max_lane_guidance_storage_capacity: Some(8),
+            }];
+        }
+
         if let Some(ncm_iface) = identity.ncm_iface {
             id.usb_host_transport_component = Some(USBHostTransportComponent {
                 transport_component_identifier: 1001,
@@ -435,6 +518,56 @@ impl CarPlayServerSession {
             disconnect_reason: CsmFlag::Yes,
             start_timestamp: CsmFlag::Yes,
             ..Default::default()
+        }
+    }
+
+    /// Only the power fields kept by the passive status store.
+    fn power_request() -> StartPowerUpdates {
+        StartPowerUpdates {
+            maximum_current_drawn_from_accessory: CsmFlag::Yes,
+            device_battery_will_charge_if_power_is_present: CsmFlag::Yes,
+            accessory_power_mode: CsmFlag::Yes,
+            available_siphoning_current: CsmFlag::Yes,
+            is_external_charger_connected: CsmFlag::Yes,
+            battery_charging_state: CsmFlag::Yes,
+            battery_charge_level: CsmFlag::Yes,
+            charger_current: CsmFlag::Yes,
+            charger_voltage: CsmFlag::Yes,
+            reserve_current: CsmFlag::Yes,
+            min_siphoning_current: CsmFlag::Yes,
+            max_non_siphoning_current: CsmFlag::Yes,
+        }
+    }
+
+    /// Only the communications fields kept by the passive status store.
+    fn communications_request() -> StartCommunicationsUpdates {
+        StartCommunicationsUpdates {
+            signal_strength: CsmFlag::Yes,
+            registration_status: CsmFlag::Yes,
+            airplane_mode_status: CsmFlag::Yes,
+            carrier_name: CsmFlag::Yes,
+            mute_status: CsmFlag::Yes,
+            current_call_count: CsmFlag::Yes,
+            new_voicemail_count: CsmFlag::Yes,
+            initiate_call_available: CsmFlag::Yes,
+            end_and_accept_available: CsmFlag::Yes,
+            hold_and_accept_available: CsmFlag::Yes,
+            swap_available: CsmFlag::Yes,
+            merge_available: CsmFlag::Yes,
+            hold_available: CsmFlag::Yes,
+            ..Default::default()
+        }
+    }
+
+    /// Request route guidance including EV charge information for the advertised display component.
+    fn route_guidance_request() -> StartRouteGuidanceUpdates {
+        StartRouteGuidanceUpdates {
+            route_guidance_display_component_id: vec![1],
+            source_name: CsmFlag::Yes,
+            source_supports_route_guidance: CsmFlag::Yes,
+            supports_exit_info: CsmFlag::Yes,
+            destination_time_zone_offset_minutes: CsmFlag::Yes,
+            ev_charge_info: CsmFlag::Yes,
         }
     }
 
@@ -505,12 +638,7 @@ impl CsmSession for CarPlayServerSession {
     }
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        // The tunnelled session exists for private metadata, so its packets are never printed.
-        // Call updates name the other party, so no transport prints them.
-        if !self.identity.over_wireless_carplay
-            && packet.cast::<NowPlayingUpdate>().is_none()
-            && packet.cast::<CallStateUpdate>().is_none()
-        {
+        if self.should_log_packet(&packet) {
             debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
         }
 
@@ -531,6 +659,21 @@ impl CsmSession for CarPlayServerSession {
 
         if self.identity.wants_device_time && let Some(time) = packet.cast::<DeviceTimeUpdate>() {
             self.publish(CarPlayServerSessionEventTx::DeviceTimeUpdate(time.clone()));
+        }
+
+        if self.identity.wants_telemetry {
+            if let Some(power) = packet.cast::<PowerUpdate>() {
+                self.publish(CarPlayServerSessionEventTx::PowerUpdate(power.clone()));
+            }
+            if let Some(comms) = packet.cast::<CommunicationsUpdate>() {
+                self.publish(CarPlayServerSessionEventTx::CommunicationsUpdate(comms.clone()));
+            }
+            if let Some(route) = packet.cast::<RouteGuidanceUpdate>() {
+                self.publish(CarPlayServerSessionEventTx::RouteGuidanceUpdate(route.clone()));
+            }
+            if let Some(maneuver) = packet.cast::<RouteGuidanceManeuverInformation>() {
+                self.publish(CarPlayServerSessionEventTx::RouteGuidanceManeuverInformation(maneuver.clone()));
+            }
         }
 
         if self.identity.has_gps && let Some(start_location) = packet.cast::<StartLocationInformation>() {
@@ -569,6 +712,11 @@ impl CsmSession for CarPlayServerSession {
             }
             if self.identity.wants_call_state {
                 _handle.send(&Self::call_state_request())?;
+            }
+            if self.identity.wants_telemetry {
+                _handle.send(&Self::power_request())?;
+                _handle.send(&Self::communications_request())?;
+                _handle.send(&Self::route_guidance_request())?;
             }
         }
 
@@ -643,6 +791,16 @@ mod tests {
                 sent.push("GPRMC".into());
             } else if let Some(nmea) = packet.cast::<LocationInformation>() {
                 sent.extend(nmea.nmea_sentence.iter().cloned());
+            } else if packet.cast::<StartPowerUpdates>().is_some() {
+                sent.push("StartPowerUpdates".into());
+            } else if packet.cast::<StartCommunicationsUpdates>().is_some() {
+                sent.push("StartCommunicationsUpdates".into());
+            } else if packet.cast::<StartRouteGuidanceUpdates>().is_some() {
+                sent.push("StartRouteGuidanceUpdates".into());
+            } else if packet.cast::<StartNowPlayingUpdates>().is_some() {
+                sent.push("StartNowPlayingUpdates".into());
+            } else if packet.cast::<StartCallStateUpdates>().is_some() {
+                sent.push("StartCallStateUpdates".into());
             } else {
                 sent.push("other".into());
             }
@@ -784,6 +942,219 @@ mod tests {
             respond(&mut session, CallStateUpdate::default(), handle.clone());
             let published = matches!(next_event(&mut rx), Some(CarPlayServerSessionEventTx::CallStateUpdate(_)));
             assert_eq!(published, wants_call_state);
+        }
+    }
+
+    #[test]
+    fn telemetry_updates_are_declared_subscribed_and_published_only_when_wanted() {
+        let location = LocationInformation {
+            nmea_sentence: vec!["$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*43".into()],
+        };
+        for wants_telemetry in [false, true] {
+            let identity = CarPlaySessionIdentity {
+                over_wireless_carplay: true,
+                wants_telemetry,
+                ..Default::default()
+            };
+            let id = CarPlayServerSession::id(&identity);
+            for packet_id in [
+                PowerUpdate::PACKET_ID,
+                CommunicationsUpdate::PACKET_ID,
+                RouteGuidanceUpdate::PACKET_ID,
+                RouteGuidanceManeuverInformation::PACKET_ID,
+            ] {
+                assert_eq!(id.wants_rx(packet_id), wants_telemetry, "packet {packet_id:#x}");
+            }
+            assert_eq!(!id.route_guidance_display_component.is_empty(), wants_telemetry);
+
+            let (mut session, _tx, mut rx) = CarPlayServerSession::new(None, identity);
+            let handle = FakeHandle::new();
+            respond(&mut session, AuthenticationSucceeded::default(), handle.clone());
+            let sent = handle.sent();
+            if wants_telemetry {
+                assert_eq!(
+                    sent,
+                    vec![
+                        "StartPowerUpdates".to_string(),
+                        "StartCommunicationsUpdates".to_string(),
+                        "StartRouteGuidanceUpdates".to_string(),
+                    ]
+                );
+            } else {
+                assert!(sent.is_empty(), "telemetry subscriptions are off by default");
+            }
+
+            respond(
+                &mut session,
+                PowerUpdate {
+                    battery_charge_level: Some(42),
+                    ..Default::default()
+                },
+                handle.clone(),
+            );
+            let powered = next_event(&mut rx);
+            assert_eq!(
+                matches!(powered, Some(CarPlayServerSessionEventTx::PowerUpdate(_))),
+                wants_telemetry
+            );
+
+            respond(
+                &mut session,
+                CommunicationsUpdate {
+                    carrier_name: Some("Synthetic Carrier".into()),
+                    ..Default::default()
+                },
+                handle.clone(),
+            );
+            let comms = next_event(&mut rx);
+            assert_eq!(
+                matches!(comms, Some(CarPlayServerSessionEventTx::CommunicationsUpdate(_))),
+                wants_telemetry
+            );
+
+            // LocationInformation is car->phone: a phone-sent packet must not fabricate a fix.
+            respond(&mut session, location.clone(), handle.clone());
+            assert_no_event(&mut rx);
+
+            respond(
+                &mut session,
+                RouteGuidanceUpdate {
+                    destination_name: Some("Synthetic Destination".into()),
+                    ..Default::default()
+                },
+                handle.clone(),
+            );
+            let route = next_event(&mut rx);
+            assert_eq!(
+                matches!(route, Some(CarPlayServerSessionEventTx::RouteGuidanceUpdate(_))),
+                wants_telemetry
+            );
+
+            respond(
+                &mut session,
+                RouteGuidanceManeuverInformation {
+                    index: 1,
+                    maneuver_description: Some("Synthetic maneuver".into()),
+                    ..Default::default()
+                },
+                handle,
+            );
+            let maneuver = next_event(&mut rx);
+            assert_eq!(
+                matches!(
+                    maneuver,
+                    Some(CarPlayServerSessionEventTx::RouteGuidanceManeuverInformation(_))
+                ),
+                wants_telemetry
+            );
+            assert_no_event(&mut rx);
+        }
+    }
+
+    #[test]
+    fn telemetry_taps_car_to_phone_nmea_command_only_when_wanted() {
+        let gpgga = location::SyntheticGnssFix::synthetic_test_fixture()
+            .to_gpgga_sentence()
+            .unwrap();
+        for wants_telemetry in [false, true] {
+            let (mut session, _tx, mut rx) = CarPlayServerSession::new(
+                None,
+                CarPlaySessionIdentity {
+                    has_gps: true,
+                    wants_telemetry,
+                    ..Default::default()
+                },
+            );
+            feed_nmea(&mut session, FakeHandle::new(), &[gpgga.as_str()]);
+            let tapped = next_event(&mut rx);
+            assert_eq!(
+                matches!(tapped, Some(CarPlayServerSessionEventTx::LocationInformation(_))),
+                wants_telemetry
+            );
+        }
+    }
+
+    struct LogCapture;
+
+    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            CAPTURED_LOGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn telemetry_packets_are_never_packet_debug_logged() {
+        let _ = log::set_boxed_logger(Box::new(LogCapture));
+        log::set_max_level(log::LevelFilter::Debug);
+
+        let (session, _tx, _rx) = test_session(false);
+        let private = [
+            CsmPacketBox::from(PowerUpdate::default()),
+            CsmPacketBox::from(CommunicationsUpdate::default()),
+            CsmPacketBox::from(LocationInformation {
+                nmea_sentence: vec!["$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*43".into()],
+            }),
+            CsmPacketBox::from(RouteGuidanceUpdate::default()),
+            CsmPacketBox::from(RouteGuidanceManeuverInformation::default()),
+        ];
+        for packet in private {
+            assert!(!session.should_log_packet(&packet));
+        }
+        assert!(session.should_log_packet(&CsmPacketBox::from(StartIdentification::default())));
+
+        let (mut session, _tx, _rx) = test_session(false);
+        let handle = FakeHandle::new();
+        respond(
+            &mut session,
+            CommunicationsUpdate {
+                carrier_name: Some("Synthetic Secret Carrier".into()),
+                ..Default::default()
+            },
+            handle.clone(),
+        );
+        respond(
+            &mut session,
+            RouteGuidanceUpdate {
+                destination_name: Some("Synthetic Secret Destination".into()),
+                current_road_name: Some("Synthetic Secret Road".into()),
+                ..Default::default()
+            },
+            handle.clone(),
+        );
+        respond(
+            &mut session,
+            RouteGuidanceManeuverInformation {
+                index: 1,
+                maneuver_description: Some("Synthetic Secret Maneuver".into()),
+                ..Default::default()
+            },
+            handle,
+        );
+        let logs = CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for private in [
+            "Synthetic Secret Carrier",
+            "Synthetic Secret Destination",
+            "Synthetic Secret Road",
+            "Synthetic Secret Maneuver",
+            "4807.038",
+        ] {
+            assert!(
+                !logs.iter().any(|line| line.contains(private)),
+                "packet debug log leaked {private}"
+            );
         }
     }
 
