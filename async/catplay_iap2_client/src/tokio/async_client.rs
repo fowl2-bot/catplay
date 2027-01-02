@@ -5,9 +5,13 @@ use std::{
 };
 
 use bytes::BytesMut;
-use catplay_csm::decoder::{AsCsmPacket, CsmPacketBox, CsmPacketRegistry};
+use catplay_csm::decoder::{AsCsmPacket, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry};
+use catplay_csm::msg::{
+    CallStateUpdate, CommunicationsUpdate, LocationInformation, NowPlayingUpdate, PowerUpdate, RouteGuidanceManeuverInformation,
+    RouteGuidanceUpdate,
+};
 use catplay_iap2_link::{
-    LinkEvent, LinkLayer, LinkStatus, PacketCoder, PacketFrame,
+    LinkEvent, LinkLayer, LinkStatus, PacketCoder, PacketFrame, PacketOrDetect,
     files::{FileTransferEvent, FileTransferOutgoingSource, FileTransferReserved},
 };
 use catplay_lingo::{
@@ -21,6 +25,41 @@ use crate::{
     CsmClient, CsmClientHandle, CsmClientHandleRef, CsmFileTransferEvent, CsmRemote, CsmSession, CsmSessionBox, CsmSessionError,
     CsmSessionResult, CsmSessionStatus,
 };
+
+/// Message IDs carrying private metadata, carrier text, precise location or route/destination text.
+fn private_packet_id(packet: &dyn CsmPacket) -> Option<u16> {
+    if packet.cast::<NowPlayingUpdate>().is_some() {
+        Some(NowPlayingUpdate::PACKET_ID)
+    } else if packet.cast::<CallStateUpdate>().is_some() {
+        Some(CallStateUpdate::PACKET_ID)
+    } else if packet.cast::<PowerUpdate>().is_some() {
+        Some(PowerUpdate::PACKET_ID)
+    } else if packet.cast::<CommunicationsUpdate>().is_some() {
+        Some(CommunicationsUpdate::PACKET_ID)
+    } else if packet.cast::<LocationInformation>().is_some() {
+        Some(LocationInformation::PACKET_ID)
+    } else if packet.cast::<RouteGuidanceUpdate>().is_some() {
+        Some(RouteGuidanceUpdate::PACKET_ID)
+    } else if packet.cast::<RouteGuidanceManeuverInformation>().is_some() {
+        Some(RouteGuidanceManeuverInformation::PACKET_ID)
+    } else {
+        None
+    }
+}
+
+fn link_packet_summary(packet: &PacketOrDetect) -> String {
+    match packet {
+        PacketOrDetect::Detect => "DETECT".into(),
+        PacketOrDetect::Packet(packet) => format!(
+            "iAP2 len={} ctl={} sid={} payload={} bytes",
+            packet.header.length,
+            packet.header.control.to_str(),
+            packet.header.session_id,
+            packet.payload.as_ref().map_or(0, Vec::len)
+        ),
+        PacketOrDetect::Legacy(body) => format!("iAP1 {} bytes", body.len()),
+    }
+}
 
 /// Async Tokio-based client for iAP2.
 #[derive(EventSleeper, EventReconciler)]
@@ -57,6 +96,9 @@ pub struct AsyncClient {
 
     #[sleep]
     link_events_rx: mpsc::UnboundedReceiver<LinkEvent>,
+
+    #[cfg(test)]
+    test_link_events_tx: mpsc::UnboundedSender<LinkEvent>,
 
     /// Oneshot acts here as a tx permit - until dropped by the remote end,
     /// no further iAP2 packets will be generated for the drain.
@@ -112,18 +154,23 @@ impl CsmClientHandle for AsyncHandle {
     fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
         // let mut link = self.link.lock().unwrap();
         let registry = CsmPacketRegistry::static_registry();
+        let csm = packet.as_csm();
         // if let LinkStatus::Error(err) = link.status() {
         //     debug!("Rejecting CSM write because link is in error state: {err:?}");
         //     return Err((*err).into());
         // }
 
-        #[cfg(debug_assertions)]
-        debug!("Writing CSM: -> {:?}", packet.as_csm());
-
         match registry.encode(packet) {
             Ok(d) => {
-                #[cfg(debug_assertions)]
-                trace!("Writing CSM {:?} bytes {:?}", packet.as_csm(), d);
+                if let Some(id) = private_packet_id(csm) {
+                    debug!("Writing private CSM id=0x{id:04x} bytes={}", d.len());
+                } else {
+                    #[cfg(debug_assertions)]
+                    {
+                        debug!("Writing CSM: -> {csm:?}");
+                        trace!("Writing CSM {:?} bytes {:?}", csm, d);
+                    }
+                }
                 self.link.lock().unwrap().csm().enqueue_tx(d);
             }
             Err(err) => {
@@ -226,6 +273,8 @@ struct InflightFileTransfer {
 impl AsyncClient {
     pub fn new(server: bool, remote: CsmRemote, session: CsmSessionBox) -> (Self, AsyncClientDrain) {
         let (link_events_tx, link_events_rx) = mpsc::unbounded();
+        #[cfg(test)]
+        let test_link_events_tx = link_events_tx.clone();
         let notify = Notify::new();
 
         let link = Arc::new(Mutex::new(LinkLayer::new(server, move |ev| {
@@ -263,6 +312,8 @@ impl AsyncClient {
                 notify,
                 deadline: None,
                 link_events_rx,
+                #[cfg(test)]
+                test_link_events_tx,
                 pending_tx: None,
                 files: Default::default(),
             },
@@ -287,7 +338,7 @@ impl AsyncClient {
 
         while let Ok(Some(packet)) = self.coder.decode(&mut self.rx_buf) {
             #[cfg(debug_assertions)]
-            debug!("Forwarding packet to link handler: <- {packet:?}");
+            debug!("Forwarding link packet to link handler: <- {}", link_packet_summary(&packet));
             self.link.lock().unwrap().read(packet);
             self.notify.notify();
         }
@@ -416,20 +467,24 @@ impl AsyncClient {
                     }
                 }
                 LinkEvent::ReadCsm(value) => {
-                    trace!("Received CSM bytes: {value:?}");
-
                     let registry = CsmPacketRegistry::static_registry();
                     let Some(pkt) = registry.decode(&value) else {
+                        debug!("Received undecodable CSM payload bytes={}", value.len());
                         return Err(CsmSessionError::ReceivedCorruptedCsmPayload);
                     };
 
-                    #[cfg(debug_assertions)]
-                    debug!("Received CSM: <- {pkt:?}");
+                    if let Some(id) = private_packet_id(pkt.as_ref()) {
+                        debug!("Received private CSM id=0x{id:04x} bytes={}", value.len());
+                    } else {
+                        trace!("Received CSM bytes: {value:?}");
+                        #[cfg(debug_assertions)]
+                        debug!("Received CSM: <- {pkt:?}");
+                    }
                     self.session.respond(pkt, self.handle.clone()).await?;
                 }
                 LinkEvent::Write(packet) => {
                     #[cfg(debug_assertions)]
-                    trace!("Forwarding packet from link handler: -> {packet:?}");
+                    trace!("Forwarding link packet from link handler: -> {}", link_packet_summary(&packet));
 
                     let mut b = BytesMut::new();
                     self.coder.encode(packet, &mut b)?;
@@ -503,5 +558,134 @@ impl Drop for AsyncClient {
     fn drop(&mut self) {
         debug!("AsyncClient was dropped!");
         self.handle.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use catplay_csm::msg::{
+        CommunicationsUpdate, LocationInformation, PowerUpdate, RouteGuidanceManeuverInformation, RouteGuidanceUpdate,
+    };
+
+    use super::*;
+    use crate::CsmSessionCallbacks;
+
+    struct LogCapture;
+
+    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            CAPTURED_LOGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn encoded_csm(packet: &dyn AsCsmPacket) -> Vec<u8> {
+        CsmPacketRegistry::static_registry().encode(packet).expect("encode")
+    }
+
+    fn assert_not_logged(secrets: &[&str]) {
+        let logs = CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for secret in secrets {
+            assert!(
+                !logs.iter().any(|line| line.contains(secret)),
+                "private value leaked to logs: {secret}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_telemetry_never_logs_payload_contents() {
+        let _ = log::set_boxed_logger(Box::new(LogCapture));
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+        let session = CsmSessionCallbacks::new(
+            async |_handle| Ok(()),
+            move |packet, _handle| {
+                let received = received_clone.clone();
+                async move {
+                    received.lock().unwrap().push(packet);
+                    Ok(())
+                }
+            },
+        );
+        let (mut client, _drain) = AsyncClient::new(false, CsmRemote::airplay(), Box::new(session));
+
+        let comms = CommunicationsUpdate {
+            carrier_name: Some("Synthetic Secret Carrier".into()),
+            ..Default::default()
+        };
+        let location = LocationInformation {
+            nmea_sentence: vec!["$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*43".into()],
+        };
+        let route = RouteGuidanceUpdate {
+            current_road_name: Some("Synthetic Secret Road".into()),
+            destination_name: Some("Synthetic Secret Destination".into()),
+            ..Default::default()
+        };
+        let maneuver = RouteGuidanceManeuverInformation {
+            index: 1,
+            maneuver_description: Some("Synthetic Secret Maneuver".into()),
+            ..Default::default()
+        };
+        let power = PowerUpdate {
+            battery_charge_level: Some(42),
+            ..Default::default()
+        };
+
+        let packets = [
+            CsmPacketBox::from(comms),
+            CsmPacketBox::from(location),
+            CsmPacketBox::from(route),
+            CsmPacketBox::from(maneuver),
+            CsmPacketBox::from(power),
+        ];
+        for packet in &packets {
+            let bytes = encoded_csm(packet);
+            client.test_link_events_tx.unbounded_send(LinkEvent::ReadCsm(bytes)).unwrap();
+        }
+        for _ in 0..64 {
+            catplay_util::EventSleeper::sleep(&mut client.link_events_rx).await;
+            client.reconcile().await.expect("reconcile packet");
+            if received.lock().unwrap().len() == packets.len() {
+                break;
+            }
+        }
+        for packet in &packets {
+            client.handle().send(packet).expect("send packet");
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(received.lock().unwrap().len(), 5);
+        assert!(
+            CAPTURED_LOGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("Received private CSM id=")),
+            "expected redacted private metadata log"
+        );
+        assert_not_logged(&[
+            "Synthetic Secret Carrier",
+            "4807.038",
+            "Synthetic Secret Road",
+            "Synthetic Secret Destination",
+            "Synthetic Secret Maneuver",
+        ]);
     }
 }

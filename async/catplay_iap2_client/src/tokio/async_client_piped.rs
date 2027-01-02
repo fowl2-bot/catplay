@@ -57,7 +57,11 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
             && let Some(frame) = self.client_tx.take()
         {
             debug!("Received TX frame sized {} / total buf {}", frame.frame.len(), self.tx_buf.len());
-            trace!("... frame that was written is {frame:?}");
+            trace!(
+                "... frame that was written: index={:?} bytes={}",
+                frame.packet_index,
+                frame.frame.len()
+            );
             self.tx_buf.extend_from_slice(frame.frame.as_ref());
         }
 
@@ -81,8 +85,12 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
                 Ok(n) => {
                     debug!("Read {n} bytes");
                     debug_assert!(rx_frame.is_none());
-                    let frame = PacketFrame::new(None, rx_buf.split().into());
-                    trace!("... frame that was read is {frame:?}");
+                    let frame: PacketFrame<Vec<u8>> = PacketFrame::new(None, rx_buf.split().into());
+                    trace!(
+                        "... frame that was read: index={:?} bytes={}",
+                        frame.packet_index,
+                        frame.frame.len()
+                    );
                     rx_frame.replace(frame);
                 }
                 Err(err) => {

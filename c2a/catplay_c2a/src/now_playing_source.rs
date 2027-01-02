@@ -5,6 +5,11 @@
 //! transition ramps resuming music. With `CATPLAY_TELEMETRY=1` the session additionally feeds the
 //! power, communications, NMEA location and route guidance stores.
 //!
+//! Location is car-to-phone NMEA: it is only accepted from the car-facing
+//! [`catplay_carplay_rx_gadget::CarPlayServerSessionEventRx::FeedGpsNmea`] command path, never from
+//! phone iAP2 packets. No production car-side NMEA producer is wired yet (issue #1189), so
+//! [`location_snapshot`] stays `None` on live tunnels until one is connected.
+//!
 //! Off unless `CATPLAY_NOW_PLAYING=1`, `CATPLAY_DEVICE_TIME=1`, `CATPLAY_SYNC_OS_CLOCK=1` or
 //! `CATPLAY_TELEMETRY=1`, because it adds a session towards the iPhone that has not been qualified on
 //! hardware. Each iAP2 session owns its own stores, so a late end of an old session cannot clear a
@@ -65,7 +70,10 @@ pub fn comms_status_snapshot() -> CommsStatusSnapshot {
     TelemetryHub::shared().comms_snapshot()
 }
 
-/// The current session's latest location fix, or `None` until one arrives or after it ends.
+/// The current session's latest car-to-phone NMEA fix, or `None` until one arrives or after it ends.
+///
+/// Fed only by [`catplay_carplay_rx_gadget::CarPlayServerSessionEventRx::FeedGpsNmea`]. No live
+/// car-side NMEA producer is connected yet (issue #1189), so this is `None` on production tunnels.
 pub fn location_snapshot() -> Option<LocationFix> {
     TelemetryHub::shared().location_snapshot()
 }
@@ -252,7 +260,9 @@ impl NowPlayingSource {
             over_wireless_carplay: true,
             ..CarPlaySessionIdentity::default()
         };
-        let (session, _, events) = CarPlayServerSession::new(Some(self.mfi.clone()), identity);
+        // `nmea_commands` is the car->phone FeedGpsNmea path; it currently has no production
+        // car-side producer (issue #1189), so the location store stays empty unless one feeds it.
+        let (session, _nmea_commands, events) = CarPlayServerSession::new(Some(self.mfi.clone()), identity);
         let store = NowPlayingStore::new();
         if self.metadata {
             self.hub.attach(store.reader());
@@ -609,6 +619,90 @@ mod tests {
         assert!(hub.comms_snapshot().is_empty());
         assert_eq!(hub.location_snapshot(), None);
         assert!(hub.route_snapshot().is_empty());
+    }
+
+    struct NoopHandle;
+
+    impl catplay_iap2_client::CsmClientHandle for NoopHandle {
+        fn disconnect(&self) {}
+        fn is_server(&self) -> bool {
+            false
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn is_downgrade(&self) -> bool {
+            false
+        }
+        fn is_writable(&self) -> bool {
+            true
+        }
+        fn remote(&self) -> &catplay_iap2_client::CsmRemote {
+            unimplemented!("not used by FeedGpsNmea tests")
+        }
+        fn status(&self) -> catplay_iap2_client::CsmSessionStatus {
+            unimplemented!("not used by FeedGpsNmea tests")
+        }
+        fn send(&self, _packet: &dyn catplay_csm::decoder::AsCsmPacket) -> catplay_iap2_client::CsmSessionResult<()> {
+            Ok(())
+        }
+        fn send_all(&self, _packets: &[catplay_csm::decoder::CsmPacketBox]) -> catplay_iap2_client::CsmSessionResult<()> {
+            Ok(())
+        }
+        fn send_file_reserve(&self) -> Option<u8> {
+            None
+        }
+        fn send_file(&self, _file_id: u8, _file_type: u16, _setup_data: &[u8], _source: Vec<u8>) {}
+    }
+
+    #[tokio::test]
+    async fn car_to_phone_nmea_command_reaches_location_store() {
+        use catplay_carplay_rx_gadget::CarPlayServerSessionEventRx;
+
+        let hub = TelemetryHub::default();
+        let (mut session, _commands, events) = CarPlayServerSession::new(
+            None,
+            CarPlaySessionIdentity {
+                has_gps: true,
+                wants_telemetry: true,
+                ..Default::default()
+            },
+        );
+        let stores = TelemetryStores::new();
+        hub.attach(&stores);
+        let task = tokio::spawn(feed(
+            events,
+            NowPlayingStore::new(),
+            no_clock(),
+            CallStateStore::new(),
+            CallEndSignal::default(),
+            stores,
+        ));
+        let handle: catplay_iap2_client::CsmClientHandleRef = Arc::new(NoopHandle);
+
+        session.on_event(
+            CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation {
+                nmea_sentence: vec![valid_gga().into()],
+            }),
+            handle.clone(),
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(hub.location_snapshot().unwrap().fix_quality, Some(1));
+
+        for stale in [no_fix_gga(), void_rmc()] {
+            session.on_event(
+                CarPlayServerSessionEventRx::FeedGpsNmea(LocationInformation {
+                    nmea_sentence: vec![stale.into()],
+                }),
+                handle.clone(),
+            );
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(hub.location_snapshot(), None);
+
+        drop(session);
+        task.await.unwrap();
+        assert_eq!(hub.location_snapshot(), None);
     }
 
     #[tokio::test]

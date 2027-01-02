@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use catplay_util::{ModSeq, ModSeq8};
-use core::{cmp::Ordering, time::Duration};
+use core::{cmp::Ordering, fmt, time::Duration};
 use log::{debug, trace};
 
 #[cfg(test)]
@@ -72,6 +72,30 @@ pub enum LinkEvent {
     Status(LinkStatus),
     /// File transfer event.
     FileTransfer(u8, FileTransferEvent),
+}
+
+/// Link-log view of a packet that never prints payload bytes or decoded payload text.
+#[derive(Clone, Copy)]
+struct PacketSummary<'a>(&'a PacketOrDetect);
+
+impl fmt::Display for PacketSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            PacketOrDetect::Detect => f.write_str("DETECT"),
+            PacketOrDetect::Packet(packet) => write!(
+                f,
+                "[LEN {} CTL ({}) SEQ {} ACK {} SID {} PAYLOAD {} bytes]",
+                packet.header.length,
+                packet.header.control.to_str(),
+                packet.header.seq.value(),
+                packet.header.ack.value(),
+                packet.header.session_id,
+                packet.payload.as_ref().map_or(0, Vec::len),
+            ),
+            #[cfg(feature = "lingo")]
+            PacketOrDetect::Legacy(body) => write!(f, "LEGACY {} bytes", body.len()),
+        }
+    }
 }
 
 pub struct LinkLayer {
@@ -196,28 +220,36 @@ impl LinkLayer {
         }
 
         #[cfg(debug_assertions)]
-        trace!(target: self.logger, "Event <- {:?}", &ev);
+        match &ev {
+            LinkEvent::ReadCsm(value) => trace!(target: self.logger, "Event <- ReadCsm({} bytes)", value.len()),
+            #[cfg(feature = "lingo")]
+            LinkEvent::ReadLegacy(body) => trace!(target: self.logger, "Event <- ReadLegacy({} bytes)", body.len()),
+            LinkEvent::Write(packet) => trace!(target: self.logger, "Event <- Write({})", PacketSummary(packet)),
+            LinkEvent::Status(status) => trace!(target: self.logger, "Event <- Status({status:?})"),
+            LinkEvent::FileTransfer(id, _) => trace!(target: self.logger, "Event <- FileTransfer({id})"),
+        }
         (self.callback)(ev)
     }
 
     fn trace_packet(&mut self, outgoing: bool, packet: &PacketOrDetect) {
+        let summary = alloc::format!("{}", PacketSummary(packet));
+
         #[cfg(feature = "tracing")]
         {
-            let packet = packet.clone();
-
+            let tracing_summary = summary.clone();
             if outgoing {
-                catplay_tracing::strace!(self.tracer, "Link -> {}", packet);
+                catplay_tracing::strace!(self.tracer, "Link -> {}", tracing_summary);
             } else {
-                catplay_tracing::strace!(self.tracer, "Link <- {}", packet);
+                catplay_tracing::strace!(self.tracer, "Link <- {}", tracing_summary);
             }
         }
 
         #[cfg(debug_assertions)]
         {
             if outgoing {
-                debug!(target: self.logger, "Link -> {}", packet);
+                debug!(target: self.logger, "Link -> {}", summary);
             } else {
-                debug!(target: self.logger, "Link <- {}", packet);
+                debug!(target: self.logger, "Link <- {}", summary);
             }
         }
     }

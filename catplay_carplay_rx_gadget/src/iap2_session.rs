@@ -147,7 +147,9 @@ pub enum CarPlayServerSessionEventTx {
     PowerUpdate(PowerUpdate),
     /// Phone communications status. Contains carrier text: never print it.
     CommunicationsUpdate(CommunicationsUpdate),
-    /// NMEA location sentences. Contains precise coordinates: never print them.
+    /// Car-to-phone NMEA sentences received through [`CarPlayServerSessionEventRx::FeedGpsNmea`].
+    /// Contains precise coordinates: never print them. No production car-side NMEA producer is
+    /// connected to the wireless tunnel yet.
     LocationInformation(LocationInformation),
     /// Route guidance state. Contains destination and road text: never print it.
     RouteGuidanceUpdate(RouteGuidanceUpdate),
@@ -666,9 +668,6 @@ impl CsmSession for CarPlayServerSession {
             if let Some(comms) = packet.cast::<CommunicationsUpdate>() {
                 self.publish(CarPlayServerSessionEventTx::CommunicationsUpdate(comms.clone()));
             }
-            if let Some(location) = packet.cast::<LocationInformation>() {
-                self.publish(CarPlayServerSessionEventTx::LocationInformation(location.clone()));
-            }
             if let Some(route) = packet.cast::<RouteGuidanceUpdate>() {
                 self.publish(CarPlayServerSessionEventTx::RouteGuidanceUpdate(route.clone()));
             }
@@ -1013,12 +1012,9 @@ mod tests {
                 wants_telemetry
             );
 
+            // LocationInformation is car->phone: a phone-sent packet must not fabricate a fix.
             respond(&mut session, location.clone(), handle.clone());
-            let located = next_event(&mut rx);
-            assert_eq!(
-                matches!(located, Some(CarPlayServerSessionEventTx::LocationInformation(_))),
-                wants_telemetry
-            );
+            assert_no_event(&mut rx);
 
             respond(
                 &mut session,
@@ -1056,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_taps_car_to_phone_nmea_only_when_wanted() {
+    fn telemetry_taps_car_to_phone_nmea_command_only_when_wanted() {
         let gpgga = location::SyntheticGnssFix::synthetic_test_fixture()
             .to_gpgga_sentence()
             .unwrap();
@@ -1064,6 +1060,7 @@ mod tests {
             let (mut session, _tx, mut rx) = CarPlayServerSession::new(
                 None,
                 CarPlaySessionIdentity {
+                    has_gps: true,
                     wants_telemetry,
                     ..Default::default()
                 },
