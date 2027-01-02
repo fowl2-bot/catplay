@@ -35,6 +35,15 @@ const TEXT_BODY: u32 = 0xE0E7EFFF; // Day: #141B20
 const TEXT_MUTED: u32 = 0xA6B3C2FF; // Day: #33404A
 const TEXT_ON_CARD_FOCUS: u32 = 0xB5F5ECFF; // Day: #003B34
 
+/// Smallest font size we will ever draw text at. Shrinking below this makes
+/// glyphs unreadable on the `800x480` face, so lines that still do not fit
+/// are wrapped or truncated instead.
+const MIN_FONT_PX: f32 = 10.0;
+/// Secondary copy gets a slightly larger floor so wrapped lines stay legible.
+const MIN_SECONDARY_FONT_PX: f32 = 11.0;
+/// Secondary copy may use up to two lines when the card has the height.
+const MAX_SECONDARY_LINES: usize = 2;
+
 /// Draw one widget card page into a display strip.
 ///
 /// `strip` is the display-space strip rectangle (for example `200x480` at
@@ -126,19 +135,19 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect:
     if text_h >= 4 {
         let gap = (text_h / 28).clamp(1, 5);
         let end_y = y.saturating_add(text_h);
-        let header_h = ((text_h * 18) / 100).max(1);
+        let header_h = (text_h.saturating_mul(18) / 100).max(1);
         let header_y = y;
-        let primary_h = ((text_h * 34) / 100).max(1);
+        let primary_h = (text_h.saturating_mul(34) / 100).max(1);
         let primary_y = header_y.saturating_add(header_h).saturating_add(gap);
         let primary_h = primary_h.min(end_y.saturating_sub(primary_y));
-        let secondary_h = ((text_h * 24) / 100).max(1);
+        let secondary_h = (text_h.saturating_mul(24) / 100).max(1);
         let secondary_y = primary_y.saturating_add(primary_h).saturating_add(gap);
         let secondary_h = secondary_h.min(end_y.saturating_sub(secondary_y));
 
         draw_card_header(ops, content, x, header_y, w, header_h, gap, dpi);
 
         if primary_h >= 3 && !content.primary.is_empty() {
-            let primary_px = ((w as f32 * 0.16).min(primary_h as f32 * 0.82)).clamp(6.0, 30.0);
+            let primary_px = ((w as f32 * 0.16).min(primary_h as f32 * 0.82)).clamp(MIN_FONT_PX, 30.0);
             push_text(
                 ops,
                 &content.primary,
@@ -155,8 +164,8 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect:
             );
         }
         if secondary_h >= 3 && !content.secondary.is_empty() {
-            let secondary_px = ((w as f32 * 0.12).min(secondary_h as f32 * 0.82)).clamp(6.0, 18.0);
-            push_text(
+            let secondary_px = ((w as f32 * 0.12).min(secondary_h as f32 * 0.82)).clamp(MIN_SECONDARY_FONT_PX, 18.0);
+            push_wrapped_text(
                 ops,
                 &content.secondary,
                 DirtyRect {
@@ -168,6 +177,8 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, rect:
                 dpi,
                 TEXT_BODY,
                 secondary_px,
+                MIN_SECONDARY_FONT_PX,
+                MAX_SECONDARY_LINES,
                 TextAlign::Left,
             );
         }
@@ -195,15 +206,16 @@ fn draw_card_header(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, x: u32
     if header_h < 3 || w == 0 {
         return;
     }
-    let title_px = (header_h as f32 * 0.72).clamp(6.0, 18.0);
-    let badge_px = (header_h as f32 * 0.60).clamp(5.0, 14.0);
+    let title_px = (header_h as f32 * 0.72).clamp(MIN_FONT_PX, 18.0);
+    let badge_px = (header_h as f32 * 0.60).clamp(MIN_FONT_PX, 14.0);
     let mut title_w = w;
-    if !content.badge.is_empty() && header_h >= 6 && w >= 24 {
-        let measured = measure_text(&content.badge, badge_px);
+    let badge_text = normalize_glyphs(&content.badge);
+    if !badge_text.is_empty() && header_h >= 6 && w >= 24 {
+        let measured = measure_text(&badge_text, badge_px);
         let badge_pad = (badge_px * 0.45).round().clamp(2.0, 6.0) as u32;
         let desired = measured.ceil().max(0.0) as u32;
         let desired = desired.saturating_add(badge_pad.saturating_mul(2));
-        let max_badge = (w * 3 / 5).max(1);
+        let max_badge = (w.saturating_mul(3) / 5).max(1);
         let badge_w = desired.min(max_badge).min(w);
         if badge_w >= 8 {
             let badge_x = x.saturating_add(w.saturating_sub(badge_w));
@@ -219,7 +231,7 @@ fn draw_card_header(ops: &mut Vec<RenderOp>, content: &WidgetCardContent, x: u32
             let inset = (badge_w / 16).clamp(1, 4).min(badge_w / 2);
             push_text(
                 ops,
-                &content.badge,
+                &badge_text,
                 DirtyRect {
                     x: badge_x.saturating_add(inset),
                     y,
@@ -344,7 +356,9 @@ fn draw_control_button(ops: &mut Vec<RenderOp>, rect: DirtyRect, label: &str, co
     if text_rect.w == 0 || text_rect.h == 0 {
         return;
     }
-    let size_px = ((text_rect.h as f32 * 0.72).min(text_rect.w as f32 * 0.24)).clamp(6.0, 18.0);
+    // Use most of the button width so Prev/Next/page numbers stay legible on
+    // the 48 px-wide controls of an 800x120 bottom strip.
+    let size_px = ((text_rect.h as f32 * 0.78).min(text_rect.w as f32 * 0.34)).clamp(MIN_FONT_PX, 18.0);
     push_text(ops, label, text_rect, dpi, color, size_px, TextAlign::Center);
 }
 
@@ -435,26 +449,151 @@ fn measure_text(text: &str, size_px: f32) -> f32 {
     text_width(text, size as u32).unwrap_or_else(|| text.chars().count() as f32 * size_px * 0.6)
 }
 
-/// Draw one line vertically centered in `rect`, shrinking it only if its
-/// measured width would not fit.
-fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, color: u32, size_px: f32, align: TextAlign) {
-    if text.is_empty() || rect.w == 0 || rect.h == 0 || !size_px.is_finite() || size_px < 1.0 {
-        return;
+/// Replace decorative Unicode glyphs the embedded Exo 2 subset does not cover
+/// with clean ASCII equivalents, and collapse whitespace. Without this the
+/// Route badge's `→ Turn right` renders a blank advance gap before `Turn right`.
+fn normalize_glyphs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        let replacement = match ch {
+            '↑' => Some("^"),
+            '↓' => Some("v"),
+            '←' => Some("<"),
+            '→' => Some(">"),
+            '↔' => Some("<>"),
+            '↶' => Some("U"),
+            '↻' | '↺' => Some(""),
+            '↰' => Some("<"),
+            '↱' => Some(">"),
+            '↖' => Some("<^"),
+            '↗' => Some("^>"),
+            '↘' => Some("v>"),
+            '↙' => Some("<v"),
+            '✓' => Some("OK"),
+            '■' => Some("#"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            if replacement.is_empty() {
+                continue;
+            }
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push_str(replacement);
+        } else if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        }
     }
-    if !dpi.is_finite() || dpi <= 0.0 {
-        return;
+    out
+}
+
+/// Truncate `text` to `max_width`, ending with `...` on a char boundary.
+fn truncate_with_ellipsis(text: &str, size_px: u32, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
     }
-    let mut size_px = size_px.min(rect.h as f32).floor();
-    while size_px >= 1.0 && text_width(text, size_px as u32).is_some_and(|w| w > rect.w as f32) {
-        size_px -= 1.0;
+    if measure_text(text, size_px as f32) <= max_width {
+        return text.to_owned();
     }
-    if size_px < 1.0 {
-        return;
+    let ellipsis = "...";
+    if measure_text(ellipsis, size_px as f32) > max_width {
+        return String::new();
     }
+    let chars: Vec<char> = text.chars().collect();
+    for len in (0..chars.len()).rev() {
+        let prefix: String = chars[..len].iter().collect();
+        let prefix = prefix.trim_end();
+        let candidate = format!("{prefix}...");
+        if measure_text(&candidate, size_px as f32) <= max_width {
+            return candidate;
+        }
+    }
+    ellipsis.to_owned()
+}
+
+/// Greedy word-aware wrap into at most `max_lines`; the final line is
+/// truncated with `...` when the remaining text still does not fit.
+fn wrap_text_lines(text: &str, size_px: u32, max_width: f32, max_lines: usize) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut remaining = text.trim();
+    if remaining.is_empty() || max_lines == 0 || max_width <= 0.0 {
+        return (lines, !remaining.is_empty());
+    }
+    for line_index in 0..max_lines {
+        if remaining.is_empty() {
+            break;
+        }
+        let fits = measure_text(remaining, size_px as f32) <= max_width;
+        if fits {
+            lines.push(remaining.to_owned());
+            remaining = "";
+            break;
+        }
+        if line_index + 1 == max_lines {
+            let truncated = truncate_with_ellipsis(remaining, size_px, max_width);
+            if !truncated.is_empty() {
+                lines.push(truncated);
+            }
+            return (lines, true);
+        }
+        let mut break_at = 0usize;
+        for (index, ch) in remaining.char_indices() {
+            let end = index + ch.len_utf8();
+            if measure_text(&remaining[..end], size_px as f32) <= max_width {
+                break_at = end;
+            } else {
+                break;
+            }
+        }
+        if break_at == 0 {
+            break_at = remaining.chars().next().map(char::len_utf8).unwrap_or(0);
+        }
+        let prefix = &remaining[..break_at];
+        let split = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(index, _)| index)
+            .filter(|&index| index > 0)
+            .unwrap_or(break_at);
+        let line = remaining[..split].trim_end();
+        if line.is_empty() {
+            let end = remaining.chars().next().map(char::len_utf8).unwrap_or(0);
+            lines.push(remaining[..end].to_owned());
+            remaining = remaining[end..].trim_start();
+            continue;
+        }
+        lines.push(line.to_owned());
+        remaining = remaining[split..].trim_start();
+    }
+    let truncated = !remaining.is_empty();
+    (lines, truncated)
+}
+
+fn push_text_line(
+    ops: &mut Vec<RenderOp>,
+    text: &str,
+    rect_x: u32,
+    rect_w: u32,
+    top_y: f32,
+    dpi: f32,
+    color: u32,
+    size_px: f32,
+    align: TextAlign,
+) {
     let x = match align {
-        TextAlign::Left => rect.x as f32,
-        TextAlign::Center => rect.x as f32 + rect.w as f32 / 2.0,
-        TextAlign::Right => (rect.x + rect.w) as f32,
+        TextAlign::Left => rect_x as f32,
+        TextAlign::Center => rect_x as f32 + rect_w as f32 / 2.0,
+        TextAlign::Right => rect_x.saturating_add(rect_w) as f32,
     };
     ops.push(RenderOp::DrawText {
         text: text.to_owned(),
@@ -462,7 +601,7 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
             x: Unit::Px(x),
             // FontRenderer adds the ascent to this y coordinate, so half the
             // size above the midpoint centers the glyphs in the row.
-            y: Unit::Px(rect.y as f32 + (rect.h as f32 - size_px) * 0.5),
+            y: Unit::Px(top_y),
             w: Unit::Px(0.0),
             h: Unit::Px(0.0),
             anchor: Anchor::BaselineLeft,
@@ -473,6 +612,113 @@ fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, col
         // Legacy glyph blender consumes low RGB bytes in framebuffer byte order.
         color: color.swap_bytes() & 0x00FF_FFFF,
     });
+}
+
+/// Draw one line vertically centered in `rect`. Shrinks to fit down to
+/// [`MIN_FONT_PX`], then truncates with `...`; never shrinks to 1 px.
+fn push_text(ops: &mut Vec<RenderOp>, text: &str, rect: DirtyRect, dpi: f32, color: u32, size_px: f32, align: TextAlign) {
+    if text.is_empty() || rect.w == 0 || rect.h == 0 || !size_px.is_finite() {
+        return;
+    }
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return;
+    }
+    let text = normalize_glyphs(text);
+    if text.is_empty() {
+        return;
+    }
+    let max_size = size_px.min(rect.h as f32).floor();
+    if max_size < MIN_FONT_PX {
+        return;
+    }
+    let mut size_px = max_size;
+    while size_px >= MIN_FONT_PX && measure_text(&text, size_px) > rect.w as f32 {
+        size_px -= 1.0;
+    }
+    let chosen = if size_px >= MIN_FONT_PX {
+        text
+    } else {
+        size_px = MIN_FONT_PX;
+        truncate_with_ellipsis(&text, size_px as u32, rect.w as f32)
+    };
+    if chosen.is_empty() {
+        return;
+    }
+    let top_y = rect.y as f32 + (rect.h as f32 - size_px) * 0.5;
+    push_text_line(ops, &chosen, rect.x, rect.w, top_y, dpi, color, size_px, align);
+}
+
+/// Draw up to `max_lines` lines when the rectangle is tall enough, preferring
+/// one line, then a full two-line wrap, and finally a min-size truncated wrap.
+#[allow(clippy::too_many_arguments)]
+fn push_wrapped_text(
+    ops: &mut Vec<RenderOp>,
+    text: &str,
+    rect: DirtyRect,
+    dpi: f32,
+    color: u32,
+    size_px: f32,
+    min_px: f32,
+    max_lines: usize,
+    align: TextAlign,
+) {
+    if text.is_empty() || rect.w == 0 || rect.h == 0 || !size_px.is_finite() || !dpi.is_finite() || dpi <= 0.0 {
+        return;
+    }
+    let text = normalize_glyphs(text);
+    if text.is_empty() {
+        return;
+    }
+    let min_px = min_px.max(MIN_FONT_PX).min(512.0);
+    let max_size = size_px.min(rect.h as f32).floor();
+    if max_size < min_px {
+        return;
+    }
+    let max_lines = max_lines.max(1);
+    let line_pitch = |size: f32| (size * 1.18).ceil();
+    let capacity = |size: f32| -> usize {
+        let pitch = line_pitch(size);
+        (((rect.h as f32 - size).max(0.0) + pitch) / pitch).floor().max(1.0) as usize
+    };
+    let mut chosen: Option<(f32, Vec<String>)> = None;
+    let mut size_px = max_size;
+    while size_px >= min_px {
+        let line_count = max_lines.min(capacity(size_px));
+        if measure_text(&text, size_px) <= rect.w as f32 {
+            chosen = Some((size_px, vec![text.clone()]));
+            break;
+        }
+        if line_count >= 2 {
+            let (lines, truncated) = wrap_text_lines(&text, size_px as u32, rect.w as f32, line_count);
+            if !truncated && !lines.is_empty() {
+                chosen = Some((size_px, lines));
+                break;
+            }
+        }
+        size_px -= 1.0;
+    }
+    let (size_px, lines) = match chosen {
+        Some(chosen) => chosen,
+        None => {
+            let size_px = min_px.min(rect.h as f32).floor();
+            if size_px < min_px {
+                return;
+            }
+            let line_count = max_lines.min(capacity(size_px));
+            let (lines, _) = wrap_text_lines(&text, size_px as u32, rect.w as f32, line_count);
+            if lines.is_empty() {
+                return;
+            }
+            (size_px, lines)
+        }
+    };
+    let pitch = line_pitch(size_px);
+    let total_h = size_px + (lines.len().saturating_sub(1) as f32) * pitch;
+    let start_y = rect.y as f32 + ((rect.h as f32 - total_h) * 0.5).max(0.0);
+    for (index, line) in lines.iter().enumerate() {
+        let top_y = start_y + index as f32 * pitch;
+        push_text_line(ops, line, rect.x, rect.w, top_y, dpi, color, size_px, align);
+    }
 }
 
 #[cfg(test)]
@@ -729,6 +975,101 @@ mod tests {
             .collect();
         assert!(!texts.contains(&"Prev"), "{texts:?}");
         assert!(!texts.contains(&"Next"), "{texts:?}");
+    }
+
+    #[test]
+    fn long_secondary_text_wraps_or_truncates_at_legible_min_size() {
+        let strip = SplitRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 480,
+        };
+        let page = WidgetCardPage {
+            page: 0,
+            page_count: 1,
+            cards: vec![WidgetCard {
+                kind: WidgetKind::Route,
+                rect: strip,
+                content: WidgetCardContent {
+                    title: "Route".into(),
+                    primary: "Synthetic Next Road".into(),
+                    secondary: "450 m · 12 km · ETA 30 min · EV 62% · via Synthetic Current Road".into(),
+                    badge: "→ Turn right".into(),
+                    progress: None,
+                },
+            }],
+        };
+        let ops = widget_strip_ops(&page, strip, SplitMode::Side, 160.0, Theme::Night);
+        let secondary_color = TEXT_BODY.swap_bytes() & 0x00FF_FFFF;
+        let mut secondary_lines = Vec::new();
+        let mut all_texts = Vec::new();
+        for op in &ops {
+            if let RenderOp::DrawText {
+                text,
+                font_size_pt,
+                color,
+                ..
+            } = op
+            {
+                let px = font_size_pt * 160.0 / 72.0;
+                assert!(px >= MIN_FONT_PX - 0.01, "text {text:?} rendered at {px}px");
+                all_texts.push(text.as_str());
+                if *color == secondary_color {
+                    secondary_lines.push((text.as_str(), px));
+                }
+            }
+        }
+        assert!(!secondary_lines.is_empty(), "{all_texts:?}");
+        assert!(secondary_lines.len() <= MAX_SECONDARY_LINES, "{secondary_lines:?}");
+        for (text, px) in &secondary_lines {
+            assert!(*px >= MIN_SECONDARY_FONT_PX - 0.01, "{text:?} rendered at {px}px");
+        }
+        let last = secondary_lines.last().unwrap().0;
+        assert!(
+            secondary_lines.len() == 2 || last.ends_with("..."),
+            "long secondary text must wrap or end with ellipsis: {secondary_lines:?}"
+        );
+        assert!(
+            all_texts.iter().any(|text| text.starts_with('>') && text.contains("Turn right")),
+            "right-turn arrow should use a font-supported ASCII glyph: {all_texts:?}"
+        );
+        assert!(!all_texts.iter().any(|text| text.contains('→')), "{all_texts:?}");
+    }
+
+    #[test]
+    fn narrow_200x480_side_strip_renders_legibly() {
+        let narrow = SplitRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 480,
+        };
+        let ctx = populated_context();
+        let mut pager = WidgetStripPager::new(SplitMode::Side, narrow, &WidgetKind::ALL);
+        let mut saw_route_badge = false;
+        for page_index in 0..pager.page_count() {
+            pager.set_page(page_index);
+            let page = format_pager_page(&pager, &ctx);
+            let ops = widget_strip_ops(&page, narrow, SplitMode::Side, 160.0, Theme::Night);
+            let mut drew_text = false;
+            for op in &ops {
+                if let RenderOp::DrawText { text, font_size_pt, .. } = op {
+                    let px = font_size_pt * 160.0 / 72.0;
+                    assert!(px >= MIN_FONT_PX - 0.01, "page {page_index}: {text:?} at {px}px");
+                    drew_text = true;
+                    assert!(!text.contains('→'), "arrow glyph must be normalized: {text:?}");
+                    if text.starts_with('>') && text.contains("Turn right") {
+                        saw_route_badge = true;
+                    }
+                }
+            }
+            assert!(drew_text, "page {page_index} drew no text");
+            let frame = render_display(200, 480, narrow, SplitMode::Side, &page, Theme::Night);
+            let bg = STRIP_BACKGROUND.to_be_bytes();
+            assert!(frame.chunks_exact(4).any(|p| p != &bg[..]), "page {page_index} must produce ink");
+        }
+        assert!(saw_route_badge, "route page must show the ASCII right-turn badge");
     }
 
     #[test]
