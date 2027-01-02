@@ -1,37 +1,131 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2027-01-02 from Orch issue #1233, based on `main` =
-`ae17953833bc3b159078fb27385ea88f13dfa146` and `catplay-firmware`
-`port/v851se-i2c` = `453b30cacea0def8123396b30f5ef168533fc60b`. Earlier
-snapshots: 2027-01-02 (#1217, `main` = `78dc3b14`), 2027-01-02 (#1204,
-`main` = `cbe31c1f`), 2027-01-02 (#1181, `main` = `aa5f71a1`), 2027-01-01
-(#1167, `main` = `a1003f43`), 2027-01-01 (#1160, `main` = `360ccf28`),
-2026-12-31 (#1128, `main` = `a75c8c5d`) and 2026-12-23 (`main` =
-`3dd1c76c`).
+Snapshot refreshed 2027-01-02 from Orch issue #1240, based on `main` =
+`988468683e19135777148e67b98831ed22000a0f` and `catplay-firmware`
+`port/v851se-i2c` = `fa612d9c4675b9ad018c3ec701bebb635b7563b3`. Earlier
+snapshots: 2027-01-02 (#1233, `main` = `ae179538`), 2027-01-02 (#1217,
+`main` = `78dc3b14`), 2027-01-02 (#1204, `main` = `cbe31c1f`), 2027-01-02
+(#1181, `main` = `aa5f71a1`), 2027-01-01 (#1167, `main` = `a1003f43`),
+2027-01-01 (#1160, `main` = `360ccf28`), 2026-12-31 (#1128, `main` =
+`a75c8c5d`) and 2026-12-23 (`main` = `3dd1c76c`).
 Tracking issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
-push/submission, no hardware/live actions. This refresh did not fetch the
-upstream `catplay-labs/catplay` remote.
+push/submission. This refresh did not fetch the upstream `catplay-labs/catplay`
+remote. It is docs-only; the firmware offline FIT build and `jlap` flash/cold
+boot results recorded below were separately verified before this refresh.
 
 ## Current state (2027-01-02)
 
-- **`main`:** `ae17953833bc3b159078fb27385ea88f13dfa146`, hub
+- **`main`:** `988468683e19135777148e67b98831ed22000a0f`, hub
   `refs/heads/main` (this offline refresh did not push to GitHub); includes
-  the earlier 2027-01-02 status refreshes `d7b07d8f` (#1217, PR #1054) and
-  `17c90fdb` (#1204).
+  the `[split_screen]` startup persistence and status refresh at `1d4c11aa`
+  (#1233, PR #1071) followed by live album-art widget strip wiring `983a099a`
+  (#1234, PR #1072), plus PR #1069 (#1231, `094f8d27`) and the earlier
+  2027-01-02 status refreshes `d7b07d8f` (#1217, PR #1054) and `17c90fdb`
+  (#1204).
 - **Firmware `port/v851se-i2c`:**
-  `453b30cacea0def8123396b30f5ef168533fc60b`, hub
+  `fa612d9c4675b9ad018c3ec701bebb635b7563b3`, hub
   `refs/heads/port/v851se-i2c` (this offline refresh did not push to
-  GitHub). The firmware work below is host-verified offline only;
-  `jbit-agent` v851se `checks` are reported green at 745/745
-  (job `job-4cdfb8d4d5a3`, 22 skipped) for the earlier contract-test fixes,
-  the USB mode-switch prototype reports `28/28` pytest, and a verified offline
-  FIT image build from `991fc891` produced `13,034,371` B with SHA-256
-  `51d1a5c00e24618c69175651a66738bf88d84378f0464f13748011294ef17b30`.
-  The later #1066 commits (`772cd7ba`, `453b30ca`) postdate that image;
-  flashing and real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation are
-  still pending.
+  GitHub). The firmware source work below remains host-verified offline only
+  where not stated; the verified offline `jbit-agent` FIT build at `fa612d9c`
+  produced `13,087,619` B (12.48 MiB), SHA-256
+  `fcf03a27816a03751911f7207666738f16e9c58da9be2303bb18233ea711d875`
+  with 3,670/3,670 tasks in 18m 44s, and the `jlap` dongle flash + cold boot
+  is verified (evidence `out-flash-exec-fa612d9c-20270102T095604Z`, dual-pass
+  backup `nand-backup-20270102T095956Z-flash-exec`, `mtd0`/`mtd2` untouched,
+  USB `05ac:12a8`, kernel `7.2.13-c2a`, `/props` 200 (25 switches),
+  `/api/v1/firmware` 200, `/api/v1/media/{now-playing,album-art}` 503 —
+  routes live, no media session yet). The earlier `991fc891` build is
+  superseded.
+
+Merged on `main` between `ae179538` and `98846868`:
+
+- WebUI firmware update (A/B OTA) panel (#1231, PR #1069, `094f8d27`, built
+  on `e1c84494`): `docs/dashboard/firmware-update.js` plus tests mounted in a
+  collapsed `admin.html` card; calm default status, 503 `ota_disabled` /
+  `reboot_unavailable`, 409 `not_persisted_in_recovery`, bounded ≤ 16 MiB
+  client-side FIT pre-read with `0xD00DFEED` magic check, SHA-256 via
+  `crypto.subtle` with a pure-JS fallback for plain-HTTP non-secure contexts,
+  strict manifest schema (no `byte_len`, `allow_downgrade` unchecked),
+  explicit click-only same-origin upload, polling only while active, separate
+  `pending_reboot` reboot button with second-click confirmation, and no
+  auto-reboot, `innerHTML`, storage, cookies or console logging. Tests:
+  `node --test docs/dashboard/*.test.cjs` 266 passed.
+- Initial `[split_screen]` layout persistence and status refresh (#1233,
+  PR #1071, `1d4c11aa`, merged `950a3b68`): `Controller::set_layout_config`
+  records the loaded layout as a single-use initial handoff; `OverlayManager`
+  drains it into `set_split_config` on `set_dashboard`/reconcile before any
+  later live change, preserving safe Fullscreen fallback when no suitable
+  backend is attached; unit tests cover startup handoff, healthy backend use
+  and once-only delivery. Also refreshed README/STATUS for the previous
+  `ae179538` / `453b30ca` snapshot.
+- Live native widget strip album art wiring (#1234, PR #1072, `d11233ea` +
+  `983a099a`, merged `98846868`): `live_widget_card_context()` reads the
+  in-memory now-playing, route, power, comms, device-time and
+  AlbumArtHub/AlbumArtStore snapshots into the real `WidgetCardContext`;
+  `UiRenderer` holds a persistent `WidgetAlbumArtCache` and renders the active
+  split widget strip from `render_framebuffer` with keyframe cache bypass
+  while active; max decoded PNG/JPEG source tightened to ≤ 1024×1024
+  (≤ 1,048,576 px, ≤ 4 MiB RGBA), progressive (SOF2) and 4:2:2 JPEG sampling
+  rejected with calm text-only fallback, rounded corners blend without a
+  square matte; zero disk I/O and no image/track metadata logs.
+
+Merged on firmware `port/v851se-i2c` between `453b30ca` and `fa612d9c`:
+
+- OTA status/reboot routes and persistent A/B boot-slot contract (#1230,
+  PR #1068, `33382d2`): `GET /api/v1/firmware/update/status` is GET-only
+  (`405` + `Allow: GET`), LocalDiagnostics gated and returns bounded JSON with
+  `state`, `ota_enabled`, `active_slot`, `target_slot`, `boot_attempts` and a
+  safe static `error`; `POST /api/v1/firmware/reboot` enforces strict local
+  Host/exact `http://` same-origin/`X-CatPlay-Action: 1`, returns 503
+  `ota_disabled` when disabled, 409 `no_pending_update` unless
+  `PendingReboot`, and sits behind a fail-closed `RebootBackend` with a fake
+  test backend; adds 16-byte fixed CRC32 `BootSlotState` (`active_slot`,
+  `pending_slot`, `boot_attempts_remaining`, `confirmed`, `generation`,
+  `crc32`) with serialize/parse/parse_checked, `mark_pending`,
+  `consume_attempt` fallback to the active slot, `confirm_boot`, active-slot
+  overwrite protection and CRC-corruption fail-safe to `fit_a`;
+  `docs/WEBUI-OTA-DESIGN.md` documents the minimal future U-Boot persistent
+  control block contract. Tests: `ota_ab` 23, `web::` 147, pytest 364
+  passed/34 skipped (779 subtests).
+- `GET /api/v1/media/album-art` and USB serial redaction (#1232, PR #1070,
+  `f4a94db`, built on `aaa58b8` + `ce804fd`): real route in
+  `carlinkit-otalib` against the LocalDiagnostics gate and private snapshot
+  pair (`album-art-v1.json` ≤ 1024 B, `album-art-v1.bin` ≤ 262144 B);
+  validates metadata schema/freshness, byte length, JPEG/PNG magic, re-reads
+  metadata after the binary to catch pair races, returns exact Content-Type
+  with `no-store` and `nosniff`, fails closed with 503
+  `{"error":"unavailable"}` without leaking paths/metadata/bytes, and
+  allows same-boot album-art binary with fresh metadata; adds `serialnumber`
+  to `TO_EOL_KEYS` in `deep.rs` so USB serials with spaces/punctuation are
+  redacted to EOL. Tests: `web::` 150, pytest 364 passed/34 skipped.
+- `catplay-g-iphone` `[buildpaths]` fix (#1236, PR #1073, `ac34e506`): passes
+  `-ffile-prefix-map=${TMPDIR}=` via KCFLAGS so `iap2_char.ko` no longer
+  embeds the `TMPDIR` path from kernel `WARN`/`BUG`/`__FILE__` expansion,
+  with no `INSANE_SKIP`; focused `.ci/tests` source-policy assertion. Tests:
+  pytest 366 passed/34 skipped (779 subtests).
+- Rebased musl stat patch and radio `[buildpaths]` prefix-map (#1237,
+  PR #1075, `fa612d9c`): rebases `0001-musl-stat-mtime.patch` onto current
+  `src/web/tools.rs` after #1070, preserving `max_age_secs` and the musl
+  `st_mtim` accessor at every mtime comparison, verified with `patch -p1 -F0`;
+  adds `-ffile-prefix-map=${TMPDIR}=` via KCFLAGS to `aic8800_git.bb` (no
+  `INSANE_SKIP`) and audits/applies the same mapping to `bcmdhd_git.bb`,
+  `moal_git.bb` and `realtek.inc`; focused `.ci/tests` regressions. Tests:
+  pytest 370 passed/34 skipped (785 subtests).
+
+Verified offline FIT build and `jlap` flash (firmware `fa612d9c`):
+
+- **Offline `jbit-agent` FIT build @ `fa612d9c`:** `13,087,619` B
+  (12.48 MiB), SHA-256
+  `fcf03a27816a03751911f7207666738f16e9c58da9be2303bb18233ea711d875`,
+  3,670/3,670 tasks, 18m 44s.
+- **`jlap` dongle flash & cold boot @ `fa612d9c`:** evidence dir
+  `out-flash-exec-fa612d9c-20270102T095604Z`, dual-pass backup
+  `nand-backup-20270102T095956Z-flash-exec`, `mtd0`/`mtd2` untouched, USB
+  `05ac:12a8`, kernel `7.2.13-c2a`, `/props` 200 (25 switches),
+  `/api/v1/firmware` 200, `/api/v1/media/{now-playing,album-art}` 503
+  (routes live, no media session yet).
 
 Merged on `main` between `78dc3b14` and `ae179538`:
 
@@ -321,7 +415,8 @@ Merged on `main` between `a75c8c5d` and `360ccf28` (main items):
   `Resume CarPlay` and `Back to car` (#1159, PR #992, `360ccf28`).
 
 Packaged on firmware (recipe patches on runtime pin `8fba0bf4` through
-patches `0024`–`0032`; later config/WebUI/OTA commits through `453b30ca`):
+patches `0024`–`0032`; later config/WebUI/OTA/buildpath commits through
+`fa612d9c`):
 
 | Commit | Issue | Content |
 | --- | --- | --- |
@@ -341,6 +436,10 @@ patches `0024`–`0032`; later config/WebUI/OTA commits through `453b30ca`):
 | `7cc2e742` | #1224, PR #1062 | Recipe patches `0031` (Geely EX5 start-session acceptance + packet-log redaction) and `0032` (MIPS32 ring/`server_wireless` atomics); source pin stays `8fba0bf4`; `0001`–`0032` apply |
 | `991fc891` | #1229, PR #1064 | Convert bare-shell `do_patch` append/prepend tasks to Python across catplay, kernel DTS, U-Boot and AIC layers; verified offline FIT image build `13,034,371` B, SHA-256 `51d1a5c00e24618c69175651a66738bf88d84378f0464f13748011294ef17b30` |
 | `453b30ca` | #1227, PR #1066 | Support export 4096-byte line cap, 256 KiB serialized bound, live kernel ring-buffer dmesg tail with fallback files, USB `SerialNumber:` redaction (review 1770); dashboard asset pin `2b6569b9`; runtime pin stays `8fba0bf4`; postdates `991fc891` FIT image |
+| `33382d2` | #1230, PR #1068 | OTA `GET /api/v1/firmware/update/status` (GET-only, LocalDiagnostics gate, bounded JSON with state/ota_enabled/active_slot/target_slot/boot_attempts/safe error), `POST /api/v1/firmware/reboot` (strict local same-origin + `X-CatPlay-Action`, 503 `ota_disabled`, 409 `no_pending_update`, fail-closed `RebootBackend`), and 16-byte CRC32 `BootSlotState` with serialize/parse/parse_checked, pending/attempt/confirm transitions, active-slot overwrite protection and CRC fail-safe to `fit_a`; `docs/WEBUI-OTA-DESIGN.md` documents the U-Boot persistent-control-block contract; host tests only (`ota_ab` 23, `web::` 147, pytest 364 passed/34 skipped) |
+| `f4a94db` | #1232, PR #1070 | Real `GET /api/v1/media/album-art` in `carlinkit-otalib` against the LocalDiagnostics gate and private snapshot pair (metadata ≤ 1024 B, binary ≤ 262144 B); validates schema/freshness/length/JPEG-PNG magic, re-reads metadata after the binary to catch pair races, returns exact Content-Type + `no-store` + `nosniff`, fails closed 503 `unavailable`, allows same-boot binary with fresh metadata; `TO_EOL_KEYS` adds `serialnumber` for space/punctuation USB serials; tests `web::` 150, pytest 364 passed/34 skipped |
+| `ac34e506` | #1236, PR #1073 | `catplay-g-iphone` passes `-ffile-prefix-map=${TMPDIR}=` via KCFLAGS with no `INSANE_SKIP` to strip `TMPDIR` from `iap2_char.ko`; focused `.ci/tests` regression; pytest 366 passed/34 skipped |
+| `fa612d9c` | #1237, PR #1075 | Rebased `0001-musl-stat-mtime.patch` onto post-#1070 `src/web/tools.rs` preserving `max_age_secs` and musl `st_mtim`; added `-ffile-prefix-map=${TMPDIR}=` via KCFLAGS to `aic8800` (no `INSANE_SKIP`) and audited/applied to `bcmdhd`, `moal`, `realtek.inc`; focused `.ci/tests` regressions; pytest 370 passed/34 skipped/785 subtests; verified offline FIT build and `jlap` flash/cold boot above |
 
 Also merged on firmware: Cedrus E230 no longer advertises `RGBA32`, so format
 negotiation falls back to `NV12` (#1133, PR #995, `56bf40e0`). This is a
@@ -355,25 +454,29 @@ start-session acceptance (#1222) and patches `0024`/`0025`
 work after `aa5f71a1` (day/night theme #1172, telemetry wiring #1184,
 experimental feature gates #1194/#1200, idle-gap scheduler #1198, live
 split-screen switching #1214, native widget strip renderer #1218, album-art
-export/native rendering #1220/#1226) are not packaged on firmware; firmware is
-at `453b30ca` with the `bt_backend` init prop, contract-test fixes,
-`now-playing` route, USB mode-switch prototype, A/B OTA engine, `do_patch` fix,
-support-export fixes and diagnostics routes. Bumping the `catplay` runtime pin
-past `8fba0bf4` and porting remaining newer slices into `catplay-firmware` is
-still pending.
+export/native rendering #1220/#1226, plus subsequent #1069/#1071/#1072) are
+not packaged on firmware; firmware is at `fa612d9c` with the `bt_backend`
+init prop, contract-test fixes, `now-playing` and `album-art` routes, USB
+mode-switch prototype, A/B OTA engine/status/reboot contract, `do_patch` fix,
+support-export fixes, diagnostics routes and buildpath prefix-map fixes.
+Bumping the `catplay` runtime source pin past `8fba0bf4` and porting remaining
+newer slices into `catplay-firmware` is still pending.
 
 Open work:
 
-- **Pending hardware/porting:** Verified offline FIT image build from
-  `991fc891` (`13,034,371` B, SHA-256
-  `51d1a5c00e24618c69175651a66738bf88d84378f0464f13748011294ef17b30`); the
-  later #1066 commits (`772cd7ba`, `453b30ca`) postdate that image, and
-  flashing plus real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation
-  remain pending; bumping the `catplay` runtime pin past `8fba0bf4` and
-  porting remaining newer slices into `catplay-firmware`; live firmware
-  WebSocket endpoints for `video-bridge.js`; live car-side NMEA producer
-  (#1189); zero-copy Cedrus HW decode/encode wiring into live split-screen /
-  idle-gap / bitstream-splice paths.
+- **Remaining live-acceptance items:** Geely EX5 `E245EU` live drive/connect
+  test; CatPlay runtime source pin bump past `8fba0bf4` and porting remaining
+  newer slices into `catplay-firmware`; production `SplitVideoBackend`
+  registration (`#1239`); and WebUI OTA activation prerequisites (U-Boot
+  persistent `BootSlotState` switching, signing, auth, bad-block
+  equivalence). Also pending: live firmware WebSocket endpoints for
+  `video-bridge.js`; live car-side NMEA producer (#1189); zero-copy Cedrus
+  HW decode/encode wiring into live split-screen / idle-gap /
+  bitstream-splice paths. The verified offline FIT build @ `fa612d9c`
+  (`13,087,619` B, SHA-256
+  `fcf03a27816a03751911f7207666738f16e9c58da9be2303bb18233ea711d875`,
+  3,670/3,670 tasks, 18m 44s) and `jlap` flash/cold boot are recorded above;
+  the earlier `991fc891` build is superseded.
 - #1148: WebUI live audio path (PR #991, changes requested). #1152 then embeds
   the reviewed dashboard in the firmware.
 - #889: guarded hardware check before re-enabling Cedrus `RGBA32`.
@@ -381,15 +484,20 @@ Open work:
   live-rate encoder, viewport negotiation, touch routing and strip renderer;
   see `../SPLIT-SCREEN-OFFLINE-QUALIFICATION.md`). The proportional strip max
   (#1166), paged widget strip model (#1178), NV12 trait seam (#1017),
-  idle-gap scheduler (#1198), bitstream-splice diagnostics (#1197) and native
-  widget strip renderer (#1056/#1059) are on `main`, but live rendering, touch
-  routing and zero-copy Cedrus HW decode/encode wiring are still pending.
+  idle-gap scheduler (#1198), bitstream-splice diagnostics (#1197), native
+  widget strip renderer (#1056/#1059), startup `[split_screen]` handoff
+  (#1071) and live native album-art widget strip wiring (#1072) are on `main`,
+  but production `SplitVideoBackend` registration (#1239), live rendering,
+  touch routing and zero-copy Cedrus HW decode/encode wiring are still
+  pending.
 - #1130: Now Playing bridge. The opt-in wireless producer, bounded in-memory
   album-art store and live iAP2 album-art FileTransfer, private snapshot export,
-  Now Playing WebUI card, native Media widget album art,
-  `/api/v1/media/now-playing` contract and firmware route are in place;
-  firmware `GET /api/v1/media/album-art` (#1232), transport controls and
-  end-to-end live UI qualification remain, coordinated with #1169.
+  Now Playing WebUI card, native Media widget album art, live native widget
+  strip album art, `/api/v1/media/now-playing` contract and firmware
+  `/api/v1/media/{now-playing,album-art}` routes are in place; transport
+  controls and end-to-end live UI qualification remain, coordinated with
+  #1169. On the verified `fa612d9c` cold boot both media routes returned 503
+  because no media session was active yet.
 - #1131: head-unit input tester (ring and synthetic events on `main`; not
   wired to live HID or HTTP).
 - #1169: master telemetry backlog. The clock (`CATPLAY_DEVICE_TIME=1` or
@@ -397,10 +505,13 @@ Open work:
   `FeedGpsNmea` / power / comms / route / EV (`CATPLAY_TELEMETRY=1`) stores are
   wired into the wireless iAP2 session behind the opt-in flags, but still need
   the live car-side NMEA producer (#1189), UI wiring and PII review.
-- #1230: firmware OTA status/reboot routes and persistent A/B boot-slot
-  contract after the host-only OTA engine (#1061).
-- #1232: firmware `GET /api/v1/media/album-art` route for the Now Playing
-  WebUI card.
+- #1230 / #1231: the host-only OTA engine (#1061), status/reboot routes and
+  CRC32 `BootSlotState` contract (#1068), and WebUI A/B OTA panel (#1069) are
+  in place; live activation still needs the WebUI OTA activation
+  prerequisites listed above (U-Boot persistent `BootSlotState` switching,
+  signing, auth, bad-block equivalence).
+- #1232: firmware `GET /api/v1/media/album-art` route is in place in
+  `f4a94db`; live qualification waits on an active media session.
 
 Upstream HEAD note: `catplay-labs/catplay` HEAD is recorded as
 `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
