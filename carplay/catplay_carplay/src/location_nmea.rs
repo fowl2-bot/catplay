@@ -153,6 +153,42 @@ pub fn parse_sentence(line: &str) -> Option<LocationFix> {
     }
 }
 
+/// Returns `true` when `line` is a checksum-valid `GPGGA`/`GNGGA` with fix quality `0` or a
+/// checksum-valid `GPRMC`/`GNRMC` with status `V`. Those sentences carry no fix, so a consumer
+/// holding an earlier fix must clear it instead of letting a stale position survive.
+pub fn sentence_reports_no_fix(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.len() > MAX_SENTENCE_BYTES {
+        return false;
+    }
+    let Some(body) = line.strip_prefix('$') else {
+        return false;
+    };
+    let Some(star) = body.find('*') else {
+        return false;
+    };
+    let (payload, checksum_part) = body.split_at(star);
+    let checksum_hex = &checksum_part[1..];
+    if checksum_hex.len() != 2 || !checksum_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(expected) = u8::from_str_radix(checksum_hex, 16).ok() else {
+        return false;
+    };
+    if payload.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+        return false;
+    }
+    if payload.bytes().fold(0u8, |acc, b| acc ^ b) != expected {
+        return false;
+    }
+    let mut fields = payload.split(',');
+    match fields.next() {
+        Some("GPGGA" | "GNGGA") => fields.nth(5) == Some("0"),
+        Some("GPRMC" | "GNRMC") => fields.nth(1) == Some("V"),
+        _ => false,
+    }
+}
+
 fn parse_gga<'a>(field: &impl Fn(usize) -> Option<&'a str>) -> Option<LocationFix> {
     // Need through altitude (index 9) to treat the sentence as complete.
     if field(9).is_none() {
@@ -562,6 +598,42 @@ mod tests {
             parse_date("290224"),
             Some(UtcDate { year: 2024, month: 2, day: 29 })
         );
+    }
+
+    #[test]
+    fn detects_valid_no_fix_gga_and_void_rmc_without_matching_other_sentences() {
+        let valid_gga = gga("4807.038", "N", "01131.000", "E", "1");
+        let no_fix_gga = gga("4807.038", "N", "01131.000", "E", "0");
+        assert!(!sentence_reports_no_fix(&valid_gga));
+        assert!(sentence_reports_no_fix(&no_fix_gga));
+        assert!(sentence_reports_no_fix(&sentence(
+            "GNGGA,123519,4807.038,N,01131.000,E,0,00,99.9,545.4,M,46.9,M,,"
+        )));
+
+        let active_rmc = sentence("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,020126,003.1,W");
+        let void_rmc = sentence("GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,020126,003.1,W");
+        assert!(!sentence_reports_no_fix(&active_rmc));
+        assert!(sentence_reports_no_fix(&void_rmc));
+        assert!(sentence_reports_no_fix(&sentence("GNRMC,123519,V,,,,,,,020126,,")));
+
+        assert!(!sentence_reports_no_fix(&sentence("GPHDT,090.0,T")));
+        assert!(!sentence_reports_no_fix(&sentence("GPGLL,4807.038,N,01131.000,E,123519,A")));
+
+        // A bad checksum, malformed framing or oversized line never clears the fix.
+        let star = no_fix_gga.find('*').unwrap();
+        let bad_digit = if no_fix_gga.as_bytes()[star + 1] == b'0' { '1' } else { '0' };
+        let wrong_checksum = format!(
+            "{}{}{}",
+            &no_fix_gga[..star + 1],
+            bad_digit,
+            &no_fix_gga[star + 2..]
+        );
+        assert!(!sentence_reports_no_fix(&wrong_checksum));
+        assert!(!sentence_reports_no_fix("not nmea"));
+        assert!(!sentence_reports_no_fix(&format!(
+            "{no_fix_gga}{}",
+            "0".repeat(MAX_SENTENCE_BYTES)
+        )));
     }
 
     #[test]

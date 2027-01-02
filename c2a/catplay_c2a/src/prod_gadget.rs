@@ -401,10 +401,15 @@ impl Reconcilable for ProdGadget {
                     .cfg
                     .mfi
                     .clone()
-                    .filter(|_| crate::now_playing_source::enabled() || crate::now_playing_source::device_time_enabled())
+                    .filter(|_| {
+                        crate::now_playing_source::enabled()
+                            || crate::now_playing_source::device_time_enabled()
+                            || crate::now_playing_source::telemetry_enabled()
+                    })
                     .map(|mfi| {
                         NowPlayingSource::new(mfi, self.cfg.bt_name.clone(), NowPlayingHub::shared())
                             .with_metadata(crate::now_playing_source::enabled())
+                            .with_telemetry(crate::now_playing_source::telemetry_enabled())
                     });
                 let sink_factory = move || factory().with_now_playing(now_playing.clone());
                 let mut rx = CarPlayWirelessGadget::new(
