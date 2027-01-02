@@ -59,6 +59,7 @@ pub mod layout_config;
 pub mod split_screen;
 pub mod status;
 pub mod widget_cards;
+pub mod widget_strip_render;
 pub mod status_export;
 pub mod system_diagnostics;
 
