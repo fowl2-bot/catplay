@@ -23,7 +23,7 @@ use catplay_util::{
 };
 use log::{debug, error, info, warn};
 
-use crate::carplay_client_session::CarPlayClientSession;
+use crate::carplay_client_session::{CarPlayClientSession, LocationSink};
 
 /// CarPlay transmitter (iPhone)
 pub struct CarPlayUsbClientGadget {
@@ -55,7 +55,21 @@ impl CarPlayUsbClientGadget {
         homekit: HomekitStorageRef,
         pinned: bool,
     ) -> GadgetResult<Reconciler<Self>> {
-        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::from_env())?;
+        Self::new_with_location_sink(iphone_instance, bonjour_id, udc, homekit, pinned, None)
+    }
+
+    pub fn new_with_location_sink(
+        iphone_instance: &str,
+        bonjour_id: &str,
+        udc: Option<&str>,
+        homekit: HomekitStorageRef,
+        pinned: bool,
+        location_sink: Option<LocationSink>,
+    ) -> GadgetResult<Reconciler<Self>> {
+        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, move || match location_sink.as_ref() {
+            Some(sink) => CarPlayClientSession::from_env_with_location_sink(sink.clone()),
+            None => CarPlayClientSession::from_env(),
+        })?;
         Ok(Reconciler::new(
             Self {
                 g,

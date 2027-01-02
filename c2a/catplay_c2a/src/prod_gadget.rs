@@ -325,12 +325,15 @@ impl Reconcilable for ProdGadget {
         };
 
         if self.tx.is_none() {
-            let gadget = CarPlayUsbClientGadget::new(
+            let location_sink = crate::now_playing_source::telemetry_enabled()
+                .then(crate::now_playing_source::car_location_sink);
+            let gadget = CarPlayUsbClientGadget::new_with_location_sink(
                 "default",
                 "aa:bb:cc:dd:ee:ff",
                 self.cfg.udc_tx.as_deref(),
                 self.cfg.homekit_tx.clone(),
                 false,
+                location_sink,
             )
             .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
             self.tx.replace(gadget);
