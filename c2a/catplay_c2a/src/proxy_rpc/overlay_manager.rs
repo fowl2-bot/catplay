@@ -1426,7 +1426,6 @@ impl OverlayManager {
             let view = self.render_view(state);
             self.render_policy.request(self.render_epoch, view);
             self.retry_after = Instant::now();
-            self.next_overlay_repeat = deadline_after(Duration::ZERO);
         }
     }
 }
@@ -2296,8 +2295,8 @@ pub(super) mod tests {
             );
         }
 
-        #[test]
-        fn force_keyframe_keeps_pending_overlay_repaint_prompt() {
+        #[tokio::test]
+        async fn force_keyframe_keeps_pending_overlay_repaint_prompt() {
             let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
             let sink = ScreenTransmitProxy::new(Duration::ZERO, car, Default::default(), Notify::new(), Notify::new(), 8);
             let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
@@ -2319,10 +2318,30 @@ pub(super) mod tests {
             overlay.retry_after = Instant::now() + Duration::from_secs(10);
             overlay.force_keyframe();
             assert!(overlay.retry_after <= Instant::now(), "force must bypass retry backoff");
-            assert!(matches!(overlay.next_overlay_repeat, Deadline::Now));
+            assert!(
+                !matches!(overlay.next_overlay_repeat, Deadline::Now),
+                "force must not leave a permanent deadline"
+            );
+            assert!(
+                overlay.sleep().now_or_never().is_none(),
+                "force must not make the overlay immediately ready"
+            );
             assert!(
                 overlay.render_policy.next().is_some(),
                 "forced keyframe keeps the pending overlay repaint scheduled"
+            );
+
+            // Hiding the overlay before the pending repaint is delivered must
+            // not leave any deadline spinning the event loop.
+            overlay.reconcile_overlay_next(false, None).await;
+            assert!(overlay.overlay_current.is_none());
+            assert!(
+                !matches!(overlay.next_overlay_repeat, Deadline::Now),
+                "hiding must not leave a permanent deadline"
+            );
+            assert!(
+                overlay.sleep().now_or_never().is_none(),
+                "hiding before delivery must not make the overlay immediately ready"
             );
         }
     }

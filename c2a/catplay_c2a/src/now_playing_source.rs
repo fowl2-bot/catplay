@@ -997,13 +997,18 @@ mod tests {
         );
         assert_ne!(live_widget_fingerprint_for(&media), media_base);
 
+        let media_before_track = live_widget_fingerprint_for(&media);
         now.apply(&track_update("Synthetic A", Some(7)));
         assert_eq!(
             live_widget_fingerprint_for(&clock),
             clock_base,
             "now-playing metadata must not dirty a clock-only strip"
         );
-        assert_ne!(live_widget_fingerprint_for(&media), media_base);
+        assert_ne!(
+            live_widget_fingerprint_for(&media),
+            media_before_track,
+            "now-playing metadata must dirty a media strip"
+        );
 
         drop(art);
         drop(now);
