@@ -13,7 +13,7 @@
 use crate::split_screen::{SplitMode, SplitRect};
 
 /// Number of supported widget kinds, and so the bound on a strip's widgets.
-pub const MAX_WIDGET_KINDS: usize = 8;
+pub const MAX_WIDGET_KINDS: usize = 9;
 /// Largest number of cards shown on one page.
 pub const MAX_CARDS_PER_PAGE: usize = 5;
 /// Minimum readable card height in a side or left strip.
@@ -37,6 +37,7 @@ pub enum WidgetKind {
     Call,
     Route,
     Battery,
+    Vehicle,
 }
 
 impl WidgetKind {
@@ -49,6 +50,7 @@ impl WidgetKind {
         Self::Call,
         Self::Route,
         Self::Battery,
+        Self::Vehicle,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -61,6 +63,7 @@ impl WidgetKind {
             Self::Call => "call",
             Self::Route => "route",
             Self::Battery => "battery",
+            Self::Vehicle => "vehicle",
         }
     }
 

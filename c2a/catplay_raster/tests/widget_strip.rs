@@ -94,7 +94,7 @@ fn assert_page_valid(pager: &WidgetStripPager, carplay: SplitRect) {
 }
 
 #[test]
-fn all_eight_widgets_paginate_across_modes_and_displays() {
+fn all_nine_widgets_paginate_across_modes_and_displays() {
     for (width, height) in DISPLAYS {
         for mode in [SplitMode::Side, SplitMode::Left, SplitMode::Bottom] {
             let (carplay, strip) = strip_for(mode, width, height);
@@ -115,7 +115,7 @@ fn all_eight_widgets_paginate_across_modes_and_displays() {
             let readable = if width == 800 { 2..=3 } else { 4..=5 };
             assert!(readable.contains(&pager.cards_per_page()), "{mode:?} {width}x{height}");
             assert!(pager.page_count() > 1);
-            assert_eq!(pager.page_count(), 8_usize.div_ceil(pager.cards_per_page()));
+            assert_eq!(pager.page_count(), WidgetKind::ALL.len().div_ceil(pager.cards_per_page()));
 
             let mut seen = Vec::new();
             for page in 0..pager.page_count() {
@@ -142,7 +142,7 @@ fn all_eight_widgets_paginate_across_modes_and_displays() {
 fn exact_rectangles_for_side_and_bottom_paging() {
     let side = WidgetStripPager::new(SplitMode::Side, rect(600, 0, 200, 480), &WidgetKind::ALL);
     assert_eq!(side.cards_per_page(), 2);
-    assert_eq!(side.page_count(), 4);
+    assert_eq!(side.page_count(), 5);
     assert_eq!(
         side.card_rects(),
         &[
@@ -201,6 +201,7 @@ fn rotary_focus_auto_pages_and_wraps() {
         (WidgetKind::Call, 2),
         (WidgetKind::Route, 3),
         (WidgetKind::Battery, 3),
+        (WidgetKind::Vehicle, 4),
         (WidgetKind::Clock, 0),
     ];
     for (kind, page) in forward {
@@ -217,16 +218,18 @@ fn rotary_focus_auto_pages_and_wraps() {
     }
 
     // From the first widget, previous wraps to the last page and widget.
-    assert_eq!(pager.focus_prev(), Some(WidgetKind::Battery));
-    assert_eq!(pager.page(), 3);
-    assert_eq!(pager.focused_index(), Some(7));
+    assert_eq!(pager.focus_prev(), Some(WidgetKind::Vehicle));
+    assert_eq!(pager.page(), 4);
+    assert_eq!(pager.focused_index(), Some(8));
     let focused_rect = pager.focused_rect().expect("focused card is visible");
     assert!(
         pager
             .card_rects()
             .iter()
-            .any(|card| card.kind == WidgetKind::Battery && card.rect == focused_rect)
+            .any(|card| card.kind == WidgetKind::Vehicle && card.rect == focused_rect)
     );
+    assert_eq!(pager.focus_prev(), Some(WidgetKind::Battery));
+    assert_eq!(pager.page(), 3);
     assert_eq!(pager.focus_prev(), Some(WidgetKind::Route));
     assert_eq!(pager.page(), 3);
     assert_eq!(pager.focus_prev(), Some(WidgetKind::Call));
@@ -286,17 +289,17 @@ fn touch_hit_testing_and_page_controls() {
 
     pager.set_page(0);
     pager.prev_page();
-    assert_eq!(pager.page(), 3);
-    assert_eq!(pager.card_rects()[0].kind, WidgetKind::Route);
-    assert_eq!(pager.card_rects()[1].kind, WidgetKind::Battery);
+    assert_eq!(pager.page(), 4);
+    assert_eq!(pager.card_rects().len(), 1);
+    assert_eq!(pager.card_rects()[0].kind, WidgetKind::Vehicle);
     pager.next_page();
     assert_eq!(pager.page(), 0);
 
     // Clamping an out-of-range page keeps focus on that page.
     pager.set_page(99);
-    assert_eq!(pager.page(), 3);
-    assert_eq!(pager.focused(), Some(WidgetKind::Route));
-    assert_eq!(pager.focused_rect(), Some(rect(600, 0, 200, 216)));
+    assert_eq!(pager.page(), 4);
+    assert_eq!(pager.focused(), Some(WidgetKind::Vehicle));
+    assert_eq!(pager.focused_rect(), Some(rect(600, 0, 200, 432)));
 }
 
 #[test]
@@ -429,6 +432,7 @@ fn empty_and_tiny_rects_never_panic() {
         WidgetKind::Call,
         WidgetKind::Route,
         WidgetKind::Battery,
+        WidgetKind::Vehicle,
         WidgetKind::Link,
     ];
     let pager = WidgetStripPager::new(SplitMode::Bottom, rect(0, 360, 800, 120), &input);
@@ -489,5 +493,7 @@ fn widget_kind_strings_round_trip() {
         assert_eq!(WidgetKind::parse(kind.as_str()), Some(kind));
     }
     assert_eq!(WidgetKind::parse("connection"), Some(WidgetKind::Link));
+    assert_eq!(WidgetKind::parse("vehicle"), Some(WidgetKind::Vehicle));
+    assert_eq!(WidgetKind::Vehicle.as_str(), "vehicle");
     assert_eq!(WidgetKind::parse("unknown"), None);
 }

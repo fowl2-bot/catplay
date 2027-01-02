@@ -24,6 +24,7 @@ pub mod rtsp_frame;
 pub mod rtsp_session;
 pub mod rtsp_transport;
 pub mod screen;
+pub mod vehicle_status;
 pub mod video;
 
 pub mod carplay_rx;
