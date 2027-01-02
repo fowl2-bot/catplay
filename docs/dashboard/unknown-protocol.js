@@ -3,7 +3,16 @@
  * bounded response and renders every value through textContent only. When
  * the opt-in raw capture object is present it is shown inside a collapsed
  * details section. No storage, cookies, console logging, writes or HTML
- * sinks. A 403 refusal evicts the panel and retained page-memory snapshot. */
+ * sinks. A 403 refusal evicts the panel and retained page-memory snapshot.
+ *
+ * Upstream contract: catplay-firmware PR #1052 (b64348af) provides the
+ * GET /api/v1/diagnostics/unknown-protocol and /api/v1/diagnostics/bt-metrics
+ * routes (including sampled_at). catplay status_export.rs (PR #1050,
+ * 461f8606) strictly caps unknown-protocol-v1.json at 16 KiB
+ * (MAX_UNKNOWN_PROTOCOL_BYTES): to_bounded_json drops trailing capture
+ * entries while incrementing dropped_entries and setting truncated: true
+ * (or omits capture entirely if it still cannot fit), so the body matches
+ * this dashboard's 16 KiB MAX_RESPONSE read cap below. */
 (function (root) {
   'use strict';
   const { requireOk, responseNow, requireFresh, unavailable, holder, flag, remember, forget } = typeof module !== 'undefined' && module.exports

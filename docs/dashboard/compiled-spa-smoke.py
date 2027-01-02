@@ -731,6 +731,44 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             page.wait_for_function("id => document.getElementById(id+'Message').textContent.startsWith('Stale (last seen')", arg=panel)
             assert page.locator('#'+panel).get_attribute('data-stale')=='true'
             assert page.locator('#'+panel).evaluate("e => e.children.length") > 0
+        # Bluetooth metrics and unknown-protocol diagnostics: absent routes
+        # stay cleared, fresh payloads render their bounded tables (capture
+        # collapsed), and a 503 clears them back to the calm unavailable state.
+        assert page.locator('#btMetrics table').count() == 0
+        assert page.locator('#unknownProtocol table').count() == 0
+        bt_metrics_mode[0] = "fresh"
+        unknown_protocol_mode[0] = "fresh"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/bt-metrics"):
+            page.locator("#reloadBtMetrics").click()
+        page.wait_for_function("() => document.querySelector('#btMetricsMessage')?.textContent.includes('live')")
+        assert page.locator('#btMetrics table').count() == 1
+        assert page.locator('#btMetrics thead th').all_inner_texts() == ['Metric', 'bluez', 'kernel']
+        assert page.locator('#btMetrics tbody tr').first.locator('td').all_inner_texts() == ['Connect attempts', '2', '3']
+        assert 'Time to CarPlay latency' in page.locator('#btMetrics').inner_text()
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/unknown-protocol"):
+            page.locator("#reloadUnknownProtocol").click()
+        page.wait_for_function("() => document.querySelector('#unknownProtocolMessage')?.textContent.includes('live')")
+        unknown_text = page.locator('#unknownProtocol').text_content()
+        assert 'dropped_distinct: 2' in unknown_text and 'total_observations: 7' in unknown_text
+        unknown_rows = page.locator('#unknownProtocol > table tbody tr').all_inner_texts()
+        assert len(unknown_rows) == 1 and all(part in unknown_rows[0] for part in ('iap2', 'message_id', '0x1234', '3')), unknown_rows
+        capture_details = page.locator('#unknownProtocol details')
+        assert capture_details.count() == 1
+        assert not capture_details.evaluate("e => e.open"), "capture details must start collapsed"
+        capture_text = capture_details.text_content()
+        assert 'Opt-in raw capture' in capture_text and 'deadbeef' in capture_text and 'truncated: false' in capture_text
+        bt_metrics_mode[0] = "unavailable"
+        unknown_protocol_mode[0] = "unavailable"
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/bt-metrics") as bt_reply:
+            page.locator("#reloadBtMetrics").click()
+        assert bt_reply.value.status == 503
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/diagnostics/unknown-protocol") as unknown_reply:
+            page.locator("#reloadUnknownProtocol").click()
+        assert unknown_reply.value.status == 503
+        page.wait_for_function("() => document.querySelector('#btMetricsMessage')?.textContent === 'Bluetooth metrics unavailable.'")
+        page.wait_for_function("() => document.querySelector('#unknownProtocolMessage')?.textContent === 'Unknown-protocol diagnostics unavailable.'")
+        assert page.locator('#btMetrics table').count() == 0
+        assert page.locator('#unknownProtocol details, #unknownProtocol table').count() == 0
         def refresh_status(mode: str, healthy: bool):
             status_mode[0] = mode
             # Reset the status label so successive negative cases cannot pass
