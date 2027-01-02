@@ -795,13 +795,15 @@ fn write_plist_value(value: &catplay_plist::Value, out: &mut BoundedCapture, dep
 pub(crate) fn plist_input_contains_sensitive_key(root: catplay_plist::Input<'_>) -> bool {
     match root.decode::<catplay_plist::Value>() {
         Ok(value) => plist_value_contains_sensitive_key(&value, 0),
-        Err(_) => false,
+        // Fail closed: a payload that cannot be inspected must not be captured.
+        Err(_) => true,
     }
 }
 
 fn plist_value_contains_sensitive_key(value: &catplay_plist::Value, depth: u8) -> bool {
     if depth > 8 {
-        return false;
+        // Fail closed: keys below this depth are not inspected.
+        return true;
     }
     match value {
         catplay_plist::Value::Dictionary(map) => map.iter().any(|(key, value)| {
@@ -1237,6 +1239,13 @@ mod tests {
         let safe = b"<dict><key>outer</key><dict><key>mysteryField</key><string>visible</string></dict></dict>";
         let parsed = catplay_plist::Parsed::parse(safe).unwrap();
         assert!(!plist_input_contains_sensitive_key(parsed.root()));
+    }
+
+    #[test]
+    fn uninspectably_deep_plist_is_treated_as_sensitive() {
+        let deep = format!("{}<string>x</string>{}", "<dict><key>a</key>".repeat(10), "</dict>".repeat(10));
+        let parsed = catplay_plist::Parsed::parse(deep.as_bytes()).unwrap();
+        assert!(plist_input_contains_sensitive_key(parsed.root()));
     }
 
     #[test]
