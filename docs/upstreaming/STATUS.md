@@ -2,7 +2,8 @@
 
 Snapshot refreshed 2027-01-02 from Orch issue #1240, based on `main` =
 `988468683e19135777148e67b98831ed22000a0f` and `catplay-firmware`
-`port/v851se-i2c` = `fa612d9c4675b9ad018c3ec701bebb635b7563b3`. Earlier
+`port/v851se-i2c` flashed build = `fa612d9c4675b9ad018c3ec701bebb635b7563b3`
+(hub latest pushed `1c89bc7b`, PR #1076). Earlier
 snapshots: 2027-01-02 (#1233, `main` = `ae179538`), 2027-01-02 (#1217,
 `main` = `78dc3b14`), 2027-01-02 (#1204, `main` = `cbe31c1f`), 2027-01-02
 (#1181, `main` = `aa5f71a1`), 2027-01-01 (#1167, `main` = `a1003f43`),
@@ -24,11 +25,13 @@ boot results recorded below were separately verified before this refresh.
   (#1234, PR #1072), plus PR #1069 (#1231, `094f8d27`) and the earlier
   2027-01-02 status refreshes `d7b07d8f` (#1217, PR #1054) and `17c90fdb`
   (#1204).
-- **Firmware `port/v851se-i2c`:**
-  `fa612d9c4675b9ad018c3ec701bebb635b7563b3`, hub
-  `refs/heads/port/v851se-i2c` (this offline refresh did not push to
-  GitHub). The firmware source work below remains host-verified offline only
-  where not stated; the verified offline `jbit-agent` FIT build at `fa612d9c`
+- **Firmware `port/v851se-i2c`:** flashed build snapshot
+  `fa612d9c4675b9ad018c3ec701bebb635b7563b3`; hub
+  `refs/heads/port/v851se-i2c` has since moved to
+  `1c89bc7bf6f4c2e85095c738ffac3d36bb7459cc` (PR #1076), and this offline
+  refresh did not push to GitHub. The firmware source work below remains
+  host-verified offline only where not stated; the verified offline
+  `jbit-agent` FIT build at `fa612d9c`
   produced `13,087,619` B (12.48 MiB), SHA-256
   `fcf03a27816a03751911f7207666738f16e9c58da9be2303bb18233ea711d875`
   with 3,670/3,670 tasks in 18m 44s, and the `jlap` dongle flash + cold boot
@@ -542,12 +545,15 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub, 2027-01-02) | commit | `ae17953833bc3b159078fb27385ea88f13dfa146` |
-| `refs/heads/main` (previous snapshot, 2027-01-02) | commit | `78dc3b14d5e94db14e1a86fd8d6545e0e3bf82d8` |
+| `refs/heads/main` (hub, 2027-01-02) | commit | `988468683e19135777148e67b98831ed22000a0f` |
+| `refs/heads/main` (previous snapshot, 2027-01-02) | commit | `ae17953833bc3b159078fb27385ea88f13dfa146` |
+| `refs/heads/main` (earlier snapshot, 2027-01-02) | commit | `78dc3b14d5e94db14e1a86fd8d6545e0e3bf82d8` |
 | `refs/heads/main` (earlier snapshot, 2027-01-02) | commit | `cbe31c1fef291e2730b666a678a0fb967ea30a1d` |
 | `refs/heads/main` (earlier snapshot, 2027-01-02) | commit | `aa5f71a1b188dbcec78edf676d74465e361f84a3` |
-| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub, 2027-01-02) | commit | `453b30cacea0def8123396b30f5ef168533fc60b` |
-| `catplay-firmware` `refs/heads/port/v851se-i2c` (previous snapshot, 2027-01-02) | commit | `b64348aff0671fa389746801b0923a47fd87381e` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub latest pushed, PR #1076, 2027-01-02) | commit | `1c89bc7bf6f4c2e85095c738ffac3d36bb7459cc` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (flashed build snapshot, 2027-01-02) | commit | `fa612d9c4675b9ad018c3ec701bebb635b7563b3` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (previous snapshot, 2027-01-02) | commit | `453b30cacea0def8123396b30f5ef168533fc60b` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (earlier snapshot, 2027-01-02) | commit | `b64348aff0671fa389746801b0923a47fd87381e` |
 | `catplay-firmware` `refs/heads/port/v851se-i2c` (earlier snapshot, 2027-01-02) | commit | `ec2553ce383db4bd23a7216470b01969458c5470` |
 | `catplay-firmware` `refs/heads/port/v851se-i2c` (older snapshot, 2027-01-02) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
 | `refs/heads/main` (previous snapshot, 2027-01-01) | commit | `a1003f43850609d61381aae508a8e4cad2d8db2e` |
@@ -586,15 +592,27 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 - v0.40.0 is present locally and is an ancestor of `main`:
   `git merge-base main bcbc40e1` returns `bcbc40e1`.
-- At the 2027-01-02 latest snapshot, `main` (`ae179538`) contains the
-  first-parent commits/merges `857bd708`, `17890655`, `d5f7620a`, `7c95f0a4`,
-  `08ecff4b`, `2b6569b9`, `cb534259` and `ae179538` after `d7b07d8f`;
-  `catplay-firmware` is at `453b30ca` (previously `b64348af` and
-  `ec2553ce`) with verified offline FIT image build at `991fc891`:
-  `13,034,371` B, SHA-256
+- At the 2027-01-02 latest snapshot, `main` (`98846868`) contains the
+  first-parent commits/merges `e1c84494`, `094f8d27`, `950a3b68` and
+  `98846868` after `ae179538`; `catplay-firmware` is at the flashed build
+  snapshot `fa612d9c` (hub latest pushed `1c89bc7b` with PR #1076, after
+  `453b30ca`, `b64348af` and `ec2553ce`) with verified offline FIT image
+  build at `fa612d9c`: `13,087,619` B, SHA-256
+  `fcf03a27816a03751911f7207666738f16e9c58da9be2303bb18233ea711d875`
+  (3,670/3,670 tasks, 18m 44s) and verified `jlap` dongle flash + cold boot
+  (evidence `out-flash-exec-fa612d9c-20270102T095604Z`, dual-pass backup
+  `nand-backup-20270102T095956Z-flash-exec`, `mtd0`/`mtd2` untouched, USB
+  `05ac:12a8`, kernel `7.2.13-c2a`, `/props` 200 (25 switches),
+  `/api/v1/firmware` 200, `/api/v1/media/{now-playing,album-art}` 503 —
+  routes live, no media session yet). At the previous 2027-01-02 snapshot,
+  `main` (`ae179538`) contains the first-parent commits/merges `857bd708`,
+  `17890655`, `d5f7620a`, `7c95f0a4`, `08ecff4b`, `2b6569b9`, `cb534259`
+  and `ae179538` after `d7b07d8f`; `catplay-firmware` was at `453b30ca`
+  (previously `b64348af` and `ec2553ce`) with verified offline FIT image
+  build at `991fc891`: `13,034,371` B, SHA-256
   `51d1a5c00e24618c69175651a66738bf88d84378f0464f13748011294ef17b30`
   (later #1066 commits `772cd7ba`/`453b30ca` postdate that image). At the
-  previous 2027-01-02 snapshot, `main` (`78dc3b14`) contains the first-parent
+  earlier 2027-01-02 snapshot, `main` (`78dc3b14`) contains the first-parent
   commits/merges `eab57f95`, `b1e54b59`, `c2f89ac2`, `563fb3bc`, `f2c259e4`,
   `461f8606`, `849b35d2` and `78dc3b14` after `17c90fdb`. The earlier
   2027-01-02 snapshot
