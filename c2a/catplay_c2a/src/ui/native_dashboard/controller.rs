@@ -220,7 +220,7 @@ pub struct Controller {
     phones: Option<Snapshot>,
     /// Opt-in: offer the layout designer on the idle About page.
     layout_designer: bool,
-    /// Last applied layout. No video path reads it.
+    /// Last applied layout, handed to the live overlay split runtime on Apply.
     layout: SplitConfig,
     /// Where Apply saves the layout. `None` keeps it in memory only.
     layout_config: Option<PathBuf>,

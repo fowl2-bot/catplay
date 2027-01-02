@@ -5,6 +5,7 @@ use crate::{
     idr_gate::{IdrAction, IdrGate, IdrState},
     phone_picker::PhoneBridge,
     proxy_rpc::OverlayPolicyDefault,
+    split_screen::{SplitFallbackReason, SplitRuntimeStatus, SplitScreenRuntime, SplitVideoBackend},
     ui::{
         UiRenderer, UiResult, UiState,
         native_dashboard::{
@@ -21,6 +22,7 @@ use catplay_carplay::{
     screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
     video::EncodedVideoFrame,
 };
+use catplay_fb::split_screen::{LayoutMode, SplitConfig, SplitLayout, SplitMode, WidgetId};
 use catplay_util::{
     Deadline, EventReconciler, EventSleeper, EventToken, deadline, deadline_after, event_select, futures_xordered::FuturesOrdered, mpsc,
 };
@@ -102,6 +104,15 @@ pub struct OverlayManager {
     next_clip: usize,
     playback: Option<Playback>,
     // stream_state: ResourceTransferType,
+
+    // Live split-screen request and capability/fault-guarded effective state.
+    split: SplitScreenRuntime,
+    split_config: SplitConfig,
+    split_effective: SplitMode,
+    split_fallback_reason: Option<SplitFallbackReason>,
+    split_backend: Option<Box<dyn SplitVideoBackend>>,
+    split_faulted: bool,
+    split_logged: SplitRuntimeStatus,
 }
 
 impl OverlayManager {
@@ -147,6 +158,13 @@ impl OverlayManager {
             lazy_screen: None,
             display_ownership: DisplayOwnership::default(),
             mirror_bridge: None,
+            split: SplitScreenRuntime::new(SplitConfig::default(), width, height),
+            split_config: SplitConfig::default(),
+            split_effective: SplitMode::Off,
+            split_fallback_reason: None,
+            split_backend: None,
+            split_faulted: false,
+            split_logged: SplitRuntimeStatus::default(),
         }
     }
 
@@ -295,6 +313,149 @@ impl OverlayManager {
 
     pub fn set_dashboard(&mut self, dashboard: Option<Controller>) {
         self.dashboard = dashboard;
+    }
+
+    /// Request a live split layout. Updates the in-memory runtime immediately;
+    /// without a live backend for the requested mode the effective mode stays
+    /// fullscreen passthrough and a fallback reason is recorded.
+    pub fn set_split_config(&mut self, config: SplitConfig) {
+        let _ = self.split.set_config(config, |_, _, _| {});
+        self.split_config = config;
+        self.reconcile_split_state();
+    }
+
+    /// Switch split mode programmatically, keeping the current widgets/strip.
+    pub fn set_split_mode(&mut self, mode: SplitMode) {
+        let mut config = self.split_config;
+        config.mode = mode;
+        if mode == SplitMode::Off {
+            config.strip = None;
+        } else if config.widgets.as_slice().is_empty() {
+            config.widgets = WidgetId::ALL.into_iter().collect();
+        }
+        self.set_split_config(config);
+    }
+
+    /// Attach or detach the live split-screen video backend.
+    pub fn set_split_backend(&mut self, backend: Option<Box<dyn SplitVideoBackend>>) {
+        self.split_backend = backend;
+        self.reconcile_split_state();
+    }
+
+    /// Record a runtime backend fault; any split falls back to fullscreen.
+    pub fn report_split_fault(&mut self) {
+        self.split_faulted = true;
+        self.reconcile_split_state();
+    }
+
+    /// Clear a previously reported split fault and re-evaluate capabilities.
+    pub fn clear_split_fault(&mut self) {
+        self.split_faulted = false;
+        self.reconcile_split_state();
+    }
+
+    pub fn split_status(&self) -> SplitRuntimeStatus {
+        SplitRuntimeStatus {
+            requested_mode: self.split_config.mode,
+            effective_mode: self.split_effective,
+            fallback_reason: self.split_fallback_reason,
+        }
+    }
+
+    pub fn requested_mode(&self) -> SplitMode {
+        self.split_config.mode
+    }
+
+    pub fn effective_mode(&self) -> SplitMode {
+        self.split_effective
+    }
+
+    pub fn fallback_reason(&self) -> Option<SplitFallbackReason> {
+        self.split_fallback_reason
+    }
+
+    pub fn split_layout(&self) -> &SplitLayout {
+        self.split.layout()
+    }
+
+    fn reconcile_split_state(&mut self) {
+        let requested = self.split_config.mode;
+        if requested == SplitMode::Off {
+            self.split_faulted = false;
+            let _ = self.split.clear_fault(|_, _, _| {});
+            self.split_effective = SplitMode::Off;
+            self.split_fallback_reason = None;
+            self.log_split_transition();
+            return;
+        }
+
+        let missing = match requested {
+            SplitMode::Bottom => SplitFallbackReason::NoCompatibleBottomStripBackend,
+            _ => SplitFallbackReason::NoDecoderCompositor,
+        };
+        let mut reason = if self.split_faulted {
+            Some(SplitFallbackReason::BackendFault)
+        } else {
+            match self.split_backend.as_deref() {
+                None => Some(missing),
+                Some(backend) if !backend.healthy() => Some(SplitFallbackReason::BackendFault),
+                Some(backend) => {
+                    let caps = backend.capabilities();
+                    let supported = match requested {
+                        SplitMode::Side | SplitMode::Left => caps.nv12_compositor,
+                        SplitMode::Bottom => caps.nv12_compositor || caps.bottom_strip_splice,
+                        SplitMode::Off => true,
+                    };
+                    (!supported).then_some(missing)
+                }
+            }
+        };
+        if reason.is_none() && SplitLayout::compute(&self.split_config, self.width, self.height).mode() == LayoutMode::Fullscreen {
+            reason = Some(SplitFallbackReason::LayoutFullscreen);
+        }
+        if reason.is_some() {
+            let _ = self.split.report_fault(|_, _, _| {});
+            self.split_effective = SplitMode::Off;
+        } else {
+            let _ = self.split.clear_fault(|_, _, _| {});
+            self.split_effective = requested;
+        }
+        self.split_fallback_reason = reason;
+        self.log_split_transition();
+    }
+
+    fn log_split_transition(&mut self) {
+        let status = self.split_status();
+        if self.split_logged == status {
+            return;
+        }
+        self.split_logged = status;
+        match (status.effective_mode, status.fallback_reason) {
+            (SplitMode::Off, Some(reason)) => warn!(
+                "event=split_mode_fallback requested={} effective={} fallback_reason={}",
+                status.requested_mode.as_str(),
+                status.effective_mode.as_str(),
+                reason.as_str()
+            ),
+            _ => info!(
+                "event=split_mode_transition requested={} effective={} fallback_reason={}",
+                status.requested_mode.as_str(),
+                status.effective_mode.as_str(),
+                status
+                    .fallback_reason
+                    .map_or("none", SplitFallbackReason::as_str)
+            ),
+        }
+    }
+
+    fn sync_dashboard_layout(&mut self) {
+        let applied = self
+            .dashboard
+            .as_mut()
+            .and_then(Controller::take_applied_layout);
+        if let Some(config) = applied {
+            self.set_split_config(config);
+        }
     }
 
     /// The next reconcile repaints the current screen. Nothing else changes: the
@@ -511,14 +672,23 @@ impl OverlayManager {
                     self.render_policy.hide(self.render_epoch);
                 }
             }
-            Some(UiState::NativeDashboard(_) | UiState::NativePhones(_))
+            Some(UiState::NativeDashboard(_) | UiState::NativePhones(_) | UiState::NativeLayoutDesigner(_))
                 if matches!(self.policy.overlay(), Some(UiState::WaitingForConnection)) =>
             {
-                if dashboard.input(uuid, report, timestamp, Instant::now()) {
+                let (open_pairing, preview, applied) = {
+                    let now = Instant::now();
+                    let open_pairing = dashboard.input(uuid, report, timestamp, now);
+                    let preview = dashboard.take_preview();
+                    let applied = dashboard.take_applied_layout();
+                    (open_pairing, preview, applied)
+                };
+                if open_pairing {
                     self.policy.open_kernel_pairing();
                 }
-                let preview = dashboard.take_preview();
                 self.forward_phone_action();
+                if let Some(config) = applied {
+                    self.set_split_config(config);
+                }
                 if preview {
                     self.start_preview();
                 }
@@ -909,6 +1079,7 @@ impl OverlayManager {
     }
 
     async fn reconcile_overlay_next(&mut self, owns_screen: bool, phone_state: Option<PhoneState>) {
+        self.sync_dashboard_layout();
         self.policy.set_peer_state(self.peer_state());
         let _ = self.policy.reconcile().await;
         let mut next = if owns_screen && self.lazy_screen.is_some() {
@@ -1109,6 +1280,9 @@ impl OverlayManager {
     }
 
     pub async fn reconcile(&mut self, owns_screen: bool, phone_state: Option<PhoneState>) {
+        if self.split_config.mode != SplitMode::Off {
+            self.reconcile_split_state();
+        }
         if !self.normal_screen_allowed() {
             self.poll_mirror();
             // Reservation invalidates the normal epoch and removes its sink.
@@ -1564,6 +1738,296 @@ pub(super) mod tests {
         arm(&mut overlay);
         overlay.set_iphone_peer(None);
         assert!(overlay.pairing_setup.is_some());
+    }
+
+    mod split_switching {
+        use super::*;
+        use crate::split_screen::{SplitBackendCapabilities, SplitFallbackReason, SplitVideoBackend};
+        use crate::ui::native_dashboard::{controller::Controller, designer::BUTTONS, layout::ROWS, presentation::DETAIL};
+        use catplay_carplay::msg::Display;
+        use catplay_fb::split_screen::{LayoutMode, SplitConfig, SplitMode};
+
+        struct MockBackend {
+            capabilities: SplitBackendCapabilities,
+            healthy: bool,
+        }
+
+        impl MockBackend {
+            fn compositor() -> Self {
+                Self {
+                    capabilities: SplitBackendCapabilities {
+                        nv12_compositor: true,
+                        bottom_strip_splice: false,
+                    },
+                    healthy: true,
+                }
+            }
+
+            fn bottom_splice() -> Self {
+                Self {
+                    capabilities: SplitBackendCapabilities {
+                        nv12_compositor: false,
+                        bottom_strip_splice: true,
+                    },
+                    healthy: true,
+                }
+            }
+
+            fn unhealthy() -> Self {
+                Self {
+                    capabilities: SplitBackendCapabilities {
+                        nv12_compositor: true,
+                        bottom_strip_splice: true,
+                    },
+                    healthy: false,
+                }
+            }
+        }
+
+        impl SplitVideoBackend for MockBackend {
+            fn capabilities(&self) -> SplitBackendCapabilities {
+                self.capabilities
+            }
+
+            fn healthy(&self) -> bool {
+                self.healthy
+            }
+        }
+
+        fn present_dashboard(overlay: &mut OverlayManager, t: &mut Instant) {
+            *t += Duration::from_millis(5);
+            let now = *t;
+            if let Some(view) = overlay.dashboard.as_ref().unwrap().designer_view() {
+                let dashboard = overlay.dashboard.as_mut().unwrap();
+                dashboard.designer_presented(&view, now);
+                overlay.overlay_current = Some(UiState::NativeLayoutDesigner(view));
+            } else if let Some(view) = overlay.dashboard.as_ref().unwrap().view() {
+                let dashboard = overlay.dashboard.as_mut().unwrap();
+                dashboard.presented(view, now);
+                overlay.overlay_current = Some(UiState::NativeDashboard(view));
+            }
+            *t += Duration::from_millis(5);
+        }
+
+        fn tap(overlay: &mut OverlayManager, t: &mut Instant, rect: crate::ui::native_dashboard::layout::Rect) {
+            let x = ((u32::from(rect.x + rect.w / 2) * 800) / 1000) as u16;
+            let y = ((u32::from(rect.y + rect.h / 2) * 480) / 1000) as u16;
+            for down in [false, true, false] {
+                *t += Duration::from_millis(1);
+                let report = catplay_hid::TouchScreenSingleReport::new(down, x, y).to_bytes();
+                assert!(overlay.on_dashboard_hid("dev", &report, Some(*t), true));
+            }
+        }
+
+        fn designer_rig() -> (OverlayManager, Instant) {
+            let display = Display {
+                uuid: "main".into(),
+                width_pixels: 800,
+                height_pixels: 480,
+                ..Default::default()
+            };
+            let descriptor: Vec<u8> = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+            let device = HidDevice {
+                uuid: "dev".into(),
+                display_uuid: "main".into(),
+                hid_descriptor: descriptor.into(),
+                ..Default::default()
+            };
+            let mut controller = Controller::negotiate(&display, &[device]).unwrap();
+            controller.enable_layout_designer();
+            controller.activate();
+            let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
+            let sink = ScreenTransmitProxy::new(Duration::ZERO, car, Default::default(), Notify::new(), Notify::new(), 8);
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_car_peer(TeardownGuard::new(sink, || {}));
+            overlay.set_dashboard(Some(controller));
+            let mut t = Instant::now() - Duration::from_millis(500);
+            present_dashboard(&mut overlay, &mut t);
+            (overlay, t)
+        }
+
+        fn open_and_apply(overlay: &mut OverlayManager, t: &mut Instant, preset_button: usize) {
+            tap(overlay, t, DETAIL[2]);
+            present_dashboard(overlay, t);
+            assert!(
+                overlay
+                    .dashboard
+                    .as_ref()
+                    .unwrap()
+                    .designer_view()
+                    .is_some()
+            );
+            tap(overlay, t, BUTTONS[preset_button].0);
+            present_dashboard(overlay, t);
+            tap(overlay, t, BUTTONS[9].0);
+        }
+
+        #[test]
+        fn layout_designer_apply_updates_requested_mode_immediately() {
+            let (mut overlay, mut t) = designer_rig();
+            assert_eq!(overlay.split_status().requested_mode, SplitMode::Off);
+
+            tap(&mut overlay, &mut t, ROWS[2]);
+            present_dashboard(&mut overlay, &mut t);
+            open_and_apply(&mut overlay, &mut t, 1);
+
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Side);
+            // No live decoder/compositor is attached in production tests.
+            assert_eq!(status.effective_mode, SplitMode::Off);
+            assert_eq!(status.fallback_reason, Some(SplitFallbackReason::NoDecoderCompositor));
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+            // Single-use handoff was consumed by the live runtime.
+            assert_eq!(overlay.dashboard.as_mut().unwrap().take_applied_layout(), None);
+        }
+
+        #[test]
+        fn layout_designer_apply_fullscreen_split_round_trip() {
+            let (mut overlay, mut t) = designer_rig();
+            tap(&mut overlay, &mut t, ROWS[2]);
+            present_dashboard(&mut overlay, &mut t);
+
+            open_and_apply(&mut overlay, &mut t, 1);
+            assert_eq!(overlay.requested_mode(), SplitMode::Side);
+            assert_eq!(overlay.effective_mode(), SplitMode::Off);
+            assert_eq!(overlay.fallback_reason(), Some(SplitFallbackReason::NoDecoderCompositor));
+
+            present_dashboard(&mut overlay, &mut t);
+            open_and_apply(&mut overlay, &mut t, 3);
+            assert_eq!(overlay.requested_mode(), SplitMode::Bottom);
+            assert_eq!(overlay.effective_mode(), SplitMode::Off);
+            assert_eq!(overlay.fallback_reason(), Some(SplitFallbackReason::NoCompatibleBottomStripBackend));
+
+            present_dashboard(&mut overlay, &mut t);
+            open_and_apply(&mut overlay, &mut t, 0);
+            assert_eq!(overlay.split_status().requested_mode, SplitMode::Off);
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(overlay.split_status().fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+            assert_eq!(
+                overlay.split_layout().fullscreen_reason(),
+                Some(catplay_fb::split_screen::FullscreenReason::Disabled)
+            );
+        }
+
+        #[tokio::test]
+        async fn layout_designer_split_without_backend_still_passes_iphone_frames() {
+            let mut p = Passthrough::new();
+            p.overlay
+                .set_split_config(SplitConfig::parse("side", "clock,audio"));
+            assert_eq!(p.overlay.requested_mode(), SplitMode::Side);
+            assert_eq!(p.overlay.effective_mode(), SplitMode::Off);
+            assert_eq!(p.overlay.fallback_reason(), Some(SplitFallbackReason::NoDecoderCompositor));
+
+            p.frame(true).await;
+            p.frame(false).await;
+            assert_eq!(p.car_frames(), 2);
+        }
+
+        #[test]
+        fn layout_designer_split_round_trip_without_backend_keeps_fullscreen_passthrough() {
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+
+            for (mode, expected) in [
+                (SplitMode::Side, SplitFallbackReason::NoDecoderCompositor),
+                (SplitMode::Left, SplitFallbackReason::NoDecoderCompositor),
+                (SplitMode::Bottom, SplitFallbackReason::NoCompatibleBottomStripBackend),
+            ] {
+                overlay.set_split_mode(mode);
+                let status = overlay.split_status();
+                assert_eq!(status.requested_mode, mode);
+                assert_eq!(status.effective_mode, SplitMode::Off);
+                assert_eq!(status.fallback_reason, Some(expected));
+                assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+            }
+
+            overlay.set_split_mode(SplitMode::Off);
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Off);
+            assert_eq!(status.effective_mode, SplitMode::Off);
+            assert_eq!(status.fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+            assert_eq!(
+                overlay.split_layout().fullscreen_reason(),
+                Some(catplay_fb::split_screen::FullscreenReason::Disabled)
+            );
+        }
+
+        #[test]
+        fn layout_designer_split_round_trip_with_mock_compositor() {
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+
+            overlay.set_split_config(SplitConfig::parse("side", "clock,audio"));
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Side);
+            assert_eq!(status.effective_mode, SplitMode::Side);
+            assert_eq!(status.fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::SideWidgets);
+
+            overlay.set_split_config(SplitConfig::parse("bottom", "clock"));
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Bottom);
+            assert_eq!(status.effective_mode, SplitMode::Bottom);
+            assert_eq!(status.fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::BottomWidgets);
+
+            // A fault falls back immediately without clearing the request.
+            overlay.report_split_fault();
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Bottom);
+            assert_eq!(status.effective_mode, SplitMode::Off);
+            assert_eq!(status.fallback_reason, Some(SplitFallbackReason::BackendFault));
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+
+            overlay.clear_split_fault();
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Bottom);
+            assert_eq!(overlay.split_status().fallback_reason, None);
+
+            // Detaching the backend also falls back; reattaching restores it.
+            overlay.set_split_backend(None);
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(
+                overlay.split_status().fallback_reason,
+                Some(SplitFallbackReason::NoCompatibleBottomStripBackend)
+            );
+            overlay.set_split_backend(Some(Box::new(MockBackend::unhealthy())));
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(overlay.split_status().fallback_reason, Some(SplitFallbackReason::BackendFault));
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Bottom);
+
+            overlay.set_split_config(SplitConfig::default());
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Off);
+            assert_eq!(status.effective_mode, SplitMode::Off);
+            assert_eq!(status.fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+        }
+
+        #[test]
+        fn bottom_strip_splice_backend_supports_only_bottom_mode() {
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(MockBackend::bottom_splice())));
+
+            overlay.set_split_config(SplitConfig::parse("side", "clock"));
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(
+                overlay.split_status().fallback_reason,
+                Some(SplitFallbackReason::NoDecoderCompositor)
+            );
+
+            overlay.set_split_config(SplitConfig::parse("bottom", "clock"));
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Bottom);
+            assert_eq!(overlay.split_status().fallback_reason, None);
+
+            overlay.set_split_config(SplitConfig::parse("left", "clock"));
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(
+                overlay.split_status().fallback_reason,
+                Some(SplitFallbackReason::NoDecoderCompositor)
+            );
+        }
     }
 
     #[test]

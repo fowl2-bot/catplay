@@ -10,11 +10,66 @@
 //! split_strip = 200                   # optional strip thickness in pixels
 //! ```
 //!
-//! The live CarPlay proxy does not use this yet. It forwards the iPhone's video
-//! unmodified, so negotiating a smaller viewport is only correct once the same
-//! pipeline composites that video with the widget strip.
+//! The live CarPlay proxy still forwards the iPhone's video unmodified. The
+//! overlay tracks the requested and effective split modes, and only reports a
+//! split mode as effective when a live backend for it is attached and healthy;
+//! otherwise it keeps fullscreen passthrough active.
 
-use catplay_fb::split_screen::{SplitConfig, SplitLayout, SplitScreen, Touch};
+use catplay_fb::split_screen::{SplitConfig, SplitLayout, SplitMode, SplitScreen, Touch};
+
+/// Why a requested split mode is not effective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitFallbackReason {
+    /// No live NV12 decoder/compositor is attached for a side/left split.
+    NoDecoderCompositor,
+    /// No NV12 compositor or compatible bottom-strip bitstream backend is attached.
+    NoCompatibleBottomStripBackend,
+    /// The attached backend reported a fault.
+    BackendFault,
+    /// The requested layout does not fit the display or has no widgets.
+    LayoutFullscreen,
+}
+
+impl SplitFallbackReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoDecoderCompositor => "no_decoder_compositor",
+            Self::NoCompatibleBottomStripBackend => "no_compatible_bottom_strip_backend",
+            Self::BackendFault => "backend_fault",
+            Self::LayoutFullscreen => "layout_fullscreen",
+        }
+    }
+}
+
+/// Capabilities of an attached live split-screen backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SplitBackendCapabilities {
+    /// Can decode and compose an NV12 split frame for any mode.
+    pub nv12_compositor: bool,
+    /// Can splice a bottom widget strip onto a compatible H.264 stream.
+    pub bottom_strip_splice: bool,
+}
+
+/// A live split-screen video backend.
+///
+/// No production backend is attached by default. Without one, every split mode
+/// falls back to raw fullscreen passthrough.
+pub trait SplitVideoBackend: Send {
+    fn capabilities(&self) -> SplitBackendCapabilities;
+
+    /// False when the backend currently cannot present split output.
+    fn healthy(&self) -> bool {
+        true
+    }
+}
+
+/// The active requested and effective split mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SplitRuntimeStatus {
+    pub requested_mode: SplitMode,
+    pub effective_mode: SplitMode,
+    pub fallback_reason: Option<SplitFallbackReason>,
+}
 
 /// Read the raw `[split_screen]` table, see [`crate::AppConfig::split_screen`].
 pub fn config_from(table: Option<&toml::Value>) -> SplitConfig {
