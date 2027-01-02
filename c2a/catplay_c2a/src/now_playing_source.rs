@@ -17,7 +17,7 @@
 
 use std::{
     sync::{Arc, LazyLock, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use catplay_csm::msg::{
@@ -74,6 +74,68 @@ pub fn album_art_snapshot() -> Option<AlbumArtSnapshot> {
     AlbumArtHub::shared().snapshot()
 }
 
+/// Build the native widget card context from the live in-memory stores.
+///
+/// Album artwork is read directly from the current session's
+/// [`AlbumArtHub`]/`AlbumArtStore` snapshot via [`WidgetCardContext::with_album_art`];
+/// raw bytes and track metadata are never logged or persisted.
+pub fn live_widget_card_context() -> crate::widget_cards::WidgetCardContext {
+    use crate::widget_cards::WidgetCardContext;
+
+    let mut context = WidgetCardContext::new()
+        .with_now_playing(now_playing_snapshot())
+        .with_route(route_guidance_snapshot())
+        .with_power(power_status_snapshot())
+        .with_comms(comms_status_snapshot());
+    if let Some(device_time) = device_time_snapshot() {
+        context = context.with_device_time(device_time);
+    }
+    if let Some(album_art) = AlbumArtHub::shared().snapshot() {
+        context = context.with_album_art(album_art);
+    }
+    context
+}
+
+/// Lightweight change fingerprint of the live widget inputs.
+///
+/// Covers now-playing metadata/status/progress bucket, album-art generation,
+/// transfer id and byte length, the clock minute, power fields and route/comms
+/// updates. It performs no heap allocations and never hashes raw artwork bytes,
+/// so the render loop can poll it cheaply for dirty checks.
+pub fn live_widget_fingerprint() -> u64 {
+    let mut fp = LiveFingerprint::new();
+    fp.mix(NowPlayingHub::shared().fingerprint());
+    fp.mix(AlbumArtHub::shared().fingerprint());
+    fp.mix(DeviceTimeHub::shared().fingerprint());
+    fp.mix(TelemetryHub::shared().power_fingerprint());
+    fp.mix(TelemetryHub::shared().comms_fingerprint());
+    fp.mix(TelemetryHub::shared().route_fingerprint());
+    fp.finish()
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+#[derive(Clone, Copy)]
+struct LiveFingerprint(u64);
+
+impl LiveFingerprint {
+    const fn new() -> Self {
+        Self(FNV_OFFSET)
+    }
+
+    fn mix(&mut self, value: u64) {
+        for byte in value.to_le_bytes() {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 /// The paired phone's clock, or `None` until the current session has sent one.
 pub fn device_time_snapshot() -> Option<DeviceTimeSnapshot> {
     DeviceTimeHub::shared().snapshot()
@@ -121,6 +183,23 @@ impl DeviceTimeHub {
     fn snapshot(&self) -> Option<DeviceTimeSnapshot> {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         current.as_ref().and_then(DeviceTimeReader::snapshot)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(snapshot) = current.as_ref().and_then(DeviceTimeReader::snapshot) else {
+            return 0;
+        };
+        let local = snapshot.local();
+        let seconds = local
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let mut fp = LiveFingerprint::new();
+        fp.mix(1);
+        fp.mix(seconds / 60);
+        fp.mix((i64::from(snapshot.time_zone_offset_minutes)) as u64);
+        fp.mix((i64::from(snapshot.daylight_savings_offset_minutes)) as u64);
+        fp.finish()
     }
 }
 
@@ -209,6 +288,30 @@ impl TelemetryHub {
             .map(RouteGuidanceReader::snapshot)
             .unwrap_or_default()
     }
+
+    fn power_fingerprint(&self) -> u64 {
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers
+            .power
+            .as_ref()
+            .map_or_else(|| PowerStatusSnapshot::default().fingerprint(), PowerStatusReader::fingerprint)
+    }
+
+    fn comms_fingerprint(&self) -> u64 {
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers
+            .comms
+            .as_ref()
+            .map_or_else(|| CommsStatusSnapshot::default().fingerprint(), CommsStatusReader::fingerprint)
+    }
+
+    fn route_fingerprint(&self) -> u64 {
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers
+            .route
+            .as_ref()
+            .map_or_else(|| RouteGuidanceSnapshot::default().fingerprint(), RouteGuidanceReader::fingerprint)
+    }
 }
 
 /// Points readers at the newest producer. Empty until one exists.
@@ -234,6 +337,13 @@ impl NowPlayingHub {
             .map(NowPlayingReader::snapshot)
             .unwrap_or_default()
     }
+
+    fn fingerprint(&self) -> u64 {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current
+            .as_ref()
+            .map_or_else(|| NowPlayingSnapshot::default().fingerprint(), NowPlayingReader::fingerprint)
+    }
 }
 
 /// Points readers at the newest session's album artwork store. Empty until one exists.
@@ -255,6 +365,11 @@ impl AlbumArtHub {
     pub(crate) fn snapshot(&self) -> Option<AlbumArtSnapshot> {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         current.as_ref().and_then(AlbumArtReader::snapshot)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.as_ref().map_or(0, AlbumArtReader::fingerprint)
     }
 }
 
@@ -548,6 +663,8 @@ mod tests {
 
     use super::*;
 
+    static LIVE_WIDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn no_clock() -> ClockSink {
         ClockSink {
             store: DeviceTimeStore::new(),
@@ -732,6 +849,88 @@ mod tests {
         drop(events);
         task.await.unwrap();
         assert!(hub.snapshot().is_none());
+    }
+
+    #[test]
+    fn live_widget_card_context_carries_album_art_hub_snapshot() {
+        let _guard = LIVE_WIDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let store = AlbumArtStore::new();
+        let generation = store.begin_track(Some(7));
+        let bytes = crate::widget_album_art::test_support::synthetic_png(16, 16);
+        store
+            .accept_artwork(7, generation, &bytes)
+            .expect("synthetic artwork accepted");
+        AlbumArtHub::shared().attach(store.reader());
+
+        let context = live_widget_card_context();
+        let art = context
+            .album_art
+            .as_ref()
+            .expect("live hub artwork reaches card context");
+        assert_eq!(art.transfer_id(), 7);
+        assert_eq!(art.bytes().len(), bytes.len());
+
+        drop(store);
+        assert!(live_widget_card_context().album_art.is_none());
+    }
+
+    #[test]
+    fn live_widget_fingerprint_tracks_artwork_generation_and_now_playing() {
+        let _guard = LIVE_WIDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let art = AlbumArtStore::new();
+        let now = NowPlayingStore::new();
+        AlbumArtHub::shared().attach(art.reader());
+        NowPlayingHub::shared().attach(now.reader());
+
+        let base = live_widget_fingerprint();
+        now.apply(&track_update("Synthetic A", Some(7)));
+        let track = live_widget_fingerprint();
+        assert_ne!(track, base, "now-playing metadata change must change the fingerprint");
+
+        let generation = art.begin_track(Some(7));
+        let began = live_widget_fingerprint();
+        assert_ne!(began, track, "new artwork generation must change the fingerprint");
+
+        let bytes = crate::widget_album_art::test_support::synthetic_png(16, 16);
+        art.accept_artwork(7, generation, &bytes)
+            .expect("synthetic artwork accepted");
+        let artwork = live_widget_fingerprint();
+        assert_ne!(artwork, began, "accepted artwork must change the fingerprint");
+
+        now.apply(&track_update("Synthetic B", Some(7)));
+        let next_track = live_widget_fingerprint();
+        assert_ne!(next_track, artwork, "new track metadata must change the fingerprint");
+
+        let playback = |elapsed| NowPlayingUpdate {
+            media_item_attributes: None,
+            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
+                playback_status: Some(PlaybackStatus::Playing),
+                playback_elapsed_time_in_milliseconds: Some(elapsed),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        now.apply(&playback(1_000));
+        let first_bucket = live_widget_fingerprint();
+        now.apply(&playback(1_800));
+        assert_eq!(
+            live_widget_fingerprint(),
+            first_bucket,
+            "progress within the same one-second bucket keeps the same fingerprint"
+        );
+        now.apply(&playback(2_100));
+        assert_ne!(
+            live_widget_fingerprint(),
+            first_bucket,
+            "progress entering a new bucket must change the fingerprint"
+        );
+
+        drop(art);
+        drop(now);
     }
 
     #[tokio::test]

@@ -51,8 +51,8 @@ pub use catplay_carplay::power_status;
 pub use catplay_carplay::route_guidance;
 pub use catplay_carplay::unknown_protocol;
 pub use now_playing_source::{
-    album_art_snapshot, comms_status_snapshot, device_time_snapshot, location_snapshot, now_playing_snapshot, power_status_snapshot,
-    route_guidance_snapshot,
+    album_art_snapshot, comms_status_snapshot, device_time_snapshot, live_widget_card_context, live_widget_fingerprint, location_snapshot,
+    now_playing_snapshot, power_status_snapshot, route_guidance_snapshot,
 };
 pub mod layout_config;
 pub mod proxy_rpc;

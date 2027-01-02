@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use catplay_csm::msg::{NowPlayingUpdate, PlaybackStatus};
 use serde::Serialize;
 
+use crate::fingerprint::Fingerprint;
+
 pub const SCHEMA_VERSION: u8 = 1;
 /// Upper bound of each text field, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 256;
@@ -86,6 +88,28 @@ impl NowPlayingSnapshot {
     /// Unix time in milliseconds at which `elapsed_ms` was last observed.
     pub fn sampled_at(&self) -> Option<u64> {
         self.sampled_at
+    }
+
+    /// Lightweight change fingerprint covering metadata, playback status and a
+    /// one-second progress bucket. Allocates nothing and includes no raw bytes.
+    pub fn fingerprint(&self) -> u64 {
+        let mut fp = Fingerprint::new();
+        fp.opt_str(self.title());
+        fp.opt_str(self.artist());
+        fp.opt_str(self.album());
+        fp.u8(match self.playback_state {
+            PlaybackState::Playing => 0,
+            PlaybackState::Paused => 1,
+            PlaybackState::Stopped => 2,
+            PlaybackState::Unknown => 3,
+        });
+        let elapsed = match (self.elapsed_ms, self.duration_ms) {
+            (Some(elapsed), Some(duration)) => Some(elapsed.min(duration)),
+            (elapsed, _) => elapsed,
+        };
+        fp.option(self.duration_ms, |fp, value| fp.u32(value));
+        fp.option(elapsed.map(|value| value / 1000), |fp, value| fp.u32(value));
+        fp.finish()
     }
 
     /// The `schema_version: 1` document. Unknown values are explicit `null`s.
@@ -268,6 +292,13 @@ pub struct NowPlayingReader {
 impl NowPlayingReader {
     pub fn snapshot(&self) -> NowPlayingSnapshot {
         lock(&self.state).snapshot(Instant::now())
+    }
+
+    /// Allocation-free change fingerprint; expires stale metadata first.
+    pub fn fingerprint(&self) -> u64 {
+        let mut state = lock(&self.state);
+        state.expire(Instant::now());
+        state.snapshot.fingerprint()
     }
 }
 

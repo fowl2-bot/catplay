@@ -6,14 +6,19 @@ use std::{
 use bytes::BytesMut;
 use catplay_cache::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
 use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts};
+use catplay_fb::split_screen::{SplitConfig, SplitLayout, SplitMode, WidgetId};
 use catplay_fb::{
     AnnexBError, Canvas, DashboardH264Encoder, EncodeOptions, Frame, H264Encoder, H264EncoderBackend, H264FrameBufferError, RenderError,
     Renderer, RgbFormat, demux_annexb_packet, split_annexb_nals,
 };
+use catplay_raster::widget_strip::{WidgetKind, WidgetStripPager};
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
 
 use crate::ui::{UiState, native_dashboard::theme::Theme};
+use crate::widget_album_art::WidgetAlbumArtCache;
+use crate::widget_cards::{WidgetCardContext, format_pager_page};
+use crate::widget_strip_render::render_widget_strip_with_cache;
 
 pub struct UiRenderer {
     width: i32,
@@ -26,6 +31,12 @@ pub struct UiRenderer {
     last_state: UiState,
     theme: Theme,
     persist_dir: Option<PathBuf>,
+    /// Persistent render-session cache: unchanged widget album art decodes once.
+    widget_album_art_cache: WidgetAlbumArtCache,
+    /// Effective split-screen widget strip, when the split render path is active.
+    split_widget_config: Option<SplitConfig>,
+    /// Fingerprint of the live widget content last painted, for strip dirty checks.
+    last_widget_fingerprint: Option<u64>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -61,7 +72,26 @@ impl UiRenderer {
             theme: Theme::default(),
             headers: BytesMut::new(),
             persist_dir,
+            widget_album_art_cache: WidgetAlbumArtCache::new(),
+            split_widget_config: None,
+            last_widget_fingerprint: None,
         })
+    }
+
+    /// Configure the active split-screen widget strip. `None` or an `Off` mode
+    /// disables strip drawing. A changed configuration repaints the next frame.
+    pub fn set_split_widget_config(&mut self, config: Option<SplitConfig>) {
+        let normalized = config.filter(|config| config.mode != SplitMode::Off && !config.widgets.as_slice().is_empty());
+        if self.split_widget_config != normalized {
+            self.split_widget_config = normalized;
+            self.last_state = UiState::Hidden;
+            self.last_widget_fingerprint = None;
+        }
+    }
+
+    /// Number of album-art decode attempts made by this renderer session.
+    pub fn widget_album_art_decode_count(&self) -> usize {
+        self.widget_album_art_cache.decode_count()
     }
 
     /// Switching repaints the next state even if it was the last one drawn.
@@ -75,7 +105,14 @@ impl UiRenderer {
     }
 
     fn render_framebuffer(&mut self, state: UiState, reset: bool) -> UiResult<()> {
-        if state == UiState::Hidden || (!reset && self.last_state == state) {
+        if state == UiState::Hidden {
+            return Ok(());
+        }
+        let strip_config = self
+            .split_widget_config
+            .filter(|_| state.allows_split_widget_strip());
+        let widget_fingerprint = strip_config.map(|_| crate::live_widget_fingerprint());
+        if !reset && self.last_state == state && self.last_widget_fingerprint == widget_fingerprint {
             return Ok(());
         }
 
@@ -85,7 +122,52 @@ impl UiRenderer {
         let mut ops = state.as_ops(self.width, self.height, self.dpi);
         self.theme.apply(&mut ops);
         self.fb.execute(&ops)?;
+        if let Some(config) = strip_config {
+            let context = crate::live_widget_card_context();
+            self.render_split_widget_strip_with_context(&config, &context)?;
+        }
         self.last_state = state;
+        self.last_widget_fingerprint = widget_fingerprint;
+        Ok(())
+    }
+
+    /// Render the live split-screen widget strip using the renderer's
+    /// persistent album-art cache and the current live in-memory snapshots.
+    pub fn render_live_split_widget_strip(&mut self, config: &SplitConfig) -> UiResult<()> {
+        let context = crate::live_widget_card_context();
+        self.render_split_widget_strip_with_context(config, &context)
+    }
+
+    /// Render the split-screen widget strip for `config` with an explicit
+    /// context. Uses the persistent renderer-session album-art cache.
+    pub fn render_split_widget_strip_with_context(&mut self, config: &SplitConfig, context: &WidgetCardContext) -> UiResult<()> {
+        if config.mode == SplitMode::Off {
+            return Ok(());
+        }
+        let width = self.width.max(0) as u32;
+        let height = self.height.max(0) as u32;
+        let layout = SplitLayout::compute(config, width, height);
+        let Some(strip) = layout.strip_rect() else {
+            return Ok(());
+        };
+        let mut kinds = Vec::with_capacity(layout.widget_rects().len());
+        for widget in layout.widget_rects() {
+            kinds.push(widget_kind(widget.id));
+        }
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        let pager = WidgetStripPager::new(config.mode, strip, &kinds);
+        let page = format_pager_page(&pager, context);
+        render_widget_strip_with_cache(
+            &mut self.fb,
+            &page,
+            strip,
+            config.mode,
+            self.dpi,
+            self.theme,
+            &mut self.widget_album_art_cache,
+        )?;
         Ok(())
     }
 
@@ -224,7 +306,11 @@ impl UiRenderer {
             info!("UI renderer requested cacheable state {state}");
         }
 
-        if !reset && let Some(frame) = self.try_load_keyframe_cache(&state, latency) {
+        let widget_strip_active = self.split_widget_config.is_some();
+        if !reset
+            && !widget_strip_active
+            && let Some(frame) = self.try_load_keyframe_cache(&state, latency)
+        {
             self.last_state = state;
             return Ok(frame);
         }
@@ -239,7 +325,9 @@ impl UiRenderer {
         if state.cache_file_name().is_some() {
             info!("Generated {state} keyframe live");
         }
-        self.store_keyframe_cache(&state, &frame);
+        if !widget_strip_active {
+            self.store_keyframe_cache(&state, &frame);
+        }
 
         Ok(EncodedVideoFrame {
             pts: Pts(Instant::now() + latency),
@@ -281,6 +369,16 @@ impl UiRenderer {
         std::fs::write(path, out)?;
 
         Ok(())
+    }
+}
+
+fn widget_kind(id: WidgetId) -> WidgetKind {
+    match id {
+        WidgetId::Clock => WidgetKind::Clock,
+        WidgetId::Connection => WidgetKind::Link,
+        WidgetId::Audio => WidgetKind::Audio,
+        WidgetId::Media => WidgetKind::Media,
+        WidgetId::Network => WidgetKind::Network,
     }
 }
 
@@ -860,6 +958,157 @@ mod layout_designer_capture_tests {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn split_widget_strip_render_path_uses_persistent_album_art_cache() {
+    use crate::widget_album_art::test_support::{artwork_snapshot, synthetic_png};
+    use crate::widget_cards::WidgetCardContext;
+    use catplay_fb::split_screen::SplitConfig;
+
+    let config = SplitConfig::parse("side", "media,clock");
+    let context = WidgetCardContext::new().with_album_art(artwork_snapshot(&synthetic_png(48, 48)));
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    renderer
+        .render_split_widget_strip_with_context(&config, &context)
+        .unwrap();
+    renderer
+        .render_split_widget_strip_with_context(&config, &context)
+        .unwrap();
+    assert_eq!(
+        renderer.widget_album_art_decode_count(),
+        1,
+        "unchanged artwork must be decoded once across live strip renders"
+    );
+
+    // The active split config is driven through the real framebuffer render path.
+    renderer.set_split_widget_config(Some(config));
+    renderer.update(UiState::WaitingForConnection).unwrap();
+}
+
+#[test]
+fn active_split_strip_skips_keyframe_cache_load_and_store() {
+    use catplay_fb::split_screen::SplitConfig;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let persist_dir = std::env::temp_dir().join(format!("catplay-strip-cache-test-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&persist_dir).unwrap();
+    let cache_file = persist_dir.join("catplay_welcome.h264");
+
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, Some(persist_dir.clone())).unwrap();
+    let first = renderer
+        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
+        .unwrap();
+    assert!(cache_file.exists());
+    let cached = std::fs::read(&cache_file).unwrap();
+    let baseline_pixels = Canvas::as_rgba(renderer.fb.framebuffer()).to_vec();
+
+    // A pre-existing cache must not be loaded while the strip is active, and
+    // the strip frame must not be persisted over the fullscreen entry.
+    let config = SplitConfig::parse("side", "clock");
+    renderer.set_split_widget_config(Some(config));
+    let split_frame = renderer
+        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
+        .unwrap();
+    let split_pixels = Canvas::as_rgba(renderer.fb.framebuffer()).to_vec();
+    assert_ne!(
+        split_pixels, baseline_pixels,
+        "active strip must render instead of loading the cached fullscreen frame"
+    );
+    assert_ne!(
+        split_frame.data, first.data,
+        "cached fullscreen frame must not be reused with strip active"
+    );
+    assert_eq!(
+        std::fs::read(&cache_file).unwrap(),
+        cached,
+        "active strip must not overwrite the keyframe cache"
+    );
+
+    // With no cache file present, rendering the active strip writes nothing to disk.
+    std::fs::remove_file(&cache_file).unwrap();
+    renderer.set_split_widget_config(None);
+    renderer.set_split_widget_config(Some(config));
+    renderer
+        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
+        .unwrap();
+    assert!(!cache_file.exists(), "active strip must not write a keyframe cache file");
+
+    // Returning to fullscreen repaints the frame without the strip.
+    renderer.set_split_widget_config(None);
+    renderer
+        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
+        .unwrap();
+    assert!(cache_file.exists(), "fullscreen frame can be cached again");
+    let cleared_pixels = Canvas::as_rgba(renderer.fb.framebuffer()).to_vec();
+    assert_eq!(cleared_pixels, baseline_pixels, "clearing split must remove the strip frame");
+
+    let _ = std::fs::remove_file(cache_file);
+    let _ = std::fs::remove_dir(persist_dir);
+}
+
+#[test]
+fn split_to_fullscreen_repaints_and_removes_strip() {
+    use catplay_fb::split_screen::SplitConfig;
+
+    let mut baseline = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    baseline.update(UiState::WaitingForConnection).unwrap();
+    let baseline_pixels = Canvas::as_rgba(baseline.fb.framebuffer()).to_vec();
+
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    renderer.set_split_widget_config(Some(SplitConfig::parse("side", "clock")));
+    renderer.update(UiState::WaitingForConnection).unwrap();
+    let split_pixels = Canvas::as_rgba(renderer.fb.framebuffer()).to_vec();
+    assert_ne!(split_pixels, baseline_pixels, "enabling split must paint the strip");
+
+    renderer.set_split_widget_config(None);
+    renderer.update(UiState::WaitingForConnection).unwrap();
+    let cleared_pixels = Canvas::as_rgba(renderer.fb.framebuffer()).to_vec();
+    assert_eq!(
+        cleared_pixels, baseline_pixels,
+        "Split -> Fullscreen must repaint without the strip"
+    );
+}
+
+#[test]
+fn widget_strip_suppressed_on_fullscreen_modal_views() {
+    use crate::ui::native_dashboard::{
+        designer::Designer,
+        menu::Page,
+        presentation::{Status, View},
+    };
+    use catplay_fb::split_screen::SplitConfig;
+
+    let config = SplitConfig::parse("side", "clock");
+    let states = [
+        UiState::NativePairing {
+            token: 1,
+            device: "Demo phone".into(),
+            pin: Some(123456),
+        },
+        UiState::NativeDashboard(View::new(Page::Home, 0, Status::default())),
+        UiState::NativeLayoutDesigner(Designer::new(Default::default(), 800, 480).view()),
+        UiState::Pairing {
+            device: "Demo phone".into(),
+            pin: "123456".into(),
+            car_confirms: true,
+        },
+    ];
+    for state in states {
+        assert!(!state.allows_split_widget_strip(), "{state} must suppress the widget strip");
+        let mut split_renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+        split_renderer.set_split_widget_config(Some(config));
+        split_renderer.update(state.clone()).unwrap();
+        let split_pixels = Canvas::as_rgba(split_renderer.fb.framebuffer()).to_vec();
+        let mut plain_renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+        plain_renderer.update(state.clone()).unwrap();
+        let plain_pixels = Canvas::as_rgba(plain_renderer.fb.framebuffer()).to_vec();
+        assert_eq!(split_pixels, plain_pixels, "widget strip painted over {state}");
     }
 }
 

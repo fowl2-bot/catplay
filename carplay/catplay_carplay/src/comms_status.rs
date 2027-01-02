@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use catplay_csm::msg::{CommunicationsUpdate, CommunicationsUpdateRegistrationStatus, CommunicationsUpdateSignalStrength};
 use serde::Serialize;
 
+use crate::fingerprint::Fingerprint;
+
 /// Upper bound of the sanitized carrier name, in UTF-8 bytes.
 pub const MAX_CARRIER_NAME_BYTES: usize = 64;
 /// Highest signal bar count in `CommunicationsUpdateSignalStrength`.
@@ -109,6 +111,38 @@ impl CommsStatusSnapshot {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Lightweight change fingerprint covering all comms fields without copying
+    /// the carrier name.
+    pub fn fingerprint(&self) -> u64 {
+        let mut fp = Fingerprint::new();
+        fp.option(self.signal_strength, |fp, value| fp.u8(value));
+        fp.option(self.registration_status.map(registration_status_code), |fp, value| fp.u8(value));
+        fp.option(self.airplane_mode, |fp, value| fp.bool(value));
+        fp.opt_str(self.carrier_name());
+        fp.option(self.mute_status, |fp, value| fp.bool(value));
+        fp.option(self.current_call_count, |fp, value| fp.u8(value));
+        fp.option(self.new_voicemail_count, |fp, value| fp.u8(value));
+        fp.option(self.call_controls.initiate_call, |fp, value| fp.bool(value));
+        fp.option(self.call_controls.end_and_accept, |fp, value| fp.bool(value));
+        fp.option(self.call_controls.hold_and_accept, |fp, value| fp.bool(value));
+        fp.option(self.call_controls.swap, |fp, value| fp.bool(value));
+        fp.option(self.call_controls.merge, |fp, value| fp.bool(value));
+        fp.option(self.call_controls.hold, |fp, value| fp.bool(value));
+        fp.finish()
+    }
+}
+
+fn registration_status_code(status: RegistrationStatus) -> u8 {
+    match status {
+        RegistrationStatus::Unknown => 0,
+        RegistrationStatus::NotRegistered => 1,
+        RegistrationStatus::Searching => 2,
+        RegistrationStatus::Denied => 3,
+        RegistrationStatus::RegisteredHome => 4,
+        RegistrationStatus::RegisteredRoaming => 5,
+        RegistrationStatus::EmergencyCallsOnly => 6,
     }
 }
 
@@ -214,6 +248,11 @@ pub struct CommsStatusReader {
 impl CommsStatusReader {
     pub fn snapshot(&self) -> CommsStatusSnapshot {
         lock(&self.state).clone()
+    }
+
+    /// Lightweight change fingerprint; nothing is allocated.
+    pub fn fingerprint(&self) -> u64 {
+        lock(&self.state).fingerprint()
     }
 }
 

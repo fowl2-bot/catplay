@@ -19,7 +19,7 @@ use catplay_fb::{Anchor, AssetCache, AssetType, DirtyRect, RenderError, RenderOp
 use catplay_raster::widget_strip::{MAX_CARDS_PER_PAGE, PAGE_CONTROL_EXTENT};
 
 pub use crate::ui::native_dashboard::theme::Theme;
-use crate::widget_album_art::{ALBUM_ART_THUMBNAIL_EDGE, AlbumArtThumbnail, cached_album_art_thumbnail};
+use crate::widget_album_art::{ALBUM_ART_THUMBNAIL_EDGE, AlbumArtThumbnail, WidgetAlbumArtCache, with_global_album_art_cache};
 use crate::widget_cards::{WidgetCard, WidgetCardContent, WidgetCardPage, supports_album_art};
 
 const ASSET_FONT: &[u8] = include_bytes!("../assets/Exo2-Light.otf");
@@ -54,6 +54,20 @@ const MAX_SECONDARY_LINES: usize = 2;
 /// the rest of the framebuffer, so the caller can composite a CarPlay viewport
 /// behind the strip.
 pub fn widget_strip_ops(page: &WidgetCardPage, strip: SplitRect, mode: SplitMode, dpi: f32, theme: Theme) -> Vec<RenderOp> {
+    with_global_album_art_cache(|cache| widget_strip_ops_with_cache(page, strip, mode, dpi, theme, cache))
+}
+
+/// Build render ops with a caller-owned persistent [`WidgetAlbumArtCache`].
+/// Production renderers keep one cache in the session so unchanged art is
+/// decoded once across frames.
+pub fn widget_strip_ops_with_cache(
+    page: &WidgetCardPage,
+    strip: SplitRect,
+    mode: SplitMode,
+    dpi: f32,
+    theme: Theme,
+    cache: &mut WidgetAlbumArtCache,
+) -> Vec<RenderOp> {
     if strip.width == 0 || strip.height == 0 {
         return Vec::new();
     }
@@ -74,7 +88,7 @@ pub fn widget_strip_ops(page: &WidgetCardPage, strip: SplitRect, mode: SplitMode
         rgba: STRIP_BACKGROUND,
     });
     for card in page.cards.iter().take(MAX_CARDS_PER_PAGE) {
-        draw_card(&mut ops, card, strip, dpi);
+        draw_card(&mut ops, card, strip, dpi, cache);
     }
     if page.page_count > 1 {
         let vertical = match mode {
@@ -98,11 +112,25 @@ pub fn render_widget_strip(
     dpi: f32,
     theme: Theme,
 ) -> Result<(), RenderError> {
-    let ops = widget_strip_ops(page, strip, mode, dpi, theme);
+    with_global_album_art_cache(|cache| render_widget_strip_with_cache(renderer, page, strip, mode, dpi, theme, cache))
+}
+
+/// Render one widget card page using a caller-owned persistent
+/// [`WidgetAlbumArtCache`].
+pub fn render_widget_strip_with_cache(
+    renderer: &mut Renderer,
+    page: &WidgetCardPage,
+    strip: SplitRect,
+    mode: SplitMode,
+    dpi: f32,
+    theme: Theme,
+    cache: &mut WidgetAlbumArtCache,
+) -> Result<(), RenderError> {
+    let ops = widget_strip_ops_with_cache(page, strip, mode, dpi, theme, cache);
     renderer.execute(&ops)
 }
 
-fn draw_card(ops: &mut Vec<RenderOp>, card: &WidgetCard, strip: SplitRect, dpi: f32) {
+fn draw_card(ops: &mut Vec<RenderOp>, card: &WidgetCard, strip: SplitRect, dpi: f32, cache: &mut WidgetAlbumArtCache) {
     let Some(clipped) = clip_to_strip(card.rect, strip) else {
         return;
     };
@@ -114,10 +142,10 @@ fn draw_card(ops: &mut Vec<RenderOp>, card: &WidgetCard, strip: SplitRect, dpi: 
     if content.w == 0 || content.h == 0 {
         return;
     }
-    draw_card_content(ops, card, content, dpi);
+    draw_card_content(ops, card, content, dpi, cache);
 }
 
-fn draw_card_content(ops: &mut Vec<RenderOp>, card: &WidgetCard, rect: DirtyRect, dpi: f32) {
+fn draw_card_content(ops: &mut Vec<RenderOp>, card: &WidgetCard, rect: DirtyRect, dpi: f32, cache: &mut WidgetAlbumArtCache) {
     let content = &card.content;
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
     if w < 4 || h < 4 {
@@ -143,7 +171,9 @@ fn draw_card_content(ops: &mut Vec<RenderOp>, card: &WidgetCard, rect: DirtyRect
         draw_card_header(ops, content, x, header_y, w, header_h, gap, dpi);
 
         let thumbnail = if supports_album_art(card.kind) {
-            card.album_art.as_ref().and_then(cached_album_art_thumbnail)
+            card.album_art
+                .as_ref()
+                .and_then(|snapshot| cache.thumbnail(snapshot))
         } else {
             None
         };
@@ -249,27 +279,11 @@ fn draw_album_art_thumbnail(ops: &mut Vec<RenderOp>, thumbnail: &AlbumArtThumbna
     if rect.w < 4 || rect.h < 4 || thumbnail.edge() == 0 {
         return;
     }
-    let border = u32::from(rect.w >= 16 && rect.h >= 16);
-    let image_rect = if border > 0 {
-        ops.push(RenderOp::FillRect { rect, rgba: FRAME_COLOR });
-        let matte = inset_rect(rect, 1);
-        if matte.w == 0 || matte.h == 0 {
-            return;
-        }
-        ops.push(RenderOp::FillRect {
-            rect: matte,
-            rgba: CARD_COLOR,
-        });
-        let inset = inset_rect(rect, 2);
-        if inset.w < 2 || inset.h < 2 {
-            return;
-        }
-        inset
-    } else {
-        rect
-    };
+    // The thumbnail carries its own rounded corner alpha mask. Blit it directly
+    // onto the card surface so transparent corners blend into the card colour;
+    // a square border/matte behind it would leave a mismatched corner gap.
     ops.push(RenderOp::BlitRgba {
-        rect: image_rect,
+        rect,
         width: thumbnail.edge(),
         height: thumbnail.edge(),
         pixels: thumbnail.pixels_arc(),
@@ -823,7 +837,7 @@ mod tests {
 
     use super::*;
     use crate::ui::native_dashboard::theme::DAY_BACKGROUND;
-    use crate::widget_album_art::test_support::{synthetic_jpeg_gray, synthetic_png};
+    use crate::widget_album_art::test_support::{synthetic_jpeg_gray, synthetic_jpeg_progressive, synthetic_jpeg_yuv422, synthetic_png};
     use crate::widget_cards::{WidgetCard, WidgetCardContext, format_pager_page};
 
     const SIDE_800X480: SplitRect = SplitRect {
@@ -1409,6 +1423,71 @@ mod tests {
             "corrupt art must fall back exactly to the clean card"
         );
         assert_eq!(corrupt_day, baseline_day);
+    }
+
+    #[test]
+    fn progressive_and_422_jpeg_fall_back_to_the_text_only_card() {
+        let widgets = [WidgetKind::Media];
+        let baseline_page = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &populated_context());
+        let baseline_night = render_display(800, 480, SIDE_800X480, SplitMode::Side, &baseline_page, Theme::Night);
+        let baseline_day = render_display(800, 480, SIDE_800X480, SplitMode::Side, &baseline_page, Theme::Day);
+        for bytes in [synthetic_jpeg_progressive(), synthetic_jpeg_yuv422()] {
+            let ctx = context_with_art(&bytes);
+            let page = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &ctx);
+            assert!(
+                !widget_strip_ops(&page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night)
+                    .iter()
+                    .any(|op| matches!(op, RenderOp::BlitRgba { .. })),
+                "unsupported JPEG sampling must not blit"
+            );
+            let night = render_display(800, 480, SIDE_800X480, SplitMode::Side, &page, Theme::Night);
+            let day = render_display(800, 480, SIDE_800X480, SplitMode::Side, &page, Theme::Day);
+            assert_eq!(night, baseline_night);
+            assert_eq!(day, baseline_day);
+        }
+    }
+
+    #[test]
+    fn rounded_thumbnail_has_no_square_frame_gap() {
+        let widgets = [WidgetKind::Media];
+        let ctx = context_with_art(&synthetic_png(48, 48));
+        let page = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &ctx);
+        let ops = widget_strip_ops(&page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night);
+        let blit = ops
+            .iter()
+            .find_map(|op| match op {
+                RenderOp::BlitRgba { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("media card must blit album art");
+        assert!(
+            !ops.iter().any(|op| matches!(
+                op,
+                RenderOp::FillRect { rect, rgba } if *rect == blit && *rgba == FRAME_COLOR
+            )),
+            "no square frame box should sit behind the rounded thumbnail"
+        );
+        let frame = render_display(800, 480, SIDE_800X480, SplitMode::Side, &page, Theme::Night);
+        let corner = pixel(&frame, 800, blit.x, blit.y);
+        assert_eq!(
+            corner,
+            [0x1A, 0x1F, 0x21, 0xFF],
+            "rounded corner should blend directly into the Night card colour"
+        );
+    }
+
+    #[test]
+    fn persistent_widget_album_art_cache_decodes_unchanged_art_once() {
+        let widgets = [WidgetKind::Media, WidgetKind::Clock];
+        let ctx = context_with_art(&synthetic_png(48, 48));
+        let page = page_for_context(SplitMode::Side, SIDE_800X480, &widgets, 0, &ctx);
+        let mut cache = WidgetAlbumArtCache::new();
+        let mut renderer = Renderer::new(800, 480, 160.0);
+        render_widget_strip_with_cache(&mut renderer, &page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night, &mut cache).unwrap();
+        let first = Canvas::as_rgba(renderer.framebuffer()).to_vec();
+        render_widget_strip_with_cache(&mut renderer, &page, SIDE_800X480, SplitMode::Side, 160.0, Theme::Night, &mut cache).unwrap();
+        assert_eq!(cache.decode_count(), 1, "unchanged art must decode only once");
+        assert_eq!(Canvas::as_rgba(renderer.framebuffer()), first.as_slice());
     }
 
     #[test]

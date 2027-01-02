@@ -20,6 +20,8 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::fingerprint::Fingerprint;
+
 /// Maximum accepted artwork payload, in bytes (256 KiB).
 pub const MAX_ARTWORK_BYTES: usize = 256 * 1024;
 
@@ -70,6 +72,16 @@ impl AlbumArtSnapshot {
     /// Track generation this image belongs to.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Lightweight change fingerprint: generation, transfer id and byte length.
+    /// Never reads or hashes the raw artwork payload.
+    pub fn fingerprint(&self) -> u64 {
+        let mut fp = Fingerprint::new();
+        fp.u64(self.generation);
+        fp.u8(self.transfer_id);
+        fp.u64(self.bytes.len() as u64);
+        fp.finish()
     }
 }
 
@@ -199,6 +211,16 @@ pub struct AlbumArtReader {
 impl AlbumArtReader {
     pub fn snapshot(&self) -> Option<AlbumArtSnapshot> {
         lock(&self.state).artwork.clone()
+    }
+
+    /// Lightweight change fingerprint covering the store generation and the
+    /// current snapshot metadata without copying artwork bytes.
+    pub fn fingerprint(&self) -> u64 {
+        let state = lock(&self.state);
+        let mut fp = Fingerprint::new();
+        fp.u64(state.generation);
+        fp.option(state.artwork.as_ref(), |fp, art| fp.u64(art.fingerprint()));
+        fp.finish()
     }
 }
 

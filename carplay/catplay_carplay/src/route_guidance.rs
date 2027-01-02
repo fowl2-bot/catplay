@@ -28,6 +28,7 @@ use catplay_csm::msg::{
     ManeuverState, ManeuverType, RouteGuidanceManeuverInformation, RouteGuidanceState, RouteGuidanceUpdate,
 };
 
+use crate::fingerprint::Fingerprint;
 use crate::now_playing::sanitize;
 
 /// Upper bound of each stored text field, in UTF-8 bytes.
@@ -349,6 +350,78 @@ impl RouteGuidanceSnapshot {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Lightweight change fingerprint covering the route, maneuvers and
+    /// charging metadata without cloning any owned data.
+    pub fn fingerprint(&self) -> u64 {
+        let mut fp = Fingerprint::new();
+        fp.option(self.route_guidance_state.map(u8::from), |fp, value| fp.u8(value));
+        fp.option(self.maneuver_state.map(u8::from), |fp, value| fp.u8(value));
+        fp.opt_str(self.current_road_name.as_deref());
+        fp.opt_str(self.destination_name.as_deref());
+        fp.option(self.estimated_time_of_arrival, |fp, value| fp.u64(value));
+        fp.option(self.time_remaining_to_destination, |fp, value| fp.u64(value));
+        fp.option(self.distance_remaining, |fp, value| fp.u32(value));
+        fp.opt_str(self.distance_remaining_display_string.as_deref());
+        fp.option(self.distance_remaining_display_units.map(u8::from), |fp, value| fp.u8(value));
+        fp.option(self.distance_remaining_to_next_maneuver, |fp, value| fp.u32(value));
+        fp.opt_str(
+            self.distance_remaining_to_next_maneuver_display_string
+                .as_deref(),
+        );
+        fp.option(
+            self.distance_remaining_to_next_maneuver_display_units
+                .map(u8::from),
+            |fp, value| fp.u8(value),
+        );
+        fp.u64(self.maneuver_current_list.len() as u64);
+        for &index in &self.maneuver_current_list {
+            fp.u16(index);
+        }
+        fp.option(self.maneuver_total_count, |fp, value| fp.u16(value));
+        fp.option(self.visible_in_app, |fp, value| fp.bool(value));
+        fp.option(self.lane_guidance_current_index, |fp, value| fp.u16(value));
+        fp.option(self.lane_guidance_total_count, |fp, value| fp.u16(value));
+        fp.option(self.present_lane_guidance, |fp, value| fp.bool(value));
+        fp.opt_str(self.source_name.as_deref());
+        fp.option(self.source_supports_route_guidance, |fp, value| fp.bool(value));
+        fp.option(self.destination_time_zone_offset_minutes, |fp, value| fp.i16(value));
+        fp.option(self.destination_charging_info.map(u8::from), |fp, value| fp.u8(value));
+        fp.u64(self.charging_stations.len() as u64);
+        for station in &self.charging_stations {
+            fp.u8(u8::from(station.connector_type));
+            fp.u16(station.voltage);
+            fp.u32(station.power);
+        }
+        fp.option(self.arrival_battery_level, |fp, value| fp.u32(value));
+        fp.option(self.departure_battery_level, |fp, value| fp.u32(value));
+        fp.option(self.completed_trip_battery_level, |fp, value| fp.u32(value));
+        fp.u64(self.maneuvers.len() as u64);
+        for maneuver in &self.maneuvers {
+            fp.u16(maneuver.index);
+            fp.opt_str(maneuver.maneuver_description.as_deref());
+            fp.option(maneuver.maneuver_type.map(u8::from), |fp, value| fp.u8(value));
+            fp.opt_str(maneuver.after_maneuver_road_name.as_deref());
+            fp.option(maneuver.distance_between_maneuver, |fp, value| fp.u32(value));
+            fp.opt_str(maneuver.distance_between_maneuver_display_string.as_deref());
+            fp.option(
+                maneuver
+                    .distance_between_maneuver_display_units
+                    .map(u8::from),
+                |fp, value| fp.u8(value),
+            );
+            fp.option(maneuver.driving_side.map(u8::from), |fp, value| fp.u8(value));
+            fp.option(maneuver.junction_type.map(u8::from), |fp, value| fp.u8(value));
+            fp.u64(maneuver.junction_element_angle.len() as u64);
+            for &angle in &maneuver.junction_element_angle {
+                fp.i16(angle);
+            }
+            fp.option(maneuver.junction_element_exit_angle, |fp, value| fp.i16(value));
+            fp.option(maneuver.linked_lane_guidance_information, |fp, value| fp.u16(value));
+            fp.opt_str(maneuver.exit_info.as_deref());
+        }
+        fp.finish()
+    }
 }
 
 impl fmt::Debug for RouteGuidanceSnapshot {
@@ -623,6 +696,11 @@ pub struct RouteGuidanceReader {
 impl RouteGuidanceReader {
     pub fn snapshot(&self) -> RouteGuidanceSnapshot {
         lock(&self.state).clone()
+    }
+
+    /// Lightweight change fingerprint; nothing is allocated.
+    pub fn fingerprint(&self) -> u64 {
+        lock(&self.state).fingerprint()
     }
 }
 
