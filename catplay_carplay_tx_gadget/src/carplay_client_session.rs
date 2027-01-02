@@ -15,9 +15,36 @@ use catplay_lingo::{
 use catplay_mfi::{MfiVersion, detect_mfi_version};
 use log::{debug, warn};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartSessionPolicy {
+    /// Accept IdentificationInformation even when the accessory advertises
+    /// CarPlayStartSession, and ignore any accessory-initiated session setup.
+    #[default]
+    AcceptAndIgnore,
+    /// Reject IdentificationInformation advertising CarPlayStartSession and ask
+    /// the accessory to identify again without the CarPlay session exchange.
+    Reject,
+}
+
+impl StartSessionPolicy {
+    pub const REJECT_ENV: &'static str = "CATPLAY_IAP2_REJECT_START_SESSION";
+
+    pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        match lookup(Self::REJECT_ENV).as_deref() {
+            Some("1" | "true") => Self::Reject,
+            _ => Self::AcceptAndIgnore,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+}
+
 #[derive(Default)]
 pub struct CarPlayClientSession {
     id: IdentificationInformation,
+    start_session_policy: StartSessionPolicy,
     rejected_start_session: bool,
     start: Option<Instant>,
     artwork_tx: Option<u8>,
@@ -42,6 +69,20 @@ fn packet_log_summary(packet: &dyn CsmPacket) -> String {
 }
 
 impl CarPlayClientSession {
+    pub fn from_env() -> Self {
+        Self {
+            start_session_policy: StartSessionPolicy::from_env(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_start_session_policy(start_session_policy: StartSessionPolicy) -> Self {
+        Self {
+            start_session_policy,
+            ..Default::default()
+        }
+    }
+
     pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
         warn!(
             "<- Outgoing packet @ {:?}: {}",
@@ -732,20 +773,38 @@ impl CsmSession for CarPlayClientSession {
         );
 
         if let Some(id) = IdentificationInformation::cast(&packet) {
-            if id.wants_tx(CarPlayStartSession::PACKET_ID) {
+            let advertises_start_session = id.wants_tx(CarPlayStartSession::PACKET_ID);
+            if advertises_start_session && self.start_session_policy == StartSessionPolicy::Reject {
                 if self.rejected_start_session {
                     return Err(CsmSessionError::Session(
                         "Accessory still advertises CarPlayStartSession after rejection".into(),
                     ));
                 }
+                let messages_sent_by_accessory = rejected_ids(&id.messages_sent_by_accessory, &[CarPlayStartSession::PACKET_ID]);
+                let messages_received_from_device = rejected_ids(&id.messages_received_from_device, &[CarPlayAvailability::PACKET_ID]);
+                warn!(
+                    "Sending IdentificationRejected: reason=accessory advertises CarPlayStartSession (0x{:04x}) but CatPlay does not send CarPlayAvailability (0x{:04x}); {} enabled; rejected accessory messages={:?} expected device messages={:?}",
+                    CarPlayStartSession::PACKET_ID,
+                    CarPlayAvailability::PACKET_ID,
+                    StartSessionPolicy::REJECT_ENV,
+                    messages_sent_by_accessory,
+                    messages_received_from_device,
+                );
                 let rejection = IdentificationRejected {
-                    messages_sent_by_accessory: rejected_ids(&id.messages_sent_by_accessory, &[CarPlayStartSession::PACKET_ID]),
-                    messages_received_from_device: rejected_ids(&id.messages_received_from_device, &[CarPlayAvailability::PACKET_ID]),
+                    messages_sent_by_accessory,
+                    messages_received_from_device,
                     ..Default::default()
                 };
                 self.send(&rejection, &_handle)?;
                 self.rejected_start_session = true;
                 return Ok(());
+            }
+
+            if advertises_start_session {
+                warn!(
+                    "Accepting IdentificationInformation that advertises CarPlayStartSession (0x{:04x}); ignoring accessory-initiated CarPlay session setup",
+                    CarPlayStartSession::PACKET_ID,
+                );
             }
 
             self.rejected_start_session = false;
@@ -982,7 +1041,10 @@ impl CsmSession for CarPlayClientSession {
 
         if CarPlayStartSession::cast(&packet).is_some() {
             // TODO: trigger connection to CarPlay server now
-            debug!("Got modern CarPlay handshake (redacted)");
+            warn!(
+                "Ignoring accessory CarPlayStartSession (0x{:04x}); CatPlay continues its NCM/AirPlay bootstrap",
+                CarPlayStartSession::PACKET_ID,
+            );
         }
 
         Ok(())
@@ -1123,7 +1185,7 @@ mod legacy_tests {
 
     #[test]
     fn reject_session_start_then_authenticate_revised_identification() {
-        let mut session = CarPlayClientSession::default();
+        let mut session = CarPlayClientSession::with_start_session_policy(StartSessionPolicy::Reject);
         let handle = Handle::new(false);
         identify(&mut session, &handle, &[0x4301, 0x4303], &[0x4302, 0x4300]).unwrap();
         assert_eq!(*handle.csm_count.lock().unwrap(), 1);
@@ -1142,7 +1204,7 @@ mod legacy_tests {
 
     #[test]
     fn omit_undeclared_availability_and_stop_after_one_rejection() {
-        let mut session = CarPlayClientSession::default();
+        let mut session = CarPlayClientSession::with_start_session_policy(StartSessionPolicy::Reject);
         let handle = Handle::new(false);
         identify(&mut session, &handle, &[0x4301, 0x4300], &[0x4302]).unwrap();
         assert_eq!(&handle.identification.lock().unwrap()[0][4..], &[0x1d, 3, 0, 6, 0, 6, 0x43, 1]);
@@ -1160,6 +1222,74 @@ mod legacy_tests {
             assert_eq!(&replies[0][4..], &[0x1d, 2]);
             assert_eq!(&replies[1][4..], &[0xaa, 0]);
         }
+    }
+
+    #[test]
+    fn start_session_rejection_is_opt_in() {
+        assert_eq!(StartSessionPolicy::default(), StartSessionPolicy::AcceptAndIgnore);
+        assert_eq!(StartSessionPolicy::from_env_with(|_| None), StartSessionPolicy::AcceptAndIgnore);
+        assert_eq!(
+            StartSessionPolicy::from_env_with(|key| (key == StartSessionPolicy::REJECT_ENV).then(|| "1".to_string())),
+            StartSessionPolicy::Reject
+        );
+    }
+
+    #[test]
+    fn geely_ex5_identification_accepted_and_start_session_ignored() {
+        let mut session = CarPlayClientSession::default();
+        let handle = Handle::new(false);
+        let geely_ids = [
+            43526,
+            65531,
+            26624,
+            26626,
+            26627,
+            20480,
+            20482,
+            16724,
+            16726,
+            16727,
+            16729,
+            44544,
+            44546,
+            44547,
+            20992,
+            20995,
+            CarPlayStartSession::PACKET_ID,
+        ];
+        let id = IdentificationInformation {
+            model_identifier: Some("E245EU".into()),
+            manufacturer: Some("ECARX (Hubei) Tech Co., Ltd.".into()),
+            firmware_version: Some("24.07.01.254430.264133".into()),
+            hardware_version: Some("HW1.0".into()),
+            messages_sent_by_accessory: geely_ids.as_slice().into(),
+            messages_received_from_device: [0x4302u16, CarPlayAvailability::PACKET_ID]
+                .as_slice()
+                .into(),
+            ..Default::default()
+        };
+
+        futures::executor::block_on(session.respond(id.into(), handle.clone())).unwrap();
+        assert_eq!(*handle.csm_count.lock().unwrap(), 2);
+        assert!(session.id.wants_tx(CarPlayStartSession::PACKET_ID));
+        assert!(session.id.wants_tx(43526));
+        assert!(session.id.wants_tx(65531));
+        let replies = handle.identification.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(&replies[0][4..], &[0x1d, 2]);
+        assert_eq!(&replies[1][4..], &[0xaa, 0]);
+        drop(replies);
+
+        let start = CarPlayStartSession {
+            port: 7000,
+            device_identifier: "geely-test-device".into(),
+            public_key: "00".into(),
+            source_version: "1".into(),
+            ..Default::default()
+        };
+        futures::executor::block_on(session.respond(start.into(), handle.clone())).unwrap();
+        assert_eq!(*handle.csm_count.lock().unwrap(), 2);
+        assert_eq!(handle.identification.lock().unwrap().len(), 2);
     }
 
     fn communications_reply(request: StartCommunicationsUpdates) -> CommunicationsUpdate {
