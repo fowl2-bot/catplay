@@ -94,17 +94,25 @@ pub async fn disconnect_peer(adapter: &str, peer: MacAddr6) -> io::Result<()> {
     }
 }
 
-/// Paired devices with names and link state. `None` on the kernel backend,
-/// which has no device database to ask.
-pub async fn paired_devices(adapter: &str) -> io::Result<Option<Vec<crate::PairedDevice>>> {
-    match configured_backend()? {
+/// Paired devices with names and link state. The kernel backend answers
+/// read-only from the running controller's in-memory bond snapshot rather
+/// than opening the flock-exclusive bond store.
+pub(crate) async fn paired_devices_with_backend(
+    backend: BluetoothBackend,
+    adapter: &str,
+) -> io::Result<Option<Vec<crate::PairedDevice>>> {
+    match backend {
         BluetoothBackend::Bluez => BluezManager::new()
             .paired_devices(adapter)
             .await
             .map(Some)
             .map_err(io::Error::other),
-        BluetoothBackend::Kernel => Ok(None),
+        BluetoothBackend::Kernel => Ok(Some(require_kernel_owner(adapter)?.paired_devices())),
     }
+}
+
+pub async fn paired_devices(adapter: &str) -> io::Result<Option<Vec<crate::PairedDevice>>> {
+    paired_devices_with_backend(configured_backend()?, adapter).await
 }
 
 /// Read-only metrics snapshot for the configured backend.
@@ -141,6 +149,14 @@ mod tests {
         for value in ["", "auto", "Kernel", "kernel "] {
             assert!(parse_backend(Some(value)).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn kernel_bond_listing_without_owner_fails_closed() {
+        let err = paired_devices_with_backend(BluetoothBackend::Kernel, "hci-missing-owner-test")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }
 
     #[test]
