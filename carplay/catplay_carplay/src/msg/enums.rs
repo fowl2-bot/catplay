@@ -1,4 +1,4 @@
-use catplay_plist::{plist_bitflags, plist_enum, plist_enum_repr};
+use catplay_plist::{FlexU64, Input, codec::Error, plist_bitflags, plist_enum, plist_enum_repr};
 
 plist_bitflags! {
     pub struct DisplayFeature: u8 {
@@ -553,4 +553,31 @@ mod tests {
             "cornerMasks plus safeArea is a hard iPhone validator failure"
         );
     }
+}
+
+pub(crate) fn decode_display_feature(input: Input<'_>) -> Result<DisplayFeature, Error> {
+    let bits = input.decode::<u8>()?;
+    let unknown = bits & !DisplayFeature::all().bits();
+    if unknown != 0 {
+        crate::unknown_protocol::record_bits("airplay", "display_feature_bit", u128::from(unknown));
+    }
+    Ok(DisplayFeature::from_bits_truncate(bits))
+}
+
+pub(crate) fn decode_primary_input_device(input: Input<'_>) -> Result<PrimaryInputDevice, Error> {
+    let value = *input.decode::<FlexU64>()?;
+    Ok(match value {
+        0 => PrimaryInputDevice::Unknown,
+        1 => PrimaryInputDevice::TouchScreen,
+        2 => PrimaryInputDevice::Touchpad,
+        3 => PrimaryInputDevice::Knob,
+        other => {
+            crate::unknown_protocol::record_id("airplay", "primary_input_device", other);
+            PrimaryInputDevice::Unknown
+        }
+    })
+}
+
+pub(crate) fn decode_optional_primary_input_device(input: Input<'_>) -> Result<Option<PrimaryInputDevice>, Error> {
+    decode_primary_input_device(input).map(Some)
 }

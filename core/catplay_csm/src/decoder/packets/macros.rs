@@ -22,7 +22,7 @@ macro_rules! register_packet_family {
                             Some(data) => <$ty as $crate::decoder::CsmDecode>::decode_from_bytes(data).into(),
                             None => <$ty as core::default::Default>::default().into(),
                         },)+
-                        _ => unreachable!("unregistered CSM packet ID {id:#06x}"),
+                        _ => $crate::decoder::CsmUnknownPacket::from_bytes(id, data).into(),
                     },
                 );
             })

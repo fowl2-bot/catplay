@@ -121,7 +121,10 @@ impl FromStr for HttpHeader {
             "X-Apple-ET" => Ok(Self::EncryptionType),
             "X-Apple-PD" => Ok(Self::PairDerive),
 
-            v => Ok(Self::Other(v.to_string().into())),
+            v => {
+                crate::unknown_protocol::record_key("rtsp", "header", v);
+                Ok(Self::Other(v.to_string().into()))
+            }
             // _ => Err(()),
         }
     }

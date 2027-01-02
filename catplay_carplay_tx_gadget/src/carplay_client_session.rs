@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use catplay_csm::{
-    decoder::{AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPacked},
+    decoder::{AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPacked, CsmUnknownPacket},
     files::FileTransferSetupMetaType,
     msg::*,
 };
@@ -716,6 +716,9 @@ impl CsmSession for CarPlayClientSession {
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
         if self.start.is_none() {
             self.start.replace(Instant::now());
+        }
+        if let Some(unknown) = packet.cast::<CsmUnknownPacket>() {
+            catplay_carplay::unknown_protocol::record_id("iap2", "message_id", u64::from(unknown.id()));
         }
         warn!(
             "-> Incoming packet @ {:?}: {}",

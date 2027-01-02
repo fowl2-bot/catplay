@@ -252,9 +252,13 @@ impl RtspFrameCodec {
                         }
                     }
                     false => {
-                        let method = RtspMethod::from_str(p0.as_str())
-                            .ok()
-                            .unwrap_or(RtspMethod::Unknown);
+                        let method = match RtspMethod::from_str(p0.as_str()) {
+                            Ok(method) => method,
+                            Err(()) => {
+                                crate::unknown_protocol::record_key("rtsp", "method", p0.as_str());
+                                RtspMethod::Unknown
+                            }
+                        };
                         let url = p1;
                         let proto = p2;
                         RequestBody {

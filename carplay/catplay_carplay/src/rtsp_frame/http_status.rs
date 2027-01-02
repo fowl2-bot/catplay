@@ -224,7 +224,10 @@ impl HttpStatus {
             598 => NetworkReadTimeout,
             599 => NetworkConnectTimeout,
 
-            other => Unknown(other),
+            other => {
+                crate::unknown_protocol::record_id("rtsp", "status", u64::from(other));
+                Unknown(other)
+            }
         }
     }
 

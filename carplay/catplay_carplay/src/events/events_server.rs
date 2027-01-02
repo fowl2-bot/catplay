@@ -174,7 +174,9 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
                     self.pump_inflight();
                 }
                 Err(err) => {
-                    warn!("Failed to deserialize command: {err:?}");
+                    if !matches!(err, CommandError::UnknownCommand(_)) {
+                        warn!("Failed to deserialize command: {err:?}");
+                    }
                     let status = Self::command_error_status(&err);
                     self.completed.insert(id, RtspResponse::new(None, status));
                 }

@@ -17,9 +17,20 @@ fn handshake_trace(stage: &str) {
 }
 
 use catplay_csm::{
-    decoder::{CsmFlag, CsmPacketBox, CsmPacketId},
+    decoder::{CsmFlag, CsmPacketBox, CsmPacketId, CsmUnknownPacket},
     msg::*,
 };
+
+/// Only a well-formed five-letter NMEA talker/sentence type may enter the
+/// observation key. Malformed sentences with a valid checksum could otherwise
+/// carry coordinates or other payload text in their first field.
+fn nmea_sentence_type_key(sentence_type: &str) -> &str {
+    if sentence_type.len() == 5 && sentence_type.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        sentence_type
+    } else {
+        "invalid_type"
+    }
+}
 
 /// A CSM session to connect with iPhone's iAP2 over USB, Bluetooth(Wi-Fi details advertisement only), or AirPlay RTSP transports.
 pub struct CarPlayServerSession {
@@ -254,7 +265,12 @@ impl CarPlayServerSession {
                     let wanted = match crate::location::validate_nmea_sentence(sentence) {
                         Ok("GPGGA") => self.gps_wants_gpgga,
                         Ok("GPRMC") => self.gps_wants_gprmc,
-                        Ok(_) => {
+                        Ok(kind) => {
+                            catplay_carplay::unknown_protocol::record_key(
+                                "gps",
+                                "nmea_sentence",
+                                nmea_sentence_type_key(kind),
+                            );
                             warn!("Ignoring unsupported NMEA GPS sentence type");
                             continue;
                         }
@@ -666,6 +682,9 @@ impl CsmSession for CarPlayServerSession {
     }
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        if let Some(unknown) = packet.cast::<CsmUnknownPacket>() {
+            catplay_carplay::unknown_protocol::record_id("iap2", "message_id", u64::from(unknown.id()));
+        }
         if self.should_log_packet(&packet) {
             debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
         }
@@ -1679,6 +1698,14 @@ mod host_wired {
                 Some(7)
             );
         }
+    }
+
+    #[test]
+    fn unsupported_nmea_type_key_never_leaks_sentence_payload() {
+        assert_eq!(nmea_sentence_type_key("GPVTG"), "GPVTG");
+        assert_eq!(nmea_sentence_type_key("GPVTG,4812.34,N,01131.00,E"), "invalid_type");
+        assert_eq!(nmea_sentence_type_key("gpvtg"), "invalid_type");
+        assert_eq!(nmea_sentence_type_key("GP12"), "invalid_type");
     }
 }
 

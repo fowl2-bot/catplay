@@ -724,6 +724,10 @@ impl AirPlayReceiver {
     }
 
     fn respond_feedback(&mut self, req: &RtspRequest, _resp: &mut RtspResponse) -> RtspResult<()> {
+        crate::unknown_protocol::observe_unknown_plist_keys(
+            req.payload.as_ref(),
+            crate::msg::plist_keys::STREAM_FEEDBACK_KEYS,
+        );
         // Normal CarPlay audio is scheduled by arrival-time pacing against the
         // negotiated latency buffer (RtpPlayer), not by mapping RTP timestamps
         // through the media clock. /feedback is accepted for protocol
@@ -887,6 +891,7 @@ impl AirPlayReceiver {
     }
 
     async fn respond_teardown(&mut self, req: &RtspRequest, _resp: &mut RtspResponse) -> RtspResult<()> {
+        crate::unknown_protocol::observe_unknown_plist_keys(req.payload.as_ref(), crate::msg::plist_keys::TEARDOWN_KEYS);
         let data: TeardownPayload = req.get_plist()?;
 
         let teardown_session = data.streams.is_empty();
@@ -925,7 +930,10 @@ impl AirPlayReceiver {
                         matched = true;
                     }
                 }
-                _ => {}
+                StreamType::Invalid => {
+                    crate::unknown_protocol::record_key("airplay", "stream_type", "invalid");
+                }
+                StreamType::BufferedAudio => {}
             }
 
             if !matched {
@@ -937,6 +945,7 @@ impl AirPlayReceiver {
     }
 
     async fn respond_info(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
+        crate::unknown_protocol::observe_unknown_plist_keys(req.payload.as_ref(), crate::msg::plist_keys::INFO_KEYS);
         let restricted = self.pairing.is_verify_only() && !self.pinned_carplay();
         let bon = if restricted {
             Self::restricted_bonjour(
@@ -1041,6 +1050,7 @@ impl AirPlayReceiver {
             _ => return Err(HttpStatus::BadRequest)?,
         }
 
+        crate::unknown_protocol::observe_unknown_plist_keys(req.payload.as_ref(), crate::msg::plist_keys::SETUP_KEYS);
         let data: Setup = req.get_plist()?;
         debug!("plist data: {data:?}");
 
@@ -1088,7 +1098,12 @@ impl AirPlayReceiver {
         let existing = match stream_type {
             StreamType::Screen => &self.streams.screen,
             StreamType::AltScreen => &self.streams.alt_screen,
-            _ => return Err(RtspError::Code(HttpStatus::NotAcceptable)),
+            _ => {
+                if stream_type == StreamType::Invalid {
+                    crate::unknown_protocol::record_key("airplay", "stream_type", "invalid");
+                }
+                return Err(RtspError::Code(HttpStatus::NotAcceptable));
+            }
         };
 
         if existing.is_some() {
@@ -1164,6 +1179,9 @@ impl AirPlayReceiver {
             StreamType::GeneralAudio | StreamType::MainAudio | StreamType::MainHighAudio => &mut self.streams.main_audio,
             StreamType::AltAudio => &mut self.streams.alt_audio,
             _ => {
+                if stream.stream_type == StreamType::Invalid {
+                    crate::unknown_protocol::record_key("airplay", "stream_type", "invalid");
+                }
                 warn!(
                     "iPhone audio SETUP rejected: reason=unsupported_stream_type stream_type={:?}",
                     stream.stream_type
@@ -1322,7 +1340,10 @@ impl AirPlayReceiver {
             StreamDescription::AudioLegacy(v) => self.setup_audio(v.as_modern()).await,
             StreamDescription::Audio(v) => self.setup_audio(v).await,
             StreamDescription::Screen(v) => self.setup_screen(v).await,
-            _ => Err(RtspError::Code(HttpStatus::NotAcceptable)),
+            StreamDescription::Invalid => {
+                crate::unknown_protocol::record_key("airplay", "stream_description", "invalid");
+                Err(RtspError::Code(HttpStatus::NotAcceptable))
+            }
         }
     }
 
@@ -1333,9 +1354,16 @@ impl AirPlayReceiver {
 
         self.stream_encryption = AirPlayStreamEncryption::Unconfigured;
 
+        crate::unknown_protocol::observe_unknown_plist_keys(
+            req.payload.as_ref(),
+            crate::msg::plist_keys::INITIAL_SETUP_KEYS,
+        );
         let data: InitialSetup = req.get_plist()?;
         if !self.pinned_carplay() {
             debug!("Initial Setup: {data:?}");
+        }
+        if data.features.iter().any(|feature| matches!(feature, ControllerFeature::Invalid)) {
+            crate::unknown_protocol::record_key("airplay", "controller_feature", "unknown");
         }
 
         let pinned = self.pinned_carplay();
@@ -1511,12 +1539,16 @@ impl AirPlayReceiver {
     async fn respond_command(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
         match Command::deserialize_caching(&req.payload, &mut self.serializer) {
             Err(err) => {
-                warn!("Failed to deserialize command: {err:?}");
-                let status = match err {
+                let status = match &err {
                     CommandError::UnknownCommand(_) => HttpStatus::NotImplemented,
                     CommandError::InvalidPayload(_) => HttpStatus::BadRequest,
                     CommandError::FailedDeserialize(_, _) => HttpStatus::BadRequest,
                 };
+                match &err {
+                    // Already recorded once (with a sanitized key) by Command::deserialize.
+                    CommandError::UnknownCommand(_) => {}
+                    _ => warn!("Failed to deserialize command: {err:?}"),
+                }
                 resp.status = status;
                 resp.headers.clear();
                 resp.payload.clear();

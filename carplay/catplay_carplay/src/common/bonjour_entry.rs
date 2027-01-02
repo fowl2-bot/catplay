@@ -43,6 +43,10 @@ fn parse_airplay_features_bonjour(s: &str) -> Option<AirPlayFeature> {
     let low = u32::from_str_radix(low_str.trim_start_matches("0x"), 16).ok()?;
     let high = u32::from_str_radix(high_str.trim_start_matches("0x"), 16).ok()?;
     let val = ((high as u64) << 32) | (low as u64);
+    let unknown = val & !AirPlayFeature::all().bits();
+    if unknown != 0 {
+        crate::unknown_protocol::record_bits("airplay", "feature_bit", u128::from(unknown));
+    }
 
     Some(AirPlayFeature::from_bits_truncate(val))
 }
@@ -53,9 +57,12 @@ fn airplay_flags_bonjour(flags: AirPlayStatus) -> String {
 }
 
 fn parse_airplay_flags_bonjour(s: &str) -> Option<AirPlayStatus> {
-    u8::from_str_radix(s.trim_start_matches("0x"), 16)
-        .map(AirPlayStatus::from_bits_retain)
-        .ok()
+    let bits = u8::from_str_radix(s.trim_start_matches("0x"), 16).ok()?;
+    let unknown = bits & !AirPlayStatus::all().bits();
+    if unknown != 0 {
+        crate::unknown_protocol::record_bits("airplay", "status_bit", u128::from(unknown));
+    }
+    Some(AirPlayStatus::from_bits_retain(bits))
 }
 
 impl BonjourEntryType for AirPlayBonjourEntry {

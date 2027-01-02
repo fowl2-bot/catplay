@@ -24,7 +24,7 @@ impl TeardownPayload {
 
 plist_struct! {
     pub struct TeardownStream {
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
         pub uuid: Option<String>
     }

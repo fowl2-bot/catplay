@@ -1,4 +1,4 @@
-use catplay_plist::plist_bitflags;
+use catplay_plist::{Input, codec::Error, plist_bitflags};
 
 plist_bitflags! {
     pub struct AirPlayFeature: u64 {
@@ -111,4 +111,35 @@ plist_bitflags! {
         /// If set, 128-bit AES key encrypted with FairPlay is supported.
         const FAIRPLAY = 1 << 5;
     }
+}
+
+fn observe_unknown_bits(bits: u64, known: u64, kind: &'static str) {
+    let unknown = bits & !known;
+    if unknown != 0 {
+        crate::unknown_protocol::record_bits("airplay", kind, u128::from(unknown));
+    }
+}
+
+pub(crate) fn decode_airplay_feature(input: Input<'_>) -> Result<AirPlayFeature, Error> {
+    let bits = input.decode::<u64>()?;
+    observe_unknown_bits(bits, AirPlayFeature::all().bits(), "feature_bit");
+    Ok(AirPlayFeature::from_bits_truncate(bits))
+}
+
+pub(crate) fn decode_airplay_encryption_type(input: Input<'_>) -> Result<Option<AirPlayEncryptionType>, Error> {
+    let bits = input.decode::<u8>()?;
+    observe_unknown_bits(u64::from(bits), u64::from(AirPlayEncryptionType::all().bits()), "encryption_type_bit");
+    Ok(Some(AirPlayEncryptionType::from_bits_truncate(bits)))
+}
+
+pub(crate) fn decode_airplay_compression_type(input: Input<'_>) -> Result<AirPlayCompressionType, Error> {
+    let bits = input.decode::<u8>()?;
+    observe_unknown_bits(u64::from(bits), u64::from(AirPlayCompressionType::all().bits()), "compression_type_bit");
+    Ok(AirPlayCompressionType::from_bits_truncate(bits))
+}
+
+pub(crate) fn decode_airplay_status(input: Input<'_>) -> Result<AirPlayStatus, Error> {
+    let bits = input.decode::<u8>()?;
+    observe_unknown_bits(u64::from(bits), u64::from(AirPlayStatus::all().bits()), "status_bit");
+    Ok(AirPlayStatus::from_bits_truncate(bits))
 }

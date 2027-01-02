@@ -11,7 +11,11 @@ impl UdpSession for RtcpSession {
     type Error = RtspError;
 
     fn on_datagram(&mut self, data: &mut [u8], _peer: std::net::SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
-        debug!("Unsupported RTCP payload: {data:?}");
+        let packet_type = data.get(1).copied();
+        if let Some(packet_type) = packet_type {
+            crate::unknown_protocol::record_id("rtp", "rtcp_packet_type", u64::from(packet_type));
+        }
+        debug!("Unsupported RTCP packet: len={} packet_type={packet_type:?}", data.len());
 
         Ok(())
     }

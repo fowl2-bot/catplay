@@ -9,7 +9,7 @@ use crate::{
     },
     video::VideoViewRect,
 };
-use catplay_plist::{FlexBool, FlexU64, PlistByteArray, downcast_enum_to_legacy_u64, plist_struct};
+use catplay_plist::{FlexBool, FlexU64, PlistByteArray, plist_struct};
 use catplay_plist::{Input, codec::Error};
 
 plist_struct! {
@@ -42,6 +42,7 @@ plist_struct! {
         pub displays: Vec<Display>,
         #[plist(default)]
         pub extended_features: Vec<ExtendedFeature>,
+        #[plist(deserialize_with = "crate::common::features::decode_airplay_feature")]
         pub features: AirPlayFeature,
         #[plist(default)]
         pub firmware_revision: String,
@@ -80,6 +81,7 @@ plist_struct! {
         /// SDK version
         pub source_version: String,
 
+        #[plist(deserialize_with = "crate::common::features::decode_airplay_status")]
         pub status_flags: AirPlayStatus,
 
         // Modern CarPlay
@@ -130,8 +132,7 @@ impl InfoMessageResponse {
 }
 
 fn deserialize_audio_stream_type(input: Input<'_>) -> Result<StreamType, Error> {
-    let n = input.decode::<FlexU64>()?;
-    Input::value(&catplay_plist::Value::from(*n)).decode()
+    crate::msg::streams::decode_stream_type(input)
 }
 
 fn deserialize_optional_audio_stream_type(input: Input<'_>) -> Result<Option<StreamType>, Error> {
@@ -140,9 +141,9 @@ fn deserialize_optional_audio_stream_type(input: Input<'_>) -> Result<Option<Str
 
 plist_struct! {
     pub struct AudioFormatStruct {
-        #[plist(default, with = "downcast_enum_to_legacy_u64::option")]
+        #[plist(default, with = "crate::msg::streams::audio_format_legacy::option")]
         pub audio_input_formats: Option<AudioFormat>,
-        #[plist(default, with = "downcast_enum_to_legacy_u64::option")]
+        #[plist(default, with = "crate::msg::streams::audio_format_legacy::option")]
         pub audio_output_formats: Option<AudioFormat>,
         #[plist(rename = "type")]
         #[plist(deserialize_with = "deserialize_audio_stream_type")]
@@ -170,7 +171,7 @@ plist_struct! {
 plist_struct! {
     pub struct Display {
         pub edid: Option<PlistByteArray>,
-        #[plist(default)]
+        #[plist(default, deserialize_with = "crate::msg::enums::decode_display_feature")]
         pub features: DisplayFeature,
         #[plist(rename = "maxFPS")]
         pub max_fps: Option<u32>,
@@ -180,6 +181,7 @@ plist_struct! {
         pub width_physical: u32,
         pub uuid: String,
         /// Absent in v210.81
+        #[plist(deserialize_with = "crate::msg::enums::decode_optional_primary_input_device")]
         pub primary_input_device: Option<PrimaryInputDevice>,
 
         // Modern CarPlay (secondary displays such as an instrument cluster)
@@ -187,7 +189,7 @@ plist_struct! {
         /// For example "Instrument Cluster".
         pub properties: Option<Vec<String>>,
         /// Stream type used to drive this display (`AltScreen` for secondary displays).
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_optional_stream_type")]
         pub stream_type: Option<StreamType>,
         #[plist(rename = "initialURL")]
         pub initial_url: Option<String>,

@@ -79,7 +79,7 @@ impl AuthenticatedScreenDecoder {
             return Ok(None);
         };
         let size = h.body_size as usize;
-        let flags = ScreenFlag::from_bits_truncate(h.small_param[1]);
+        let flags = ScreenFlag::from_wire(h.small_param[1]);
         let maximum = match h.opcode {
             ScreenOpCode::VideoFrame => {
                 if size <= TAG_BYTES {

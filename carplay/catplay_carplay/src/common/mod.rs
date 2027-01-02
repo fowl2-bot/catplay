@@ -1,5 +1,5 @@
 mod bonjour_entry;
-mod features;
+pub(crate) mod features;
 mod os_build_version;
 
 pub use bonjour_entry::*;

@@ -1,4 +1,4 @@
-use catplay_plist::{plist_bitflags, plist_enum, plist_enum_repr};
+use catplay_plist::{FlexU64, Input, codec::Error, plist_bitflags, plist_enum, plist_enum_repr};
 
 plist_enum_repr! {
     #[repr(u8)]
@@ -378,6 +378,64 @@ impl AudioFormat {
             93 => "PCM/48000/16/9.1.6",
             94 => "PCM/48000/32f/9.1.6",
             _ => "UNKNOWN",
+        }
+    }
+}
+
+/// Decode a stream type, observing unknown/reserved numeric values while
+/// keeping the existing fail-closed behaviour for the surrounding message.
+pub(crate) fn decode_stream_type(input: Input<'_>) -> Result<StreamType, Error> {
+    let value = *input.decode::<FlexU64>()?;
+    Ok(match value {
+        0 => StreamType::Invalid,
+        96 => StreamType::GeneralAudio,
+        100 => StreamType::MainAudio,
+        101 => StreamType::AltAudio,
+        102 => StreamType::MainHighAudio,
+        103 => StreamType::BufferedAudio,
+        110 => StreamType::Screen,
+        111 => StreamType::AltScreen,
+        other => {
+            crate::unknown_protocol::record_id("airplay", "stream_type", other);
+            return Err(Error::Message(format!("unknown stream type {other}")));
+        }
+    })
+}
+
+pub(crate) fn decode_optional_stream_type(input: Input<'_>) -> Result<Option<StreamType>, Error> {
+    decode_stream_type(input).map(Some)
+}
+
+/// Legacy InfoMessageResponse encodes AudioFormat as a 64-bit integer; decode
+/// it with the same truncation while observing any unknown format bits.
+pub(crate) mod audio_format_legacy {
+    use super::AudioFormat;
+    use crate::unknown_protocol;
+    use catplay_plist::{FlexU64, Input, codec::Error};
+
+    pub fn decode(input: Input<'_>) -> Result<AudioFormat, Error> {
+        let raw = *input.decode::<FlexU64>()?;
+        let bits = u128::from(raw);
+        let unknown = bits & !AudioFormat::all().bits();
+        if unknown != 0 {
+            unknown_protocol::record_bits("airplay", "audio_format_bit", unknown);
+        }
+        Ok(AudioFormat::from_bits_truncate(bits))
+    }
+
+    pub fn encode(value: &AudioFormat) -> u64 {
+        catplay_plist::downcast_enum_to_legacy_u64::encode(value)
+    }
+
+    pub mod option {
+        use super::{AudioFormat, Input, Error};
+
+        pub fn decode(input: Input<'_>) -> Result<Option<AudioFormat>, Error> {
+            super::decode(input).map(Some)
+        }
+
+        pub fn encode(value: &Option<AudioFormat>) -> Option<u64> {
+            catplay_plist::downcast_enum_to_legacy_u64::option::encode(value)
         }
     }
 }

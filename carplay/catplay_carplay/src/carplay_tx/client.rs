@@ -77,13 +77,9 @@ impl AirPlayRtspClient {
     pub async fn info(&self) -> RtspResult<InfoMessageResponse> {
         let mut req = RtspRequest::with_plist(RtspMethod::Get, "/info", InfoMessage::default())?;
         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
-        let resp = self
-            .rtsp
-            .request_timeout(req, Self::INFO_TIMEOUT)
-            .await?
-            .ok_payload()?;
-
-        Ok(resp)
+        let resp = self.rtsp.request_timeout(req, Self::INFO_TIMEOUT).await?.ok()?;
+        crate::unknown_protocol::observe_unknown_plist_keys(resp.payload.as_ref(), crate::msg::plist_keys::INFO_RESPONSE_KEYS);
+        resp.get_plist()
     }
 
     pub async fn teardown(&self, req: TeardownPayload) -> RtspResult<()> {

@@ -38,6 +38,7 @@ plist_struct! {
         pub features: Vec<ControllerFeature>,
 
         // Non-CarPlay keys
+        #[plist(deserialize_with = "crate::common::features::decode_airplay_encryption_type")]
         pub et: Option<AirPlayEncryptionType>,
         pub ekey: Option<PlistByteArray>,
         pub eiv: Option<PlistByteArray>,

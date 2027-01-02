@@ -4,7 +4,7 @@ use crate::{
     common::AirPlayCompressionType,
     msg::{AudioFormat, AudioType, StreamType},
 };
-use catplay_plist::{downcast_enum_to_legacy_u64, plist_enum_untagged, plist_struct, u64_as_i64};
+use catplay_plist::{plist_enum_untagged, plist_struct, u64_as_i64};
 
 plist_struct! {
     pub struct StreamDescriptionAudio {
@@ -13,10 +13,10 @@ plist_struct! {
             with = "u64_as_i64"
         )]
         pub stream_connection_id: u64,
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
 
-        #[plist(with = "downcast_enum_to_legacy_u64")]
+        #[plist(with = "crate::msg::streams::audio_format_legacy")]
         pub audio_format: AudioFormat,
         pub audio_latency_ms: u64,
         pub audio_loopback: Option<bool>,
@@ -41,6 +41,7 @@ plist_struct! {
 
 plist_struct! {
     pub struct StreamDescriptionAudioLegacy {
+        #[plist(deserialize_with = "crate::common::features::decode_airplay_compression_type")]
         pub ct: AirPlayCompressionType, // ALAC (2)
         pub spf: u64,                   // 352
         pub latency_min: u64,           // 11025
@@ -53,7 +54,7 @@ plist_struct! {
         pub control_port: u16,
         pub is_media: bool, // true
 
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType, // LegacyAudio (96)
 
         #[plist(rename = "streamConnectionID", with = "u64_as_i64", default)]
@@ -68,7 +69,7 @@ plist_struct! {
         #[plist(default)]
         pub using_screen: bool, // default false
 
-        #[plist(with = "downcast_enum_to_legacy_u64")]
+        #[plist(with = "crate::msg::streams::audio_format_legacy")]
         pub audio_format: AudioFormat,
     }
 }
@@ -101,7 +102,7 @@ plist_struct! {
             with = "u64_as_i64"
         )]
         pub stream_connection_id: u64,
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
         pub latency_ms: Option<u64>,
         pub uuid: Option<String>
@@ -127,7 +128,7 @@ plist_struct! {
 plist_struct! {
     pub struct StreamDescriptionResponse {
         pub data_port: u16,
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
         #[plist(
             rename = "streamConnectionID",
@@ -153,7 +154,7 @@ plist_struct! {
 plist_struct! {
     pub struct StreamFeedback {
         pub sr: Option<f32>,
-        #[plist(rename = "type")]
+        #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
         #[plist(
             rename = "streamConnectionID",

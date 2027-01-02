@@ -172,7 +172,7 @@ impl ScreenFrame {
     }
 
     pub fn flags(&self) -> ScreenFlag {
-        ScreenFlag::from_bits_truncate(self.header.small_param[1])
+        ScreenFlag::from_wire(self.header.small_param[1])
     }
 
     pub fn config_decode(&self, video_latency: Duration) -> Option<AvccConfigExtended> {

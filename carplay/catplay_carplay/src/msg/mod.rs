@@ -3,6 +3,7 @@ mod enums;
 mod feedback;
 mod info;
 mod initial_setup;
+pub(crate) mod plist_keys;
 mod setup;
 mod stream_desc;
 mod streams;

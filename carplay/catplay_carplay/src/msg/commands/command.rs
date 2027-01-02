@@ -78,11 +78,13 @@ impl Command {
         }
         let doc = Parsed::parse(payload).map_err(invalid)?;
         let root = doc.root();
+        crate::unknown_protocol::observe_unknown_plist_keys_input(root, crate::msg::plist_keys::COMMAND_ROOT_KEYS);
         let name = root
             .required("type")
             .and_then(Input::decode::<String>)
             .map_err(invalid)?;
         let Ok(kind) = CommandType::from_str(&name) else {
+            crate::unknown_protocol::record_key("airplay", "command", &name);
             return Err(CommandError::UnknownCommand(name));
         };
         Self::decode_body(root, kind).map_err(|e| CommandError::FailedDeserialize(name, PlistError::Decode(e.to_string())))
@@ -105,6 +107,9 @@ impl Command {
         } else {
             root.get("params")?.unwrap_or_else(Input::empty_dict)
         };
+        if cmd_type != CommandType::HidSendReport {
+            crate::unknown_protocol::observe_unknown_plist_keys_input(params, command_param_keys(cmd_type));
+        }
         match cmd_type {
             CommandType::DuckAudio => params.decode().map(Command::DuckAudio),
             CommandType::UnduckAudio => params.decode().map(Command::UnduckAudio),
@@ -127,6 +132,30 @@ impl Command {
         }
     }
 }
+
+fn command_param_keys(cmd_type: CommandType) -> &'static [&'static str] {
+    use crate::msg::plist_keys::*;
+    match cmd_type {
+        CommandType::DuckAudio | CommandType::UnduckAudio => COMMAND_DUCK_AUDIO_KEYS,
+        CommandType::DisableBluetooth => COMMAND_DISABLE_BLUETOOTH_KEYS,
+        CommandType::ChangeModes => COMMAND_CHANGE_MODES_KEYS,
+        CommandType::ModesChanged => COMMAND_MODES_CHANGED_KEYS,
+        CommandType::ForceKeyFrame => COMMAND_FORCE_KEY_FRAME_KEYS,
+        CommandType::HidSetInputMode => COMMAND_HID_SET_INPUT_MODE_KEYS,
+        CommandType::RequestSiri => COMMAND_REQUEST_SIRI_KEYS,
+        CommandType::RequestUI => COMMAND_REQUEST_UI_KEYS,
+        CommandType::SetNightMode => COMMAND_SET_NIGHT_MODE_KEYS,
+        CommandType::SetLimitedUI => COMMAND_SET_LIMITED_UI_KEYS,
+        CommandType::ChangeMapZoomLevel => COMMAND_CHANGE_MAP_ZOOM_LEVEL_KEYS,
+        CommandType::ShowUI => COMMAND_SHOW_UI_KEYS,
+        CommandType::SuggestUI => COMMAND_SUGGEST_UI_KEYS,
+        CommandType::UpdateViewArea => COMMAND_UPDATE_VIEW_AREA_KEYS,
+        CommandType::RequestViewArea => COMMAND_REQUEST_VIEW_AREA_KEYS,
+        CommandType::IApSendMessage => COMMAND_IAP_SEND_MESSAGE_KEYS,
+        CommandType::HidSendReport => COMMAND_ROOT_KEYS,
+    }
+}
+
 fn invalid(e: Error) -> CommandError {
     CommandError::InvalidPayload(PlistError::Decode(e.to_string()))
 }
@@ -171,7 +200,10 @@ impl Encode for Command {
 impl<'a> Decode<'a> for Command {
     fn decode(root: Input<'a>) -> Result<Self, Error> {
         let name = root.required("type")?.decode::<String>()?;
-        let kind = CommandType::from_str(&name).map_err(|_| Error::Message(format!("unknown AirPlay command type: {name}")))?;
+        let kind = CommandType::from_str(&name).map_err(|_| {
+            crate::unknown_protocol::record_key("airplay", "command", &name);
+            Error::Message(format!("unknown AirPlay command type: {name}"))
+        })?;
         Self::decode_body(root, kind)
     }
 }

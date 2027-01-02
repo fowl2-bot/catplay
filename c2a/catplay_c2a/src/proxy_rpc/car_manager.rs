@@ -9,8 +9,8 @@ use catplay_carplay::{
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
     msg::{
-        Command, CommandHidSendReport, CommandRequestUI, CommandType, ControllerFeature, HevcInfo, InfoMessageResponse, OemIcon,
-        experimental_features_enabled, negotiate_proxied_features_with,
+        Command, CommandHidSendReport, CommandRequestUI, CommandType, ControllerFeature, ExtendedFeature, HevcInfo, InfoMessageResponse,
+        LimitedUIElement, OemIcon, experimental_features_enabled, negotiate_proxied_features_with,
     },
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
@@ -1366,6 +1366,12 @@ impl CarManager {
 
     pub fn on_negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         let car_features = self.car_state.enabled_features();
+        if offered.iter().any(|f| matches!(f, ControllerFeature::Invalid)) {
+            catplay_carplay::unknown_protocol::record_key("airplay", "controller_feature", "unknown");
+        }
+        if car_features.iter().any(|f| matches!(f, ControllerFeature::Invalid)) {
+            catplay_carplay::unknown_protocol::record_key("airplay", "controller_feature", "unknown");
+        }
         let experimental = experimental_features_enabled();
         let car_info = self.car_state.info_cached();
         let mut enabled = negotiate_bridge_features(offered, car_features, car_info, experimental);
@@ -1432,6 +1438,14 @@ impl CarManager {
 
         let info_patched = {
             let mut other = car.info_cached().clone();
+            for response in [&*info, &other] {
+                if response.extended_features.iter().any(|f| matches!(f, ExtendedFeature::Invalid)) {
+                    catplay_carplay::unknown_protocol::record_key("airplay", "extended_feature", "unknown");
+                }
+                if response.limited_ui_elements.iter().any(|f| matches!(f, LimitedUIElement::Invalid)) {
+                    catplay_carplay::unknown_protocol::record_key("airplay", "limited_ui_element", "unknown");
+                }
+            }
             info!("CarPlay info of the car: {other:?}");
 
             // Sync data based on car probe

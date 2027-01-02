@@ -172,7 +172,10 @@ impl ScreenOpCode {
             x if x == ScreenOpCode::ForceKeyFrame as u8 => ScreenOpCode::ForceKeyFrame,
             x if x == ScreenOpCode::Ignore as u8 => ScreenOpCode::Ignore,
             x if x == ScreenOpCode::KeepAliveWithBody as u8 => ScreenOpCode::KeepAliveWithBody,
-            _ => ScreenOpCode::Invalid,
+            other => {
+                crate::unknown_protocol::record_id("airplay", "screen_opcode", u64::from(other));
+                ScreenOpCode::Invalid
+            }
         }
     }
 }
@@ -188,6 +191,17 @@ bitflags! {
         const ClearScreen	 = 1 << 6;
         const InterestingFrame = 1 << 7;
         // const NoDisplaySleep = 1 << 8;
+    }
+}
+
+impl ScreenFlag {
+    /// Parse wire flags, observing reserved/unknown bits without retaining them.
+    pub(crate) fn from_wire(raw: u8) -> Self {
+        let unknown = raw & !Self::all().bits();
+        if unknown != 0 {
+            crate::unknown_protocol::record_bits("airplay", "screen_flag_bit", u128::from(unknown));
+        }
+        Self::from_bits_truncate(raw)
     }
 }
 
