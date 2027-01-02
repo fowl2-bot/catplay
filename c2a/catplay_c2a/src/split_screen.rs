@@ -52,14 +52,55 @@ pub struct SplitBackendCapabilities {
 
 /// A live split-screen video backend.
 ///
-/// No production backend is attached by default. Without one, every split mode
-/// falls back to raw fullscreen passthrough.
+/// The live session attaches [`ProductionSplitBackend`]; it reports only
+/// capabilities the proxy can actually present. Any unsupported or missing
+/// backend keeps every split mode on raw fullscreen passthrough.
 pub trait SplitVideoBackend: Send {
     fn capabilities(&self) -> SplitBackendCapabilities;
 
     /// False when the backend currently cannot present split output.
     fn healthy(&self) -> bool {
         true
+    }
+}
+
+/// Production [`SplitVideoBackend`] attached at session creation.
+///
+/// The live proxy still forwards the iPhone's encoded H.264 unchanged: there
+/// is no live decoder/NV12 compositor and no live bottom-strip splice consumer.
+/// `CATPLAY_NATIVE_DASHBOARD=1` only gates the native dashboard UI and
+/// `CATPLAY_BITSTREAM_SPLICE=bottom-strip` only opts into offline splice
+/// diagnostics and helpers; neither enables live split video. The runtime
+/// capabilities are therefore both false, so `OverlayManager` keeps fullscreen
+/// passthrough with an explicit fallback reason until a real live path exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProductionSplitBackend {
+    capabilities: SplitBackendCapabilities,
+}
+
+impl ProductionSplitBackend {
+    /// Honest capabilities for the current live proxy.
+    pub const fn from_runtime() -> Self {
+        Self {
+            capabilities: SplitBackendCapabilities {
+                nv12_compositor: false,
+                bottom_strip_splice: false,
+            },
+        }
+    }
+
+    /// Use capabilities verified from an actual live implementation.
+    ///
+    /// Only set a flag when the corresponding live path can really present
+    /// split output in this build; UI or offline feature flags are not enough.
+    pub const fn with_capabilities(capabilities: SplitBackendCapabilities) -> Self {
+        Self { capabilities }
+    }
+}
+
+impl SplitVideoBackend for ProductionSplitBackend {
+    fn capabilities(&self) -> SplitBackendCapabilities {
+        self.capabilities
     }
 }
 
@@ -291,5 +332,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn production_backend_reports_only_runtime_capabilities() {
+        let runtime = ProductionSplitBackend::from_runtime();
+        assert_eq!(runtime.capabilities(), SplitBackendCapabilities::default());
+        assert!(runtime.healthy());
+
+        let compositor = ProductionSplitBackend::with_capabilities(SplitBackendCapabilities {
+            nv12_compositor: true,
+            bottom_strip_splice: false,
+        });
+        assert!(compositor.capabilities().nv12_compositor);
+        assert!(!compositor.capabilities().bottom_strip_splice);
+
+        let splice = ProductionSplitBackend::with_capabilities(SplitBackendCapabilities {
+            nv12_compositor: false,
+            bottom_strip_splice: true,
+        });
+        assert!(!splice.capabilities().nv12_compositor);
+        assert!(splice.capabilities().bottom_strip_splice);
     }
 }
