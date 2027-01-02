@@ -21,9 +21,9 @@ upstream `catplay-labs/catplay` remote.
   `ec2553ce383db4bd23a7216470b01969458c5470`, already pushed to
   `fowl2-bot/catplay-firmware` on GitHub. The firmware work below is
   host-verified offline only; `jbit-agent` v851se `checks` are reported green
-  at 745/745 for the contract-test fixes, but the BitBake FIT build, flashing
-  and real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation are still
-  pending.
+  at 745/745 (job `job-4cdfb8d4d5a3`, 22 skipped) for the contract-test fixes,
+  but the BitBake FIT build, flashing and real Hyundai i30 / Geely EX5 /
+  iOS 26+ hardware validation are still pending.
 
 Merged on `main` between `aa5f71a1` and `cbe31c1f`:
 
@@ -85,10 +85,11 @@ Merged on `main` between `aa5f71a1` and `cbe31c1f`:
   (#1201, PR #1040, `0edc6103` plus `cbe31c1f`): sensitive denylist,
   `1024 B × 64` cap, zeroizing `clear()`, RTCP `200..=206` excluded;
   `cbe31c1f` fails closed when the payload cannot be scanned for secrets.
-- `#1169` telemetry backlog: clock, call, NMEA, power/comms and route/EV
-  stores now have wireless iAP2 session wiring behind the opt-in flags; the
-  live car-side NMEA producer (#1189), UI integration and PII review remain
-  open.
+- `#1169` telemetry backlog: clock (`CATPLAY_DEVICE_TIME=1` or
+  `CATPLAY_SYNC_OS_CLOCK=1`), call (`CATPLAY_NOW_PLAYING=1`) and NMEA
+  `FeedGpsNmea` / power / comms / route / EV (`CATPLAY_TELEMETRY=1`) stores now
+  have wireless iAP2 session wiring; the live car-side NMEA producer (#1189),
+  UI integration and PII review remain open.
 
 Merged on firmware `port/v851se-i2c` between `6edf2fe4` and `ec2553ce`:
 
@@ -97,7 +98,9 @@ Merged on firmware `port/v851se-i2c` between `6edf2fe4` and `ec2553ce`:
   (#1185, PR #1021, `881ccea8`).
 - Stale v851se boot/wireless contract assertions fixed and single-pass DTS
   comment stripping added (#1187, PR #1023, `95c1ea3d`; #1188, PR #1025,
-  `7ab7f6b6`); `jbit-agent` v851se `checks` reported green at 745/745.
+  `7ab7f6b6`); `jbit-agent` job `job-4cdfb8d4d5a3` v851se `checks` reported
+  green at 745/745, 22 skipped (`.ci/tests` 317 + `.ci/boot` 262 +
+  `tools/v851se-wireless` 164 + `.ci/runtime` 2).
 - Real `GET /api/v1/media/now-playing` route in `carlinkit-otalib` reading
   `/run/catplay/now-playing-v1.json` with strict schema validation verified
   against `catplay` and the existing freshness plus 0600/0700 no-follow checks
@@ -210,7 +213,7 @@ Packaged on firmware (recipe patches on runtime pin `8fba0bf4` through
 | `6b9607ac` | #1156, PR #993 | Phone picker, dismissible setup guidance and single session home (`0021`–`0023`) |
 | `6edf2fe4` | #1165, PR #1001 | Idle clip preview from #1149 (`0024`) and head-unit inventory from #1162/#1163 (`0025`); `0001`–`0025` apply with `patch -p1 -F0`, no fuzz or rejects |
 | `881ccea8` | #1185, PR #1021 | `bt_backend` (`bluez` or `kernel`, default `bluez`) restart-required prop and strict init-script validation (validates before `restart` stop) |
-| `95c1ea3d` + `7ab7f6b6` | #1187/#1188, PR #1023/#1025 | Stale v851se boot/wireless contract fixes and single-pass DTS comment stripping; `jbit-agent` v851se `checks` green 745/745 |
+| `95c1ea3d` + `7ab7f6b6` | #1187/#1188, PR #1023/#1025 | Stale v851se boot/wireless contract fixes and single-pass DTS comment stripping; `jbit-agent` job `job-4cdfb8d4d5a3` v851se `checks` green 745/745 (22 skipped) |
 | `ec2553ce` | #1202, PR #1039 | Real `GET /api/v1/media/now-playing` in `carlinkit-otalib` reading `/run/catplay/now-playing-v1.json`; schema verified against `catplay` |
 
 Also merged on firmware: Cedrus E230 no longer advertises `RGBA32`, so format
@@ -219,7 +222,7 @@ kernel patch change with no kernel build or hardware run. #889 stays open for a
 guarded hardware re-enable.
 
 The layout designer (#1164/#1171) and the `main` work merged after
-`aa5f71a1` (including newer slices #1180–#1203) are not packaged on firmware;
+`aa5f71a1` (including newer slices #1179–#1203) are not packaged on firmware;
 firmware is at `ec2553ce` with the `bt_backend` init prop, contract-test fixes
 and the `now-playing` WebUI route beyond `6edf2fe4`. Porting those newer
 `catplay` slices (`0026+`) into `catplay-firmware` is pending.
@@ -228,7 +231,7 @@ Open work:
 
 - **Pending hardware/porting:** BitBake FIT build, flashing and real Hyundai
   i30 / Geely EX5 / iOS 26+ hardware validation; porting newer `catplay` slices
-  (#1180–#1203) into `catplay-firmware` (`0026+`); live car-side NMEA producer
+  (#1179–#1203) into `catplay-firmware` (`0026+`); live car-side NMEA producer
   (#1189); zero-copy Cedrus HW decode/encode wiring into live split-screen /
   idle-gap / bitstream-splice paths.
 - #1148: WebUI live audio path (PR #991, changes requested). #1152 then embeds
@@ -247,10 +250,11 @@ Open work:
   #1169.
 - #1131: head-unit input tester (ring and synthetic events on `main`; not
   wired to live HID or HTTP).
-- #1169: master telemetry backlog. The clock, call, NMEA, power/comms and
-  route/EV stores are wired into the wireless iAP2 session behind the opt-in
-  flags (`CATPLAY_TELEMETRY=1` etc.), but still need the live car-side NMEA
-  producer (#1189), UI wiring and PII review.
+- #1169: master telemetry backlog. The clock (`CATPLAY_DEVICE_TIME=1` or
+  `CATPLAY_SYNC_OS_CLOCK=1`), call (`CATPLAY_NOW_PLAYING=1`) and NMEA
+  `FeedGpsNmea` / power / comms / route / EV (`CATPLAY_TELEMETRY=1`) stores are
+  wired into the wireless iAP2 session behind the opt-in flags, but still need
+  the live car-side NMEA producer (#1189), UI wiring and PII review.
 
 Upstream HEAD note: `catplay-labs/catplay` HEAD is recorded as
 `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
