@@ -135,16 +135,28 @@ mod tests {
     use std::{
         fs,
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::Mutex,
     };
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static COUNTER: Mutex<u64> = Mutex::new(0);
+
+    fn next_counter(counter: &Mutex<u64>) -> u64 {
+        let mut counter = counter.lock().unwrap();
+        let value = *counter;
+        *counter = value.wrapping_add(1);
+        value
+    }
+
+    fn next_fixture_counter() -> u64 {
+        next_counter(&COUNTER)
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
             let p = std::env::temp_dir().join(format!(
                 "catplay-proc-fixture-{}-{}",
                 std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
+                next_fixture_counter()
             ));
             fs::create_dir_all(p.join("self")).unwrap();
             Self(p)
@@ -157,6 +169,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn fixture_counter_advances_and_wraps_like_atomic_fetch_add() {
+        let counter = Mutex::new(u64::MAX);
+        assert_eq!(next_counter(&counter), u64::MAX);
+        assert_eq!(next_counter(&counter), 0);
+        assert_eq!(next_counter(&counter), 1);
     }
 
     #[test]

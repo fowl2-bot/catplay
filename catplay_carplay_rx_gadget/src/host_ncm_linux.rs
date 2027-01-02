@@ -199,8 +199,17 @@ mod tests {
     use super::*;
     use std::{
         os::unix::fs::symlink,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::Mutex,
     };
+
+    static NEXT: Mutex<u64> = Mutex::new(0);
+
+    fn next_fixture_id() -> u64 {
+        let mut next = NEXT.lock().unwrap();
+        let value = *next;
+        *next = value.wrapping_add(1);
+        value
+    }
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {
@@ -210,11 +219,10 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
                 "catplay-ncm-{}-{}",
                 std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                next_fixture_id()
             ));
             fs::create_dir(&root).unwrap();
             Self(root)

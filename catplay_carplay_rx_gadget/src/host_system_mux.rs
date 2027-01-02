@@ -774,13 +774,19 @@ mod tests {
     }
     #[tokio::test]
     async fn mock_daemon_opens_carkit_with_retained_lockdown() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
         use tokio::net::UnixListener;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        static NEXT: Mutex<u64> = Mutex::new(0);
+        let next = {
+            let mut next = NEXT.lock().unwrap();
+            let value = *next;
+            *next = value.wrapping_add(1);
+            value
+        };
         let dir = SocketDir(std::env::temp_dir().join(format!(
             "catplay-mux-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            next
         )));
         std::fs::create_dir(&dir.0).unwrap();
         let path = dir.0.join("mux.sock");

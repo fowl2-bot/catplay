@@ -12,7 +12,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -35,7 +35,23 @@ pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(5);
 const PUBLISHER_LOCK: &str = ".publisher.lock";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TEMP_COUNTER: Mutex<u64> = Mutex::new(0);
+
+fn next_counter(counter: &Mutex<u64>) -> u64 {
+    let mut value = counter.lock().unwrap();
+    let current = *value;
+    *value = current.wrapping_add(1);
+    current
+}
+
+fn next_temp_counter() -> u64 {
+    next_counter(&TEMP_COUNTER)
+}
+
+#[cfg(test)]
+fn current_temp_counter() -> u64 {
+    *TEMP_COUNTER.lock().unwrap()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StatusExportError {
@@ -77,7 +93,7 @@ fn publish_bytes(dir: &Path, name: &str, body: &[u8], limit: usize) -> Result<us
     if body.len() > limit {
         return Err(StatusExportError::TooLarge);
     }
-    let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let count = next_temp_counter();
     let temporary = dir.join(format!(".{name}.tmp-{}-{count}", std::process::id()));
     let destination = dir.join(name);
     let result = (|| -> std::io::Result<()> {
@@ -474,7 +490,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "catplay-status-test-{}-{stamp}-{}",
                 std::process::id(),
-                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                next_temp_counter()
             ));
             fs::create_dir(&dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -490,6 +506,16 @@ mod tests {
         let source = RuntimeStatus::new();
         let writer = StatusFileExporter::new(source.reader(), &dir.0, Duration::from_secs(60)).unwrap();
         (source, writer)
+    }
+
+    #[test]
+    fn temp_counter_advances_and_wraps_like_atomic_fetch_add() {
+        let counter = Mutex::new(u64::MAX - 1);
+        assert_eq!(next_counter(&counter), u64::MAX - 1);
+        assert_eq!(next_counter(&counter), u64::MAX);
+        assert_eq!(next_counter(&counter), 0);
+        assert_eq!(next_counter(&counter), 1);
+        assert_eq!(*counter.lock().unwrap(), 2);
     }
 
     #[test]
@@ -1009,7 +1035,7 @@ mod tests {
         // Force the next temporary-file creations to collide with existing
         // entries while the private directory itself stays valid. Covers the
         // publisher error path without altering the exporter API.
-        let start = TEMP_COUNTER.load(Ordering::SeqCst);
+        let start = current_temp_counter();
         for count in start..start + 2048 {
             fs::write(
                 dir.0

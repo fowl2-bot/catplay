@@ -198,7 +198,7 @@ impl UdcHelper {
 mod runtime_udc_selection_tests {
     use std::{
         os::unix::fs::symlink,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::Mutex,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -208,8 +208,13 @@ mod runtime_udc_selection_tests {
 
     impl TempSysfs {
         fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            static SEQ: Mutex<u64> = Mutex::new(0);
+            let id = {
+                let mut seq = SEQ.lock().unwrap();
+                let id = *seq;
+                *seq = id.wrapping_add(1);
+                id
+            };
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("catplay-udc-helper-{label}-{}-{nanos}-{id}", std::process::id()));
             fs::create_dir_all(path.join("class/usb_role")).unwrap();
