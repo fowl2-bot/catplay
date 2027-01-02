@@ -313,6 +313,7 @@ impl OverlayManager {
 
     pub fn set_dashboard(&mut self, dashboard: Option<Controller>) {
         self.dashboard = dashboard;
+        self.sync_dashboard_layout();
     }
 
     /// Request a live split layout. Updates the in-memory runtime immediately;
@@ -449,10 +450,13 @@ impl OverlayManager {
     }
 
     fn sync_dashboard_layout(&mut self) {
-        let applied = self
-            .dashboard
-            .as_mut()
-            .and_then(Controller::take_applied_layout);
+        let (initial, applied) = match self.dashboard.as_mut() {
+            Some(dashboard) => (dashboard.take_initial_layout(), dashboard.take_applied_layout()),
+            None => (None, None),
+        };
+        if let Some(config) = initial {
+            self.set_split_config(config);
+        }
         if let Some(config) = applied {
             self.set_split_config(config);
         }
@@ -1846,6 +1850,31 @@ pub(super) mod tests {
             (overlay, t)
         }
 
+        fn layout_controller(name: &str, body: &str) -> (Controller, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!("catplay-overlay-layout-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("catplay.conf");
+            std::fs::write(&path, body).unwrap();
+            let display = Display {
+                uuid: "main".into(),
+                width_pixels: 800,
+                height_pixels: 480,
+                ..Default::default()
+            };
+            let descriptor: Vec<u8> = catplay_hid::TouchScreenSingleReport::descriptor(799, 479).into();
+            let device = HidDevice {
+                uuid: "dev".into(),
+                display_uuid: "main".into(),
+                hid_descriptor: descriptor.into(),
+                ..Default::default()
+            };
+            let mut controller = Controller::negotiate(&display, &[device]).unwrap();
+            controller.enable_layout_designer();
+            controller.set_layout_config(path.clone());
+            controller.activate();
+            (controller, path)
+        }
+
         fn open_and_apply(overlay: &mut OverlayManager, t: &mut Instant, preset_button: usize) {
             tap(overlay, t, DETAIL[2]);
             present_dashboard(overlay, t);
@@ -1860,6 +1889,47 @@ pub(super) mod tests {
             tap(overlay, t, BUTTONS[preset_button].0);
             present_dashboard(overlay, t);
             tap(overlay, t, BUTTONS[9].0);
+        }
+
+        #[test]
+        fn loaded_initial_layout_reaches_overlay_manager_on_startup() {
+            let (controller, path) = layout_controller(
+                "startup",
+                "[split_screen]\nsplit_mode = \"side\"\nsplit_widgets = \"clock,audio\"\n",
+            );
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_dashboard(Some(controller));
+
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Side);
+            assert_eq!(status.effective_mode, SplitMode::Off);
+            assert_eq!(status.fallback_reason, Some(SplitFallbackReason::NoDecoderCompositor));
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+
+            // Startup handoff is single use: a later reconcile cannot overwrite
+            // a live mode change with the saved file.
+            overlay.set_split_mode(SplitMode::Off);
+            overlay.sync_dashboard_layout();
+            assert_eq!(overlay.requested_mode(), SplitMode::Off);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        #[test]
+        fn loaded_initial_layout_uses_healthy_backend_when_attached() {
+            let (controller, path) = layout_controller(
+                "backend",
+                "[split_screen]\nsplit_mode = \"side\"\nsplit_widgets = \"clock,audio\"\n",
+            );
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            overlay.set_dashboard(Some(controller));
+
+            let status = overlay.split_status();
+            assert_eq!(status.requested_mode, SplitMode::Side);
+            assert_eq!(status.effective_mode, SplitMode::Side);
+            assert_eq!(status.fallback_reason, None);
+            assert_eq!(overlay.split_layout().mode(), LayoutMode::SideWidgets);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
 
         #[test]
