@@ -1,6 +1,7 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
+use catplay_carplay::location_nmea::{MAX_SENTENCE_BYTES, parse_sentence, sentence_reports_no_fix};
 use catplay_csm::{
     decoder::{AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPacked, CsmUnknownPacket},
     files::FileTransferSetupMetaType,
@@ -41,6 +42,9 @@ impl StartSessionPolicy {
     }
 }
 
+/// Receives validated car-side NMEA `LocationInformation` messages when telemetry is enabled.
+pub type LocationSink = Arc<dyn Fn(LocationInformation) + Send + Sync>;
+
 #[derive(Default)]
 pub struct CarPlayClientSession {
     id: IdentificationInformation,
@@ -48,6 +52,9 @@ pub struct CarPlayClientSession {
     rejected_start_session: bool,
     start: Option<Instant>,
     artwork_tx: Option<u8>,
+    telemetry: bool,
+    location_sink: Option<LocationSink>,
+    location_requested: bool,
 }
 
 fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
@@ -68,10 +75,44 @@ fn packet_log_summary(packet: &dyn CsmPacket) -> String {
     }
 }
 
+fn telemetry_enabled_from_env() -> bool {
+    std::env::var_os("CATPLAY_TELEMETRY").is_some_and(|value| value == "1")
+}
+
+/// Extract a log-safe NMEA sentence type (`[A-Z]{5}`). Anything else, including payload text in
+/// a malformed first field, collapses to `invalid_type`.
+fn nmea_sentence_type_key(sentence: &str) -> &str {
+    let line = sentence.trim_end_matches(['\r', '\n']);
+    if line.len() > MAX_SENTENCE_BYTES {
+        return "invalid_type";
+    }
+    let Some(body) = line.strip_prefix('$') else {
+        return "invalid_type";
+    };
+    let payload = body.split_once('*').map_or(body, |(payload, _)| payload);
+    let sentence_type = payload.split(',').next().unwrap_or("");
+    if sentence_type.len() == 5 && sentence_type.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        sentence_type
+    } else {
+        "invalid_type"
+    }
+}
+
 impl CarPlayClientSession {
     pub fn from_env() -> Self {
         Self {
             start_session_policy: StartSessionPolicy::from_env(),
+            telemetry: telemetry_enabled_from_env(),
+            ..Default::default()
+        }
+    }
+
+    pub fn from_env_with_location_sink(location_sink: LocationSink) -> Self {
+        let telemetry = telemetry_enabled_from_env();
+        Self {
+            start_session_policy: StartSessionPolicy::from_env(),
+            telemetry,
+            location_sink: telemetry.then_some(location_sink),
             ..Default::default()
         }
     }
@@ -80,6 +121,56 @@ impl CarPlayClientSession {
         Self {
             start_session_policy,
             ..Default::default()
+        }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: bool) -> Self {
+        self.telemetry = telemetry;
+        if !telemetry {
+            self.location_requested = false;
+        }
+        self
+    }
+
+    pub fn with_location_sink(mut self, location_sink: LocationSink) -> Self {
+        self.location_sink = Some(location_sink);
+        self
+    }
+
+    fn forward_car_location(&mut self, location: &LocationInformation) {
+        let mut accepted = Vec::new();
+        let mut skipped = 0usize;
+        let mut sentence_types: Vec<&str> = Vec::new();
+        for sentence in &location.nmea_sentence {
+            let raw: &str = sentence.as_ref();
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if line.is_empty()
+                || line.len() > MAX_SENTENCE_BYTES
+                || !(parse_sentence(line).is_some() || sentence_reports_no_fix(line))
+            {
+                skipped += 1;
+                continue;
+            }
+            let sentence_type = nmea_sentence_type_key(line);
+            if !sentence_types.contains(&sentence_type) {
+                sentence_types.push(sentence_type);
+            }
+            accepted.push(sentence.clone());
+        }
+        if accepted.is_empty() {
+            if skipped > 0 {
+                debug!("Ignoring car LocationInformation with no supported NMEA sentence (rejected={skipped})");
+            }
+            return;
+        }
+        debug!(
+            "Forwarding car LocationInformation: sentences={} rejected={} types={:?}",
+            accepted.len(),
+            skipped,
+            sentence_types
+        );
+        if let Some(sink) = &self.location_sink {
+            sink(LocationInformation { nmea_sentence: accepted });
         }
     }
 
@@ -772,6 +863,10 @@ impl CsmSession for CarPlayClientSession {
             packet_log_summary(&*packet)
         );
 
+        if self.telemetry && let Some(location) = packet.cast::<LocationInformation>() {
+            self.forward_car_location(location);
+        }
+
         if let Some(id) = IdentificationInformation::cast(&packet) {
             let advertises_start_session = id.wants_tx(CarPlayStartSession::PACKET_ID);
             if advertises_start_session && self.start_session_policy == StartSessionPolicy::Reject {
@@ -809,6 +904,7 @@ impl CsmSession for CarPlayClientSession {
 
             self.rejected_start_session = false;
             self.id = id.clone();
+            self.location_requested = false;
             self.send(&IdentificationAccepted::default(), &_handle)?;
             self.send(&RequestAuthenticationCertificate::default(), &_handle)?;
 
@@ -887,24 +983,32 @@ impl CsmSession for CarPlayClientSession {
                 // )?;
             }
 
-            // iPhone does this GPS probe, but:
-            // - it's probably irrelevant for compatibility
-            // - by placing it here we don't properly gate it to be after power negotiations
-            if false {
-                self.send(
-                    &StartLocationInformation {
-                        global_positioning_system_fix_data: CsmFlag::Yes,
-                        recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
-                        gps_satellites_in_view: CsmFlag::No,
-                        vehicle_speed_data: CsmFlag::Yes,
-                        vehicle_gyro_data: CsmFlag::No,
-                        vehicle_accelerometer_data: CsmFlag::No,
-                        vehicle_heading_data: CsmFlag::No,
-                        ..StartLocationInformation::default()
-                    },
-                    &_handle,
-                )?;
-                self.send(&StopLocationInformation {}, &_handle)?;
+            if self.telemetry && !self.location_requested {
+                let request = self.id.location_information_component.as_ref().map(|component| StartLocationInformation {
+                    global_positioning_system_fix_data: CsmFlag::Yes,
+                    recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
+                    gps_satellites_in_view: component.gps_satellites_in_view,
+                    vehicle_speed_data: component.vehicle_speed_data,
+                    vehicle_gyro_data: component.vehicle_gyro_data,
+                    vehicle_accelerometer_data: component.vehicle_accelerometer_data,
+                    vehicle_heading_data: component.vehicle_heading_data,
+                    ..StartLocationInformation::default()
+                });
+                match request {
+                    Some(request) => {
+                        self.send(&request, &_handle)?;
+                        self.location_requested = true;
+                        debug!(
+                            "Requested car LocationInformation (0x{:04x}) from advertised LocationInformationComponent",
+                            StartLocationInformation::PACKET_ID
+                        );
+                    }
+                    None => {
+                        debug!(
+                            "Accessory does not advertise LocationInformationComponent; not requesting GPS location"
+                        );
+                    }
+                }
             }
             /*
                        NowPlayingUpdate { media_item: Some(MediaItem { persistent_id: None, title: None, media_type: [], rating: None, playback_duration_in_ms: None, album_persistent_id: None, album_title: None, album_track_number: None, album_track_count: None, album_disc_number: None, album_disc_count: None, artist_persistent_id: None, artist: None, album_artist_persistent_id: None, album_artist: None, genre_persistent_id: None, genre: None, composer_persistent_id: None, composer: None, is_part_of_compilation: None, is_like_supported: None, is_ban_supported: None, is_liked: None, is_banned: None, is_resident_on_device: None, artwork_file_transfer_id: Some(129), chapter_count: None }), playback_attributes: None }
@@ -1068,6 +1172,7 @@ mod legacy_tests {
         lingo: Mutex<Vec<Outgoing>>,
         lingo_link: Mutex<LingoLinkLayer>,
         sent_ids: Mutex<Vec<Option<u16>>>,
+        location_requests: Mutex<Vec<StartLocationInformation>>,
     }
 
     impl Handle {
@@ -1084,6 +1189,7 @@ mod legacy_tests {
                 lingo: Mutex::new(Vec::new()),
                 lingo_link: Mutex::new(lingo_link),
                 sent_ids: Mutex::new(Vec::new()),
+                location_requests: Mutex::new(Vec::new()),
             })
         }
     }
@@ -1128,6 +1234,9 @@ mod legacy_tests {
             }
             if let Some(update) = packet.as_csm().cast::<CommunicationsUpdate>() {
                 self.communications.lock().unwrap().push(update.clone());
+            }
+            if let Some(request) = packet.as_csm().cast::<StartLocationInformation>() {
+                self.location_requests.lock().unwrap().push(request.clone());
             }
             if let Some(challenge) = packet
                 .as_csm()
@@ -1714,4 +1823,240 @@ mod legacy_tests {
         assert_eq!(outgoing[1].transaction, TransactionIntent::New { start_transaction: false });
         assert_eq!(outgoing[2].transaction, TransactionIntent::New { start_transaction: false });
     }
+
+    fn location_component() -> LocationInformationComponent {
+        LocationInformationComponent {
+            identifier: 4001,
+            name: "LOC_USE".into(),
+            global_positioning_system_fix_data: CsmFlag::Yes,
+            recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
+            gps_satellites_in_view: CsmFlag::No,
+            vehicle_speed_data: CsmFlag::Yes,
+            vehicle_gyro_data: CsmFlag::No,
+            vehicle_accelerometer_data: CsmFlag::No,
+            vehicle_heading_data: CsmFlag::No,
+        }
+    }
+
+    fn identify_with_location(
+        session: &mut CarPlayClientSession,
+        handle: &Arc<Handle>,
+        component: Option<LocationInformationComponent>,
+    ) -> CsmSessionResult<()> {
+        let id = IdentificationInformation {
+            location_information_component: component,
+            ..Default::default()
+        };
+        futures::executor::block_on(session.respond(id.into(), handle.clone()))
+    }
+
+    fn authenticate(session: &mut CarPlayClientSession, handle: &Arc<Handle>) -> CsmSessionResult<()> {
+        futures::executor::block_on(
+            session.respond(
+                AuthenticationResponse {
+                    authentication_response: vec![0x42; 20].into(),
+                }
+                .into(),
+                handle.clone(),
+            ),
+        )
+    }
+
+    fn nmea(body: &str) -> String {
+        let checksum = body.bytes().fold(0u8, |acc, b| acc ^ b);
+        format!("${body}*{checksum:02X}")
+    }
+
+    fn valid_gga() -> String {
+        nmea("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,")
+    }
+
+    fn valid_rmc() -> String {
+        nmea("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,020126,003.1,W")
+    }
+
+    fn no_fix_gga() -> String {
+        nmea("GPGGA,123519,4807.038,N,01131.000,E,0,08,0.9,545.4,M,46.9,M,,")
+    }
+
+    fn void_rmc() -> String {
+        nmea("GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,020126,003.1,W")
+    }
+
+    #[test]
+    fn requests_car_location_only_when_component_advertised_and_telemetry_enabled() {
+        for (advertised, telemetry, expected) in [
+            (false, false, 0usize),
+            (false, true, 0),
+            (true, false, 0),
+            (true, true, 1),
+        ] {
+            let handle = Handle::new(false);
+            let mut session = CarPlayClientSession::default().with_telemetry(telemetry);
+            identify_with_location(&mut session, &handle, advertised.then(location_component)).unwrap();
+            authenticate(&mut session, &handle).unwrap();
+            let requests = handle.location_requests.lock().unwrap();
+            assert_eq!(requests.len(), expected, "advertised={advertised} telemetry={telemetry}");
+            if let Some(request) = requests.first() {
+                assert_eq!(request.global_positioning_system_fix_data, CsmFlag::Yes);
+                assert_eq!(request.recommended_minimum_specific_gps_transit_data, CsmFlag::Yes);
+            }
+        }
+    }
+
+    #[test]
+    fn forwards_car_gga_rmc_and_no_fix_sentences_to_sink() {
+        let received = Arc::new(Mutex::new(Vec::<LocationInformation>::new()));
+        let sink_received = received.clone();
+        let sink: LocationSink = Arc::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+        });
+        let handle = Handle::new(false);
+        let mut session = CarPlayClientSession::default()
+            .with_telemetry(true)
+            .with_location_sink(sink);
+        identify_with_location(&mut session, &handle, Some(location_component())).unwrap();
+        authenticate(&mut session, &handle).unwrap();
+
+        let sentences = vec![valid_gga(), valid_rmc(), no_fix_gga(), void_rmc()];
+        futures::executor::block_on(
+            session.respond(
+                LocationInformation {
+                    nmea_sentence: sentences.iter().map(|s| s.clone().into()).collect(),
+                }
+                .into(),
+                handle.clone(),
+            ),
+        )
+        .unwrap();
+
+        let updates = received.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        let forwarded: Vec<String> = updates[0]
+            .nmea_sentence
+            .iter()
+            .map(|sentence| {
+                let sentence: &str = sentence.as_ref();
+                sentence.to_owned()
+            })
+            .collect();
+        assert_eq!(forwarded, sentences);
+    }
+
+    #[test]
+    fn drops_unbounded_and_unsupported_car_nmea_before_forwarding() {
+        let received = Arc::new(Mutex::new(Vec::<LocationInformation>::new()));
+        let sink_received = received.clone();
+        let sink: LocationSink = Arc::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+        });
+        let handle = Handle::new(false);
+        let mut session = CarPlayClientSession::default()
+            .with_telemetry(true)
+            .with_location_sink(sink);
+        identify_with_location(&mut session, &handle, Some(location_component())).unwrap();
+        authenticate(&mut session, &handle).unwrap();
+
+        let oversized = format!("$GPGGA,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,{}*00", "0".repeat(MAX_SENTENCE_BYTES));
+        let unsupported = nmea("GPVTG,4807.038,N,01131.000,E,0.0,0.0,0.0");
+        let invalid_checksum = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00";
+        futures::executor::block_on(
+            session.respond(
+                LocationInformation {
+                    nmea_sentence: vec![
+                        oversized.into(),
+                        unsupported.into(),
+                        invalid_checksum.into(),
+                        valid_gga().into(),
+                    ],
+                }
+                .into(),
+                handle.clone(),
+            ),
+        )
+        .unwrap();
+
+        let updates = received.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].nmea_sentence.len(), 1);
+        assert_eq!(updates[0].nmea_sentence[0].as_ref(), valid_gga());
+    }
+
+    #[test]
+    fn nmea_sentence_type_key_requires_strict_five_uppercase_letters() {
+        assert_eq!(nmea_sentence_type_key("$GPGGA,123519,4807.038,N*43"), "GPGGA");
+        assert_eq!(nmea_sentence_type_key("$GPVTG,4807.038,N*00"), "GPVTG");
+        assert_eq!(nmea_sentence_type_key("$GPGGA4807.038,N*00"), "invalid_type");
+        assert_eq!(nmea_sentence_type_key("$gpgga,4807.038,N*00"), "invalid_type");
+        assert_eq!(nmea_sentence_type_key("GPGGA,123519,4807.038,N*43"), "invalid_type");
+        assert_eq!(nmea_sentence_type_key("not nmea"), "invalid_type");
+    }
+
+    struct LogCapture;
+
+    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            CAPTURED_LOGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE_LOGGER: LogCapture = LogCapture;
+
+    #[test]
+    fn car_location_logging_never_includes_coordinates_or_sentence_payloads() {
+        let _ = log::set_logger(&CAPTURE_LOGGER);
+        log::set_max_level(log::LevelFilter::Debug);
+        CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+
+        let received = Arc::new(Mutex::new(Vec::<LocationInformation>::new()));
+        let sink_received = received.clone();
+        let sink: LocationSink = Arc::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+        });
+        let handle = Handle::new(false);
+        let mut session = CarPlayClientSession::default()
+            .with_telemetry(true)
+            .with_location_sink(sink);
+        identify_with_location(&mut session, &handle, Some(location_component())).unwrap();
+        authenticate(&mut session, &handle).unwrap();
+
+        let secret_sentence = "$SECRETDATA,4807.038,N,01131.000,E*00";
+        futures::executor::block_on(
+            session.respond(
+                LocationInformation {
+                    nmea_sentence: vec![valid_gga().into(), secret_sentence.into()],
+                }
+                .into(),
+                handle.clone(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(received.lock().unwrap().len(), 1);
+
+        let logs = CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(logs.iter().any(|line| line.contains("GPGGA")), "sentence type is logged");
+        for secret in ["4807.038", "01131.000", "SECRETDATA", "$GPGGA", "$SECRET"] {
+            assert!(
+                !logs.iter().any(|line| line.contains(secret)),
+                "car location log leaked {secret}"
+            );
+        }
+    }
+
 }

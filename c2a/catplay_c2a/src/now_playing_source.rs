@@ -5,10 +5,8 @@
 //! transition ramps resuming music. With `CATPLAY_TELEMETRY=1` the session additionally feeds the
 //! power, communications, NMEA location and route guidance stores.
 //!
-//! Location is car-to-phone NMEA: it is only accepted from the car-facing
-//! [`catplay_carplay_rx_gadget::CarPlayServerSessionEventRx::FeedGpsNmea`] command path, never from
-//! phone iAP2 packets. No production car-side NMEA producer is wired yet (issue #1189), so
-//! [`location_snapshot`] stays `None` on live tunnels until one is connected.
+//! Location is car-to-phone NMEA: it arrives from the car-facing iAP2 session over
+//! [`CarLocationHub`], never from phone iAP2 packets, and is fed into the passive [`NmeaStore`].
 //!
 //! Off unless `CATPLAY_NOW_PLAYING=1`, `CATPLAY_DEVICE_TIME=1`, `CATPLAY_SYNC_OS_CLOCK=1` or
 //! `CATPLAY_TELEMETRY=1`, because it adds a session towards the iPhone that has not been qualified on
@@ -186,8 +184,7 @@ pub fn comms_status_snapshot() -> CommsStatusSnapshot {
 
 /// The current session's latest car-to-phone NMEA fix, or `None` until one arrives or after it ends.
 ///
-/// Fed only by [`catplay_carplay_rx_gadget::CarPlayServerSessionEventRx::FeedGpsNmea`]. No live
-/// car-side NMEA producer is connected yet (issue #1189), so this is `None` on production tunnels.
+/// Fed by the car-facing iAP2 session's `LocationInformation` producer through [`CarLocationHub`].
 pub fn location_snapshot() -> Option<LocationFix> {
     TelemetryHub::shared().location_snapshot()
 }
@@ -345,6 +342,35 @@ impl TelemetryHub {
             .as_ref()
             .map_or_else(|| RouteGuidanceSnapshot::default().fingerprint(), RouteGuidanceReader::fingerprint)
     }
+}
+
+/// Forwards validated car-side NMEA messages from the car-facing iAP2 session to the
+/// active wireless telemetry session's store.
+#[derive(Clone, Default)]
+pub(crate) struct CarLocationHub {
+    sender: Arc<Mutex<Option<mpsc::UnboundedSender<LocationInformation>>>>,
+}
+
+impl CarLocationHub {
+    fn shared() -> Self {
+        static SHARED: LazyLock<CarLocationHub> = LazyLock::new(CarLocationHub::default);
+        SHARED.clone()
+    }
+
+    fn attach(&self, sender: mpsc::UnboundedSender<LocationInformation>) {
+        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+    }
+
+    fn forward(&self, update: LocationInformation) {
+        let sender = self.sender.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(sender) = sender {
+            let _ = sender.unbounded_send(update);
+        }
+    }
+}
+
+pub(crate) fn car_location_sink() -> catplay_carplay_tx_gadget::carplay_client_session::LocationSink {
+    Arc::new(|update| CarLocationHub::shared().forward(update))
 }
 
 /// Points readers at the newest producer. Empty until one exists.
@@ -583,8 +609,6 @@ impl NowPlayingSource {
             over_wireless_carplay: true,
             ..CarPlaySessionIdentity::default()
         };
-        // `nmea_commands` is the car->phone FeedGpsNmea path; it currently has no production
-        // car-side producer (issue #1189), so the location store stays empty unless one feeds it.
         let (session, _nmea_commands, events) = CarPlayServerSession::new(Some(self.mfi.clone()), identity);
         let store = NowPlayingStore::new();
         let album_art = AlbumArtStore::new();
@@ -598,9 +622,14 @@ impl NowPlayingSource {
         };
         DeviceTimeHub::shared().attach(clock.store.reader());
         let telemetry = TelemetryStores::new();
-        if self.telemetry {
+        let car_location = if self.telemetry {
             TelemetryHub::shared().attach(&telemetry);
-        }
+            let (sender, receiver) = mpsc::unbounded();
+            CarLocationHub::shared().attach(sender);
+            Some(receiver)
+        } else {
+            None
+        };
         spawn(feed(
             events,
             store,
@@ -609,6 +638,7 @@ impl NowPlayingSource {
             CallStateStore::new(),
             CallEndSignal::shared(),
             telemetry,
+            car_location,
         ))
         .detach();
         Box::new(session)
@@ -616,6 +646,15 @@ impl NowPlayingSource {
 }
 
 /// Runs until the iAP2 session is dropped. Dropping the stores then clears their data.
+async fn next_car_location(
+    receiver: &mut Option<mpsc::UnboundedReceiver<LocationInformation>>,
+) -> Option<LocationInformation> {
+    match receiver.as_mut() {
+        Some(receiver) => receiver.next().await,
+        None => None,
+    }
+}
+
 async fn feed(
     mut events: mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>,
     store: NowPlayingStore,
@@ -624,6 +663,7 @@ async fn feed(
     calls: CallStateStore,
     call_end: CallEndSignal,
     telemetry: TelemetryStores,
+    mut car_location: Option<mpsc::UnboundedReceiver<LocationInformation>>,
 ) {
     let mut album_art = AlbumArtIngest::new(album_art);
     // The phone is silent while paused; an open channel means its session is still up.
@@ -656,6 +696,13 @@ async fn feed(
                 Some(_) => {}
                 None => break,
             },
+            update = next_car_location(&mut car_location), if car_location.is_some() => {
+                if let Some(update) = update {
+                    apply_location(&telemetry.location, &update);
+                } else {
+                    car_location = None;
+                }
+            }
             _ = confirm.tick() => store.confirm_alive(),
         }
     }
@@ -859,6 +906,7 @@ mod tests {
             CallStateStore::new(),
             CallEndSignal::default(),
             no_telemetry(),
+            None,
         ));
         assert!(hub.snapshot().is_none());
 
@@ -1030,6 +1078,7 @@ mod tests {
             CallStateStore::new(),
             CallEndSignal::default(),
             no_telemetry(),
+            None,
         ));
         assert_eq!(hub.snapshot(), NowPlayingSnapshot::default(), "nothing is invented");
 
@@ -1060,6 +1109,7 @@ mod tests {
                     CallStateStore::new(),
                     CallEndSignal::default(),
                     no_telemetry(),
+                    None,
                 )),
             )
         };
@@ -1093,6 +1143,7 @@ mod tests {
                 CallStateStore::new(),
                 CallEndSignal::default(),
                 no_telemetry(),
+                None,
             ));
             for seconds in [0, T] {
                 let update = DeviceTimeUpdate {
@@ -1127,6 +1178,10 @@ mod tests {
 
     fn no_fix_gga() -> String {
         nmea("GPGGA,123519,4807.038,N,01131.000,E,0,08,0.9,545.4,M,46.9,M,,")
+    }
+
+    fn valid_rmc() -> String {
+        nmea("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,020126,003.1,W")
     }
 
     fn void_rmc() -> String {
@@ -1181,6 +1236,7 @@ mod tests {
             CallStateStore::new(),
             CallEndSignal::default(),
             stores,
+            None,
         ));
         assert!(hub.power_snapshot().is_empty());
         assert!(hub.comms_snapshot().is_empty());
@@ -1299,6 +1355,7 @@ mod tests {
             CallStateStore::new(),
             CallEndSignal::default(),
             stores,
+            None,
         ));
         let handle: catplay_iap2_client::CsmClientHandleRef = Arc::new(NoopHandle);
 
@@ -1328,6 +1385,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn car_location_bridge_feeds_nmea_store_and_clears_on_no_fix() {
+        let hub = TelemetryHub::default();
+        let stores = TelemetryStores::new();
+        hub.attach(&stores);
+        let (events, receiver) = mpsc::unbounded();
+        let (car_tx, car_rx) = mpsc::unbounded();
+        let car_bridge = CarLocationHub::default();
+        car_bridge.attach(car_tx);
+        let task = tokio::spawn(feed(
+            receiver,
+            NowPlayingStore::new(),
+            AlbumArtStore::new(),
+            no_clock(),
+            CallStateStore::new(),
+            CallEndSignal::default(),
+            stores,
+            Some(car_rx),
+        ));
+
+        car_bridge.forward(LocationInformation {
+            nmea_sentence: vec![valid_gga().into()],
+        });
+        tokio::task::yield_now().await;
+        let fix = hub.location_snapshot().expect("valid GGA reaches NmeaStore");
+        assert_eq!(fix.fix_quality, Some(1));
+        assert_eq!(fix.satellites, Some(8));
+        assert_eq!(fix.utc_date, None);
+
+        car_bridge.forward(LocationInformation {
+            nmea_sentence: vec![valid_rmc().into()],
+        });
+        tokio::task::yield_now().await;
+        let fix = hub.location_snapshot().expect("valid RMC merges into NmeaStore");
+        assert_eq!(fix.fix_quality, Some(1));
+        assert_eq!(fix.utc_date.map(|date| (date.year, date.month, date.day)), Some((2026, 1, 2)));
+
+        car_bridge.forward(LocationInformation {
+            nmea_sentence: vec![no_fix_gga().into()],
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(hub.location_snapshot(), None, "GGA quality 0 clears the stale fix");
+
+        car_bridge.forward(LocationInformation {
+            nmea_sentence: vec![valid_gga().into()],
+        });
+        tokio::task::yield_now().await;
+        assert!(hub.location_snapshot().is_some());
+        car_bridge.forward(LocationInformation {
+            nmea_sentence: vec![void_rmc().into()],
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(hub.location_snapshot(), None, "RMC status V clears the stale fix");
+
+        drop(events);
+        task.await.unwrap();
+        assert_eq!(hub.location_snapshot(), None);
+    }
+
+    #[tokio::test]
     async fn late_end_of_an_old_session_keeps_newer_telemetry() {
         let hub = TelemetryHub::default();
         let open = || {
@@ -1344,6 +1460,7 @@ mod tests {
                     CallStateStore::new(),
                     CallEndSignal::default(),
                     stores,
+                    None,
                 )),
             )
         };
@@ -1382,6 +1499,7 @@ mod tests {
                 CallStateStore::new(),
                 signal.clone(),
                 no_telemetry(),
+                None,
             ));
             (events, task)
         };
