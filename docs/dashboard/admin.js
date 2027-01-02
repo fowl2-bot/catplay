@@ -421,6 +421,7 @@
       // The optional diagnostics modules own their own GET-only refreshes.
       for (const id of [
         'reloadSystemDiagnostics','reloadHeadunitDiagnostics','reloadNowPlaying',
+        'reloadBtMetrics','reloadUnknownProtocol',
         'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
         'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
       ]) {

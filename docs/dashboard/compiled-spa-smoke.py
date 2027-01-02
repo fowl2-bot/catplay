@@ -105,6 +105,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         deep_mode = ["unavailable"]
         pipeline_mode=['unavailable']
         now_playing_mode = ["unavailable"]
+        bt_metrics_mode = ["unavailable"]
+        unknown_protocol_mode = ["unavailable"]
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         writes = []
@@ -267,6 +269,43 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(allow_props))
                 else:
                     route.fulfill(status=403, content_type="application/json", body=b'{"secret_not_for_dom":"must not echo"}')
+            elif path in ("/api/v1/diagnostics/bt-metrics", "/api/v1/diagnostics/unknown-protocol"):
+                mode = bt_metrics_mode[0] if path.endswith("/bt-metrics") else unknown_protocol_mode[0]
+                if mode == "fresh":
+                    stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    if path.endswith("/bt-metrics"):
+                        empty_latency = {"count": 0, "min_ms": None, "max_ms": None, "sum_ms": 0, "average_ms": None, "last_ms": None}
+                        connect = {"count": 2, "min_ms": 80, "max_ms": 120, "sum_ms": 200, "average_ms": 100.0, "last_ms": 120}
+                        def bt_backend(name, offset):
+                            return {
+                                "backend": name,
+                                "connect_attempts": 2 + offset, "connect_successes": 2, "connect_failures": 0,
+                                "reconnect_attempts": 0, "reconnect_successes": 0, "reconnect_failures": 0,
+                                "pairing_attempts": 0, "pairing_successes": 0, "pairing_failures": 0,
+                                "unexpected_drops": 0,
+                                "connect_latency_ms": connect, "time_to_carplay_ms": empty_latency,
+                                "pairing_latency_ms": empty_latency,
+                            }
+                        data = {"schema_version": 1, "sampled_at": stamp,
+                                "backends": [bt_backend("bluez", 0), bt_backend("kernel", 1)]}
+                    else:
+                        data = {
+                            "schema_version": 1, "sampled_at": stamp,
+                            "entries": [{"channel": "iap2", "kind": "message_id", "key": "0x1234", "count": 3}],
+                            "dropped_distinct": 2, "total_observations": 7,
+                            "capture": {
+                                "schema_version": 1, "enabled": True,
+                                "entries": [{
+                                    "channel": "iap2", "kind": "message_id", "key": "0x5678",
+                                    "count": 1, "redacted": False, "byte_len": 4,
+                                    "hex": "deadbeef", "truncated": False,
+                                }],
+                                "dropped_bytes": 0, "dropped_entries": 0, "truncated": False,
+                            },
+                        }
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+                else:
+                    route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
             elif path in ("/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit"):
                 if diagnostics_mode[0] == "fresh":
                     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -768,6 +807,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/", script_url, "/props", "/api/v1/status", "/prop/video_fps", "/prop/ssh_enabled",
             "/prop/allow_log_export", "/prop/allow_quick_actions", "/prop/allow_phone_identifiers",
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
+            "/api/v1/diagnostics/bt-metrics", "/api/v1/diagnostics/unknown-protocol",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
             "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
