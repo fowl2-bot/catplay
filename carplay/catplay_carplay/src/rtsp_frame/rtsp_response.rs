@@ -6,15 +6,18 @@ use catplay_tracing::hexdump::pretty_hexdump_limited;
 use crate::rtsp_frame::{RtspError, RtspResult, RtspString};
 use catplay_plist::PlistSerializable;
 
-use super::{HttpHeader, HttpStatus, RtspRequest};
+use super::{HttpHeader, HttpStatus, RtspRequest, rtsp_request::payload_has_sensitive_playback_data};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RtspResponse {
     pub proto: RtspString,
     pub status: HttpStatus,
     pub headers: Vec<(HttpHeader, RtspString)>,
     pub payload: BytesMut,
     pub cseq: Option<u32>,
+    /// Set when the matching request carried playback data; responses often
+    /// carry keys/URLs without any marker of their own.
+    sensitive: bool,
 }
 
 impl RtspResponse {
@@ -25,6 +28,7 @@ impl RtspResponse {
             headers: Vec::new(),
             payload: BytesMut::new(),
             cseq,
+            sensitive: false,
         }
     }
 
@@ -35,6 +39,7 @@ impl RtspResponse {
             headers: Vec::new(),
             payload: BytesMut::from(&payload[..]),
             cseq,
+            sensitive: false,
         }
     }
 
@@ -99,6 +104,65 @@ impl RtspResponse {
     }
 }
 
+impl RtspResponse {
+    /// Whether this response carries playback-v2/stream-130 data that must not
+    /// be dumped into logs.
+    pub(crate) fn payload_is_sensitive(&self) -> bool {
+        self.sensitive
+            || self.get_header(&HttpHeader::XAppleStreamID).is_some() || payload_has_sensitive_playback_data(&self.payload)
+    }
+
+    /// Keep the payload out of every later log of this response (and clones).
+    pub(crate) fn mark_sensitive(&mut self) {
+        self.sensitive = true;
+    }
+
+    /// Render for logs with the payload suppressed, even when sensitivity is
+    /// only known from the corresponding request.
+    pub(crate) fn to_string_redacted(&self) -> String {
+        if self.payload.is_empty() {
+            return self.to_string();
+        }
+        let mut copy = self.clone();
+        let len = copy.payload.len();
+        copy.payload.clear();
+        format!("{copy}\n--- Payload redacted ({len} bytes; playback data) ---")
+    }
+}
+
+struct PayloadDebug<'a> {
+    payload: &'a [u8],
+    redact: bool,
+}
+
+impl fmt::Debug for PayloadDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.redact {
+            write!(f, "<redacted {} bytes>", self.payload.len())
+        } else {
+            fmt::Debug::fmt(self.payload, f)
+        }
+    }
+}
+
+impl fmt::Debug for RtspResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtspResponse")
+            .field("proto", &self.proto)
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field(
+                "payload",
+                &PayloadDebug {
+                    payload: &self.payload,
+                    redact: self.payload_is_sensitive(),
+                },
+            )
+            .field("cseq", &self.cseq)
+            .finish()
+    }
+}
+
 impl fmt::Display for RtspResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MAX_TRACE: usize = 256;
@@ -121,15 +185,23 @@ impl fmt::Display for RtspResponse {
         }
 
         if !self.payload.is_empty() {
-            writeln!(f, "\n--- Payload ({} bytes) ---", self.payload.len())?;
-            write!(f, "{}", pretty_hexdump_limited(&self.payload, MAX_TRACE))?;
-        }
+            if self.payload_is_sensitive() {
+                writeln!(
+                    f,
+                    "\n--- Payload redacted ({} bytes; playback data) ---",
+                    self.payload.len()
+                )?;
+            } else {
+                writeln!(f, "\n--- Payload ({} bytes) ---", self.payload.len())?;
+                write!(f, "{}", pretty_hexdump_limited(&self.payload, MAX_TRACE))?;
 
-        if let Ok(payload) = catplay_plist::from_bytes::<catplay_plist::Value>(&self.payload) {
-            use catplay_plist::pretty_plist_value;
+                if let Ok(payload) = catplay_plist::from_bytes::<catplay_plist::Value>(&self.payload) {
+                    use catplay_plist::pretty_plist_value;
 
-            writeln!(f, "\n--- bplist payload ---")?;
-            write!(f, "{:?}", pretty_plist_value(&payload))?;
+                    writeln!(f, "\n--- bplist payload ---")?;
+                    write!(f, "{:?}", pretty_plist_value(&payload))?;
+                }
+            }
         }
 
         Ok(())

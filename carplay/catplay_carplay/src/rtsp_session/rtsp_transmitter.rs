@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{SocketAddr, TcpStream},
     sync::{Arc, Mutex},
 };
@@ -45,6 +45,9 @@ pub struct RtspTransmitter<T: RtspTransmitterCallback> {
     pending_init: Option<RtspTransmitterEvent>,
     /// Unanswered `POST /feedback` requests, to quiet their responses and repeat them on failure.
     pending_feedback: PendingFeedback,
+    /// Requests whose payload is playback/stream-130 data; their responses are
+    /// redacted in logs by CSeq.
+    pending_sensitive: BTreeSet<u32>,
 
     callback: T,
 
@@ -117,6 +120,7 @@ impl<T: RtspTransmitterCallback> RtspTransmitter<T> {
             callback,
             pending_init: Some(RtspTransmitterEvent::Init { queue, handle }),
             pending_feedback: PendingFeedback::default(),
+            pending_sensitive: BTreeSet::new(),
             tracer: None,
             local_addr: None,
             peer_addr: None,
@@ -175,11 +179,17 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Sending request: \n{}", req_for_trace);
             }
 
-            if let RtspFrame::Request(req) = req
-                && is_feedback(req)
-                && let Some(cseq) = req.cseq
-            {
-                self.pending_feedback.insert(cseq, req.to_string());
+            if let RtspFrame::Request(req) = req {
+                if req.payload_is_sensitive()
+                    && let Some(cseq) = req.cseq
+                {
+                    self.pending_sensitive.insert(cseq);
+                }
+                if is_feedback(req)
+                    && let Some(cseq) = req.cseq
+                {
+                    self.pending_feedback.insert(cseq, req.to_string());
+                }
             }
 
             match req {
@@ -212,9 +222,17 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 return Err(RtspError::ProtocolViolationGeneric);
             };
 
+            let response_sensitive = resp
+                .cseq
+                .is_some_and(|cseq| self.pending_sensitive.remove(&cseq));
+            let mut resp = resp;
+            if response_sensitive {
+                resp.mark_sensitive();
+            }
+
             #[cfg(feature = "tracing")]
             if let Some(tracer) = self.tracer.as_ref() {
-                let resp_for_trace = resp.clone();
+                let resp_for_trace = resp.to_string();
                 strace!(tracer, "Received response: \n{}", resp_for_trace);
             }
 

@@ -17,6 +17,9 @@ plist_enum_repr! {
         // Modern CarPlay
         /// Secondary display, such as an instrument cluster (requires the `altScreen` controller feature).
         AltScreen = 111,
+
+        /// Remote-control/playback-v2 stream (requires the `videoPlayback` feature).
+        VideoPlayback = 130,
         /*AuxOutAudio = 106,
         AuxInAudio = 107,
         MainAudioWithRedundancy = 104,
@@ -395,6 +398,7 @@ pub(crate) fn decode_stream_type(input: Input<'_>) -> Result<StreamType, Error> 
         103 => StreamType::BufferedAudio,
         110 => StreamType::Screen,
         111 => StreamType::AltScreen,
+        130 => StreamType::VideoPlayback,
         other => {
             crate::unknown_protocol::record_id("airplay", "stream_type", other);
             return Err(Error::Message(format!("unknown stream type {other}")));

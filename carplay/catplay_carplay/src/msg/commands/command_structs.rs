@@ -1,5 +1,10 @@
-use crate::modes::{ChangeModes, ModesChanged};
-use catplay_plist::{PlistByteArray, plist_enum_repr, plist_struct};
+use std::{fmt, str::FromStr};
+
+use crate::{
+    modes::{ChangeModes, ModesChanged},
+    msg::CommandType,
+};
+use catplay_plist::{Dictionary, PlistByteArray, Value, plist_enum_repr, plist_struct};
 
 plist_struct! {
     pub struct CommandDuckAudio {
@@ -172,5 +177,74 @@ plist_struct! {
         pub view_area_index: u32,
         pub animation_duration_millis: u32,
         pub adjacent_view_areas: Option<Vec<u32>>,
+    }
+}
+
+/// Opaque playback-v2 / stream-130 command envelope.
+///
+/// Apple's playback command schemas are richer than the bridge needs and
+/// evolve independently. Store the complete root plist dictionary (including
+/// `type`, `params`, nested items and unknown future keys) so serialization
+/// preserves it byte-for-value instead of rejecting or dropping fields.
+///
+/// `stream_id` is transport metadata from the `X-Apple-StreamID` RTSP header;
+/// it is not part of the plist payload.
+#[derive(Clone, PartialEq)]
+pub struct CommandPlayback {
+    pub kind: CommandType,
+    pub raw: Value,
+    pub stream_id: Option<String>,
+}
+
+impl fmt::Debug for CommandPlayback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandPlayback")
+            .field("kind", &self.kind)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CommandPlayback {
+    pub fn new(kind: CommandType, raw: Value) -> Self {
+        debug_assert!(kind.is_playback());
+        Self {
+            kind,
+            raw,
+            stream_id: None,
+        }
+    }
+
+    pub fn with_stream_id(mut self, stream_id: Option<String>) -> Self {
+        self.stream_id = stream_id;
+        self
+    }
+
+    pub fn params(&self) -> Option<&Dictionary> {
+        self.raw
+            .as_dictionary()?
+            .get("params")?
+            .as_dictionary()
+    }
+
+    pub fn type_name(&self) -> &str {
+        self.kind.as_ref()
+    }
+}
+
+impl TryFrom<Value> for CommandPlayback {
+    type Error = String;
+
+    fn try_from(raw: Value) -> Result<Self, Self::Error> {
+        let name = raw
+            .as_dictionary()
+            .and_then(|dict| dict.get("type"))
+            .and_then(Value::as_string)
+            .ok_or_else(|| "playback command missing string type".to_string())?;
+        let kind = CommandType::from_str(name).map_err(|_| format!("unknown playback command type: {name}"))?;
+        if !kind.is_playback() {
+            return Err(format!("not a playback command type: {name}"));
+        }
+        Ok(Self::new(kind, raw))
     }
 }

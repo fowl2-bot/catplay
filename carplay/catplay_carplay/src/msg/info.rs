@@ -9,7 +9,7 @@ use crate::{
     },
     video::VideoViewRect,
 };
-use catplay_plist::{FlexBool, FlexU64, PlistByteArray, plist_struct};
+use catplay_plist::{FlexBool, FlexU64, PlistByteArray, Value, plist_struct};
 use catplay_plist::{Input, codec::Error};
 
 plist_struct! {
@@ -85,7 +85,14 @@ plist_struct! {
         pub status_flags: AirPlayStatus,
 
         // Modern CarPlay
-        pub hevc_info: Option<HevcInfo>
+        pub hevc_info: Option<HevcInfo>,
+        /// Opaque playback-v2 capability dictionary (`videoPlaybackInfo`).
+        ///
+        /// Apple's playback schema is not fully captured; preserve the entire
+        /// plist value (including unknown/future keys) when proxying between
+        /// the car and the iPhone.
+        #[plist(rename = "videoPlaybackInfo")]
+        pub video_playback_info: Option<Value>
         // pub vehicle_information: VehicleInformation,
     }
 }
@@ -125,6 +132,9 @@ impl InfoMessageResponse {
                 masked.peek().is_some()
                     && masked.all(|display| !display.view_areas.iter().flatten().any(|area| area.safe_area.is_some()))
             }
+            // Playback-v2 requires `/info videoPlaybackInfo`; the opaque value
+            // is relayed unchanged while the feature is negotiated.
+            ControllerFeature::VideoPlayback => self.video_playback_info.is_some(),
             // Deferred features are never eligible to be enabled here.
             _ => false,
         }
@@ -1790,5 +1800,54 @@ plist_struct! {
         pub hid_vendor_id: Option<u16>,
         pub name: String,
         pub uuid: String,
+    }
+}
+
+#[cfg(test)]
+mod video_playback_info_tests {
+    use super::*;
+    use catplay_plist::{Dictionary, Value, from_bytes, to_value, to_writer_binary};
+
+    #[test]
+    fn video_playback_info_round_trip_preserves_unknown_future_keys() {
+        let info_value = Value::Dictionary(Dictionary::from_iter([
+            ("videoPlaybackAllowed", Value::from(true)),
+            ("featuresEx", Value::Data(vec![0, 1, 2, 3])),
+            ("supportsOverlayUI", Value::from(true)),
+            ("futureNested", Value::Dictionary(Dictionary::from_iter([
+                ("flag", Value::from(false)),
+                ("version", Value::from(99u64)),
+                ("list", Value::Array(vec![Value::from("a"), Value::from(7u64)])),
+            ]))),
+        ]));
+        let response = InfoMessageResponse {
+            video_playback_info: Some(info_value.clone()),
+            ..Default::default()
+        };
+
+        let Value::Dictionary(fields) = to_value(&response).unwrap() else {
+            panic!("expected info dictionary");
+        };
+        assert_eq!(fields.get("videoPlaybackInfo"), Some(&info_value));
+
+        let mut wire = Vec::new();
+        to_writer_binary(&mut wire, &response).unwrap();
+        let decoded: InfoMessageResponse = from_bytes(&wire).unwrap();
+        assert_eq!(decoded.video_playback_info, Some(info_value.clone()));
+
+        // Unknown keys are not rejected or dropped on a second encode.
+        let mut rewritten = Vec::new();
+        to_writer_binary(&mut rewritten, &decoded).unwrap();
+        let decoded_again: InfoMessageResponse = from_bytes(&rewritten).unwrap();
+        assert_eq!(decoded_again.video_playback_info, Some(info_value));
+    }
+
+    #[test]
+    fn absent_video_playback_info_does_not_emit_the_key() {
+        let response = InfoMessageResponse::default();
+        let Value::Dictionary(fields) = to_value(&response).unwrap() else {
+            panic!("expected info dictionary");
+        };
+        assert!(!fields.contains_key("videoPlaybackInfo"));
     }
 }

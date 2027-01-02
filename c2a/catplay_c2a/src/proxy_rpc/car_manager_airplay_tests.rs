@@ -18,8 +18,9 @@ use catplay_carplay::{
     events::CommandQueue,
     modes::{ResourceConstraint, ResourceManager, ResourceState},
     msg::{
-        AudioFormat, AudioType, Display, InitialSetup, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
-        StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
+        AudioFormat, AudioType, ControllerFeature, Display, InitialSetup, Setup, SetupResponse, StreamDescription,
+        StreamDescriptionAudio, StreamDescriptionPlayback, StreamDescriptionResponse, StreamDescriptionScreen, StreamType,
+        TeardownPayload,
     },
     rtsp_frame::{RtspMethod, RtspRequest},
     rtsp_session::{
@@ -28,6 +29,7 @@ use catplay_carplay::{
     },
 };
 use catplay_hap::{HomekitStorage, HomekitStorageFile, pair_verify::PairVerify};
+use catplay_plist::{Dictionary, Value};
 use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper};
 use tokio::{
@@ -151,6 +153,7 @@ async fn fixture() -> Fixture {
         media_clock: Some(clock),
         cipher: AirPlayStreamEncryption::ChaCha { shared_secret: [7; 32] },
         cmd_drain: Some(drain),
+        enabled_features: vec![ControllerFeature::VideoPlayback],
         ..Default::default()
     });
     let (ops, proxy_rx) = mpsc::unbounded();
@@ -436,6 +439,31 @@ async fn car_request(f: &mut Fixture, method: RtspMethod) -> CarRequest {
     .await
     .expect("car request deadline")
 }
+/// Like `car_request`, but transparently participates in expected ModesChanged
+/// posts the manager emits around peer transitions.
+async fn car_request_skipping_modes(f: &mut Fixture, method: RtspMethod) -> CarRequest {
+    timeout(LIMIT, async {
+        loop {
+            tick(&mut f.manager).await;
+            if let Ok(request) = f.requests.try_recv() {
+                if request.method == method {
+                    return request;
+                }
+                if request.method == RtspMethod::Post
+                    && matches!(&request.command, Some(Command::ModesChanged(_)))
+                {
+                    request.reply.send(None).unwrap();
+                    continue;
+                }
+                panic!("unexpected car request {:?} {:?}", request.method, request.command);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("car request deadline")
+}
+
 async fn admit(f: &mut Fixture, admission: MirrorAdmission) -> MirrorOwnerPort {
     let mut port = f.manager.attach_airplay_owner().unwrap();
     let mut reply = port.try_admit(admission).unwrap();
@@ -1162,6 +1190,121 @@ async fn relay_replacement_waits_for_actual_alt_screen_teardown_ack() {
     assert!(f.manager.phone_source.as_ref().unwrap().same(&b));
     assert!(a.retired());
     assert!(!b.retired());
+}
+
+#[tokio::test]
+async fn phone_disconnect_tears_down_stream_130_before_reconnect_setup() {
+    let mut f = fixture().await;
+    // Keep the fixture focused on the playback stream: no automatic main
+    // screen SETUP competing for the mock car request channel.
+    f.manager.modes.modes_mut().screen = ResourceManager::new(
+        ResourceState::AccessoryHas,
+        ResourceConstraint::Anytime,
+        ResourceConstraint::Anytime,
+    );
+    let make_handle = || {
+        let (_, clock) = TimingServer::new();
+        let (tasks, _tasks_rx) = mpsc::unbounded();
+        let (close, _close_rx) = mpsc::channel(1);
+        let handle: AirPlayReceiverHandleRef = std::sync::Arc::new(
+            catplay_carplay::carplay_rx::sink::AirPlayReceiverHandleImpl::new(None, clock, tasks, "lo", false, close),
+        );
+        handle
+    };
+    let playback = |client: &str| {
+        StreamDescriptionPlayback::from_value(Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from(130u64)),
+            ("clientTypeUUID", Value::from("A6B27562-B43A-4F2D-B75F-82391E250194")),
+            ("clientUUID", Value::from(client)),
+        ])))
+        .unwrap()
+    };
+    let a = PhoneSession::default();
+    let ha = make_handle();
+    let (admitted, result) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: ha, admitted },
+    });
+    assert!(result.await.unwrap().is_ok());
+    f.manager.iphone_features = vec![ControllerFeature::VideoPlayback];
+
+    let (response_tx, setup_a) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::SetupPlayback {
+            request: playback("phone-a"),
+            response: response_tx,
+        },
+    });
+    let request = car_request_skipping_modes(&mut f, RtspMethod::Setup).await;
+    let [StreamDescription::Playback(descriptor)] = request.setup.as_ref().unwrap().streams.as_slice() else {
+        panic!("expected stream 130 setup");
+    };
+    assert_eq!(descriptor.stream_type(), StreamType::VideoPlayback);
+    assert_eq!(descriptor.client_uuid(), Some("phone-a"));
+    request
+        .reply
+        .send(Some(SetupResponse {
+            streams: vec![StreamDescriptionResponse::new_playback(555)],
+        }))
+        .unwrap();
+    drive(&mut f.manager, |m| m.tx_idle() && m.tx_queue.is_empty()).await;
+    assert_eq!(timeout(LIMIT, setup_a).await.unwrap().unwrap().unwrap().stream_id, Some(555));
+
+    // Disconnect phone A and immediately try to admit phone B. The manager
+    // must send TEARDOWN(type 130, streamID 555) before admitting B.
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: a.clone(),
+        action: TxAdapterAction::IphoneDisconnected,
+    });
+    // Keep the fixture focused on playback teardown instead of an automatic
+    // main-screen ModesChanged/SETUP after the peer's mode reset.
+    f.manager.modes.modes_mut().screen = ResourceManager::new(
+        ResourceState::AccessoryHas,
+        ResourceConstraint::Anytime,
+        ResourceConstraint::Anytime,
+    );
+    f.manager.modes.clear_dirty();
+    let b = PhoneSession::default();
+    let hb = make_handle();
+    let (admitted, result_b) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: b.clone(),
+        action: TxAdapterAction::IphoneConnected { handle: hb, admitted },
+    });
+
+    let teardown = car_request_skipping_modes(&mut f, RtspMethod::Teardown).await;
+    let teardown_payload = teardown.teardown.as_ref().unwrap();
+    assert_eq!(teardown_payload.streams[0].stream_type, StreamType::VideoPlayback);
+    assert_eq!(teardown_payload.streams[0].stream_id, Some(555));
+    teardown.reply.send(None).unwrap();
+    drive(&mut f.manager, |m| m.pending_phone_drain.is_none()).await;
+    assert!(timeout(LIMIT, result_b).await.unwrap().unwrap().is_ok());
+    assert!(f.manager.phone_source.as_ref().unwrap().same(&b));
+    f.manager.iphone_features = vec![ControllerFeature::VideoPlayback];
+
+    let (response_tx, setup_b) = oneshot::channel();
+    f.manager.dispatch_tx_op(TxAdapterOp {
+        source: b.clone(),
+        action: TxAdapterAction::SetupPlayback {
+            request: playback("phone-b"),
+            response: response_tx,
+        },
+    });
+    let request = car_request_skipping_modes(&mut f, RtspMethod::Setup).await;
+    let [StreamDescription::Playback(descriptor)] = request.setup.as_ref().unwrap().streams.as_slice() else {
+        panic!("expected reconnect stream 130 setup");
+    };
+    assert_eq!(descriptor.client_uuid(), Some("phone-b"));
+    request
+        .reply
+        .send(Some(SetupResponse {
+            streams: vec![StreamDescriptionResponse::new_playback(556)],
+        }))
+        .unwrap();
+    drive(&mut f.manager, |m| m.tx_idle() && m.tx_queue.is_empty()).await;
+    assert_eq!(timeout(LIMIT, setup_b).await.unwrap().unwrap().unwrap().stream_id, Some(556));
 }
 
 // -- audiov2::audio_proxy pending_mic -------------------------------------

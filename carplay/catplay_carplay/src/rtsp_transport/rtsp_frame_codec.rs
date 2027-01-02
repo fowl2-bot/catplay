@@ -340,13 +340,11 @@ impl RtspFrameCodec {
                 }
 
                 let body = src.split_to(content_length);
-                let frame = RtspFrame::Response(RtspResponse {
-                    proto,
-                    status,
-                    headers,
-                    cseq,
-                    payload: body,
-                });
+                let mut response = RtspResponse::new(cseq, status);
+                response.proto = proto;
+                response.headers = headers;
+                response.payload = body;
+                let frame = RtspFrame::Response(response);
                 self.state = Headers { headers_scanned_until: 0 };
                 Ok(Some(frame))
             }

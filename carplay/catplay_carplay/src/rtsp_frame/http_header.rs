@@ -34,6 +34,7 @@ pub enum HttpHeader {
     HomeKitPairing,
     EncryptionType,
     PairDerive,
+    XAppleStreamID,
 
     Other(RtspString),
 }
@@ -69,6 +70,7 @@ impl HttpHeader {
             Self::HomeKitPairing => "X-Apple-HKP",
             Self::EncryptionType => "X-Apple-ET",
             Self::PairDerive => "X-Apple-PD",
+            Self::XAppleStreamID => "X-Apple-StreamID",
 
             Self::Other(str) => str.as_str(),
         }
@@ -120,6 +122,7 @@ impl FromStr for HttpHeader {
             "X-Apple-HKP" => Ok(Self::EncryptionType),
             "X-Apple-ET" => Ok(Self::EncryptionType),
             "X-Apple-PD" => Ok(Self::PairDerive),
+            "X-Apple-StreamID" => Ok(Self::XAppleStreamID),
 
             v => {
                 crate::unknown_protocol::record_key("rtsp", "header", v);

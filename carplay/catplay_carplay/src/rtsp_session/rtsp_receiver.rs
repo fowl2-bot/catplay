@@ -158,6 +158,7 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             };
 
             let start = Instant::now();
+            let request_sensitive = req.payload_is_sensitive();
 
             if !self.callback.strict_control() {
                 log::log!(request_level(&req), "Received request: \n{req}");
@@ -204,9 +205,14 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
                 None => response,
                 Some(Ok(resp)) => {
                     if !self.callback.strict_control() {
+                        let response_dump = if request_sensitive {
+                            resp.to_string_redacted()
+                        } else {
+                            resp.to_string()
+                        };
                         log::log!(
                             response_level(is_feedback(&req), resp.status),
-                            "Returning generated response in {took:?} to {req}\n\n{resp}"
+                            "Returning generated response in {took:?} to {req}\n\n{response_dump}"
                         );
                     }
                     resp
@@ -223,13 +229,22 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             if !self.callback.strict_control()
                 && let Some(tracer) = self.tracer.as_ref()
             {
-                let resp_for_trace = resp_to_send.clone();
+                let resp_for_trace = if request_sensitive {
+                    resp_to_send.to_string_redacted()
+                } else {
+                    resp_to_send.to_string()
+                };
                 strace!(tracer, "Sending response: \n{}", resp_for_trace);
             }
 
             if !self.callback.strict_control() {
                 let level = response_level(is_feedback(&req), resp_to_send.status);
-                log::log!(level, "Sending response: \n{resp_to_send}");
+                let response_dump = if request_sensitive {
+                    resp_to_send.to_string_redacted()
+                } else {
+                    resp_to_send.to_string()
+                };
+                log::log!(level, "Sending response: \n{response_dump}");
                 // The request dump was quiet, so repeat it next to a failure.
                 if is_feedback(&req) && level == log::Level::Warn {
                     warn!("Failed request was: \n{req}");

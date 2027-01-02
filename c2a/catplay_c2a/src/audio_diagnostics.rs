@@ -18,6 +18,7 @@ pub(crate) fn stream_type_label(stream_type: StreamType) -> &'static str {
         StreamType::BufferedAudio => "buffered_audio",
         StreamType::Screen => "screen",
         StreamType::AltScreen => "alt_screen",
+        StreamType::VideoPlayback => "video_playback",
     }
 }
 

@@ -36,6 +36,24 @@ pub enum CommandType {
     // changeUIContext
     // uiAppearanceUpdate
     // mapAppearanceUpdate
+
+    // Playback / AirPlay video v2 (stream 130 control messages)
+    InsertPlayQueueItem,
+    RemovePlayQueueItem,
+    SetRate,
+    Seek,
+    Stop,
+    PlaybackInfo,
+    SetProperty,
+    Property,
+    UnhandledURL,
+    StreamingKey,
+    AuthorizeItem,
+    PlaybackState,
+    PlaybackError,
+    SetVideoPlaybackAllowed,
+    ChangeVideoPlaybackToAudioOnly,
+    VideoPlayerBackButtonEvent,
 }
 
 impl std::fmt::Display for CommandType {
@@ -47,6 +65,29 @@ impl std::fmt::Display for CommandType {
 impl CommandType {
     pub fn as_str(&self) -> &str {
         self.as_ref()
+    }
+
+    /// Whether this is a playback-v2 / stream-130 control or event command.
+    pub const fn is_playback(self) -> bool {
+        matches!(
+            self,
+            CommandType::InsertPlayQueueItem
+                | CommandType::RemovePlayQueueItem
+                | CommandType::SetRate
+                | CommandType::Seek
+                | CommandType::Stop
+                | CommandType::PlaybackInfo
+                | CommandType::SetProperty
+                | CommandType::Property
+                | CommandType::UnhandledURL
+                | CommandType::StreamingKey
+                | CommandType::AuthorizeItem
+                | CommandType::PlaybackState
+                | CommandType::PlaybackError
+                | CommandType::SetVideoPlaybackAllowed
+                | CommandType::ChangeVideoPlaybackToAudioOnly
+                | CommandType::VideoPlayerBackButtonEvent
+        )
     }
 }
 
@@ -73,6 +114,22 @@ impl FromStr for CommandType {
             "suggestUI" => CommandType::SuggestUI,
             "updateViewArea" => CommandType::UpdateViewArea,
             "requestViewArea" => CommandType::RequestViewArea,
+            "insertPlayQueueItem" => CommandType::InsertPlayQueueItem,
+            "removePlayQueueItem" => CommandType::RemovePlayQueueItem,
+            "setRate" => CommandType::SetRate,
+            "seek" => CommandType::Seek,
+            "stop" => CommandType::Stop,
+            "playbackInfo" => CommandType::PlaybackInfo,
+            "setProperty" => CommandType::SetProperty,
+            "property" => CommandType::Property,
+            "unhandledURL" => CommandType::UnhandledURL,
+            "streamingKey" => CommandType::StreamingKey,
+            "authorizeItem" => CommandType::AuthorizeItem,
+            "playbackState" => CommandType::PlaybackState,
+            "error" => CommandType::PlaybackError,
+            "setVideoPlaybackAllowed" => CommandType::SetVideoPlaybackAllowed,
+            "changeVideoPlaybackToAudioOnly" => CommandType::ChangeVideoPlaybackToAudioOnly,
+            "videoPlayerBackButtonEvent" => CommandType::VideoPlayerBackButtonEvent,
             _ => return Err(()),
         };
         Ok(ret)
@@ -100,6 +157,22 @@ impl AsRef<str> for CommandType {
             CommandType::SuggestUI => "suggestUI",
             CommandType::UpdateViewArea => "updateViewArea",
             CommandType::RequestViewArea => "requestViewArea",
+            CommandType::InsertPlayQueueItem => "insertPlayQueueItem",
+            CommandType::RemovePlayQueueItem => "removePlayQueueItem",
+            CommandType::SetRate => "setRate",
+            CommandType::Seek => "seek",
+            CommandType::Stop => "stop",
+            CommandType::PlaybackInfo => "playbackInfo",
+            CommandType::SetProperty => "setProperty",
+            CommandType::Property => "property",
+            CommandType::UnhandledURL => "unhandledURL",
+            CommandType::StreamingKey => "streamingKey",
+            CommandType::AuthorizeItem => "authorizeItem",
+            CommandType::PlaybackState => "playbackState",
+            CommandType::PlaybackError => "error",
+            CommandType::SetVideoPlaybackAllowed => "setVideoPlaybackAllowed",
+            CommandType::ChangeVideoPlaybackToAudioOnly => "changeVideoPlaybackToAudioOnly",
+            CommandType::VideoPlayerBackButtonEvent => "videoPlayerBackButtonEvent",
         }
     }
 }
@@ -124,9 +197,24 @@ impl CommandType {
             | CommandType::RequestUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI
-            | CommandType::ChangeMapZoomLevel => CommandDirection::FromAccessory,
+            | CommandType::ChangeMapZoomLevel
+            | CommandType::PlaybackState
+            | CommandType::PlaybackError
+            | CommandType::SetVideoPlaybackAllowed
+            | CommandType::ChangeVideoPlaybackToAudioOnly
+            | CommandType::VideoPlayerBackButtonEvent => CommandDirection::FromAccessory,
 
-            CommandType::IApSendMessage => CommandDirection::Bidirectional,
+            CommandType::InsertPlayQueueItem
+            | CommandType::RemovePlayQueueItem
+            | CommandType::SetRate
+            | CommandType::Seek
+            | CommandType::Stop
+            | CommandType::SetProperty
+            | CommandType::UnhandledURL
+            | CommandType::StreamingKey
+            | CommandType::AuthorizeItem => CommandDirection::FromDevice,
+
+            CommandType::IApSendMessage | CommandType::PlaybackInfo | CommandType::Property => CommandDirection::Bidirectional,
         }
     }
 }

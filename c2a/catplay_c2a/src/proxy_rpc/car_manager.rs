@@ -16,7 +16,7 @@ use catplay_carplay::{
     screen::tx::ScreenTransmitProxy,
     video::Pts,
 };
-use catplay_plist::PlistByteArray;
+use catplay_plist::{PlistByteArray, Value};
 use catplay_tracing::ainfo;
 use catplay_util::{EventToken, LazyAsync, sleep, spawn};
 use catplay_util::{event_select, filling_slot, filling_slot_value, futures_xordered::FuturesOrdered, mpsc, oneshot};
@@ -918,6 +918,10 @@ impl CarManager {
                 warn!("Recovering inflight ChangeModes by returning an error to the car");
                 let _ = cmd.respond_plist(HttpStatus::Ok, ChangeModesResponse::error(2));
             }
+            command_type if command_type.is_playback() => {
+                warn!("Recovering inflight playback command {command_type} by returning 200 OK");
+                cmd.respond_ok();
+            }
             _ => {}
         }
     }
@@ -1344,6 +1348,46 @@ impl CarManager {
                     .boxed(),
                 );
             }
+            TxAdapterAction::SetupPlayback { request, response } => {
+                if !self.iphone_features.contains(&ControllerFeature::VideoPlayback) {
+                    let _ = response.send(Err(RtspError::NotSupported));
+                    return;
+                }
+                let tx = self.car_state.clone();
+                self.tx_queue.push_back(
+                    async move {
+                        if source.retired() {
+                            let _ = response.send(Err(RtspError::Closed));
+                            return Ok(());
+                        }
+                        let result = tx.setup_playback(request).await;
+                        // A playback-stream failure must not tear down CarPlay;
+                        // report it to the phone and keep the main session alive.
+                        if !source.retired() { let _ = response.send(result); }
+                        Ok(())
+                    }
+                    .boxed(),
+                );
+            }
+            TxAdapterAction::TeardownPlayback { stream_id, response } => {
+                if !self.iphone_features.contains(&ControllerFeature::VideoPlayback) {
+                    let _ = response.send(Err(RtspError::NotSupported));
+                    return;
+                }
+                let tx = self.car_state.clone();
+                self.tx_queue.push_back(
+                    async move {
+                        if source.retired() {
+                            let _ = response.send(Err(RtspError::Closed));
+                            return Ok(());
+                        }
+                        let result = tx.teardown_playback(stream_id).await;
+                        if !source.retired() { let _ = response.send(result); }
+                        Ok(())
+                    }
+                    .boxed(),
+                );
+            }
         }
     }
 
@@ -1426,6 +1470,12 @@ impl CarManager {
             let (done, completion) = oneshot::channel();
             self.pending_phone_drain = Some(completion);
             self.tx_queue.push_back(async move {
+                // Playback-v2 stream 130 belongs to the disconnected phone.
+                // Tear it down before admitting another phone so the next
+                // stream-130 SETUP never sees StreamConflict.
+                if let Err(err) = tx.teardown_playback(None).await {
+                    warn!("Car playback TEARDOWN during phone disconnect failed: {err}");
+                }
                 tx.drain_teardown_queue().await?;
                 done.send(()).map_err(|_| RtspError::Closed)
             }.boxed());
@@ -1462,6 +1512,11 @@ impl CarManager {
 
             let oem_icon_visible = other.oem_icon_visible.to_bool();
             let hevc_info = proxied_hevc_info(&self.iphone_features, &other, info_clone.hevc_info.clone());
+            let video_playback_info = proxied_video_playback_info(
+                &self.iphone_features,
+                &other,
+                info_clone.video_playback_info.clone(),
+            );
             let mut merged = InfoMessageResponse {
                 hid_devices: other.hid_devices,
                 hid_languages: other.hid_languages,
@@ -1482,6 +1537,7 @@ impl CarManager {
                 audio_latencies: other.audio_latencies,
                 features: other.features,
                 hevc_info,
+                video_playback_info,
 
                 ..info_clone
             };
@@ -1523,6 +1579,7 @@ impl CarManager {
 
         let proxy = match command.get_type() {
             CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
+            command_type if command_type.is_playback() => self.iphone_features.contains(&ControllerFeature::VideoPlayback),
             CommandType::DisableBluetooth => {
                 let command = command.clone();
                 let adapter = self.bluetooth_adapter.clone();
@@ -1559,7 +1616,15 @@ impl CarManager {
                     };
                     match outcome {
                         Ok(resp) => {
-                            info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
+                            if command.get_type().is_playback() {
+                                info!(
+                                    "Car responded after {:?} with status {:?} (playback payload redacted)",
+                                    Instant::now() - start,
+                                    resp.status
+                                );
+                            } else {
+                                info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
+                            }
                             if !source.retired() { let _ = response.send(resp); }
                             Ok(())
                         }
@@ -1665,6 +1730,9 @@ impl CarManager {
         }
 
         pub fn proxy_type(cmd: &Command) -> ProxyType {
+            if cmd.get_type().is_playback() {
+                return ProxyType::Proxy;
+            }
             match cmd.get_type() {
                 CommandType::ChangeModes
                 | CommandType::ForceKeyFrame // TODO
@@ -1680,7 +1748,11 @@ impl CarManager {
             }
         }
 
-        let proxy = proxy_type(cmd.command());
+        let proxy = if cmd.command().get_type().is_playback() && !self.iphone_features.contains(&ControllerFeature::VideoPlayback) {
+            ProxyType::None
+        } else {
+            proxy_type(cmd.command())
+        };
 
         match proxy {
             ProxyType::None => {
@@ -1889,6 +1961,21 @@ fn proxied_hevc_info(
     }
 }
 
+/// Forwards `/info videoPlaybackInfo` only while `VideoPlayback` is enabled.
+/// Presence without the feature (or feature without the key) fails the iPhone
+/// `/info` validator, so keep the pairing strict.
+fn proxied_video_playback_info(
+    enabled_features: &[ControllerFeature],
+    car_info: &InfoMessageResponse,
+    fallback: Option<Value>,
+) -> Option<Value> {
+    if enabled_features.contains(&ControllerFeature::VideoPlayback) {
+        car_info.video_playback_info.clone()
+    } else {
+        fallback
+    }
+}
+
 /// Keeps only the main display while preserving the car's complete HID list.
 fn restrict_to_main_display(info: &mut InfoMessageResponse) {
     info.displays.truncate(1);
@@ -2000,6 +2087,7 @@ mod tests {
     fn experimental_negotiation_requires_both_sides_and_ready_car_info() {
         let mut car_info = InfoMessageResponse {
             hevc_info: Some(Default::default()),
+            video_playback_info: Some(Value::Dictionary(Default::default())),
             displays: vec![Display {
                 corner_masks: Some(true.into()),
                 ..Default::default()
@@ -2027,6 +2115,7 @@ mod tests {
             ControllerFeature::H264Level51,
             ControllerFeature::Hevc,
             ControllerFeature::CornerMasks,
+            ControllerFeature::VideoPlayback,
         ];
         assert_eq!(negotiate_bridge_features(&offered, &car_features, &car_info, true), expected);
         // Same intersection when the phone did not offer one side.
@@ -2038,13 +2127,56 @@ mod tests {
             negotiate_bridge_features(&offered, &[ControllerFeature::Hevc], &car_info, true),
             vec![ControllerFeature::Hevc]
         );
-        // Missing hevcInfo/display cornerMasks drops those features even if
-        // both peers echoed their tokens.
+        // Missing hevcInfo/display cornerMasks/videoPlaybackInfo drops those
+        // features even if both peers echoed their tokens.
         car_info.hevc_info = None;
         car_info.displays.clear();
+        car_info.video_playback_info = None;
         assert_eq!(
             negotiate_bridge_features(&offered, &car_features, &car_info, true),
             vec![ControllerFeature::AltScreen, ControllerFeature::H264Level51]
+        );
+        // VideoPlayback alone still requires the car's /info capability dict.
+        let playback = [ControllerFeature::VideoPlayback];
+        assert!(negotiate_bridge_features(&playback, &playback, &car_info, true).is_empty());
+        car_info.video_playback_info = Some(Value::Dictionary(Default::default()));
+        assert_eq!(
+            negotiate_bridge_features(&playback, &playback, &car_info, true),
+            vec![ControllerFeature::VideoPlayback]
+        );
+        assert_eq!(
+            negotiate_bridge_features(&playback, &playback, &car_info, false),
+            Vec::<ControllerFeature>::new()
+        );
+    }
+
+    #[test]
+    fn video_playback_info_is_forwarded_only_while_video_playback_is_enabled() {
+        let info_value = Value::Dictionary(Default::default());
+        let car_info = InfoMessageResponse {
+            video_playback_info: Some(info_value.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proxied_video_playback_info(&[ControllerFeature::AltScreen], &car_info, None),
+            None
+        );
+        assert_eq!(
+            proxied_video_playback_info(
+                &[ControllerFeature::AltScreen, ControllerFeature::VideoPlayback],
+                &car_info,
+                None
+            ),
+            Some(info_value.clone())
+        );
+        assert_eq!(
+            proxied_video_playback_info(
+                &[ControllerFeature::VideoPlayback],
+                &InfoMessageResponse::default(),
+                None
+            ),
+            None,
+            "missing car videoPlaybackInfo must not fabricate the key"
         );
     }
 

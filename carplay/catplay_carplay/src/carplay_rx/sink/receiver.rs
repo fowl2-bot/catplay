@@ -36,7 +36,7 @@ use crate::{
     msg::{
         Command, CommandError, CommandIApSendMessage, ControllerFeature, ExtendedFeature, HevcInfo, InfoMessage, InfoMessageResponse,
         InfoMessageTxtAirPlayResponse, InitialSetup, InitialSetupResponse, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
-        StreamDescriptionResponse, StreamDescriptionScreen, StreamFeedback, StreamType, TeardownPayload,
+        StreamDescriptionPlayback, StreamDescriptionResponse, StreamDescriptionScreen, StreamFeedback, StreamType, TeardownPayload,
     },
     pairing::{PairingHelperRx, PairingStateRx},
     rtp::RtpReceiver,
@@ -897,12 +897,16 @@ impl AirPlayReceiver {
         let teardown_session = data.streams.is_empty();
         if teardown_session {
             info!("Session TEARDOWN was requested!");
+            if let Err(err) = self.sink.teardown_playback(None).await {
+                debug!("Playback teardown on session TEARDOWN not proxied: {err:?}");
+            }
             let _ = self.close_pending_tx.try_send(RtspError::Teardown);
             return Ok(());
         }
 
         for stream in data.streams {
             info!("Performing teardown of {:?}", stream.stream_type);
+            let playback_stream_id = stream.stream_id;
 
             let mut matched = false;
             match stream.stream_type {
@@ -934,6 +938,10 @@ impl AirPlayReceiver {
                     crate::unknown_protocol::record_key("airplay", "stream_type", "invalid");
                 }
                 StreamType::BufferedAudio => {}
+                StreamType::VideoPlayback => {
+                    self.sink.teardown_playback(playback_stream_id).await?;
+                    matched = true;
+                }
             }
 
             if !matched {
@@ -1337,6 +1345,7 @@ impl AirPlayReceiver {
 
     async fn setup_stream(&mut self, stream: StreamDescription) -> RtspResult<StreamDescriptionResponse> {
         match stream {
+            StreamDescription::Playback(v) => self.setup_playback(v).await,
             StreamDescription::AudioLegacy(v) => self.setup_audio(v.as_modern()).await,
             StreamDescription::Audio(v) => self.setup_audio(v).await,
             StreamDescription::Screen(v) => self.setup_screen(v).await,
@@ -1345,6 +1354,19 @@ impl AirPlayReceiver {
                 Err(RtspError::Code(HttpStatus::NotAcceptable))
             }
         }
+    }
+
+    async fn setup_playback(&mut self, playback: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        info!("iPhone playback SETUP request: stream_type={:?}", playback.stream_type());
+        let response = self.sink.open_playback(playback).await?;
+        if response.stream_type != StreamType::VideoPlayback || response.stream_id.is_none() {
+            return Err(RtspError::ProtocolViolation("invalid playback SETUP response"));
+        }
+        info!(
+            "iPhone playback SETUP accepted: stream_type={:?} stream_id={:?}",
+            response.stream_type, response.stream_id
+        );
+        Ok(response)
     }
 
     async fn respond_setup_initial(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
@@ -1556,6 +1578,7 @@ impl AirPlayReceiver {
                 Ok(())
             }
             Ok(v) => {
+                let v = v.with_stream_id(req.get_header(&HttpHeader::XAppleStreamID).map(str::to_owned));
                 // Tunnelled iAP2 bytes can contain private metadata.
                 if !matches!(v, Command::IApSendMessage(_)) {
                     warn!("Received command: {v:?}");

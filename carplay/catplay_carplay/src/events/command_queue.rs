@@ -90,6 +90,7 @@ impl CommandQueue {
 
     pub async fn run(&self, command: Command) -> Result<RtspResult<RtspResponse>, RecvError> {
         let (tx, rx) = oneshot::channel();
+        let sensitive = command.get_type().is_playback();
         debug!("Kicking command to main thread and waiting for response: {command:?}");
 
         {
@@ -106,7 +107,11 @@ impl CommandQueue {
         }
 
         self.inner.notify.notify_one();
-        let ret = rx.await;
+        let mut ret = rx.await;
+        // Playback replies need not carry a marker that identifies their content.
+        if sensitive && let Ok(Ok(resp)) = &mut ret {
+            resp.mark_sensitive();
+        }
         debug!("Received command response from main thread: {ret:?}");
         ret
     }

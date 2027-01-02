@@ -79,4 +79,5 @@ pub(crate) const INFO_RESPONSE_KEYS: &[&str] = &[
     "sourceVersion",
     "statusFlags",
     "hevcInfo",
+    "videoPlaybackInfo",
 ];
