@@ -586,12 +586,12 @@ fn album_art_export_enabled() -> bool {
     env_flag_is_one("CATPLAY_PRIVATE_SNAPSHOT_EXPORT") && crate::now_playing_source::enabled()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct AlbumArtIdentity {
     generation: u64,
     transfer_id: u8,
-    byte_len: usize,
     mime: &'static str,
+    bytes: Vec<u8>,
 }
 
 impl AlbumArtIdentity {
@@ -599,9 +599,16 @@ impl AlbumArtIdentity {
         Self {
             generation: snapshot.generation(),
             transfer_id: snapshot.transfer_id(),
-            byte_len: snapshot.bytes().len(),
             mime: snapshot.mime(),
+            bytes: snapshot.bytes().to_vec(),
         }
+    }
+
+    fn matches_snapshot(&self, snapshot: &AlbumArtSnapshot) -> bool {
+        self.generation == snapshot.generation()
+            && self.transfer_id == snapshot.transfer_id()
+            && self.mime == snapshot.mime()
+            && self.bytes.as_slice() == snapshot.bytes()
     }
 }
 
@@ -614,11 +621,12 @@ struct AlbumArtFileExporter {
 }
 
 impl AlbumArtFileExporter {
-    fn last_published(&self) -> Option<AlbumArtIdentity> {
-        *self
-            .last_published
+    fn last_published_matches(&self, snapshot: &AlbumArtSnapshot) -> bool {
+        self.last_published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|identity| identity.matches_snapshot(snapshot))
     }
 
     fn set_last_published(&self, identity: Option<AlbumArtIdentity>) {
@@ -640,10 +648,17 @@ impl AlbumArtFileExporter {
             self.set_last_published(None);
             return invalidate_album_art(&self.dir);
         };
-        let identity = AlbumArtIdentity::from_snapshot(&snapshot);
-        if self.last_published() == Some(identity) {
-            return Ok(());
+        if self.last_published_matches(&snapshot) {
+            // Keep the binary inode stable, but refresh metadata so its
+            // sampled_at stays within consumers' freshness window.
+            let result = self.write_metadata(&snapshot);
+            if result.is_err() {
+                let _ = invalidate_album_art(&self.dir);
+                self.set_last_published(None);
+            }
+            return result;
         }
+        let identity = AlbumArtIdentity::from_snapshot(&snapshot);
         let result = self.publish_snapshot(&snapshot);
         if result.is_err() {
             let _ = invalidate_album_art(&self.dir);
@@ -652,6 +667,12 @@ impl AlbumArtFileExporter {
             self.set_last_published(Some(identity));
         }
         result
+    }
+
+    fn write_metadata(&self, snapshot: &AlbumArtSnapshot) -> Result<(), StatusExportError> {
+        let document = AlbumArtV1::from_snapshot(snapshot)?;
+        let body = document.to_json()?;
+        publish_bytes(&self.dir, ALBUM_ART_METADATA_FILENAME, &body, MAX_ALBUM_ART_METADATA_BYTES).map(drop)
     }
 
     fn publish_snapshot(&self, snapshot: &AlbumArtSnapshot) -> Result<(), StatusExportError> {
@@ -1844,7 +1865,7 @@ mod album_art_export_tests {
     }
 
     #[test]
-    fn replacement_publishes_clean_b_pair_and_unchanged_art_skips_rewrite() {
+    fn replacement_publishes_clean_b_pair_and_unchanged_art_refreshes_metadata_only() {
         with_env(Some("1"), Some("1"), || {
             let dir = TestDir::new();
             let store = AlbumArtStore::new();
@@ -1862,12 +1883,14 @@ mod album_art_export_tests {
 
             let metadata_inode = fs::metadata(&metadata_path).unwrap().ino();
             let binary_inode = fs::metadata(&binary_path).unwrap().ino();
-            let metadata_bytes = fs::read(&metadata_path).unwrap();
+            let metadata_before: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
             exporter.publish_once().unwrap();
-            assert_eq!(fs::metadata(&metadata_path).unwrap().ino(), metadata_inode);
             assert_eq!(fs::metadata(&binary_path).unwrap().ino(), binary_inode);
-            assert_eq!(fs::read(&metadata_path).unwrap(), metadata_bytes);
-            assert_eq!(fs::read(&binary_path).unwrap(), art_a);
+            assert_ne!(fs::metadata(&metadata_path).unwrap().ino(), metadata_inode);
+            assert_exported_pair(&dir, &art_a, 1, generation_a, "image/jpeg");
+            let metadata_after: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+            assert_ne!(metadata_after["sampled_at"], metadata_before["sampled_at"]);
 
             let art_b = png();
             let generation_b = store.begin_track(Some(2));
@@ -1878,6 +1901,36 @@ mod album_art_export_tests {
             let metadata: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
             assert_eq!(metadata["transfer_id"].as_u64(), Some(2));
             assert_eq!(metadata["generation"].as_u64(), Some(generation_b));
+        });
+    }
+
+    #[test]
+    fn same_generation_and_length_with_different_bytes_republishes_binary() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let hub = AlbumArtHub::default();
+            let exporter = exporter(hub.clone(), &dir);
+            let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+
+            let art_a = jpeg();
+            let store_a = AlbumArtStore::new();
+            hub.attach(store_a.reader());
+            let generation_a = store_a.begin_track(Some(5));
+            store_a.accept_artwork(5, generation_a, &art_a).unwrap();
+            exporter.publish_once().unwrap();
+            let binary_inode = fs::metadata(&binary_path).unwrap().ino();
+
+            let mut art_b = art_a.clone();
+            *art_b.last_mut().unwrap() ^= 0xFF;
+            let store_b = AlbumArtStore::new();
+            hub.attach(store_b.reader());
+            let generation_b = store_b.begin_track(Some(5));
+            assert_eq!(generation_b, generation_a);
+            store_b.accept_artwork(5, generation_b, &art_b).unwrap();
+            assert_eq!(art_b.len(), art_a.len());
+            exporter.publish_once().unwrap();
+            assert_ne!(fs::metadata(&binary_path).unwrap().ino(), binary_inode);
+            assert_exported_pair(&dir, &art_b, 5, generation_b, "image/jpeg");
         });
     }
 
