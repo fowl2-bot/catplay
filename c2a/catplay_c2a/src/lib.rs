@@ -39,12 +39,13 @@ pub mod idr_gate;
 pub mod input_tester;
 pub mod media_api;
 /// Source model for the split-screen media card. Fed over wireless CarPlay when `CATPLAY_NOW_PLAYING=1`.
+pub use catplay_carplay::album_art;
 pub use catplay_carplay::now_playing;
 pub use catplay_carplay::device_time;
 pub use catplay_carplay::unknown_protocol;
 pub use now_playing_source::{
-    comms_status_snapshot, device_time_snapshot, location_snapshot, now_playing_snapshot, power_status_snapshot,
-    route_guidance_snapshot,
+    album_art_snapshot, comms_status_snapshot, device_time_snapshot, location_snapshot, now_playing_snapshot,
+    power_status_snapshot, route_guidance_snapshot,
 };
 /// Passive call state, fed by the same session as Now Playing.
 pub use catplay_carplay::call_state;

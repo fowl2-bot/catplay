@@ -70,7 +70,7 @@ impl PayloadDecodable for FileTransferPayload {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileTransferPayload {
     pub file_id: u8,
     pub op: FileTransferOp,
@@ -79,4 +79,14 @@ pub struct FileTransferPayload {
 
 impl FileTransferPayload {
     pub const HEADER_OVERHEAD: usize = 2;
+}
+
+impl core::fmt::Debug for FileTransferPayload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FileTransferPayload")
+            .field("file_id", &self.file_id)
+            .field("op", &self.op)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }

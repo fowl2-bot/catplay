@@ -46,7 +46,7 @@ pub enum AlbumArtError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AlbumArtSnapshot {
     mime: &'static str,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     transfer_id: u8,
     generation: u64,
 }
@@ -59,7 +59,7 @@ impl AlbumArtSnapshot {
 
     /// Raw image bytes. Callers must not log or persist them.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 
     /// iAP2 artwork file transfer identifier this image arrived on.
@@ -148,12 +148,19 @@ impl AlbumArtStore {
         let mime = detect_mime(bytes).ok_or(AlbumArtError::InvalidImageMagic)?;
         let snapshot = AlbumArtSnapshot {
             mime,
-            bytes: bytes.to_vec(),
+            bytes: Arc::from(bytes),
             transfer_id,
             generation,
         };
         state.artwork = Some(snapshot.clone());
         Ok(snapshot)
+    }
+
+    /// Discard the current image but keep the offered transfer id and
+    /// generation, so a late completion for the same offer can still be
+    /// accepted or rejected by its generation.
+    pub fn invalidate_artwork(&self) {
+        lock(&self.state).artwork = None;
     }
 
     /// Session ended or was reset: discard artwork and reject old transfers.
@@ -420,6 +427,21 @@ mod tests {
         assert!(reader.snapshot().is_some());
         drop(store);
         assert_eq!(reader.snapshot(), None);
+    }
+
+    #[test]
+    fn invalidate_clears_image_but_keeps_offer_generation() {
+        let store = AlbumArtStore::new();
+        let reader = store.reader();
+        let generation = store.begin_track(Some(4));
+        store.accept_artwork(4, generation, &jpeg()).unwrap();
+        assert!(reader.snapshot().is_some());
+
+        store.invalidate_artwork();
+        assert!(reader.snapshot().is_none());
+        let accepted = store.accept_artwork(4, generation, &png()).unwrap();
+        assert_eq!(accepted.mime(), MIME_PNG);
+        assert_eq!(reader.snapshot(), Some(accepted));
     }
 
     #[test]

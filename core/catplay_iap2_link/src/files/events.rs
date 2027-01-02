@@ -1,7 +1,7 @@
 use crate::{FileTransferOp, FileTransferPayload};
 use alloc::vec::Vec;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FileTransferEvent {
     Setup { size: u64, file_type: u16, setup_data: Vec<u8> },
     Data { data: Vec<u8>, is_final_chunk: bool },
@@ -11,6 +11,33 @@ pub enum FileTransferEvent {
     Pause,
     Success,
     Failure,
+}
+
+impl core::fmt::Debug for FileTransferEvent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Setup {
+                size,
+                file_type,
+                setup_data,
+            } => f
+                .debug_struct("Setup")
+                .field("size", size)
+                .field("file_type", file_type)
+                .field("setup_data_len", &setup_data.len())
+                .finish(),
+            Self::Data { data, is_final_chunk } => f
+                .debug_struct("Data")
+                .field("data_len", &data.len())
+                .field("is_final_chunk", is_final_chunk)
+                .finish(),
+            Self::Start => f.write_str("Start"),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::Pause => f.write_str("Pause"),
+            Self::Success => f.write_str("Success"),
+            Self::Failure => f.write_str("Failure"),
+        }
+    }
 }
 
 impl TryFrom<&FileTransferPayload> for FileTransferEvent {
