@@ -233,3 +233,37 @@ impl<T: EventServerCallback> EventSleeper for EventsServer<T> {
 }
 
 impl<T: EventServerCallback> AsyncShutdown for EventsServer<T> {}
+
+#[cfg(test)]
+mod playback_reply_redaction_tests {
+    use super::*;
+    use crate::msg::CommandPlayback;
+    use catplay_plist::{Dictionary, Value, to_writer_binary};
+
+    struct Reply(Vec<u8>);
+
+    #[async_trait]
+    impl EventServerCallback for Reply {
+        async fn on_command(&self, _cmd: Command) -> RtspResponse {
+            let mut resp = RtspResponse::new(None, HttpStatus::Ok);
+            resp.payload = self.0.as_slice().into();
+            resp
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_without_type_key_is_redacted_in_logs() {
+        let mut payload = Vec::new();
+        let body = Value::Dictionary(Dictionary::from_iter([("value", Value::from("secret-token"))]));
+        to_writer_binary(&mut payload, &body).unwrap();
+        let request = Value::Dictionary(Dictionary::from_iter([("type", Value::from("playbackInfo"))]));
+        let cmd = Command::Playback(CommandPlayback::try_from(request).unwrap());
+
+        let resp = EventsServer::handle_request(Arc::new(Reply(payload)), cmd).await;
+
+        for log in [format!("{resp}"), format!("{resp:?}")] {
+            assert!(log.contains("redacted"), "{log}");
+            assert!(!log.contains("secret-token"), "{log}");
+        }
+    }
+}
