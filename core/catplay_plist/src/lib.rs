@@ -410,6 +410,13 @@ pub mod downcast_enum_to_legacy_u64 {
             assert_eq!(encode(&(TestMask::LOW | TestMask::BIT63)), (1u64 << 4) | (1u64 << 63));
             assert!(WARNINGS.lock().unwrap().is_empty());
 
+            // Repeating one mask warns once. Checked before the table fills, since
+            // the cap alone would also bound the total below without deduplication.
+            for _ in 0..3 {
+                assert_eq!(encode(&TestMask::from_bits_retain(1u128 << 64)), 0);
+            }
+            assert_eq!(WARNINGS.lock().unwrap().len(), 1);
+
             // 60 encodes across 20 distinct upper-bit masks: 16 first-seen warnings
             // plus one suppression notice once the 16-mask table is full.
             let mut encodes = 0;
