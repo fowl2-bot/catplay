@@ -211,6 +211,14 @@ impl RtspFrameCodec {
                     }
 
                     let value = line;
+                    if matches!(key, HttpHeader::Other(_)) {
+                        crate::unknown_protocol::record_key_with_bytes(
+                            "rtsp",
+                            "header",
+                            key.as_str(),
+                            value.as_str().as_bytes(),
+                        );
+                    }
                     headers.push((key, value));
                 }
 

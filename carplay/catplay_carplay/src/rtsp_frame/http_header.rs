@@ -124,10 +124,7 @@ impl FromStr for HttpHeader {
             "X-Apple-PD" => Ok(Self::PairDerive),
             "X-Apple-StreamID" => Ok(Self::XAppleStreamID),
 
-            v => {
-                crate::unknown_protocol::record_key("rtsp", "header", v);
-                Ok(Self::Other(v.to_string().into()))
-            }
+            v => Ok(Self::Other(v.to_string().into())),
             // _ => Err(()),
         }
     }

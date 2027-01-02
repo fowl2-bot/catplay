@@ -110,7 +110,11 @@ impl Command {
             crate::unknown_protocol::observe_unknown_plist_keys_input(root, crate::msg::plist_keys::COMMAND_ROOT_KEYS);
         }
         let Ok(kind) = kind else {
-            crate::unknown_protocol::record_key("airplay", "command", &name);
+            if crate::unknown_protocol::plist_input_contains_sensitive_key(root) {
+                crate::unknown_protocol::record_key_redacted_with_bytes("airplay", "command", &name, payload);
+            } else {
+                crate::unknown_protocol::record_key_with_bytes("airplay", "command", &name, payload);
+            }
             return Err(CommandError::UnknownCommand(name));
         };
         Self::decode_body(root, kind).map_err(|e| CommandError::FailedDeserialize(name, PlistError::Decode(e.to_string())))

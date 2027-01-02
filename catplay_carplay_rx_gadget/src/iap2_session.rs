@@ -683,7 +683,12 @@ impl CsmSession for CarPlayServerSession {
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
         if let Some(unknown) = packet.cast::<CsmUnknownPacket>() {
-            catplay_carplay::unknown_protocol::record_id("iap2", "message_id", u64::from(unknown.id()));
+            catplay_carplay::unknown_protocol::record_id_with_bytes(
+                "iap2",
+                "message_id",
+                u64::from(unknown.id()),
+                unknown.payload(),
+            );
         }
         if self.should_log_packet(&packet) {
             debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);

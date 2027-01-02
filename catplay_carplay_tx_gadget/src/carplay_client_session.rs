@@ -718,7 +718,12 @@ impl CsmSession for CarPlayClientSession {
             self.start.replace(Instant::now());
         }
         if let Some(unknown) = packet.cast::<CsmUnknownPacket>() {
-            catplay_carplay::unknown_protocol::record_id("iap2", "message_id", u64::from(unknown.id()));
+            catplay_carplay::unknown_protocol::record_id_with_bytes(
+                "iap2",
+                "message_id",
+                u64::from(unknown.id()),
+                unknown.payload(),
+            );
         }
         warn!(
             "-> Incoming packet @ {:?}: {}",
