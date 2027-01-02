@@ -113,6 +113,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         unknown_protocol_mode = ["unavailable"]
         firmware_update_mode = ["unavailable"]
         firmware_update_posts = []
+        firmware_upload_bytes = (bytes([0xD0, 0x0D, 0xFE, 0xED])
+            + bytes(range(1, 61))
+            + bytes([0xFF, 0x80, 0xFE, 0x7F, 0x00, 0xAA, 0x55, 0x01]) * 8)
+        firmware_upload_sha = digest(firmware_upload_bytes)
         reboot_posts = []
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
@@ -175,9 +179,15 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                 assert request.headers.get("x-catplay-action") == "1"
                 assert request.headers.get("content-type") == "application/octet-stream"
                 manifest = json.loads(manifest_header or "null")
-                assert manifest and manifest.get("schema_version") == 1
-                assert manifest.get("board") == "catplay,v851se-yunlian"
-                assert isinstance(manifest.get("byte_len"), int) and manifest["byte_len"] <= 16 * 1024 * 1024
+                assert isinstance(manifest, dict), manifest
+                assert set(manifest) == {
+                    "schema_version", "board", "version", "sha256", "allow_downgrade",
+                }, f"unexpected manifest fields: {sorted(manifest)}"
+                assert manifest["schema_version"] == 1
+                assert manifest["board"] == "catplay,v851se-yunlian"
+                assert manifest["version"] == "2026.12.31"
+                assert manifest["sha256"] == firmware_upload_sha
+                assert manifest["allow_downgrade"] is False
                 route.fulfill(status=202, content_type="application/json",
                     body=json.dumps({"status":"pending_reboot","slot":"fit_b","boot_attempts":0}))
             elif request.method == "POST" and path == "/api/v1/firmware/reboot":
@@ -620,6 +630,25 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert 'idle' in page.locator('#firmwareUpdateStatus').inner_text()
         assert page.locator('#firmwareRebootButton').is_disabled()
         assert page.locator('#firmwareUploadButton').is_disabled()
+        # Plain-HTTP offline context has no crypto.subtle: selection must
+        # still hash via the bundled fallback and upload the exact manifest.
+        page.locator('#firmwareUpdateFile').set_input_files({
+            "name": "firmware.fit",
+            "mimeType": "application/octet-stream",
+            "buffer": firmware_upload_bytes,
+        })
+        page.wait_for_function(
+            "sha => document.querySelector('#firmwareUpdateFileMessage')?.textContent.includes(sha)",
+            arg=firmware_upload_sha,
+        )
+        page.locator('#firmwareUpdateVersion').fill('2026.12.31')
+        assert not page.locator('#firmwareUploadButton').is_disabled()
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/update'):
+            page.locator('#firmwareUploadButton').click()
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('Upload accepted (pending_reboot)')")
+        assert len(firmware_update_posts) == 1, firmware_update_posts
+        assert not page.locator('#firmwareRebootButton').is_disabled()
+        assert not reboot_posts
         firmware_update_mode[0] = 'pending_reboot'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/update/status'):
             page.locator('#firmwareStatusRefresh').click()
@@ -639,7 +668,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('ota_disabled')")
         assert page.locator('#firmwareUploadButton').is_disabled()
         assert page.locator('#firmwareRebootButton').is_disabled()
-        assert not firmware_update_posts
+        assert len(firmware_update_posts) == 1
         wifi_mode[0] = 'unavailable'; firmware_mode[0] = 'unavailable'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
@@ -937,7 +966,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
             "/api/v1/diagnostics/bt-metrics", "/api/v1/diagnostics/unknown-protocol",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
-            "/api/v1/firmware/update/status", "/api/v1/firmware/reboot",
+            "/api/v1/firmware/update/status", "/api/v1/firmware/update", "/api/v1/firmware/reboot",
             "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
@@ -947,10 +976,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/logs",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 5, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) + len(reboot_posts) == 4, seen
-        assert all(path in ('/api/v1/phones/identifiers', '/api/v1/firmware/reboot')
+        assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) + len(firmware_update_posts) + len(reboot_posts) == 5, seen
+        assert all(path in ('/api/v1/phones/identifiers', '/api/v1/firmware/update', '/api/v1/firmware/reboot')
             for method, path, _ in seen if method == 'POST'), seen
-        assert not firmware_update_posts
+        assert len(firmware_update_posts) == 1, firmware_update_posts
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, stale-marked status/recovery, no overflow/unknown URLs")
         context.close()
 

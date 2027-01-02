@@ -45,6 +45,8 @@
     ota_unavailable: 'The OTA update service is unavailable on this device (503 ota_unavailable).',
     downgrade_requires_override: 'This image looks like a downgrade. Confirm Allow downgrade only if intentional, then try again.',
     ota_busy: 'Another firmware update is already active or pending reboot. Refresh status before uploading again.',
+    reboot_unavailable: 'Reboot to the new slot is not provisioned on this device (503 reboot_unavailable).',
+    not_persisted_in_recovery: 'The device is in recovery mode and refused a persisted write (409 not_persisted_in_recovery).',
     no_pending_update: 'There is no pending firmware update to reboot into.',
     upload_too_large: 'The image exceeds the 16 MiB slot limit (413 upload_too_large).',
     invalid_fit_magic: 'The device rejected the image because the FIT magic was invalid.',
@@ -99,34 +101,112 @@
     if (magic !== FIT_MAGIC) return 'Image does not start with the FIT magic (0xD00DFEED).';
     return null;
   }
-  async function sha256Hex(bytes, cryptoApi) {
-    const subtle = cryptoApi?.subtle;
-    if (!subtle || typeof subtle.digest !== 'function') {
-      const error = new Error('SHA-256 unavailable');
-      error.code = 'sha256_unavailable';
-      throw error;
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  function sha256Compress(bytes, offset, state, words) {
+    for (let i = 0; i < 16; i += 1) {
+      const j = offset + i * 4;
+      words[i] = ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
     }
-    const digest = await subtle.digest('SHA-256', bytes);
-    let view;
-    if (typeof ArrayBuffer !== 'undefined' && digest instanceof ArrayBuffer) {
-      view = new Uint8Array(digest);
-    } else if (ArrayBuffer.isView(digest)) {
-      view = new Uint8Array(digest.buffer, digest.byteOffset, digest.byteLength);
-    } else {
-      throw new Error('Invalid SHA-256 digest');
+    for (let i = 16; i < 64; i += 1) {
+      const x = words[i - 15];
+      const y = words[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      words[i] = (words[i - 16] + s0 + words[i - 7] + s1) >>> 0;
     }
-    if (view.byteLength !== 32) throw new Error('Invalid SHA-256 digest');
+    let a = state[0], b = state[1], c = state[2], d = state[3];
+    let e = state[4], f = state[5], g = state[6], h = state[7];
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + words[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    state[0] = (state[0] + a) >>> 0;
+    state[1] = (state[1] + b) >>> 0;
+    state[2] = (state[2] + c) >>> 0;
+    state[3] = (state[3] + d) >>> 0;
+    state[4] = (state[4] + e) >>> 0;
+    state[5] = (state[5] + f) >>> 0;
+    state[6] = (state[6] + g) >>> 0;
+    state[7] = (state[7] + h) >>> 0;
+  }
+  function sha256HexPure(input) {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    const state = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const words = new Uint32Array(64);
+    const block = new Uint8Array(64);
+    const len = bytes.byteLength;
+    const full = len - (len % 64);
+    for (let offset = 0; offset < full; offset += 64) sha256Compress(bytes, offset, state, words);
+    const rem = len - full;
+    block.set(bytes.subarray(full), 0);
+    block[rem] = 0x80;
+    block.fill(0, rem + 1);
+    if (rem >= 56) {
+      sha256Compress(block, 0, state, words);
+      block.fill(0);
+    }
+    const hi = Math.floor(len / 0x20000000) >>> 0;
+    const lo = (len << 3) >>> 0;
+    block[56] = hi >>> 24;
+    block[57] = hi >>> 16;
+    block[58] = hi >>> 8;
+    block[59] = hi & 0xff;
+    block[60] = lo >>> 24;
+    block[61] = lo >>> 16;
+    block[62] = lo >>> 8;
+    block[63] = lo & 0xff;
+    sha256Compress(block, 0, state, words);
     let out = '';
-    for (const byte of view) out += byte.toString(16).padStart(2, '0');
+    for (let i = 0; i < 8; i += 1) out += (state[i] >>> 0).toString(16).padStart(8, '0');
     return out;
   }
-  function buildManifest({ version, sha256, byte_len, allow_downgrade }) {
+  async function sha256Hex(bytes, cryptoApi) {
+    const subtle = cryptoApi?.subtle;
+    if (subtle && typeof subtle.digest === 'function') {
+      try {
+        const digest = await subtle.digest('SHA-256', bytes);
+        let view;
+        if (typeof ArrayBuffer !== 'undefined' && digest instanceof ArrayBuffer) {
+          view = new Uint8Array(digest);
+        } else if (ArrayBuffer.isView(digest)) {
+          view = new Uint8Array(digest.buffer, digest.byteOffset, digest.byteLength);
+        } else {
+          return sha256HexPure(bytes);
+        }
+        if (view.byteLength !== 32) return sha256HexPure(bytes);
+        let out = '';
+        for (const byte of view) out += byte.toString(16).padStart(2, '0');
+        return out;
+      } catch {
+        return sha256HexPure(bytes);
+      }
+    }
+    return sha256HexPure(bytes);
+  }
+  function buildManifest({ version, sha256, allow_downgrade }) {
     return {
       schema_version: SCHEMA_VERSION,
       board: BOARD,
       version,
       sha256,
-      byte_len,
       allow_downgrade: allow_downgrade === true,
     };
   }
@@ -378,11 +458,9 @@
       let sha256;
       try {
         sha256 = await sha256Hex(bytes, cryptoApi);
-      } catch (error) {
+      } catch {
         if (token !== fileToken) return;
-        fileMessage.textContent = error?.code === 'sha256_unavailable'
-          ? 'SHA-256 is unavailable in this browser context (for example, plain HTTP off localhost). Open the dashboard over HTTPS or localhost to compute the firmware digest; nothing was uploaded.'
-          : 'Could not compute the firmware SHA-256 digest; nothing was uploaded.';
+        fileMessage.textContent = 'Could not compute the firmware SHA-256 digest; nothing was uploaded.';
         clearFileInput();
         syncControls();
         return;
@@ -498,7 +576,6 @@
       const manifest = buildManifest({
         version,
         sha256: prepared.sha256,
-        byte_len: prepared.byte_len,
         allow_downgrade: allowInput.checked === true,
       });
       const manifestHeader = JSON.stringify(manifest);
@@ -695,7 +772,7 @@
   const api = {
     STATUS_URL, UPDATE_URL, REBOOT_URL, MAX_BYTES, FIT_MAGIC, FIT_HEADER_SIZE,
     BOARD, SCHEMA_VERSION, validateStatus, versionProblem, fitProblem,
-    sha256Hex, buildManifest, init,
+    sha256Hex, sha256HexPure, buildManifest, init,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayFirmwareUpdate = api;

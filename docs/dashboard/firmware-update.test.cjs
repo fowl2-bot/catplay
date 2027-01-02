@@ -213,15 +213,40 @@ test('version, FIT header and manifest helpers enforce the local contract', () =
   const badMagic = fitBytes(); badMagic[0] = 0;
   assert.match(firmware.fitProblem(badMagic), /0xD00DFEED/);
   assert.deepEqual(firmware.buildManifest({
-    version: '2026.12.31', sha256: sha(bytes), byte_len: bytes.byteLength, allow_downgrade: true,
+    version: '2026.12.31', sha256: sha(bytes), allow_downgrade: true,
   }), {
     schema_version: 1,
     board: 'catplay,v851se-yunlian',
     version: '2026.12.31',
     sha256: sha(bytes),
-    byte_len: bytes.byteLength,
     allow_downgrade: true,
   });
+  assert.deepEqual(Object.keys(firmware.buildManifest({
+    version: '2026.12.31', sha256: sha(bytes), allow_downgrade: false,
+  })), ['schema_version', 'board', 'version', 'sha256', 'allow_downgrade']);
+});
+
+test('pure-JS SHA-256 fallback matches Node for empty, short, multi-block and high-bit inputs', async () => {
+  const vectors = [
+    new Uint8Array(0),
+    new TextEncoder().encode('abc'),
+    new Uint8Array(64),
+    new TextEncoder().encode('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
+    new TextEncoder().encode('a'.repeat(200)),
+    Uint8Array.from({ length: 257 }, (_, index) => (index * 73 + 0x80) & 0xff),
+  ];
+  for (const bytes of vectors) {
+    const expected = sha(bytes);
+    assert.equal(firmware.sha256HexPure(bytes), expected);
+    assert.equal(await firmware.sha256Hex(bytes, {}), expected);
+    assert.equal(await firmware.sha256Hex(bytes, { subtle: {} }), expected);
+    assert.equal(await firmware.sha256Hex(bytes, null), expected);
+  }
+  const high = Uint8Array.from([0xff, 0x80, 0xfe, 0x7f, 0x00, 0xaa, 0x55, 0x01]);
+  assert.equal(firmware.sha256HexPure(high), sha(high));
+  assert.equal(await firmware.sha256Hex(high, {
+    subtle: { async digest() { throw new Error('unavailable'); } },
+  }), sha(high));
 });
 
 test('file selection rejects oversized, wrong-extension, short and wrong-magic images before upload; valid image hashes locally', async () => {
@@ -279,18 +304,24 @@ test('file selection rejects oversized, wrong-extension, short and wrong-magic i
   assert.equal(ctx.calls.filter(([url, opts]) => url === firmware.UPDATE_URL && opts.method === 'POST').length, uploadsBefore);
 });
 
-test('missing crypto.subtle is reported calmly and prevents upload', async () => {
+test('missing crypto.subtle falls back to pure-JS SHA-256 and still prepares upload', async () => {
+  const bytes = fitBytes(128);
   const ctx = setup({ statusCode: 404, status: response('unavailable', 404), crypto: {} });
   await flush();
   const input = ctx.el('firmwareUpdateFile');
-  input.files = [makeFile('firmware.fit', fitBytes())];
+  input.files = [makeFile('firmware.fit', bytes)];
   input.events.get('change')();
   await flush();
-  assert.match(ctx.el('firmwareUpdateFileMessage').textContent, /SHA-256 is unavailable/);
-  assert.match(ctx.el('firmwareUpdateFileMessage').textContent, /HTTPS or localhost/);
-  assert.equal(ctx.service.prepared(), null);
-  assert.equal(ctx.el('firmwareUploadButton').disabled, true);
+  const prepared = ctx.service.prepared();
+  assert.ok(prepared);
+  assert.equal(prepared.sha256, sha(bytes));
+  assert.equal(prepared.byte_len, bytes.byteLength);
+  assert.match(ctx.el('firmwareUpdateFileMessage').textContent, new RegExp(sha(bytes)));
+  assert.doesNotMatch(ctx.el('firmwareUpdateFileMessage').textContent, /HTTPS|localhost|unavailable/i);
   assert.equal(ctx.calls.filter(([url]) => url === firmware.UPDATE_URL).length, 0);
+  ctx.el('firmwareUpdateVersion').value = '2026.12.31';
+  ctx.el('firmwareUpdateVersion').events.get('input')();
+  assert.equal(ctx.el('firmwareUploadButton').disabled, false);
 });
 
 test('upload is click-only, same-origin, strict manifest header, and never automatic', async () => {
@@ -326,11 +357,10 @@ test('upload is click-only, same-origin, strict manifest header, and never autom
     board: 'catplay,v851se-yunlian',
     version: '2026.12.31',
     sha256: sha(bytes),
-    byte_len: bytes.byteLength,
     allow_downgrade: false,
   });
   assert.deepEqual(Object.keys(manifest), [
-    'schema_version', 'board', 'version', 'sha256', 'byte_len', 'allow_downgrade',
+    'schema_version', 'board', 'version', 'sha256', 'allow_downgrade',
   ]);
   assert.ok(opts.body instanceof Uint8Array);
   assert.equal(opts.body.byteLength, bytes.byteLength);
@@ -395,6 +425,46 @@ test('503 ota_disabled is stated clearly and disables writes; downgrade/busy err
   assert.match(ctx2.el('firmwareUpdateMessage').textContent, /already active or pending reboot/);
   assert.equal(ctx2.calls.filter(([url]) => url === firmware.UPDATE_URL).length, 2);
   assert.doesNotMatch(ctx2.el('firmwareUpdateMessage').textContent, /SECRET/);
+});
+
+test('503 reboot_unavailable and 409 not_persisted_in_recovery are mapped clearly', async () => {
+  const rebootCtx = setup({
+    status: statusFixture({ ota_enabled: true, state: 'pending_reboot' }),
+    handler: async (url) => {
+      if (url === firmware.STATUS_URL) {
+        return response(statusFixture({ ota_enabled: true, state: 'pending_reboot' }));
+      }
+      if (url === firmware.REBOOT_URL) return response({ error: 'reboot_unavailable' }, 503);
+      throw new Error('unexpected');
+    },
+  });
+  await flush();
+  rebootCtx.el('firmwareRebootButton').click();
+  await flush();
+  rebootCtx.el('firmwareRebootButton').click();
+  await flush();
+  assert.match(rebootCtx.el('firmwareUpdateMessage').textContent, /not provisioned/);
+  assert.match(rebootCtx.el('firmwareUpdateMessage').textContent, /503 reboot_unavailable/);
+  assert.doesNotMatch(rebootCtx.el('firmwareUpdateMessage').textContent, /Try again later/);
+  rebootCtx.service.stop();
+
+  const recoveryCtx = setup({
+    status: statusFixture({ ota_enabled: true, state: 'idle' }),
+    handler: async (url) => {
+      if (url === firmware.STATUS_URL) {
+        return response(statusFixture({ ota_enabled: true, state: 'idle' }));
+      }
+      if (url === firmware.UPDATE_URL) return response({ error: 'not_persisted_in_recovery' }, 409);
+      throw new Error('unexpected');
+    },
+  });
+  await flush();
+  await prepareValid(recoveryCtx, '2026.12.31', fitBytes());
+  recoveryCtx.el('firmwareUploadButton').click();
+  await flush();
+  assert.match(recoveryCtx.el('firmwareUpdateMessage').textContent, /recovery mode/);
+  assert.match(recoveryCtx.el('firmwareUpdateMessage').textContent, /409 not_persisted_in_recovery/);
+  recoveryCtx.service.stop();
 });
 
 test('status 404/503 on older firmware is calm and no polling starts; idle status never polls', async () => {
