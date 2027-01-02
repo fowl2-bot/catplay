@@ -55,7 +55,7 @@ impl CarPlayUsbClientGadget {
         homekit: HomekitStorageRef,
         pinned: bool,
     ) -> GadgetResult<Reconciler<Self>> {
-        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::default())?;
+        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::from_env())?;
         Ok(Reconciler::new(
             Self {
                 g,
