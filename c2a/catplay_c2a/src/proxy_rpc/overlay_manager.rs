@@ -426,6 +426,7 @@ impl OverlayManager {
         if let Some(state) = self.overlay_current.clone() {
             let view = self.render_view(state);
             self.render_policy.request(self.render_epoch, view);
+            self.clear_overlay_repeat_if_inactive();
         }
     }
 
@@ -577,22 +578,67 @@ impl OverlayManager {
         self.next_overlay_repeat = Deadline::Never;
     }
 
+    /// Whether the static repeat branch in `reconcile_overlay_frame` can
+    /// consume `next_overlay_repeat` right now.
+    fn overlay_repeat_active(&self) -> bool {
+        self.playback.is_none()
+            && self.normal_screen_allowed()
+            && self.lazy_screen.is_some()
+            && self.overlay_current.is_some()
+            && self.render_policy.cached().is_some()
+            && self.overlay_last_keyframe.is_some()
+    }
+
+    /// Arm the bounded repeat deadline only for an active repeat target;
+    /// otherwise clear it so `sleep()` never polls a stale elapsed deadline.
+    fn arm_overlay_repeat(&mut self) {
+        self.next_overlay_repeat = if self.overlay_repeat_active() {
+            deadline_after(OVERLAY_REPEAT)
+        } else {
+            Deadline::Never
+        };
+    }
+
+    fn clear_overlay_repeat_if_inactive(&mut self) {
+        if !self.overlay_repeat_active() {
+            self.next_overlay_repeat = Deadline::Never;
+        }
+    }
+
     /// Ends a preview. With `handback` the cached static picture is submitted at
     /// once; if the sink cannot take it now, the next reconcile repeats it.
     pub fn stop_preview(&mut self, handback: bool) {
         if self.playback.take().is_none() {
             return;
         }
-        let Some(sink) = self.lazy_screen.as_mut() else { return };
-        sink.reset_reference_chain();
-        self.next_overlay_repeat = deadline_after(Duration::ZERO);
-        if handback
-            && self.render_policy.cached().is_some()
-            && let Some(mut frame) = self.overlay_last_keyframe.clone()
-        {
-            frame.pts = (Instant::now() + FRAME_LEAD).into();
-            if let Some(Ok(())) = sink.push_frame(frame).now_or_never() {
-                self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+        let handback_pushed = if let Some(sink) = self.lazy_screen.as_mut() {
+            sink.reset_reference_chain();
+            if handback
+                && self.overlay_current.is_some()
+                && self.render_policy.cached().is_some()
+                && let Some(mut frame) = self.overlay_last_keyframe.clone()
+            {
+                frame.pts = (Instant::now() + FRAME_LEAD).into();
+                matches!(sink.push_frame(frame).now_or_never(), Some(Ok(())))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // Only keep/arm a bounded repeat deadline when the repeat branch can
+        // actually consume it; otherwise clear it so sleep() never polls a
+        // stale elapsed deadline.
+        if handback_pushed {
+            self.arm_overlay_repeat();
+        } else {
+            self.next_overlay_repeat = Deadline::Never;
+        }
+        if handback && !handback_pushed {
+            if let Some(state) = self.overlay_current.clone() {
+                let view = self.render_view(state);
+                self.render_policy.request(self.render_epoch, view);
+                self.retry_after = Instant::now();
             }
         }
     }
@@ -714,6 +760,7 @@ impl OverlayManager {
                     self.pairing = None;
                     self.overlay_last_keyframe = None;
                     self.render_policy.hide(self.render_epoch);
+                    self.clear_overlay_repeat_if_inactive();
                 }
             }
             Some(UiState::NativePairingSetup { .. }) => {
@@ -724,6 +771,7 @@ impl OverlayManager {
                     self.pairing_setup = None;
                     self.overlay_last_keyframe = None;
                     self.render_policy.hide(self.render_epoch);
+                    self.clear_overlay_repeat_if_inactive();
                 }
             }
             Some(UiState::NativeDashboard(_) | UiState::NativePhones(_) | UiState::NativeLayoutDesigner(_))
@@ -1040,7 +1088,7 @@ impl OverlayManager {
                                     }
                                     let visible_at = frame.pts.0.max(Instant::now());
                                     self.overlay_last_keyframe = Some(frame);
-                                    self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+                                    self.arm_overlay_repeat();
                                     if let Some(UiState::NativeDashboard(view)) = self.overlay_current
                                         && let Some(dashboard) = self.dashboard.as_mut()
                                     {
@@ -1104,16 +1152,28 @@ impl OverlayManager {
 
         if self.playback.is_some() {
             // The clip owns the sink; no static repeats in between.
+            self.next_overlay_repeat = Deadline::Never;
             self.advance_preview();
             return;
         }
+        self.clear_overlay_repeat_if_inactive();
         if self.overlay_current.is_none() {
             if self.overlay_render_queue.len() == 0 {
                 self.release_renderer();
             }
             return;
         }
-        if Instant::now() < self.retry_after {
+        let now = Instant::now();
+        if now < self.retry_after {
+            // A backoff must not leave an elapsed repeat deadline polled by sleep().
+            let due = match self.next_overlay_repeat {
+                Deadline::SleepUntil(at) => at <= now,
+                Deadline::Now => true,
+                Deadline::Never => false,
+            };
+            if due {
+                self.next_overlay_repeat = deadline(self.retry_after);
+            }
             return;
         }
         if self.normal_screen_allowed()
@@ -1284,6 +1344,7 @@ impl OverlayManager {
             let view = self.render_view(state);
             self.render_policy.request(self.render_epoch, view);
         }
+        self.clear_overlay_repeat_if_inactive();
     }
 
     fn peer_state(&self) -> OverlayPeerState {
@@ -1408,7 +1469,7 @@ impl OverlayManager {
             && let Some(mut last) = self.overlay_last_keyframe.clone()
         {
             warn!("Force keyframe: overlay frame");
-            self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+            self.arm_overlay_repeat();
             last.pts = (Instant::now() + Duration::from_millis(75)).into();
             if let Some(sink) = self.lazy_screen.as_mut() {
                 if !matches!(sink.push_frame(last).now_or_never(), Some(Ok(()))) {
@@ -1426,14 +1487,28 @@ impl OverlayManager {
             let view = self.render_view(state);
             self.render_policy.request(self.render_epoch, view);
             self.retry_after = Instant::now();
+            self.clear_overlay_repeat_if_inactive();
         }
     }
 }
 
 impl EventSleeper for OverlayManager {
     async fn sleep(&mut self) -> Option<EventToken> {
+        if !self.overlay_repeat_active() {
+            self.next_overlay_repeat = Deadline::Never;
+        }
         let interval = if self.normal_screen_allowed() { 200 } else { 10 };
         let now = Instant::now();
+        if now < self.retry_after {
+            let due = match self.next_overlay_repeat {
+                Deadline::SleepUntil(at) => at <= now,
+                Deadline::Now => true,
+                Deadline::Never => false,
+            };
+            if due {
+                self.next_overlay_repeat = deadline(self.retry_after);
+            }
+        }
         let mut wake = now + Duration::from_millis(interval);
         if let Some(playback) = self.playback.as_ref() {
             // An overdue picture means the sink is full: poll, do not spin.
@@ -2343,6 +2418,258 @@ pub(super) mod tests {
                 overlay.sleep().now_or_never().is_none(),
                 "hiding before delivery must not make the overlay immediately ready"
             );
+        }
+
+        fn handback_frame() -> EncodedVideoFrame {
+            EncodedVideoFrame {
+                pts: Instant::now().into(),
+                width: 800,
+                height: 480,
+                data: BytesMut::from(&[0, 0, 0, 1, 0x65][..]),
+                config: Some(AvccConfigExtended {
+                    hevc: false,
+                    avcc: AvccConfig {
+                        nal_size_len: 4,
+                        sps_pps: vec![0, 0, 0, 1, 0x67],
+                    },
+                    video_latency: Duration::ZERO,
+                    width: 800,
+                    height: 480,
+                    respect_timestamps: true,
+                    view_rect: None,
+                }),
+                nal_offsets: None,
+                is_keyframe: Some(true),
+                header_buf: BytesMut::new(),
+                chacha_tag_buf: BytesMut::new(),
+            }
+        }
+
+        struct HandbackFixture {
+            overlay: OverlayManager,
+            car: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
+            closed: Arc<Mutex<bool>>,
+        }
+
+        fn handback_fixture(closed: bool) -> HandbackFixture {
+            let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
+            let closed = Arc::new(Mutex::new(closed));
+            let sink = ScreenTransmitProxy::new(
+                Duration::ZERO,
+                car.clone(),
+                closed.clone(),
+                Notify::new(),
+                Notify::new(),
+                8,
+            );
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_car_peer(TeardownGuard::new(sink, || {}));
+            HandbackFixture { overlay, car, closed }
+        }
+
+        impl HandbackFixture {
+            fn car_frames(&self) -> usize {
+                self.car.lock().unwrap().iter().filter(|op| op.is_frame()).count()
+            }
+        }
+
+        fn prepare_static_frame(overlay: &mut OverlayManager) {
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay
+                .render_policy
+                .request(overlay.render_epoch, test_view(UiState::WaitingForConnection));
+            let job = overlay.render_policy.next().expect("static view scheduled");
+            assert_eq!(overlay.render_policy.complete(job.ticket, true), Completion::Present);
+            assert!(overlay.render_policy.delivered(job.ticket));
+            overlay.overlay_last_keyframe = Some(handback_frame());
+        }
+
+        async fn deliver_static_frame(overlay: &mut OverlayManager) {
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay
+                .render_policy
+                .request(overlay.render_epoch, test_view(UiState::WaitingForConnection));
+            let job = overlay.render_policy.next().expect("static view scheduled");
+            overlay.overlay_render_queue.push_back(
+                futures::future::ready((job.ticket, Ok(handback_frame()))).boxed(),
+            );
+            assert!(
+                overlay.overlay_render_queue.sleep().now_or_never().is_some(),
+                "ready render result must be observed"
+            );
+            overlay.reconcile_overlay_frame().await;
+            assert!(overlay.render_policy.cached().is_some());
+            assert!(overlay.overlay_last_keyframe.is_some());
+            assert!(matches!(overlay.next_overlay_repeat, Deadline::SleepUntil(_)));
+        }
+
+        fn start_playing(overlay: &mut OverlayManager) {
+            let clip = Arc::new(IdleClip::parse(&crate::airplay::test_clip::stream(2)).unwrap());
+            let now = Instant::now();
+            overlay.playback = Some(Playback {
+                clip,
+                next: 0,
+                start: now,
+                due: now,
+            });
+        }
+
+        /// Simulate an elapsed repeat deadline (past the old 500 ms point)
+        /// without sleeping, even if the field was already cleared.
+        fn elapse_overlay_repeat(overlay: &mut OverlayManager) {
+            overlay.next_overlay_repeat = Deadline::SleepUntil(Instant::now() - Duration::from_millis(1));
+        }
+
+        fn assert_overlay_not_spinning(overlay: &mut OverlayManager, case: &str) {
+            assert!(!overlay.preview_playing(), "{case}: playback must stop");
+            assert!(
+                !matches!(overlay.next_overlay_repeat, Deadline::Now),
+                "{case}: must not leave a permanent deadline"
+            );
+            assert!(
+                !matches!(overlay.next_overlay_repeat, Deadline::SleepUntil(at) if at <= Instant::now()),
+                "{case}: must not leave an elapsed repeat deadline"
+            );
+            assert!(
+                overlay.sleep().now_or_never().is_none(),
+                "{case}: overlay must not stay immediately ready"
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_handback_never_spins_and_retries_without_stale_deadline() {
+            let mut fixture = handback_fixture(true);
+            prepare_static_frame(&mut fixture.overlay);
+            start_playing(&mut fixture.overlay);
+            fixture.overlay.retry_after = Instant::now() + Duration::from_secs(10);
+            fixture.overlay.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+
+            fixture.overlay.stop_preview(true);
+            assert!(!fixture.overlay.preview_playing());
+            assert!(fixture.overlay.retry_after <= Instant::now(), "failed handback retries promptly");
+            assert!(
+                matches!(fixture.overlay.next_overlay_repeat, Deadline::Never),
+                "failed handback must not leave a repeat deadline"
+            );
+            assert_overlay_not_spinning(&mut fixture.overlay, "push failed");
+
+            // Retrying while the sink is still closed backs off; even an elapsed
+            // repeat deadline must not leave sleep() immediately ready.
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert!(fixture.overlay.retry_after > Instant::now(), "failed repeat backs off");
+            assert_eq!(fixture.car_frames(), 0);
+            elapse_overlay_repeat(&mut fixture.overlay);
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert_overlay_not_spinning(&mut fixture.overlay, "push failed after repeat elapsed");
+
+            // Reopening the sink retries via needs_keyframe/retry_after without
+            // depending on the repeat deadline being due.
+            *fixture.closed.lock().unwrap() = false;
+            fixture.overlay.next_overlay_repeat = Deadline::Never;
+            fixture.overlay.retry_after = Instant::now();
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert_eq!(fixture.car_frames(), 1, "handback retries once the sink accepts frames");
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::SleepUntil(_)));
+            assert_overlay_not_spinning(&mut fixture.overlay, "retry delivered");
+        }
+
+        #[tokio::test]
+        async fn missing_cached_handback_never_spins_and_repaints_promptly() {
+            let mut fixture = handback_fixture(false);
+            fixture.overlay.overlay_current = Some(UiState::WaitingForConnection);
+            fixture.overlay.overlay_last_keyframe = None;
+            start_playing(&mut fixture.overlay);
+            fixture.overlay.retry_after = Instant::now() + Duration::from_secs(10);
+
+            fixture.overlay.stop_preview(true);
+            assert!(!fixture.overlay.preview_playing());
+            assert!(fixture.overlay.retry_after <= Instant::now(), "missing cache retries promptly");
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            let job = fixture
+                .overlay
+                .render_policy
+                .next()
+                .expect("missing handback frame must request a repaint");
+            assert_eq!(job.view, test_view(UiState::WaitingForConnection));
+            assert_overlay_not_spinning(&mut fixture.overlay, "no cached frame");
+
+            // Keep the repaint pending past the old 500 ms repeat point.
+            elapse_overlay_repeat(&mut fixture.overlay);
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            assert_overlay_not_spinning(&mut fixture.overlay, "pending repaint past repeat");
+
+            // The pending repaint still completes and restores the repeat target.
+            fixture.overlay.overlay_render_queue.push_back(
+                futures::future::ready((job.ticket, Ok(handback_frame()))).boxed(),
+            );
+            assert!(fixture.overlay.overlay_render_queue.sleep().now_or_never().is_some());
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert_eq!(fixture.car_frames(), 1);
+            assert!(fixture.overlay.render_policy.cached().is_some());
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::SleepUntil(_)));
+            assert_overlay_not_spinning(&mut fixture.overlay, "repaint delivered");
+        }
+
+        #[tokio::test]
+        async fn preview_losing_screen_hidden_never_spins_after_repeat_interval() {
+            let mut fixture = handback_fixture(false);
+            prepare_static_frame(&mut fixture.overlay);
+            start_playing(&mut fixture.overlay);
+
+            fixture.overlay.reconcile_overlay_next(false, None).await;
+            assert!(!fixture.overlay.preview_playing());
+            assert!(fixture.overlay.overlay_current.is_none());
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            elapse_overlay_repeat(&mut fixture.overlay);
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            assert_overlay_not_spinning(&mut fixture.overlay, "preview lost screen");
+        }
+
+        #[tokio::test]
+        async fn delivered_static_frame_then_hidden_never_spins_after_repeat_interval() {
+            let mut fixture = handback_fixture(false);
+            deliver_static_frame(&mut fixture.overlay).await;
+
+            fixture.overlay.reconcile_overlay_next(false, None).await;
+            assert!(fixture.overlay.overlay_current.is_none());
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            elapse_overlay_repeat(&mut fixture.overlay);
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            assert_overlay_not_spinning(&mut fixture.overlay, "delivered frame hidden");
+        }
+
+        #[tokio::test]
+        async fn pending_repaint_past_repeat_interval_never_spins() {
+            let mut fixture = handback_fixture(false);
+            deliver_static_frame(&mut fixture.overlay).await;
+            let before = fixture.car_frames();
+
+            fixture.overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            fixture.overlay.set_split_config(SplitConfig::parse("side", "clock"));
+            assert!(fixture.overlay.render_policy.cached().is_none());
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            let job = fixture
+                .overlay
+                .render_policy
+                .next()
+                .expect("split change schedules a repaint");
+
+            elapse_overlay_repeat(&mut fixture.overlay);
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::Never));
+            assert_overlay_not_spinning(&mut fixture.overlay, "pending repaint past repeat");
+
+            fixture.overlay.overlay_render_queue.push_back(
+                futures::future::ready((job.ticket, Ok(handback_frame()))).boxed(),
+            );
+            assert!(fixture.overlay.overlay_render_queue.sleep().now_or_never().is_some());
+            fixture.overlay.reconcile_overlay_frame().await;
+            assert_eq!(fixture.car_frames(), before + 1);
+            assert!(matches!(fixture.overlay.next_overlay_repeat, Deadline::SleepUntil(_)));
+            assert_overlay_not_spinning(&mut fixture.overlay, "repaint delivered");
         }
     }
 
