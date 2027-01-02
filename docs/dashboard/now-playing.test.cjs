@@ -441,7 +441,51 @@ test('artwork replacement, failures, 403 and teardown always revoke previous obj
   }
 });
 
-test('unload clears and revokes current artwork', async () => {
+test('refresh keeps artwork visible while replacement is in flight and swaps atomically', async () => {
+  shared.forget();
+  const urls = mockObjectUrls();
+  const doc = document();
+  let mode = 'jpeg';
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const transport = async (url) => {
+    if (url !== '/api/v1/media/album-art') return response(active());
+    if (mode === 'jpeg') return binaryResponse(JPEG, { contentType: 'image/jpeg' });
+    if (mode === 'pending') {
+      await pending;
+      return binaryResponse(PNG, { contentType: 'image/png' });
+    }
+    return { ok: false, status: 503 };
+  };
+  const session = nowPlaying.init(doc, transport, timers());
+  try {
+    await flush();
+    const first = urls.created[0].url;
+    assert.equal(findArt(doc).src, first);
+    assert.equal(findArt(doc).hidden, false);
+    mode = 'pending';
+    const refreshing = session.refresh();
+    await flush();
+    const during = findArt(doc);
+    assert.equal(urls.created.length, 1, 'replacement not created before response lands');
+    assert.deepEqual(urls.revoked, [], 'old artwork not revoked before replacement');
+    assert.equal(during.hidden, false, 'old artwork stays visible during refresh');
+    assert.equal(during.src, first);
+    assert.equal(doc.getElementById('nowPlaying').children.length, 1);
+    release();
+    await refreshing;
+    assert.equal(urls.created.length, 2);
+    assert.deepEqual(urls.revoked, [first]);
+    assert.equal(findArt(doc).hidden, false);
+    assert.equal(findArt(doc).src, urls.created[1].url);
+  } finally {
+    release?.();
+    session.stop();
+    urls.restore();
+  }
+});
+
+test('pagehide clears and revokes current artwork', async () => {
   shared.forget();
   const urls = mockObjectUrls();
   const doc = document();
@@ -460,6 +504,53 @@ test('unload clears and revokes current artwork', async () => {
     assert.equal(findArt(doc).src, '');
   } finally {
     session.stop();
+    urls.restore();
+  }
+});
+
+test('pagehide and stop abort in-flight album-art fetch and clear current artwork', async () => {
+  const urls = mockObjectUrls();
+  try {
+    for (const action of ['pagehide', 'stop']) {
+      shared.forget();
+      const doc = document();
+      let phase = 'jpeg';
+      let requested;
+      const requestSeen = new Promise((resolve) => { requested = resolve; });
+      let pendingSignal;
+      const transport = (url, options) => {
+        if (url !== '/api/v1/media/album-art') return Promise.resolve(response(active()));
+        if (phase === 'jpeg') return Promise.resolve(binaryResponse(JPEG, { contentType: 'image/jpeg' }));
+        pendingSignal = options.signal;
+        requested();
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      };
+      const session = nowPlaying.init(doc, transport, timers());
+      await flush();
+      const first = urls.created.at(-1).url;
+      assert.equal(findArt(doc).src, first, action);
+      phase = 'pending';
+      const refreshing = session.refresh();
+      await requestSeen;
+      assert.equal(pendingSignal.aborted, false, action);
+      if (action === 'pagehide') {
+        assert.equal(typeof doc.events.get('pagehide'), 'function');
+        doc.events.get('pagehide')();
+      } else {
+        session.stop();
+      }
+      assert.equal(pendingSignal.aborted, true, action);
+      assert.equal(urls.revoked.at(-1), first, action);
+      assert.equal(findArt(doc).hidden, true, action);
+      assert.equal(findArt(doc).src, '', action);
+      await refreshing;
+      session.stop();
+    }
+  } finally {
     urls.restore();
   }
 });
@@ -590,4 +681,6 @@ test('hidden tabs do not poll and stop clears the interval; no metadata storage 
   assert.match(source, /URL\.revokeObjectURL/);
   assert.match(source, /262144/);
   assert.match(source, /bytes\[0\] === 0xff && bytes\[1\] === 0xd8 && bytes\[2\] === 0xff/);
+  assert.match(source, /addEventListener\('pagehide'/);
+  assert.doesNotMatch(source, /beforeunload|['"]unload['"]/);
 });

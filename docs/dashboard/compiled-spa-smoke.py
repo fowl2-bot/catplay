@@ -13,6 +13,7 @@ Optional: --screenshots /tmp/catplay-e2e
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -25,6 +26,9 @@ ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 TEST_ORIGIN = "http://catplay.test"
 VIEWPORTS = ((320, 694), (390, 844), (1280, 800))
+SAMPLE_ALBUM_ART_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 def digest(content: bytes) -> str:
@@ -179,6 +183,11 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                             "album": "Album", "duration_ms": 180000, "elapsed_ms": 42000,
                             "playback_status": "playing", "source": "iap2"}
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+                else:
+                    route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
+            elif path == "/api/v1/media/album-art":
+                if now_playing_mode[0] == "fresh":
+                    route.fulfill(status=200, content_type="image/png", body=SAMPLE_ALBUM_ART_PNG)
                 else:
                     route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
             elif path == "/api/v1/diagnostics/audio/negotiation":
@@ -480,6 +489,12 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/media/now-playing'):
             page.locator('#reloadNowPlaying').click()
         page.wait_for_function("() => document.querySelector('#nowPlaying .now-playing-title')?.textContent === 'Night Drive'")
+        page.wait_for_function("""() => {
+            const art = document.querySelector('#nowPlaying .now-playing-art');
+            return art && !art.hidden && art.complete && art.naturalWidth > 0;
+        }""")
+        assert page.locator('#nowPlaying .now-playing-art').is_visible()
+        assert page.locator('#nowPlaying .now-playing-art').evaluate("e => e.naturalWidth") == 1
         assert 'Band Name' in page.locator('#nowPlaying').inner_text()
         assert page.locator('#nowPlaying progress').evaluate("e => e.value > 23 && e.value < 24")
         assert '0:42 / 3:00' in page.locator('#nowPlaying .now-playing-time').inner_text()
@@ -851,7 +866,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
             "/api/v1/diagnostics/audio/pipeline", "/api/v1/diagnostics/audio/negotiation",
-            "/api/v1/media/now-playing",
+            "/api/v1/media/now-playing", "/api/v1/media/album-art",
             "/api/v1/phones", "/api/v1/phones/identifiers", "/api/v1/phones/control",
             "/api/v1/diagnostics/logs",
         }, seen

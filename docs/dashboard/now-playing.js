@@ -185,6 +185,33 @@
     }
     return bytes;
   }
+  function waitForImageLoad(url, signal) {
+    if (typeof root.Image !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const probe = new root.Image();
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        probe.onload = null;
+        probe.onerror = null;
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve(ok);
+      };
+      const onAbort = () => finish(false);
+      if (signal) {
+        if (signal.aborted) { finish(false); return; }
+        if (typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+      probe.onload = () => finish(true);
+      probe.onerror = () => finish(false);
+      probe.src = url;
+    });
+  }
   async function readArtBytes(response) {
     let declared;
     try { declared = response.headers?.get?.('content-length'); } catch { declared = null; }
@@ -274,6 +301,19 @@
       if (img) clearArtImage(img);
       revokeArtUrl(previous);
     }
+    function restoreArtwork(img) {
+      if (!artUrl || !img) return;
+      img.alt = '';
+      if (typeof img.setAttribute === 'function') img.setAttribute('alt', '');
+      img.src = artUrl;
+      setHidden(img, false);
+    }
+    function abortArtworkFetch() {
+      if (!active) return;
+      timerApi.clearTimeout(active.artTimeout);
+      active.artTimeout = null;
+      if (!active.artController.signal.aborted) active.artController.abort();
+    }
     function showArtwork(url, img) {
       const previous = artUrl;
       const oldImg = artImageEl;
@@ -361,6 +401,16 @@
           revokeArtUrl(url);
           return;
         }
+        const loaded = await waitForImageLoad(url, controller.signal);
+        if (!usable()) {
+          revokeArtUrl(url);
+          return;
+        }
+        if (!loaded) {
+          revokeArtUrl(url);
+          clearArtwork();
+          return;
+        }
         const img = artImageEl || findArtImage(area);
         if (!img) {
           revokeArtUrl(url);
@@ -408,9 +458,9 @@
         }
         const now = responseNow(response, clock);
         remember(KEY, raw, now, now, clock());
-        clearArtwork();
         render(d, doc);
         artImageEl = findArtImage(area);
+        restoreArtwork(artImageEl);
         held.live(now, now);
         timerApi.clearTimeout(request.timeout);
         request.timeout = null;
@@ -424,17 +474,13 @@
         if (current()) active = null;
       }
     }
-    const clearOnUnload = () => { clearArtwork(); };
-    const unloadTargets = [];
-    for (const target of [root, doc]) {
-      if (target && typeof target.addEventListener === 'function' &&
-          !unloadTargets.some((entry) => entry.target === target)) {
-        unloadTargets.push({ target, type: 'pagehide', fn: clearOnUnload });
-        unloadTargets.push({ target, type: 'beforeunload', fn: clearOnUnload });
-        unloadTargets.push({ target, type: 'unload', fn: clearOnUnload });
-      }
-    }
-    for (const entry of unloadTargets) entry.target.addEventListener(entry.type, entry.fn);
+    const onPageHide = () => {
+      abortArtworkFetch();
+      clearArtwork();
+    };
+    const pagehideTarget = root && typeof root.addEventListener === 'function' ? root
+      : (doc && typeof doc.addEventListener === 'function' ? doc : null);
+    if (pagehideTarget) pagehideTarget.addEventListener('pagehide', onPageHide);
     doc.getElementById('reloadNowPlaying').addEventListener('click', () => { void refresh(); });
     if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', () => {
       if (doc.hidden === true) {
@@ -463,6 +509,7 @@
       stop() {
         stopped = true;
         held.reset();
+        abortArtworkFetch();
         clearArtwork();
         if (active) {
           timerApi.clearTimeout(active.timeout);
@@ -472,10 +519,8 @@
           active = null;
         }
         (typeof clocks.clearInterval === 'function' ? clocks : root).clearInterval(timer);
-        for (const entry of unloadTargets) {
-          if (typeof entry.target.removeEventListener === 'function') {
-            entry.target.removeEventListener(entry.type, entry.fn);
-          }
+        if (pagehideTarget && typeof pagehideTarget.removeEventListener === 'function') {
+          pagehideTarget.removeEventListener('pagehide', onPageHide);
         }
       },
     };
