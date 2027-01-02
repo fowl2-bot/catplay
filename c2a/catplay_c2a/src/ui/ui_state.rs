@@ -1209,23 +1209,36 @@ mod native_dashboard_visual_tests {
 
     #[test]
     fn logo_border_matches_theme_background() {
-        let mut ops = ASSET_OPS.to_vec();
-        ops.push(logo_op(DirtyRect {
-            x: 0,
-            y: 0,
-            w: 512,
-            h: 512,
-        }));
-        let mut r = Renderer::new(512, 512, 160.0);
-        r.execute(&ops).unwrap();
-        let pixels = r.framebuffer().rgba();
-        for y in 0..512 {
-            for x in 0..512 {
-                if x < 16 || y < 16 || x >= 496 || y >= 496 {
-                    let i = (y * 512 + x) * 4;
-                    assert_eq!(pixels[i..i + 4], THEME_BG.to_be_bytes(), "logo box visible at {x},{y}");
+        use super::super::native_dashboard::theme::{DAY_BACKGROUND, Theme};
+
+        for (theme, background) in [(Theme::Night, THEME_BG), (Theme::Day, DAY_BACKGROUND)] {
+            let mut ops = ASSET_OPS.to_vec();
+            ops.push(RenderOp::SetBackground { rgba: THEME_BG });
+            ops.push(logo_op(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 512,
+                h: 512,
+            }));
+            theme.apply(&mut ops);
+            let mut r = Renderer::new(512, 512, 160.0);
+            r.execute(&ops).unwrap();
+            let pixels = r.framebuffer().rgba();
+            for y in 0..512 {
+                for x in 0..512 {
+                    if x < 16 || y < 16 || x >= 496 || y >= 496 {
+                        let i = (y * 512 + x) * 4;
+                        assert_eq!(
+                            pixels[i..i + 4],
+                            background.to_be_bytes(),
+                            "{theme:?} logo box visible at {x},{y}"
+                        );
+                    }
                 }
             }
+            // The logo itself is still drawn over the clear background.
+            let center = (256 * 512 + 256) * 4;
+            assert_ne!(pixels[center..center + 4], background.to_be_bytes(), "{theme:?}");
         }
     }
 
