@@ -113,6 +113,39 @@ pub fn live_widget_fingerprint() -> u64 {
     fp.finish()
 }
 
+/// Change fingerprint restricted to the widgets currently configured on the
+/// split strip.
+///
+/// A clock-only strip ignores now-playing metadata/progress and album art, so
+/// their updates do not invalidate the cached frame or trigger re-encodes. The
+/// fingerprint still performs no heap allocations and never hashes raw
+/// artwork bytes. `Connection` has no live input in `WidgetCardContext` yet.
+pub fn live_widget_fingerprint_for(config: &catplay_fb::split_screen::SplitConfig) -> u64 {
+    use catplay_fb::split_screen::WidgetId;
+
+    let (mut clock, mut media, mut network) = (false, false, false);
+    for widget in config.widgets.as_slice() {
+        match widget {
+            WidgetId::Clock => clock = true,
+            WidgetId::Audio | WidgetId::Media => media = true,
+            WidgetId::Network => network = true,
+            WidgetId::Connection => {}
+        }
+    }
+    let mut fp = LiveFingerprint::new();
+    if clock {
+        fp.mix(DeviceTimeHub::shared().fingerprint());
+    }
+    if media {
+        fp.mix(NowPlayingHub::shared().fingerprint());
+        fp.mix(AlbumArtHub::shared().fingerprint());
+    }
+    if network {
+        fp.mix(TelemetryHub::shared().comms_fingerprint());
+    }
+    fp.finish()
+}
+
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -928,6 +961,49 @@ mod tests {
             first_bucket,
             "progress entering a new bucket must change the fingerprint"
         );
+
+        drop(art);
+        drop(now);
+    }
+
+    #[test]
+    fn widget_fingerprint_ignores_playback_progress_for_clock_only_strips() {
+        let _guard = LIVE_WIDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let art = AlbumArtStore::new();
+        let now = NowPlayingStore::new();
+        AlbumArtHub::shared().attach(art.reader());
+        NowPlayingHub::shared().attach(now.reader());
+        let clock = catplay_fb::split_screen::SplitConfig::parse("side", "clock");
+        let media = catplay_fb::split_screen::SplitConfig::parse("side", "media");
+        let clock_base = live_widget_fingerprint_for(&clock);
+        let media_base = live_widget_fingerprint_for(&media);
+
+        let playback = |elapsed| NowPlayingUpdate {
+            media_item_attributes: None,
+            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
+                playback_status: Some(PlaybackStatus::Playing),
+                playback_elapsed_time_in_milliseconds: Some(elapsed),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        now.apply(&playback(1_000));
+        assert_eq!(
+            live_widget_fingerprint_for(&clock),
+            clock_base,
+            "playback progress must not dirty a clock-only strip"
+        );
+        assert_ne!(live_widget_fingerprint_for(&media), media_base);
+
+        now.apply(&track_update("Synthetic A", Some(7)));
+        assert_eq!(
+            live_widget_fingerprint_for(&clock),
+            clock_base,
+            "now-playing metadata must not dirty a clock-only strip"
+        );
+        assert_ne!(live_widget_fingerprint_for(&media), media_base);
 
         drop(art);
         drop(now);

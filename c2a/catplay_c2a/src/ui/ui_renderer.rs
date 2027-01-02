@@ -111,7 +111,7 @@ impl UiRenderer {
         let strip_config = self
             .split_widget_config
             .filter(|_| state.allows_split_widget_strip());
-        let widget_fingerprint = strip_config.map(|_| crate::live_widget_fingerprint());
+        let widget_fingerprint = strip_config.map(|config| crate::live_widget_fingerprint_for(&config));
         if !reset && self.last_state == state && self.last_widget_fingerprint == widget_fingerprint {
             return Ok(());
         }

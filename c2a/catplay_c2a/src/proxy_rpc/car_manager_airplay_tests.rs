@@ -2401,6 +2401,16 @@ mod session_home {
     }
 
     #[tokio::test]
+    async fn production_split_backend_is_registered_at_session_start() {
+        let f = fixture().await;
+        assert_eq!(
+            f.manager.overlay.split_backend_capabilities(),
+            Some(crate::split_screen::SplitBackendCapabilities::default()),
+            "production startup must attach the honest runtime split backend, not None"
+        );
+    }
+
+    #[tokio::test]
     async fn idle_preview_yields_to_a_mirror_reservation() {
         let mut p = Preview::start().await;
         let (_source, admission, _publisher) = source().await;

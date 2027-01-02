@@ -43,6 +43,7 @@ use crate::{
     proxy_rpc::{
         AltScreenManager, ModesArbiter, TxAdapterOp, tx_adapter::{PhoneSession, OutputLease, TxAdapterAction}, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
     },
+    split_screen::ProductionSplitBackend,
 };
 
 use super::audio_negotiation::filter_audio_sample_rates_observed;
@@ -432,6 +433,9 @@ impl CarManager {
         // Fire and forget: storage never delays or fails the session.
         crate::headunit_inventory::record_in_background(persist_dir.as_deref(), info, car.enabled_features());
         let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, &bluetooth_adapter);
+        // Attach the production split backend before any saved dashboard layout
+        // reaches the overlay, so the startup layout is capability-checked too.
+        overlay.set_split_backend(Some(Box::new(ProductionSplitBackend::from_runtime())));
         // A car that reports no night mode keeps the default Night theme.
         if let Some(night_mode) = info.night_mode.clone() {
             overlay.set_night_mode(*night_mode);

@@ -5,7 +5,7 @@ use crate::{
     idr_gate::{IdrAction, IdrGate, IdrState},
     phone_picker::PhoneBridge,
     proxy_rpc::OverlayPolicyDefault,
-    split_screen::{SplitFallbackReason, SplitRuntimeStatus, SplitScreenRuntime, SplitVideoBackend},
+    split_screen::{SplitBackendCapabilities, SplitFallbackReason, SplitRuntimeStatus, SplitScreenRuntime, SplitVideoBackend},
     ui::{
         UiRenderer, UiResult, UiState,
         native_dashboard::{
@@ -393,6 +393,13 @@ impl OverlayManager {
         self.split.layout()
     }
 
+    #[cfg(test)]
+    pub fn split_backend_capabilities(&self) -> Option<SplitBackendCapabilities> {
+        self.split_backend
+            .as_deref()
+            .map(SplitVideoBackend::capabilities)
+    }
+
     fn effective_split_widget_config(&self) -> Option<SplitConfig> {
         (self.split_effective != SplitMode::Off)
             .then_some(self.split_config)
@@ -401,11 +408,9 @@ impl OverlayManager {
 
     fn render_view(&self, state: UiState) -> OverlayRenderView {
         let split = self.effective_split_widget_config();
-        let widget_fingerprint = if split.is_some() && state.allows_split_widget_strip() {
-            crate::live_widget_fingerprint()
-        } else {
-            0
-        };
+        let widget_fingerprint = split
+            .filter(|_| state.allows_split_widget_strip())
+            .map_or(0, |config| crate::live_widget_fingerprint_for(&config));
         OverlayRenderView {
             theme: self.theme,
             state,
@@ -1397,7 +1402,7 @@ impl OverlayManager {
             )
         {
             iphone.request_keyframe();
-        } else if let Some(a) = self.lazy_screen.as_mut()
+        } else if self.lazy_screen.is_some()
             && self.overlay_current.is_some()
             && self.render_policy.cached().is_some()
             && let Some(mut last) = self.overlay_last_keyframe.clone()
@@ -1405,7 +1410,23 @@ impl OverlayManager {
             warn!("Force keyframe: overlay frame");
             self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
             last.pts = (Instant::now() + Duration::from_millis(75)).into();
-            let _ = a.push_frame(last.clone()).now_or_never();
+            if let Some(sink) = self.lazy_screen.as_mut() {
+                if !matches!(sink.push_frame(last).now_or_never(), Some(Ok(()))) {
+                    self.retry_after = Instant::now();
+                }
+            }
+        } else if self.lazy_screen.is_some()
+            && let Some(state) = self.overlay_current.clone()
+        {
+            // A repaint may be pending (for example after a live widget
+            // fingerprint or split change), which invalidates render_policy's
+            // cached frame. Keep the keyframe request alive and let the next
+            // encoded overlay frame, always an IDR, answer it promptly.
+            warn!("Force keyframe: overlay repaint pending");
+            let view = self.render_view(state);
+            self.render_policy.request(self.render_epoch, view);
+            self.retry_after = Instant::now();
+            self.next_overlay_repeat = deadline_after(Duration::ZERO);
         }
     }
 }
@@ -2216,6 +2237,92 @@ pub(super) mod tests {
             assert_eq!(
                 overlay.split_status().fallback_reason,
                 Some(SplitFallbackReason::NoDecoderCompositor)
+            );
+        }
+
+        #[test]
+        fn production_backend_keeps_fallback_without_capabilities_and_activates_when_enabled() {
+            use crate::split_screen::ProductionSplitBackend;
+
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(ProductionSplitBackend::from_runtime())));
+            for (mode, expected) in [
+                (SplitMode::Side, SplitFallbackReason::NoDecoderCompositor),
+                (SplitMode::Left, SplitFallbackReason::NoDecoderCompositor),
+                (SplitMode::Bottom, SplitFallbackReason::NoCompatibleBottomStripBackend),
+            ] {
+                overlay.set_split_mode(mode);
+                let status = overlay.split_status();
+                assert_eq!(status.requested_mode, mode);
+                assert_eq!(status.effective_mode, SplitMode::Off);
+                assert_eq!(status.fallback_reason, Some(expected));
+                assert_eq!(overlay.split_layout().mode(), LayoutMode::Fullscreen);
+            }
+
+            // A verified NV12 compositor enables every split direction.
+            overlay.set_split_backend(Some(Box::new(ProductionSplitBackend::with_capabilities(
+                SplitBackendCapabilities {
+                    nv12_compositor: true,
+                    bottom_strip_splice: false,
+                },
+            ))));
+            for (mode, layout) in [
+                (SplitMode::Side, LayoutMode::SideWidgets),
+                (SplitMode::Left, LayoutMode::SideWidgets),
+                (SplitMode::Bottom, LayoutMode::BottomWidgets),
+            ] {
+                overlay.set_split_mode(mode);
+                let status = overlay.split_status();
+                assert_eq!(status.effective_mode, mode);
+                assert_eq!(status.fallback_reason, None);
+                assert_eq!(overlay.split_layout().mode(), layout);
+            }
+
+            // A verified bottom-strip splice enables Bottom only.
+            overlay.set_split_backend(Some(Box::new(ProductionSplitBackend::with_capabilities(
+                SplitBackendCapabilities {
+                    nv12_compositor: false,
+                    bottom_strip_splice: true,
+                },
+            ))));
+            overlay.set_split_mode(SplitMode::Bottom);
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Bottom);
+            assert_eq!(overlay.split_status().fallback_reason, None);
+            overlay.set_split_mode(SplitMode::Side);
+            assert_eq!(overlay.split_status().effective_mode, SplitMode::Off);
+            assert_eq!(
+                overlay.split_status().fallback_reason,
+                Some(SplitFallbackReason::NoDecoderCompositor)
+            );
+        }
+
+        #[test]
+        fn force_keyframe_keeps_pending_overlay_repaint_prompt() {
+            let car: Arc<Mutex<VecDeque<ScreenTransmitOp>>> = Default::default();
+            let sink = ScreenTransmitProxy::new(Duration::ZERO, car, Default::default(), Notify::new(), Notify::new(), 8);
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_car_peer(TeardownGuard::new(sink, || {}));
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay.set_split_config(SplitConfig::parse("side", "clock"));
+            let first = overlay
+                .render_policy
+                .next()
+                .expect("split enable schedules a render");
+            assert_eq!(overlay.render_policy.complete(first.ticket, true), Completion::Present);
+            assert!(overlay.render_policy.delivered(first.ticket));
+
+            // Changing the split invalidates the presented frame while its
+            // replacement is still pending, so cached() is None here.
+            overlay.set_split_config(SplitConfig::parse("side", "media"));
+            assert!(overlay.render_policy.cached().is_none());
+            overlay.retry_after = Instant::now() + Duration::from_secs(10);
+            overlay.force_keyframe();
+            assert!(overlay.retry_after <= Instant::now(), "force must bypass retry backoff");
+            assert!(matches!(overlay.next_overlay_repeat, Deadline::Now));
+            assert!(
+                overlay.render_policy.next().is_some(),
+                "forced keyframe keeps the pending overlay repaint scheduled"
             );
         }
     }
