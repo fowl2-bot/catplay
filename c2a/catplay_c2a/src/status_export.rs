@@ -18,13 +18,14 @@ use std::{
 
 use catplay_bt::BtMetricsSnapshot;
 use catplay_carplay::{
+    album_art::{AlbumArtSnapshot, MAX_ARTWORK_BYTES, MIME_JPEG, MIME_PNG},
     now_playing::MAX_JSON_BYTES,
     unknown_protocol::{self, UnknownProtocolCaptureSnapshot, UnknownProtocolEntry, UnknownProtocolSnapshot},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
-use crate::now_playing_source::NowPlayingHub;
+use crate::now_playing_source::{AlbumArtHub, NowPlayingHub};
 use crate::status::{Freshness, StatusEncodeError, StatusReader};
 
 pub const STATUS_FILENAME: &str = "status-v1.json";
@@ -37,6 +38,13 @@ pub const BT_METRICS_FILENAME: &str = "bt-metrics-v1.json";
 pub const UNKNOWN_PROTOCOL_FILENAME: &str = "unknown-protocol-v1.json";
 /// Written only while `CATPLAY_NOW_PLAYING=1` supplies metadata. Holds private track text.
 pub const NOW_PLAYING_FILENAME: &str = "now-playing-v1.json";
+/// Private album-art metadata and raw bytes, written only while both
+/// `CATPLAY_PRIVATE_SNAPSHOT_EXPORT=1` and `CATPLAY_NOW_PLAYING=1` supply
+/// validated artwork.
+pub const ALBUM_ART_METADATA_FILENAME: &str = "album-art-v1.json";
+pub const ALBUM_ART_BIN_FILENAME: &str = "album-art-v1.bin";
+pub const MAX_ALBUM_ART_METADATA_BYTES: usize = 1024;
+pub const MAX_ALBUM_ART_BYTES: usize = MAX_ARTWORK_BYTES;
 pub const MAX_AUDIO_BYTES: usize = 4096;
 pub const MAX_SYSTEM_BYTES: usize = 2048;
 pub const MAX_BT_METRICS_BYTES: usize = 4096;
@@ -75,6 +83,8 @@ pub enum StatusExportError {
     Unavailable,
     #[error("snapshot exceeds its wire size limit")]
     TooLarge,
+    #[error("album artwork bytes or MIME type are invalid")]
+    InvalidArtwork,
     #[error("status encode failed")]
     Encode(#[from] StatusEncodeError),
     #[error("status file operation failed")]
@@ -511,6 +521,104 @@ impl NowPlayingFileExporter {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct AlbumArtV1<'a> {
+    schema_version: u8,
+    sampled_at: String,
+    mime: &'a str,
+    byte_len: usize,
+    transfer_id: u8,
+    generation: u64,
+    bin_file: &'a str,
+}
+
+fn validate_album_art_parts(mime: &str, bytes: &[u8]) -> Result<(), StatusExportError> {
+    if bytes.len() > MAX_ALBUM_ART_BYTES {
+        return Err(StatusExportError::TooLarge);
+    }
+    let magic_matches = match mime {
+        MIME_JPEG => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        MIME_PNG => bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+        _ => false,
+    };
+    if bytes.is_empty() || !magic_matches {
+        return Err(StatusExportError::InvalidArtwork);
+    }
+    Ok(())
+}
+
+impl<'a> AlbumArtV1<'a> {
+    fn from_snapshot(snapshot: &'a AlbumArtSnapshot) -> Result<Self, StatusExportError> {
+        validate_album_art_parts(snapshot.mime(), snapshot.bytes())?;
+        Ok(Self {
+            schema_version: 1,
+            sampled_at: sampled_at(),
+            mime: snapshot.mime(),
+            byte_len: snapshot.bytes().len(),
+            transfer_id: snapshot.transfer_id(),
+            generation: snapshot.generation(),
+            bin_file: ALBUM_ART_BIN_FILENAME,
+        })
+    }
+
+    fn to_json(&self) -> Result<Vec<u8>, StatusExportError> {
+        let body = serde_json::to_vec(self).map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        if body.len() > MAX_ALBUM_ART_METADATA_BYTES {
+            return Err(StatusExportError::TooLarge);
+        }
+        Ok(body)
+    }
+}
+
+/// Remove both album-art files, metadata first, so readers never observe a
+/// metadata document whose binary is already being replaced or removed.
+fn invalidate_album_art(dir: &Path) -> Result<(), StatusExportError> {
+    let metadata = invalidate(dir, ALBUM_ART_METADATA_FILENAME);
+    let binary = invalidate(dir, ALBUM_ART_BIN_FILENAME);
+    metadata.and(binary)
+}
+
+fn env_flag_is_one(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value == "1")
+}
+
+fn album_art_export_enabled() -> bool {
+    env_flag_is_one("CATPLAY_PRIVATE_SNAPSHOT_EXPORT") && crate::now_playing_source::enabled()
+}
+
+/// Exports validated album artwork as a private metadata/binary pair, or
+/// removes both files when no artwork is current or publication fails.
+struct AlbumArtFileExporter {
+    hub: AlbumArtHub,
+    dir: PathBuf,
+}
+
+impl AlbumArtFileExporter {
+    fn publish_once(&self) -> Result<(), StatusExportError> {
+        if !album_art_export_enabled() {
+            return Ok(());
+        }
+        private_dir(&self.dir)?;
+        let Some(snapshot) = self.hub.snapshot() else {
+            return invalidate_album_art(&self.dir);
+        };
+        let result = self.publish_snapshot(&snapshot);
+        if result.is_err() {
+            let _ = invalidate_album_art(&self.dir);
+        }
+        result
+    }
+
+    fn publish_snapshot(&self, snapshot: &AlbumArtSnapshot) -> Result<(), StatusExportError> {
+        let document = AlbumArtV1::from_snapshot(snapshot)?;
+        let body = document.to_json()?;
+        // Bin first, metadata second: the metadata file only appears after the
+        // complete binary inode is already in place.
+        publish_bytes(&self.dir, ALBUM_ART_BIN_FILENAME, snapshot.bytes(), MAX_ALBUM_ART_BYTES)?;
+        publish_bytes(&self.dir, ALBUM_ART_METADATA_FILENAME, &body, MAX_ALBUM_ART_METADATA_BYTES).map(drop)
+    }
+}
+
 /// An EXPLICIT opt-in, cooperative publisher run by the existing engine
 /// reconcile loop. No background thread, listener or directory creation.
 /// The file lock prevents overlapping publisher processes from clobbering
@@ -518,6 +626,7 @@ impl NowPlayingFileExporter {
 /// the trusted directory after shutdown; unlinking could split the lock.
 pub struct RuntimeSnapshotPublisher {
     now_playing: NowPlayingFileExporter,
+    album_art: AlbumArtFileExporter,
     status: StatusFileExporter,
     events: EventsFileExporter,
     headunit: HeadUnitFileExporter,
@@ -554,6 +663,10 @@ impl RuntimeSnapshotPublisher {
                 hub: NowPlayingHub::shared(),
                 dir: dir.to_path_buf(),
             },
+            album_art: AlbumArtFileExporter {
+                hub: AlbumArtHub::shared(),
+                dir: dir.to_path_buf(),
+            },
             status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             headunit: HeadUnitFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
@@ -582,6 +695,7 @@ impl RuntimeSnapshotPublisher {
         self.bt_metrics.invalidate()?;
         self.unknown_protocol.invalidate()?;
         invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME)?;
+        invalidate_album_art(&self.album_art.dir)?;
         Ok(())
     }
 
@@ -636,6 +750,10 @@ impl RuntimeSnapshotPublisher {
         if let Err(err) = self.now_playing.publish_once() {
             let _ = invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME);
             log::warn!("CatPlay private now-playing export unavailable: {err}");
+        }
+        if let Err(err) = self.album_art.publish_once() {
+            let _ = invalidate_album_art(&self.album_art.dir);
+            log::warn!("CatPlay private album-art export unavailable: {err}");
         }
         true
     }
@@ -1512,5 +1630,344 @@ mod now_playing_export_tests {
         exporter.publish_once().unwrap();
         assert!(!file.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod album_art_export_tests {
+    use std::{
+        ffi::OsString,
+        os::unix::fs::PermissionsExt,
+        sync::{Mutex, PoisonError},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use catplay_carplay::album_art::{AlbumArtError, AlbumArtStore, MIME_JPEG as ART_MIME_JPEG, MIME_PNG as ART_MIME_PNG};
+
+    use super::*;
+    use crate::status::RuntimeStatus;
+
+    const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+    const PNG_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    const SECRET_MARKER: &[u8] = b"SECRET_ALBUM_ART_PAYLOAD_4f1c";
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "catplay-album-art-export-{}-{stamp}-{}",
+                std::process::id(),
+                next_temp_counter()
+            ));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+    impl EnvGuard {
+        fn set(export: Option<&str>, now_playing: Option<&str>) -> Self {
+            let values = [("CATPLAY_PRIVATE_SNAPSHOT_EXPORT", export), ("CATPLAY_NOW_PLAYING", now_playing)];
+            let saved = values
+                .iter()
+                .map(|(name, _)| (*name, std::env::var_os(name)))
+                .collect();
+            for (name, value) in values {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+            Self { saved }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+
+    fn with_env<T>(export: Option<&str>, now_playing: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = EnvGuard::set(export, now_playing);
+        f()
+    }
+
+    fn jpeg() -> Vec<u8> {
+        let mut bytes = JPEG_MAGIC.to_vec();
+        bytes.extend_from_slice(SECRET_MARKER);
+        bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        bytes
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = PNG_MAGIC.to_vec();
+        bytes.extend_from_slice(SECRET_MARKER);
+        bytes.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        bytes
+    }
+
+    fn store_with_art(bytes: &[u8], transfer_id: u8) -> (AlbumArtStore, AlbumArtHub, u64) {
+        let store = AlbumArtStore::new();
+        let hub = AlbumArtHub::default();
+        hub.attach(store.reader());
+        let generation = store.begin_track(Some(transfer_id));
+        store
+            .accept_artwork(transfer_id, generation, bytes)
+            .unwrap();
+        (store, hub, generation)
+    }
+
+    fn exporter(hub: AlbumArtHub, dir: &TestDir) -> AlbumArtFileExporter {
+        AlbumArtFileExporter { hub, dir: dir.0.clone() }
+    }
+
+    fn assert_exported_pair(dir: &TestDir, bytes: &[u8], transfer_id: u8, generation: u64, expected_mime: &str) {
+        let metadata_path = dir.0.join(ALBUM_ART_METADATA_FILENAME);
+        let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+        let metadata = fs::read(&metadata_path).unwrap();
+        assert!(metadata.len() <= MAX_ALBUM_ART_METADATA_BYTES);
+        assert!(metadata.len() <= 1024);
+        let doc: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+        assert_eq!(doc["schema_version"].as_u64(), Some(1));
+        assert_eq!(doc["mime"], expected_mime);
+        assert_eq!(doc["byte_len"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(doc["transfer_id"].as_u64(), Some(u64::from(transfer_id)));
+        assert_eq!(doc["generation"].as_u64(), Some(generation));
+        assert_eq!(doc["bin_file"], ALBUM_ART_BIN_FILENAME);
+        assert!(
+            doc["sampled_at"]
+                .as_str()
+                .is_some_and(|value| value.ends_with('Z') && value.contains('T'))
+        );
+        assert_eq!(doc.as_object().unwrap().len(), 7);
+        assert!(!String::from_utf8_lossy(&metadata).contains("SECRET_ALBUM_ART_PAYLOAD"));
+        assert_eq!(fs::read(&binary_path).unwrap(), bytes);
+        assert!(fs::read(&binary_path).unwrap().len() <= MAX_ALBUM_ART_BYTES);
+        for path in [&metadata_path, &binary_path] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn jpeg_artwork_exports_exact_private_pair_and_matching_metadata() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let bytes = jpeg();
+            let (_store, hub, generation) = store_with_art(&bytes, 129);
+            exporter(hub, &dir).publish_once().unwrap();
+            assert_exported_pair(&dir, &bytes, 129, generation, "image/jpeg");
+        });
+    }
+
+    #[test]
+    fn png_artwork_exports_exact_private_pair_and_matching_metadata() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let bytes = png();
+            let (_store, hub, generation) = store_with_art(&bytes, 7);
+            exporter(hub, &dir).publish_once().unwrap();
+            assert_exported_pair(&dir, &bytes, 7, generation, "image/png");
+        });
+    }
+
+    #[test]
+    fn clear_track_change_without_art_and_session_end_remove_both_files() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let store = AlbumArtStore::new();
+            let hub = AlbumArtHub::default();
+            hub.attach(store.reader());
+            let exporter = exporter(hub, &dir);
+            let metadata_path = dir.0.join(ALBUM_ART_METADATA_FILENAME);
+            let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+
+            let generation = store.begin_track(Some(1));
+            store.accept_artwork(1, generation, &jpeg()).unwrap();
+            exporter.publish_once().unwrap();
+            assert!(metadata_path.exists() && binary_path.exists());
+
+            store.clear();
+            exporter.publish_once().unwrap();
+            assert!(!metadata_path.exists() && !binary_path.exists());
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+
+            let generation = store.begin_track(Some(2));
+            store.accept_artwork(2, generation, &png()).unwrap();
+            exporter.publish_once().unwrap();
+            assert!(metadata_path.exists() && binary_path.exists());
+
+            store.begin_track(None);
+            exporter.publish_once().unwrap();
+            assert!(!metadata_path.exists() && !binary_path.exists());
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+
+            let generation = store.begin_track(Some(3));
+            store.accept_artwork(3, generation, &jpeg()).unwrap();
+            exporter.publish_once().unwrap();
+            assert!(metadata_path.exists() && binary_path.exists());
+
+            drop(store);
+            exporter.publish_once().unwrap();
+            assert!(!metadata_path.exists() && !binary_path.exists());
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn oversized_and_invalid_artwork_are_rejected() {
+        let jpeg = jpeg();
+        let png = png();
+        assert!(validate_album_art_parts(ART_MIME_JPEG, &jpeg).is_ok());
+        assert!(validate_album_art_parts(ART_MIME_PNG, &png).is_ok());
+
+        let mut max_sized = vec![0u8; MAX_ALBUM_ART_BYTES];
+        max_sized[..JPEG_MAGIC.len()].copy_from_slice(JPEG_MAGIC);
+        assert!(validate_album_art_parts(ART_MIME_JPEG, &max_sized).is_ok());
+
+        let mut oversized = vec![0u8; MAX_ALBUM_ART_BYTES + 1];
+        oversized[..JPEG_MAGIC.len()].copy_from_slice(JPEG_MAGIC);
+        assert!(matches!(
+            validate_album_art_parts(ART_MIME_JPEG, &oversized),
+            Err(StatusExportError::TooLarge)
+        ));
+        assert!(matches!(
+            validate_album_art_parts(ART_MIME_JPEG, &[]),
+            Err(StatusExportError::InvalidArtwork)
+        ));
+        assert!(matches!(
+            validate_album_art_parts(ART_MIME_JPEG, b"not an image"),
+            Err(StatusExportError::InvalidArtwork)
+        ));
+        assert!(matches!(
+            validate_album_art_parts(ART_MIME_PNG, &jpeg),
+            Err(StatusExportError::InvalidArtwork)
+        ));
+        assert!(matches!(
+            validate_album_art_parts("image/gif", &jpeg),
+            Err(StatusExportError::InvalidArtwork)
+        ));
+    }
+
+    #[test]
+    fn store_rejects_oversized_and_invalid_artwork_without_exporting() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let store = AlbumArtStore::new();
+            let hub = AlbumArtHub::default();
+            hub.attach(store.reader());
+            let exporter = exporter(hub, &dir);
+            let metadata_path = dir.0.join(ALBUM_ART_METADATA_FILENAME);
+            let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+            fs::write(&metadata_path, b"stale metadata").unwrap();
+            fs::write(&binary_path, b"stale bytes").unwrap();
+
+            let generation = store.begin_track(Some(9));
+            let mut oversized = vec![0u8; MAX_ARTWORK_BYTES + 1];
+            oversized[..JPEG_MAGIC.len()].copy_from_slice(JPEG_MAGIC);
+            assert_eq!(store.accept_artwork(9, generation, &oversized), Err(AlbumArtError::TooLarge));
+            assert_eq!(
+                store.accept_artwork(9, generation, b"not an image"),
+                Err(AlbumArtError::InvalidImageMagic)
+            );
+            assert_eq!(store.accept_artwork(9, generation, b""), Err(AlbumArtError::InvalidImageMagic));
+            exporter.publish_once().unwrap();
+            assert!(!metadata_path.exists() && !binary_path.exists());
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn export_has_zero_effect_when_either_opt_in_is_off() {
+        let cases: [(Option<&str>, Option<&str>); 6] = [
+            (None, Some("1")),
+            (Some("1"), None),
+            (None, None),
+            (Some("0"), Some("1")),
+            (Some("1"), Some("0")),
+            (Some("true"), Some("1")),
+        ];
+        for (export, now_playing) in cases {
+            with_env(export, now_playing, || {
+                let dir = TestDir::new();
+                let (_store, hub, _) = store_with_art(&jpeg(), 4);
+                exporter(hub, &dir).publish_once().unwrap();
+                assert!(!dir.0.join(ALBUM_ART_METADATA_FILENAME).exists());
+                assert!(!dir.0.join(ALBUM_ART_BIN_FILENAME).exists());
+                assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn publish_error_removes_stale_binary_and_never_leaves_partial_pair() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let bytes = jpeg();
+            let (_store, hub, _) = store_with_art(&bytes, 5);
+            let metadata_path = dir.0.join(ALBUM_ART_METADATA_FILENAME);
+            let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+            fs::write(&metadata_path, b"old metadata").unwrap();
+            fs::write(&binary_path, b"old bytes").unwrap();
+            fs::remove_file(&metadata_path).unwrap();
+            fs::create_dir(&metadata_path).unwrap();
+
+            let result = exporter(hub, &dir).publish_once();
+            assert!(result.is_err());
+            assert!(!binary_path.exists(), "publish error must remove stale binary");
+            assert!(metadata_path.is_dir(), "obstructed metadata destination is not a stale file");
+            assert!(
+                !fs::symlink_metadata(&metadata_path)
+                    .unwrap()
+                    .file_type()
+                    .is_file()
+            );
+            assert!(fs::read_dir(&dir.0).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            }));
+        });
+    }
+
+    #[test]
+    fn publisher_takeover_and_drop_remove_stale_album_art_files() {
+        let dir = TestDir::new();
+        let source = RuntimeStatus::new();
+        let now = Instant::now();
+        for name in [ALBUM_ART_METADATA_FILENAME, ALBUM_ART_BIN_FILENAME] {
+            fs::write(dir.0.join(name), b"stale previous process").unwrap();
+        }
+        let worker = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
+        for name in [ALBUM_ART_METADATA_FILENAME, ALBUM_ART_BIN_FILENAME] {
+            assert!(!dir.0.join(name).exists(), "takeover must remove stale album art");
+            fs::write(dir.0.join(name), b"stale current process").unwrap();
+        }
+        drop(worker);
+        for name in [ALBUM_ART_METADATA_FILENAME, ALBUM_ART_BIN_FILENAME] {
+            assert!(!dir.0.join(name).exists(), "drop must remove album art");
+        }
     }
 }

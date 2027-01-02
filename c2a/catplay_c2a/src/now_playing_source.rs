@@ -243,16 +243,16 @@ pub(crate) struct AlbumArtHub {
 }
 
 impl AlbumArtHub {
-    fn shared() -> Self {
+    pub(crate) fn shared() -> Self {
         static SHARED: LazyLock<AlbumArtHub> = LazyLock::new(AlbumArtHub::default);
         SHARED.clone()
     }
 
-    fn attach(&self, reader: AlbumArtReader) {
+    pub(crate) fn attach(&self, reader: AlbumArtReader) {
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(reader);
     }
 
-    fn snapshot(&self) -> Option<AlbumArtSnapshot> {
+    pub(crate) fn snapshot(&self) -> Option<AlbumArtSnapshot> {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         current.as_ref().and_then(AlbumArtReader::snapshot)
     }
