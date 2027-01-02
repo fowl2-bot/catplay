@@ -542,6 +542,11 @@ mod tests {
             view_area_status_bar_edge: None,
             view_area_transition_control: None,
         }]);
+        info.displays.push(display.clone());
+        assert!(
+            !info.supports_experimental_feature(ControllerFeature::CornerMasks),
+            "a valid masked display must not hide a conflicting one"
+        );
         info.displays = vec![display];
         assert!(
             !info.supports_experimental_feature(ControllerFeature::CornerMasks),

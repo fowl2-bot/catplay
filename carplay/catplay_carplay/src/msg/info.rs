@@ -112,15 +112,17 @@ impl InfoMessageResponse {
             ControllerFeature::Hevc => self.hevc_info.is_some(),
             // The phone validator requires at least one display carrying
             // `cornerMasks`, and rejects `cornerMasks` together with a
-            // `safeArea` in the same display's view areas.
-            ControllerFeature::CornerMasks => self.displays.iter().any(|display| {
-                display.corner_masks.as_ref().is_some_and(|value| value.to_bool())
-                    && !display
-                        .view_areas
-                        .iter()
-                        .flatten()
-                        .any(|area| area.safe_area.is_some())
-            }),
+            // `safeArea` in the same display's view areas, so one conflicting
+            // display disqualifies the whole snapshot.
+            ControllerFeature::CornerMasks => {
+                let mut masked = self
+                    .displays
+                    .iter()
+                    .filter(|display| display.corner_masks.as_ref().is_some_and(|value| value.to_bool()))
+                    .peekable();
+                masked.peek().is_some()
+                    && masked.all(|display| !display.view_areas.iter().flatten().any(|area| area.safe_area.is_some()))
+            }
             // Deferred features are never eligible to be enabled here.
             _ => false,
         }

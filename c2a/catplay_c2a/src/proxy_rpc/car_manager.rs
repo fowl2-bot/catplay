@@ -1843,8 +1843,13 @@ fn negotiate_bridge_features(
     let mut enabled = negotiate_proxied_features_with(offered, car_features, experimental);
     if experimental {
         let before = enabled.len();
+        // Judge structures against the displays on_patch_info will actually relay.
+        let mut relayed = car_info.clone();
+        if !enabled.contains(&ControllerFeature::AltScreen) {
+            restrict_to_main_display(&mut relayed);
+        }
         enabled.retain(|feature| {
-            !feature.is_experimental_proxied() || car_info.supports_experimental_feature(*feature)
+            !feature.is_experimental_proxied() || relayed.supports_experimental_feature(*feature)
         });
         if enabled.len() != before {
             info!(
@@ -2027,6 +2032,24 @@ mod tests {
             negotiate_bridge_features(&offered, &car_features, &car_info, true),
             vec![ControllerFeature::AltScreen, ControllerFeature::H264Level51]
         );
+    }
+
+    #[test]
+    fn corner_masks_are_judged_on_the_relayed_displays() {
+        let car_info = InfoMessageResponse {
+            displays: vec![
+                Display::default(),
+                Display {
+                    corner_masks: Some(true.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let main_only = [ControllerFeature::CornerMasks];
+        assert!(negotiate_bridge_features(&main_only, &main_only, &car_info, true).is_empty());
+        let both = [ControllerFeature::AltScreen, ControllerFeature::CornerMasks];
+        assert_eq!(negotiate_bridge_features(&both, &both, &car_info, true), both.to_vec());
     }
 
     #[test]
