@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     marker::PhantomData,
     sync::{
         Arc, Mutex,
@@ -15,7 +16,7 @@ use log::{debug, warn};
 use tokio::sync::oneshot;
 use tokio::time;
 
-use crate::bluez_parse_path;
+use crate::{BluetoothBackend, backend_metrics, bluez_parse_path, metrics::elapsed_ms};
 
 type ArcMutexOption<T> = Arc<Mutex<Option<T>>>;
 type ArcMutex<T> = Arc<Mutex<T>>;
@@ -202,10 +203,90 @@ fn normalize_mac(mac: &str) -> String {
     mac.trim().to_ascii_lowercase()
 }
 
+struct ActivePairing {
+    started: Instant,
+    token: u64,
+    monitoring: bool,
+}
+
+#[derive(Default)]
+struct PairingTrackerState {
+    next_token: u64,
+    active: HashMap<String, ActivePairing>,
+}
+
+#[derive(Default)]
+struct PairingTracker {
+    state: Mutex<PairingTrackerState>,
+}
+
+impl PairingTracker {
+    fn begin(&self, device: &str) -> (u64, Instant) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(active) = state.active.get(device) {
+            return (active.token, active.started);
+        }
+        state.next_token = state.next_token.wrapping_add(1);
+        let token = state.next_token;
+        let started = Instant::now();
+        state.active.insert(
+            device.to_owned(),
+            ActivePairing {
+                started,
+                token,
+                monitoring: false,
+            },
+        );
+        (token, started)
+    }
+
+    fn current(&self, device: &str) -> Option<(u64, Instant)> {
+        let state = self.state.lock().unwrap();
+        state.active.get(device).map(|active| (active.token, active.started))
+    }
+
+    fn begin_monitor(&self, device: &str) -> Option<(u64, Instant)> {
+        let mut state = self.state.lock().unwrap();
+        let active = state.active.get_mut(device)?;
+        if active.monitoring {
+            return None;
+        }
+        active.monitoring = true;
+        Some((active.token, active.started))
+    }
+
+    fn finish(&self, device: &str, token: u64, success: bool) -> bool {
+        let started = {
+            let mut state = self.state.lock().unwrap();
+            let Some(active) = state.active.get(device) else {
+                return false;
+            };
+            if active.token != token {
+                return false;
+            }
+            let started = active.started;
+            state.active.remove(device);
+            started
+        };
+        backend_metrics(BluetoothBackend::Bluez).record_pairing(success, elapsed_ms(started));
+        true
+    }
+
+    fn fail(&self, device: &str) {
+        if let Some((token, _)) = self.current(device) {
+            if self.finish(device, token, false) {
+                return;
+            }
+        }
+        backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
+    }
+}
+
 pub struct BluezPinAgent {
     release_callback: ArcMutex<dyn FnMut() + Send + 'static>,
     pending: BluezPinAgentStore,
     released: Arc<AtomicBool>,
+    pairings: Arc<PairingTracker>,
 }
 
 impl BluezPinAgent {
@@ -227,18 +308,24 @@ impl BluezPinAgent {
         get_prop("Alias").or_else(|| get_prop("Name"))
     }
 
-    fn spawn_trust_after_pairing(device: String) {
+    fn spawn_trust_monitor(device: String, tracker: Arc<PairingTracker>, token: u64) {
         // iOS can reject connections when busy, and without Trusted=true, BlueZ will permanently wipe link keys
         // on such rejected connection
         tokio::spawn(async move {
-            if let Err(err) = Self::trust_after_pairing(device.clone()).await {
+            if let Err(err) = Self::trust_after_pairing(device.clone(), tracker, token).await {
                 warn!("Failed to mark paired device as trusted {device}: {err}");
             }
         });
     }
 
-    async fn trust_after_pairing(device: String) -> Result<(), dbus::Error> {
-        let (resource, conn) = dbus_tokio::connection::new_system_sync()?;
+    async fn trust_after_pairing(device: String, tracker: Arc<PairingTracker>, token: u64) -> Result<(), dbus::Error> {
+        let (resource, conn) = match dbus_tokio::connection::new_system_sync() {
+            Ok(connection) => connection,
+            Err(err) => {
+                tracker.finish(&device, token, false);
+                return Err(err);
+            }
+        };
         let resource_task = tokio::spawn(async move {
             let _ = resource.await;
         });
@@ -246,7 +333,10 @@ impl BluezPinAgent {
         let proxy = Proxy::new("org.bluez", device.clone(), Duration::from_secs(2), conn);
 
         for attempt in 0..40 {
+            // BlueZ has no key-saved agent callback; Device1 Paired/Bonded is
+            // the backend's confirmation that the bond was actually persisted.
             if Self::device_is_paired_or_bonded(&proxy).await {
+                tracker.finish(&device, token, true);
                 let set_trusted: Result<(), dbus::Error> = proxy
                     .method_call(
                         "org.freedesktop.DBus.Properties",
@@ -268,6 +358,7 @@ impl BluezPinAgent {
         }
 
         resource_task.abort();
+        tracker.finish(&device, token, false);
         warn!("Timed out waiting for BlueZ pairing state before trusting {device}");
         Ok(())
     }
@@ -295,6 +386,7 @@ impl BluezPinAgent {
             release_callback: Arc::new(Mutex::new(release_callback)),
             pending: agent.clone(),
             released: Arc::new(AtomicBool::new(false)),
+            pairings: Arc::new(PairingTracker::default()),
         };
         (me, agent)
     }
@@ -309,21 +401,25 @@ impl BluezPinAgent {
 
     fn request_pin_code(&self, device: &str) -> Result<String, MethodErr> {
         debug!("RequestPinCode for device: {}", device);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn request_passkey(&self, device: &str) -> Result<u32, MethodErr> {
         debug!("RequestPasskey for device: {}", device);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn display_passkey(&self, device: &str, passkey: u32) -> Result<(), MethodErr> {
         debug!("DisplayPasskey for device {}: {}", device, passkey);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn display_pin_code(&self, device: &str, pincode: &str) -> Result<(), MethodErr> {
         debug!("DisplayPinCode for device {}: {}", device, pincode);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
@@ -343,17 +439,36 @@ impl BluezPinAgent {
 
     fn request_authorization(&self, device: &str) -> Result<(), MethodErr> {
         debug!("RequestAuthorization for device {}", device);
-        let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
-            return Err(MethodErr::failed("unparsable remote"));
-        };
-        if !self.pending.just_works_allowed(&adapter, &remote_mac) {
-            warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
-            return Err(MethodErr::from((
-                "org.bluez.Error.Rejected",
-                "Just Works pairing requires explicit bounded authorization",
-            )));
+        let result = (|| {
+            let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
+                return Err(MethodErr::failed("unparsable remote"));
+            };
+            if !self.pending.just_works_allowed(&adapter, &remote_mac) {
+                warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
+                return Err(MethodErr::from((
+                    "org.bluez.Error.Rejected",
+                    "Just Works pairing requires explicit bounded authorization",
+                )));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.pairings.fail(device);
+            return result;
         }
-        Ok(())
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = self.pairings.begin(device);
+            if let Some((token, _)) = self.pairings.begin_monitor(device) {
+                let tracker = self.pairings.clone();
+                let device = device.to_owned();
+                handle.spawn(async move {
+                    if let Err(err) = Self::trust_after_pairing(device.clone(), tracker, token).await {
+                        warn!("Failed to mark paired device as trusted {device}: {err}");
+                    }
+                });
+            }
+        }
+        result
     }
 
     fn cancel(&self) {
@@ -430,22 +545,51 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
             (),
             |mut ctx, cr, (device, passkey): (dbus::Path<'static>, u32)| {
                 let device_s = device.to_string();
-                let rx = match cr.data_mut::<BluezPinAgent>(ctx.path()) {
-                    Some(agent) => agent.begin_request_confirmation(&device_s, passkey),
-                    None => Err(MethodErr::no_path(ctx.path())),
+                let (rx, tracker, token) = match cr.data_mut::<BluezPinAgent>(ctx.path()) {
+                    Some(agent) => {
+                        let (token, _) = agent.pairings.begin(&device_s);
+                        let rx = agent.begin_request_confirmation(&device_s, passkey);
+                        (rx, Some(agent.pairings.clone()), token)
+                    }
+                    None => (Err(MethodErr::no_path(ctx.path())), None, 0),
                 };
 
                 async move {
                     let result = match rx {
                         Ok(rx) => match rx.await {
                             Ok(true) => {
-                                BluezPinAgent::spawn_trust_after_pairing(device_s);
+                                if let Some(tracker) = tracker.clone() {
+                                    if let Some((token, _)) = tracker.begin_monitor(&device_s) {
+                                        BluezPinAgent::spawn_trust_monitor(device_s.clone(), tracker.clone(), token);
+                                    }
+                                }
                                 Ok(())
                             }
-                            Ok(false) => Err(MethodErr::failed("User rejected")),
-                            Err(_) => Err(MethodErr::failed("agent dropped")),
+                            Ok(false) => {
+                                if let Some(tracker) = tracker.as_ref() {
+                                    tracker.finish(&device_s, token, false);
+                                } else {
+                                    backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
+                                }
+                                Err(MethodErr::failed("User rejected"))
+                            }
+                            Err(_) => {
+                                if let Some(tracker) = tracker.as_ref() {
+                                    tracker.finish(&device_s, token, false);
+                                } else {
+                                    backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
+                                }
+                                Err(MethodErr::failed("agent dropped"))
+                            }
                         },
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            if let Some(tracker) = tracker.as_ref() {
+                                tracker.finish(&device_s, token, false);
+                            } else {
+                                backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
+                            }
+                            Err(err)
+                        }
                     };
 
                     ctx.reply(result);
@@ -556,6 +700,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn request_authorization_rejects_with_bluez_rejected_error() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let (agent, store) = BluezPinAgent::new(|| {});
         let err = agent
             .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
@@ -566,6 +711,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn request_authorization_allows_only_bounded_repair_window() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let (agent, store) = BluezPinAgent::new(|| {});
         let window = JustWorksRepairWindow::default();
         window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(60));
@@ -578,5 +724,30 @@ mod pairing_identity_tests {
             .request_authorization("/org/bluez/hci0/dev_11_22_33_44_55_66")
             .unwrap_err();
         assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
+    }
+
+    #[test]
+    fn pairing_failures_record_only_bluez_metrics_including_legacy_pin() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (agent, _store) = BluezPinAgent::new(|| {});
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        let err = agent
+            .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            .unwrap_err();
+        assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
+        let legacy = agent
+            .request_pin_code("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            .unwrap_err();
+        assert_eq!(legacy.errorname(), "org.freedesktop.DBus.Error.Failed");
+
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(bluez.pairing_attempts, bluez_before.pairing_attempts + 2);
+        assert_eq!(bluez.pairing_failures, bluez_before.pairing_failures + 2);
+        assert_eq!(bluez.pairing_successes, bluez_before.pairing_successes);
+        assert_eq!(bluez.pairing_latency_ms.count, bluez_before.pairing_latency_ms.count);
+        assert_eq!(kernel, kernel_before);
     }
 }

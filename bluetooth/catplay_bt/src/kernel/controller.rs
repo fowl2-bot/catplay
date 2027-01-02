@@ -1,11 +1,11 @@
 //! Single-owner controller service. Only this task issues MGMT commands.
 use macaddr::MacAddr6;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -23,14 +23,115 @@ use super::{
     socket, transport,
 };
 use crate::{
-    CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, IAP_CLIENT_UUID, IAP_SERVER_UUID, IapConnection,
-    MgmtEv, MgmtOp, MgmtStatus, PairingRequest, PairingStore, uuid_string_to_mgmt_le_bytes,
+    BluetoothBackend, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, IAP_CLIENT_UUID, IAP_SERVER_UUID,
+    IapConnection, MgmtEv, MgmtOp, MgmtStatus, PairingRequest, PairingStore, backend_metrics,
+    metrics::{ConnectAttemptGuard, elapsed_ms},
+    uuid_string_to_mgmt_le_bytes,
 };
+
+const MGMT_DEV_DISCONN_LOCAL_HOST: u8 = 0x02;
+const LOCAL_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
 
 type Callback = Arc<dyn Fn(IapConnection) -> bool + Send + Sync>;
 type Admission = Arc<dyn Fn() -> bool + Send + Sync>;
 type Trusted = Arc<RwLock<BTreeSet<[u8; 6]>>>;
 type Reply = oneshot::Sender<io::Result<()>>;
+
+#[derive(Clone)]
+struct ActiveLinks(Arc<Mutex<ActiveLinkSet>>);
+
+struct ActiveLinkSet {
+    next_id: u64,
+    tokens: BTreeMap<[u8; 6], BTreeSet<u64>>,
+}
+
+impl ActiveLinkSet {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            tokens: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, peer: [u8; 6]) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.tokens.entry(peer).or_default().insert(self.next_id);
+        self.next_id
+    }
+
+    fn remove(&mut self, peer: [u8; 6]) -> bool {
+        self.tokens.remove(&peer).is_some_and(|tokens| !tokens.is_empty())
+    }
+
+    fn remove_token(&mut self, peer: [u8; 6], token: u64) {
+        let Some(tokens) = self.tokens.get_mut(&peer) else {
+            return;
+        };
+        tokens.remove(&token);
+        if tokens.is_empty() {
+            self.tokens.remove(&peer);
+        }
+    }
+}
+
+struct ActiveLinkGuard {
+    links: ActiveLinks,
+    peer: [u8; 6],
+    token: u64,
+}
+
+impl Drop for ActiveLinkGuard {
+    fn drop(&mut self) {
+        self.links
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_token(self.peer, self.token);
+    }
+}
+
+impl ActiveLinks {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(ActiveLinkSet::new())))
+    }
+
+    fn insert(&self, peer: [u8; 6]) -> ActiveLinkGuard {
+        let token = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(peer);
+        ActiveLinkGuard {
+            links: self.clone(),
+            peer,
+            token,
+        }
+    }
+
+    fn remove(&self, peer: [u8; 6]) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(peer)
+    }
+}
+
+struct LocalDisconnects(BTreeMap<[u8; 6], Instant>);
+
+impl LocalDisconnects {
+    const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    fn mark(&mut self, address: [u8; 6]) {
+        let now = Instant::now();
+        self.0.retain(|_, deadline| *deadline > now);
+        self.0.insert(address, now + LOCAL_DISCONNECT_GRACE);
+    }
+
+    fn clear(&mut self, address: [u8; 6]) {
+        self.0.remove(&address);
+    }
+
+    fn take(&mut self, address: [u8; 6]) -> bool {
+        self.0
+            .remove(&address)
+            .is_some_and(|deadline| Instant::now() <= deadline)
+    }
+}
 
 enum Command {
     OpenPairing(Instant, PairingMode, Option<Reply>),
@@ -320,12 +421,17 @@ impl Controller {
         let adapter = adapter.to_owned();
         let listener_trusted = trusted.clone();
         let listener_callback = callback.clone();
+        let active_links = ActiveLinks::new();
+        let listener_active_links = active_links.clone();
         let task = tokio::spawn(async move {
             let result = tokio::select! {
-                result = listener.run(move |conn| listener_callback(conn), move |peer| {
+                result = listener.run(move |mut conn| {
+                    conn.set_link_guard(Box::new(listener_active_links.insert(socket::to_wire(conn.peer))));
+                    listener_callback(conn)
+                }, move |peer| {
                     listener_trusted.read().unwrap().contains(&socket::to_wire(peer))
                 }) => result,
-                result = run(&mut mgmt, &store, keys, trusted, pairing, &adapter, info.address, phone, mode, callback, rx, window.clone()) => result,
+                result = run(&mut mgmt, &store, keys, trusted, pairing, &adapter, info.address, phone, mode, callback, rx, window.clone(), active_links) => result,
                 _ = stop_rx => Ok(()),
             };
             window.store(false, Ordering::Release);
@@ -391,6 +497,7 @@ async fn forget(
     trusted: &Trusted,
     address: [u8; 6],
     mode: PairingMode,
+    local_disconnects: &mut LocalDisconnects,
 ) -> io::Result<()> {
     trusted.write().unwrap().remove(&address);
     if keys.remove(&address).is_some() {
@@ -398,10 +505,17 @@ async fn forget(
     }
     let mut payload = addr_payload(address).to_vec();
     payload.push(1); // disconnect
+    local_disconnects.mark(address);
     match mgmt.command(MgmtOp::UnpairDevice, &payload).await {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
-        Err(err) => Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotConnected => {
+            local_disconnects.clear(address);
+            Ok(())
+        }
+        Err(err) => {
+            local_disconnects.clear(address);
+            Err(err)
+        }
     }
 }
 
@@ -418,9 +532,12 @@ async fn run(
     callback: Callback,
     mut commands: mpsc::Receiver<Command>,
     window: Arc<AtomicBool>,
+    active_links: ActiveLinks,
 ) -> io::Result<()> {
     let mut policy = Policy::new();
     let mut pending: Option<Pending> = None;
+    let mut pairing_started: Option<Instant> = None;
+    let mut local_disconnects = LocalDisconnects::new();
     let mut timer = interval(Duration::from_millis(200));
     let mut invites = JoinSet::new();
     let mut window_active = false;
@@ -429,10 +546,13 @@ async fn run(
             _ = timer.tick() => {
                 let now = Instant::now();
                 if let Some(address) = policy.expire(now) {
+                    if let Some(started) = pairing_started.take() {
+                        backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                    }
                     if pending.take().is_some() {
                         pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                     } else {
-                        forget(mgmt, store, &mut keys, &trusted, address, mode).await?;
+                        forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                     }
                 }
                 if window_active && !policy.is_open(now) {
@@ -443,17 +563,30 @@ async fn run(
             }
             accepted = response(&mut pending) => {
                 let (request, _, address) = pending.take().unwrap();
+                let started = pairing_started;
                 let now = Instant::now();
                 if accepted && policy.can_confirm(&request, now) {
                     if !pairing_reply(mgmt, MgmtOp::UserConfirmReply, address).await? {
                         policy.cancel();
+                        pairing_started = None;
+                        if let Some(started) = started {
+                            backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                        }
                     } else if !policy.confirm(&request, Instant::now()) {
-                        forget(mgmt, store, &mut keys, &trusted, address, mode).await?;
+                        forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                         policy.cancel();
+                        pairing_started = None;
+                        if let Some(started) = started {
+                            backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                        }
                     }
                 } else {
                     policy.cancel();
                     pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
+                    pairing_started = None;
+                    if let Some(started) = started {
+                        backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                    }
                 }
             }
             command = commands.recv() => match command {
@@ -476,10 +609,13 @@ async fn run(
                     }
                     if !policy.is_open(Instant::now()) {
                         if let Some(address) = policy.expire(Instant::now()) {
+                            if let Some(started) = pairing_started.take() {
+                                backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                            }
                             if pending.take().is_some() {
                                 pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                             } else {
-                                forget(mgmt, store, &mut keys, &trusted, address, mode).await?;
+                                forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                             }
                         }
                         mgmt.command(MgmtOp::SetIoCapability, &[io_capability(mode)]).await?;
@@ -492,7 +628,12 @@ async fn run(
                     if let Some(reply) = reply { let _ = reply.send(Ok(())); }
                 }
                 Some(Command::Disconnect(peer, reply)) => {
-                    let result = mgmt.command(MgmtOp::Disconnect, &addr_payload(socket::to_wire(peer))).await.map(drop);
+                    let address = socket::to_wire(peer);
+                    local_disconnects.mark(address);
+                    let result = mgmt.command(MgmtOp::Disconnect, &addr_payload(address)).await.map(drop);
+                    if result.is_err() {
+                        local_disconnects.clear(address);
+                    }
                     let _ = reply.send(result);
                 }
                 Some(Command::Invite(peer, admission, mut reply)) => {
@@ -505,25 +646,39 @@ async fn run(
                     } else {
                         let callback = callback.clone();
                         let trusted = trusted.clone();
+                        let active_links = active_links.clone();
                         invites.spawn(async move {
                             if reply.is_closed() || !admission() {
                                 let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission revoked")));
                                 return;
                             }
+                            let attempt = ConnectAttemptGuard::new(BluetoothBackend::Kernel, Instant::now(), true);
                             let result = tokio::select! {
                                 biased;
                                 _ = reply.closed() => return,
                                 result = transport::connect(local, peer, if phone { IAP_SERVER_UUID } else { IAP_CLIENT_UUID }, security_level(mode)) => result,
-                            }.and_then(|conn| {
-                                if reply.is_closed() || !admission() || !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
-                                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission or bond revoked"));
+                            };
+                            let conn = match result {
+                                Ok(conn) => conn,
+                                Err(err) => {
+                                    attempt.finish(false);
+                                    let _ = reply.send(Err(err));
+                                    return;
                                 }
-                                if !callback(conn) {
-                                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth session rejected"));
-                                }
-                                Ok(())
-                            });
-                            let _ = reply.send(result);
+                            };
+                            // The RFCOMM link is connected; later admission/session refusal is not a connect failure.
+                            attempt.finish(true);
+                            if reply.is_closed() || !admission() || !trusted.read().unwrap().contains(&socket::to_wire(peer)) {
+                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth admission or bond revoked")));
+                                return;
+                            }
+                            let mut conn = conn;
+                            conn.set_link_guard(Box::new(active_links.insert(socket::to_wire(peer))));
+                            if !callback(conn) {
+                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::PermissionDenied, "Bluetooth session rejected")));
+                                return;
+                            }
+                            let _ = reply.send(Ok(()));
                         });
                     }
                 }
@@ -534,6 +689,7 @@ async fn run(
                 let data = &event.data;
                 match event.kind() {
                     MgmtEv::UserConfirmRequest => {
+                        let started = Instant::now();
                         let typed = typed_event_address(data).ok_or_else(invalid)?;
                         if data.len() != 12 { return Err(invalid()); }
                         if typed[6] != 0 {
@@ -543,12 +699,14 @@ async fn run(
                         }
                         let address = event_address(data).ok_or_else(invalid)?;
                         let request = Confirmation::parse(data).ok()
-                            .and_then(|confirmation| policy.begin(confirmation, adapter, Instant::now()));
+                            .and_then(|confirmation| policy.begin(confirmation, adapter, started));
                         if let Some((request, response)) = request {
                             pairing.store(request.clone());
                             pending = Some((request, response, address));
+                            pairing_started = Some(started);
                         } else {
                             pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
+                            backend_metrics(BluetoothBackend::Kernel).record_pairing_without_latency(false);
                         }
                     }
                     MgmtEv::PinCodeRequest | MgmtEv::UserPasskeyRequest => {
@@ -558,6 +716,9 @@ async fn run(
                         } else { (MgmtOp::UserPasskeyNegReply, 7) };
                         if data.len() != length { return Err(invalid()); }
                         pairing_reply_typed(mgmt, op, address).await?;
+                        if address[6] == 0 {
+                            backend_metrics(BluetoothBackend::Kernel).record_pairing_without_latency(false);
+                        }
                     }
                     MgmtEv::NewLinkKey => {
                         let address = event_address(data.get(1..).ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -568,15 +729,24 @@ async fn run(
                         if let Some(stored) = keys.get(&address).filter(|_| data.first() == Some(&0)) {
                             if bonds::Key::parse(&data[1..], mode.bond_mode()).ok().as_ref() != Some(stored) {
                                 trusted.write().unwrap().remove(&address);
+                                local_disconnects.mark(address);
                                 match mgmt.command(MgmtOp::Disconnect, &addr_payload(address)).await {
                                     Ok(_) => {}
-                                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-                                    Err(error) => return Err(error),
+                                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                                        local_disconnects.clear(address);
+                                    }
+                                    Err(error) => {
+                                        local_disconnects.clear(address);
+                                        return Err(error);
+                                    }
                                 }
                             }
                             if policy.matches(address) {
                                 policy.cancel();
                                 pending = None;
+                                if let Some(started) = pairing_started.take() {
+                                    backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                                }
                             }
                             continue;
                         }
@@ -589,12 +759,21 @@ async fn run(
                                 close_pairing(mgmt).await?;
                                 window_active = false;
                                 window.store(false, Ordering::Release);
+                                if let Some(started) = pairing_started.take() {
+                                    backend_metrics(BluetoothBackend::Kernel).record_pairing(true, elapsed_ms(started));
+                                }
                             }
                             Err(_) => {
-                                forget(mgmt, store, &mut keys, &trusted, address, mode).await?;
-                                if policy.matches(address) {
+                                let matched = policy.matches(address);
+                                if matched {
                                     policy.cancel();
                                     pending = None;
+                                }
+                                forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
+                                if matched {
+                                    if let Some(started) = pairing_started.take() {
+                                        backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                                    }
                                 }
                             }
                         }
@@ -607,10 +786,35 @@ async fn run(
                         trusted.write().unwrap().remove(&address);
                         if keys.remove(&address).is_some() { store.write(mode.bond_mode(), &keys)?; }
                     }
-                    MgmtEv::AuthFailed | MgmtEv::DeviceDisconnected | MgmtEv::ConnectFailed => {
+                    MgmtEv::DeviceConnected => {
+                        if let Some(address) = event_address(data) {
+                            local_disconnects.clear(address);
+                        }
+                    }
+                    MgmtEv::DeviceDisconnected => {
+                        let reason = data.get(7).copied().unwrap_or(0);
+                        if let Some(address) = event_address(data) {
+                            let was_local = local_disconnects.take(address);
+                            let was_active = active_links.remove(address);
+                            if policy.matches(address) {
+                                policy.cancel();
+                                pending = None;
+                                if let Some(started) = pairing_started.take() {
+                                    backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                                }
+                            }
+                            if was_active && !was_local && reason != MGMT_DEV_DISCONN_LOCAL_HOST {
+                                backend_metrics(BluetoothBackend::Kernel).record_drop();
+                            }
+                        }
+                    }
+                    MgmtEv::AuthFailed | MgmtEv::ConnectFailed => {
                         if event_address(data).is_some_and(|address| policy.matches(address)) {
                             policy.cancel();
                             pending = None;
+                            if let Some(started) = pairing_started.take() {
+                                backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
+                            }
                         }
                     }
                     MgmtEv::ControllerError | MgmtEv::IndexRemoved => return Err(io::Error::other("Bluetooth controller lost")),
@@ -800,6 +1004,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn owner_requires_local_confirmation_and_persists_before_admission() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
         let (local, remote) = StdDatagram::pair().unwrap();
         local.set_nonblocking(true).unwrap();
         remote.set_nonblocking(true).unwrap();
@@ -835,6 +1042,7 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
+                ActiveLinks::new(),
             )
             .await
             .unwrap();
@@ -912,6 +1120,27 @@ mod tests {
         expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
         complete(&peer, MgmtOp::SetDiscoverable).await;
 
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if backend_metrics(BluetoothBackend::Kernel)
+                    .snapshot()
+                    .pairing_successes
+                    > kernel_before.pairing_successes
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.pairing_attempts, kernel_before.pairing_attempts + 3);
+        assert_eq!(kernel.pairing_successes, kernel_before.pairing_successes + 1);
+        assert_eq!(kernel.pairing_failures, kernel_before.pairing_failures + 2);
+        assert_eq!(kernel.pairing_latency_ms.count, kernel_before.pairing_latency_ms.count + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+
         // A revoked registration or abandoned caller cannot start paging.
         let peer_mac = socket::from_wire(address);
         assert_eq!(
@@ -988,6 +1217,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn just_works_mode_requires_explicit_consent_and_isolates_keys() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let (local, remote) = StdDatagram::pair().unwrap();
         local.set_nonblocking(true).unwrap();
         remote.set_nonblocking(true).unwrap();
@@ -1024,6 +1254,7 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
+                ActiveLinks::new(),
             )
             .await
             .unwrap();
@@ -1205,12 +1436,318 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
+                ActiveLinks::new(),
             )
             .await
             .unwrap();
         });
         assert!(trusted.read().unwrap().contains(&address));
         assert!(!handle.pairing_open());
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn kernel_invite_refusal_is_not_counted_as_connect_failure() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (tx, _rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: PairingStore::default(),
+            address: MacAddr6::new(1, 2, 3, 4, 5, 6),
+            window: Arc::new(AtomicBool::new(false)),
+            mode: PairingMode::NumericComparison,
+        };
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        let err = handle
+            .invite_admitted(MacAddr6::new(7, 7, 7, 7, 7, 7), Arc::new(|| false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert_eq!(backend_metrics(BluetoothBackend::Kernel).snapshot(), kernel_before);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+    }
+
+    fn start_metrics_run(
+        tag: &str,
+    ) -> (
+        UnixDatagram,
+        ControllerHandle,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+        ActiveLinks,
+    ) {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let store = Store::open(&dir, mac).unwrap();
+        let pairing = PairingStore::default();
+        let trusted: Trusted = Arc::default();
+        let window = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: mac,
+            window: window.clone(),
+            mode: PairingMode::NumericComparison,
+        };
+        let active_links = ActiveLinks::new();
+        let run_links = active_links.clone();
+        let actor = tokio::spawn(async move {
+            run(
+                &mut mgmt,
+                &store,
+                Keys::new(),
+                trusted,
+                pairing,
+                "hci1",
+                mac,
+                false,
+                PairingMode::NumericComparison,
+                Arc::new(|_| panic!("no radio transport expected")),
+                rx,
+                window,
+                run_links,
+            )
+            .await
+            .unwrap();
+        });
+        (peer, handle, actor, dir, active_links)
+    }
+
+    async fn barrier_closed_confirmation(peer: &UnixDatagram, address: [u8; 6]) {
+        let mut confirmation = addr_payload(address).to_vec();
+        confirmation.push(0);
+        confirmation.extend_from_slice(&123456u32.to_le_bytes());
+        packet(peer, 0x000f, &confirmation).await;
+        expect_command(peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        complete(peer, MgmtOp::UserConfirmNegReply).await;
+    }
+
+    async fn barrier_disconnect(peer: &UnixDatagram, handle: &ControllerHandle, address: [u8; 6]) {
+        let mac = socket::from_wire(address);
+        let handle = handle.clone();
+        let task = tokio::spawn(async move { handle.disconnect(mac).await });
+        expect_command(peer, MgmtOp::Disconnect, &addr_payload(address)).await;
+        complete(peer, MgmtOp::Disconnect).await;
+        task.await.unwrap().unwrap();
+    }
+
+    async fn disconnect_event(peer: &UnixDatagram, address: [u8; 6], reason: u8) {
+        let mut payload = addr_payload(address).to_vec();
+        payload.push(reason);
+        packet(peer, 0x000c, &payload).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_disconnect_state_machine_counts_only_unexpected_active_drops() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (peer, handle, actor, dir, active_links) = start_metrics_run("disconnect-metrics");
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        let remote = [8, 7, 6, 5, 4, 3];
+        let locally_disconnected = [8, 7, 6, 5, 4, 4];
+        let local_reason = [8, 7, 6, 5, 4, 5];
+        let inactive = [8, 7, 6, 5, 4, 6];
+
+        // Active link closed by peer with REMOTE reason: one unexpected drop.
+        let _remote_guard = active_links.insert(remote);
+        disconnect_event(&peer, remote, 0x03).await;
+
+        // Active link with local-intent marker (Command::Disconnect): not a drop.
+        let _local_guard = active_links.insert(locally_disconnected);
+        let handle_for_disconnect = handle.clone();
+        let disconnect_peer = socket::from_wire(locally_disconnected);
+        let disconnect = tokio::spawn(async move { handle_for_disconnect.disconnect(disconnect_peer).await });
+        expect_command(&peer, MgmtOp::Disconnect, &addr_payload(locally_disconnected)).await;
+        complete(&peer, MgmtOp::Disconnect).await;
+        disconnect.await.unwrap().unwrap();
+        disconnect_event(&peer, locally_disconnected, 0x03).await;
+
+        // Active link with LOCAL_HOST reason: not a drop.
+        let _local_reason_guard = active_links.insert(local_reason);
+        disconnect_event(&peer, local_reason, MGMT_DEV_DISCONN_LOCAL_HOST).await;
+
+        // SDP-only/inactive link teardown: not a drop.
+        disconnect_event(&peer, inactive, 0x03).await;
+
+        // Barrier ensures all preceding events were processed.
+        barrier_disconnect(&peer, &handle, inactive).await;
+
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.unexpected_drops, kernel_before.unexpected_drops + 1);
+        assert_eq!(kernel.pairing_attempts, kernel_before.pairing_attempts);
+        assert_eq!(kernel.pairing_failures, kernel_before.pairing_failures);
+        assert_eq!(kernel.pairing_latency_ms.count, kernel_before.pairing_latency_ms.count);
+        assert_eq!(kernel.connect_attempts, kernel_before.connect_attempts);
+        assert_eq!(kernel.reconnect_attempts, kernel_before.reconnect_attempts);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_pairing_failure_records_once_without_phantom_key_failures() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (peer, handle, actor, dir, _active_links) = start_metrics_run("pairing-metrics");
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let address = [8, 7, 6, 5, 4, 3];
+
+        // Closed-window confirmation and an unsolicited key with no pairing in
+        // progress must not create a 0 ms pairing failure.
+        barrier_closed_confirmation(&peer, address).await;
+        let mut unsolicited_key = [0u8; 26];
+        unsolicited_key[0] = 1;
+        unsolicited_key[1..7].copy_from_slice(&address);
+        unsolicited_key[8] = 8;
+        unsolicited_key[9..25].fill(0x42);
+        packet(&peer, 0x0009, &unsolicited_key).await;
+        let mut forget_payload = addr_payload(address).to_vec();
+        forget_payload.push(1);
+        expect_command(&peer, MgmtOp::UnpairDevice, &forget_payload).await;
+        complete(&peer, MgmtOp::UnpairDevice).await;
+        let barrier_peer = socket::from_wire([9, 9, 9, 9, 9, 9]);
+        let handle_barrier = handle.clone();
+        let barrier = tokio::spawn(async move { handle_barrier.disconnect(barrier_peer).await });
+        expect_command(&peer, MgmtOp::Disconnect, &addr_payload([9, 9, 9, 9, 9, 9])).await;
+        complete(&peer, MgmtOp::Disconnect).await;
+        barrier.await.unwrap().unwrap();
+        let after_refusals = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(after_refusals.pairing_attempts, kernel_before.pairing_attempts + 1);
+        assert_eq!(after_refusals.pairing_failures, kernel_before.pairing_failures + 1);
+        assert_eq!(after_refusals.pairing_latency_ms.count, kernel_before.pairing_latency_ms.count);
+
+        // Active attempted pairing rejected once; a late key for the same peer
+        // must not record a second failure.
+        handle.try_open_pairing().unwrap();
+        expect_command(&peer, MgmtOp::SetIoCapability, &[1]).await;
+        complete(&peer, MgmtOp::SetIoCapability).await;
+        expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
+        complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        let mut confirmation = addr_payload(address).to_vec();
+        confirmation.push(0);
+        confirmation.extend_from_slice(&123456u32.to_le_bytes());
+        packet(&peer, 0x000f, &confirmation).await;
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = handle.pending_pairing() {
+                    break request;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(handle.resolve_pairing(&request, false));
+        expect_command(&peer, MgmtOp::UserConfirmNegReply, &addr_payload(address)).await;
+        complete(&peer, MgmtOp::UserConfirmNegReply).await;
+
+        packet(&peer, 0x0009, &unsolicited_key).await;
+        expect_command(&peer, MgmtOp::UnpairDevice, &forget_payload).await;
+        complete(&peer, MgmtOp::UnpairDevice).await;
+        let handle_barrier = handle.clone();
+        let barrier = tokio::spawn(async move { handle_barrier.disconnect(barrier_peer).await });
+        expect_command(&peer, MgmtOp::Disconnect, &addr_payload([9, 9, 9, 9, 9, 9])).await;
+        complete(&peer, MgmtOp::Disconnect).await;
+        barrier.await.unwrap().unwrap();
+
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.pairing_attempts, kernel_before.pairing_attempts + 2);
+        assert_eq!(kernel.pairing_failures, kernel_before.pairing_failures + 2);
+        assert_eq!(kernel.pairing_successes, kernel_before.pairing_successes);
+        assert_eq!(kernel.pairing_latency_ms.count, kernel_before.pairing_latency_ms.count + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_session_end_removes_active_link_before_disconnect_event() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (peer, handle, actor, dir, active_links) = start_metrics_run("session-end");
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let remote = [8, 7, 6, 5, 4, 7];
+
+        // The connection owns the active-link guard; ending the iAP2 session
+        // before the ACL disconnects must remove the entry.
+        let guard = active_links.insert(remote);
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut conn = IapConnection::new(
+            false,
+            OwnedFd::from(socket),
+            socket::from_wire(remote),
+            MacAddr6::new(1, 2, 3, 4, 5, 6),
+        );
+        conn.set_link_guard(Box::new(guard));
+        drop(conn);
+        disconnect_event(&peer, remote, 0x03).await;
+
+        // Generation safety: dropping an old guard after a reconnect must not
+        // remove the new active link.
+        let reconnected = [8, 7, 6, 5, 4, 8];
+        let old_guard = active_links.insert(reconnected);
+        let new_guard = active_links.insert(reconnected);
+        drop(old_guard);
+        disconnect_event(&peer, reconnected, 0x03).await;
+
+        barrier_disconnect(&peer, &handle, [8, 7, 6, 5, 4, 9]).await;
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.unexpected_drops, kernel_before.unexpected_drops + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+        drop(new_guard);
+
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_refused_second_connection_preserves_live_active_link() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (peer, handle, actor, dir, active_links) = start_metrics_run("second-refused");
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let live_peer = [8, 7, 6, 5, 4, 10];
+
+        let live_guard = active_links.insert(live_peer);
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut refused = IapConnection::new(
+            false,
+            OwnedFd::from(socket),
+            socket::from_wire(live_peer),
+            MacAddr6::new(1, 2, 3, 4, 5, 6),
+        );
+        refused.set_link_guard(Box::new(active_links.insert(live_peer)));
+        drop(refused);
+
+        disconnect_event(&peer, live_peer, 0x03).await;
+        barrier_disconnect(&peer, &handle, [8, 7, 6, 5, 4, 11]).await;
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.unexpected_drops, kernel_before.unexpected_drops + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+        drop(live_guard);
+
         drop(handle);
         timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

@@ -6,6 +6,7 @@ use crate::{
         controller::ControllerHandle,
         mgmt::{self, Management},
     },
+    metrics::{BtMetricsSnapshot, backend_metrics},
 };
 use macaddr::MacAddr6;
 use serde::Serialize;
@@ -80,6 +81,9 @@ pub async fn kernel_address(adapter: &str) -> io::Result<MacAddr6> {
         .address)
 }
 
+/// Deliberately drop the link to `peer`. Local intent is marked so the BlueZ
+/// RFCOMM link monitor and kernel controller exclude this teardown from
+/// unexpected-drop counts.
 pub async fn disconnect_peer(adapter: &str, peer: MacAddr6) -> io::Result<()> {
     match configured_backend()? {
         BluetoothBackend::Bluez => BluezManager::new()
@@ -103,6 +107,29 @@ pub async fn paired_devices(adapter: &str) -> io::Result<Option<Vec<crate::Paire
     }
 }
 
+/// Read-only metrics snapshot for the configured backend.
+///
+/// Invalid `CATPLAY_BT_BACKEND` values fail closed for live operations; this
+/// query falls back to the BlueZ snapshot so diagnostics remain available.
+pub fn bt_metrics_snapshot() -> BtMetricsSnapshot {
+    let backend = configured_backend().unwrap_or(BluetoothBackend::Bluez);
+    backend_metrics(backend).snapshot()
+}
+
+/// Read-only metrics snapshot for one explicit backend.
+pub fn bt_metrics_snapshot_for(backend: BluetoothBackend) -> BtMetricsSnapshot {
+    backend_metrics(backend).snapshot()
+}
+
+/// Both backend snapshots in fixed `[Bluez, Kernel]` order for side-by-side
+/// diagnostics and WebUI comparison. Snapshots contain only numeric aggregates.
+pub fn bt_metrics_snapshots() -> [BtMetricsSnapshot; 2] {
+    [
+        bt_metrics_snapshot_for(BluetoothBackend::Bluez),
+        bt_metrics_snapshot_for(BluetoothBackend::Kernel),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +141,15 @@ mod tests {
         for value in ["", "auto", "Kernel", "kernel "] {
             assert!(parse_backend(Some(value)).is_err());
         }
+    }
+
+    #[test]
+    fn snapshot_helpers_cover_both_backends() {
+        let snapshots = bt_metrics_snapshots();
+        assert_eq!(snapshots[0].backend, BluetoothBackend::Bluez);
+        assert_eq!(snapshots[1].backend, BluetoothBackend::Kernel);
+        assert_eq!(bt_metrics_snapshot_for(BluetoothBackend::Bluez).backend, BluetoothBackend::Bluez);
+        assert_eq!(bt_metrics_snapshot_for(BluetoothBackend::Kernel).backend, BluetoothBackend::Kernel);
+        assert_eq!(bt_metrics_snapshot().backend, configured_backend().unwrap());
     }
 }

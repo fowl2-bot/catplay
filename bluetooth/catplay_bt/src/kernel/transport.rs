@@ -11,7 +11,7 @@ use macaddr::MacAddr6;
 use tokio::{io::unix::AsyncFd, sync::Semaphore, task::JoinSet, time::timeout};
 
 use super::{sdp, socket};
-use crate::{IAP_CHANNEL, IapConnection, get_rfcomm_peer_mac};
+use crate::{BluetoothBackend, IAP_CHANNEL, IapConnection, backend_metrics, get_rfcomm_peer_mac};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,11 +86,22 @@ impl Listener {
                     }
                 }
                 fd = socket::accept(&self.rfcomm) => {
-                    let fd = fd?;
-                    let Ok(peer) = get_rfcomm_peer_mac(fd.as_raw_fd()) else { continue; };
-                    if admitted(peer) {
-                        let _ = on_connection(IapConnection::new(false, fd, peer, self.local));
+                    let fd = match fd {
+                        Ok(fd) => fd,
+                        Err(error) => {
+                            backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(false);
+                            return Err(error);
+                        }
+                    };
+                    let Ok(peer) = get_rfcomm_peer_mac(fd.as_raw_fd()) else {
+                        backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(false);
+                        continue;
+                    };
+                    if admitted(peer) && on_connection(IapConnection::new(false, fd, peer, self.local)) {
+                        backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(true);
                     }
+                    // Refused admissions did not complete an iAP2 session and are
+                    // not counted as connect failures.
                 }
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
             }

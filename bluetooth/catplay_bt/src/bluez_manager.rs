@@ -12,12 +12,15 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    BluezIapConnectionHandler, BluezPinAgent, BluezPinAgentStore, IAP_CHANNEL, IAP_CLIENT_UUID, IAP_SERVER_UUID, IAP_V2_UUID,
-    IapConnection, IapProfile, PairingRequest, generate_iap2_sdp, register_iap_profile_interface, register_pin_agent_interface,
+    BluetoothBackend, BluezIapConnectionHandler, BluezPinAgent, BluezPinAgentStore, IAP_CHANNEL, IAP_CLIENT_UUID, IAP_SERVER_UUID,
+    IAP_V2_UUID, IapConnection, IapProfile, PairingRequest, generate_iap2_sdp,
+    iap2::{clear_local_disconnect, mark_local_disconnect, take_outbound_admission_refused},
+    metrics::ConnectAttemptGuard,
+    register_iap_profile_interface, register_pin_agent_interface,
 };
 
 pub type BluezValue = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
@@ -243,7 +246,8 @@ pub struct Iap2Pager {
 
 impl Iap2Pager {
     pub async fn connect(&self, adapter: &str, addr: &str, admit: impl FnOnce() -> bool) -> BluezResult<()> {
-        let pending = {
+        let started = Instant::now();
+        let (pending, attempt) = {
             let _dispatch = self.dispatch.lock().unwrap();
             if self.registered.load(Ordering::Acquire) != self.token || !admit() {
                 return Err(BluezError::Task("iAP2 registration revoked".into()));
@@ -256,10 +260,29 @@ impl Iap2Pager {
             let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn);
             // dbus::nonblock::Proxy::method_call dispatches synchronously
             // before returning its future. Serialize that with retirement.
-            proxy.method_call::<(), _, _, _>("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),))
+            crate::iap2::clear_outbound_admission_refused(addr);
+            let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, started, true);
+            let pending: dbus::nonblock::MethodReply<()> =
+                proxy.method_call("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),));
+            (pending, attempt)
         };
-        pending.await?;
-        Ok(())
+        let result = pending.await.map_err(BluezError::from);
+        finish_outbound_connect(attempt, addr, result)
+    }
+}
+
+fn finish_outbound_connect<T>(attempt: ConnectAttemptGuard, addr: &str, result: Result<T, BluezError>) -> Result<T, BluezError> {
+    match result {
+        Ok(value) => {
+            let _ = addr.parse::<MacAddr6>().ok().is_some_and(take_outbound_admission_refused);
+            attempt.finish(true);
+            Ok(value)
+        }
+        Err(err) => {
+            let admission_refused = addr.parse::<MacAddr6>().ok().is_some_and(take_outbound_admission_refused);
+            attempt.finish(admission_refused);
+            Err(err)
+        }
     }
 }
 
@@ -515,18 +538,17 @@ impl BluezManager {
 
     /// Pings device to connect to iAP2 profile (as an accessory pinging an iPhone)
     pub async fn iap2_connect(&self, adapter: &str, addr: &str) -> BluezResult<()> {
+        let started = Instant::now();
         let conn = Self::open_client_connection().await?;
 
         let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.replace(':', "_"));
         let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
-
+        crate::iap2::clear_outbound_admission_refused(addr);
+        let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, started, true);
         let connect_profile: Result<(), dbus::Error> = proxy
             .method_call("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),))
             .await;
-
-        connect_profile?;
-
-        Ok(())
+        finish_outbound_connect(attempt, addr, connect_profile.map_err(BluezError::from))
     }
 
     pub async fn register_pin_agent(&mut self) -> BluezResult<()> {
@@ -677,16 +699,26 @@ impl BluezManager {
     }
 
     pub async fn disconnect_peer(&self, adapter: &str, addr: MacAddr6) -> BluezResult<()> {
-        let conn = Self::open_client_connection().await?;
+        let marked = mark_local_disconnect(addr);
+        let result = async {
+            let conn = Self::open_client_connection().await?;
 
-        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.to_string().replace(':', "_"));
-        let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
+            let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.to_string().replace(':', "_"));
+            let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
 
-        let disconnect: Result<(), dbus::Error> = proxy
-            .method_call("org.bluez.Device1", "Disconnect", ())
-            .await;
+            let disconnect: Result<(), dbus::Error> = proxy
+                .method_call("org.bluez.Device1", "Disconnect", ())
+                .await;
 
-        already_disconnected_is_ok(disconnect)
+            already_disconnected_is_ok(disconnect)
+        }
+        .await;
+        if result.is_err() {
+            if let Some(id) = marked {
+                clear_local_disconnect(addr, id);
+            }
+        }
+        result
     }
 
     /// Removes a BlueZ device object and its stored bond state.
@@ -793,9 +825,11 @@ mod registration_recovery_tests {
 #[cfg(test)]
 mod pager_fence_tests {
     use super::*;
+    use crate::backend_metrics;
 
     #[tokio::test]
     async fn stale_pager_and_unready_car_reject_before_bus_dispatch() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let registered = Arc::new(AtomicU32::new(2));
         let pager = Iap2Pager {
             conn: Weak::new(),
@@ -819,5 +853,74 @@ mod pager_fence_tests {
             .await
             .unwrap_err();
         assert!(no_owner.to_string().contains("owner closed"));
+    }
+
+    #[tokio::test]
+    async fn pager_admission_refusal_is_not_counted_as_connect_failure() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let pager = Iap2Pager {
+            conn: Weak::new(),
+            registered: Arc::new(AtomicU32::new(0)),
+            token: 1,
+            dispatch: Arc::new(Mutex::new(())),
+        };
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        let err = pager
+            .connect("hci0", "00:01:02:03:04:05", || true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("registration revoked"));
+
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+        assert_eq!(backend_metrics(BluetoothBackend::Kernel).snapshot(), kernel_before);
+    }
+
+    #[test]
+    fn refused_outbound_admission_records_success_not_failure() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let profile = crate::iap2::IapProfile::new(true, "/org/bluez/iap_client", Arc::new(|_| false), || {});
+        let peer = MacAddr6::new(3, 0, 0, 0, 1, 1);
+        let addr = peer.to_string();
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, Instant::now(), true);
+
+        profile.record_connection_outcome(peer, false);
+        let refused = finish_outbound_connect(attempt, &addr, Err::<(), _>(BluezError::Task("connection refused".into())));
+        assert!(refused.is_err());
+
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        assert_eq!(bluez.connect_attempts, bluez_before.connect_attempts + 1);
+        assert_eq!(bluez.connect_successes, bluez_before.connect_successes + 1);
+        assert_eq!(bluez.connect_failures, bluez_before.connect_failures);
+        assert_eq!(bluez.connect_latency_ms.count, bluez_before.connect_latency_ms.count + 1);
+        assert_eq!(bluez.reconnect_attempts, bluez_before.reconnect_attempts + 1);
+        assert_eq!(bluez.reconnect_successes, bluez_before.reconnect_successes + 1);
+        assert_eq!(bluez.reconnect_failures, bluez_before.reconnect_failures);
+        assert_eq!(backend_metrics(BluetoothBackend::Kernel).snapshot(), kernel_before);
+    }
+
+    #[test]
+    fn accepted_outbound_connect_records_once() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let profile = crate::iap2::IapProfile::new(true, "/org/bluez/iap_client", Arc::new(|_| true), || {});
+        let peer = MacAddr6::new(3, 0, 0, 0, 1, 2);
+        let addr = peer.to_string();
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, Instant::now(), true);
+
+        profile.record_connection_outcome(peer, true);
+        finish_outbound_connect(attempt, &addr, Ok(())).unwrap();
+
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        assert_eq!(bluez.connect_attempts, bluez_before.connect_attempts + 1);
+        assert_eq!(bluez.connect_successes, bluez_before.connect_successes + 1);
+        assert_eq!(bluez.connect_failures, bluez_before.connect_failures);
+        assert_eq!(bluez.connect_latency_ms.count, bluez_before.connect_latency_ms.count + 1);
+        assert_eq!(bluez.reconnect_successes, bluez_before.reconnect_successes + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Kernel).snapshot(), kernel_before);
     }
 }
