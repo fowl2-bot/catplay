@@ -12,7 +12,7 @@ use catplay_carplay::{
     },
     common::AirPlayBonjourEntry,
     ctrl::CarPlayCtrlServer,
-    msg::ControllerFeature,
+    msg::{experimental_features_enabled, offered_controller_features},
 };
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_usb::GadgetResult;
@@ -91,7 +91,7 @@ impl CarPlayUsbClientGadget {
             homekit: self.homekit.clone(),
             peer_ip,
             // Features that can be proxied to an iPhone (only enabled towards the iPhone if also enabled by the car).
-            controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
+            controller_features: offered_controller_features(experimental_features_enabled()),
             remote_homekit_id: invite.data.pi,
         };
 

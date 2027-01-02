@@ -4,7 +4,8 @@ use crate::{
     common::{AirPlayFeature, AirPlayStatus},
     modes::ChangeModes,
     msg::{
-        AudioFormat, AudioType, CommandUpdateViewArea, DisplayFeature, ExtendedFeature, LimitedUIElement, PrimaryInputDevice, StreamType,
+        AudioFormat, AudioType, CommandUpdateViewArea, ControllerFeature, DisplayFeature, ExtendedFeature, LimitedUIElement,
+        PrimaryInputDevice, StreamType,
     },
     video::VideoViewRect,
 };
@@ -93,6 +94,36 @@ plist_struct! {
         pub height_pixels: u32,
         pub width_pixels: u32,
         pub prerendered: FlexBool
+    }
+}
+
+impl InfoMessageResponse {
+    /// Whether this `/info` snapshot carries the structures required to safely
+    /// declare an experimental controller feature towards the iPhone.
+    ///
+    /// Fails closed: a feature whose required structure is absent (or whose
+    /// structures violate an iPhone validator rule) must not be enabled just
+    /// because the car echoed its token.
+    pub fn supports_experimental_feature(&self, feature: ControllerFeature) -> bool {
+        match feature {
+            // Token-only capability; no `/info` structure is required.
+            ControllerFeature::H264Level51 => true,
+            // The phone requires `hevcInfo` when `hevc` is negotiated.
+            ControllerFeature::Hevc => self.hevc_info.is_some(),
+            // The phone validator requires at least one display carrying
+            // `cornerMasks`, and rejects `cornerMasks` together with a
+            // `safeArea` in the same display's view areas.
+            ControllerFeature::CornerMasks => self.displays.iter().any(|display| {
+                display.corner_masks.as_ref().is_some_and(|value| value.to_bool())
+                    && !display
+                        .view_areas
+                        .iter()
+                        .flatten()
+                        .any(|area| area.safe_area.is_some())
+            }),
+            // Deferred features are never eligible to be enabled here.
+            _ => false,
+        }
     }
 }
 

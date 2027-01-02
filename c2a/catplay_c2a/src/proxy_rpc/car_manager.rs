@@ -8,7 +8,10 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandHidSendReport, CommandRequestUI, CommandType, ControllerFeature, InfoMessageResponse, OemIcon, negotiate_proxied_features},
+    msg::{
+        Command, CommandHidSendReport, CommandRequestUI, CommandType, ControllerFeature, HevcInfo, InfoMessageResponse, OemIcon,
+        experimental_features_enabled, negotiate_proxied_features_with,
+    },
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -1363,7 +1366,9 @@ impl CarManager {
 
     pub fn on_negotiate_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {
         let car_features = self.car_state.enabled_features();
-        let mut enabled = negotiate_proxied_features(offered, car_features);
+        let experimental = experimental_features_enabled();
+        let car_info = self.car_state.info_cached();
+        let mut enabled = negotiate_bridge_features(offered, car_features, car_info, experimental);
         self.video_profile.restrict_features(&mut enabled);
         // Phase 1 (#629): do not echo the viewAreas feature bit unless the dual gate is enabled.
         // Default off: nothing is advertised unless explicitly opted in.
@@ -1371,7 +1376,9 @@ impl CarManager {
             enabled.retain(|f| *f != ControllerFeature::ViewAreas);
         }
 
-        info!("Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, enabled: {enabled:?}");
+        info!(
+            "Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, experimental: {experimental}, enabled: {enabled:?}"
+        );
         self.iphone_features = enabled.clone();
         if let Some(status) = self.status.as_ref() {
             status.alternate_supported(enabled.contains(&ControllerFeature::AltScreen));
@@ -1440,6 +1447,7 @@ impl CarManager {
             }
 
             let oem_icon_visible = other.oem_icon_visible.to_bool();
+            let hevc_info = proxied_hevc_info(&self.iphone_features, &other, info_clone.hevc_info.clone());
             let mut merged = InfoMessageResponse {
                 hid_devices: other.hid_devices,
                 hid_languages: other.hid_languages,
@@ -1459,6 +1467,7 @@ impl CarManager {
 
                 audio_latencies: other.audio_latencies,
                 features: other.features,
+                hevc_info,
 
                 ..info_clone
             };
@@ -1822,6 +1831,45 @@ impl CarManager {
     }
 }
 
+/// Negotiates bridge features from the phone offer, car enabled list and car
+/// `/info` readiness, preserving allowlist order. Default off keeps the exact
+/// pre-experimental `[AltScreen, ViewAreas]` behavior.
+fn negotiate_bridge_features(
+    offered: &[ControllerFeature],
+    car_features: &[ControllerFeature],
+    car_info: &InfoMessageResponse,
+    experimental: bool,
+) -> Vec<ControllerFeature> {
+    let mut enabled = negotiate_proxied_features_with(offered, car_features, experimental);
+    if experimental {
+        let before = enabled.len();
+        enabled.retain(|feature| {
+            !feature.is_experimental_proxied() || car_info.supports_experimental_feature(*feature)
+        });
+        if enabled.len() != before {
+            info!(
+                "Experimental features withheld because car /info lacks required structures: offered={offered:?} car_enabled={car_features:?} enabled={enabled:?}"
+            );
+        }
+    }
+    enabled
+}
+
+/// Forwards `hevcInfo` only while `Hevc` is actually negotiated towards the
+/// phone. Presence without the feature (or feature without the key) fails the
+/// iPhone `/info` validator.
+fn proxied_hevc_info(
+    enabled_features: &[ControllerFeature],
+    car_info: &InfoMessageResponse,
+    fallback: Option<HevcInfo>,
+) -> Option<HevcInfo> {
+    if enabled_features.contains(&ControllerFeature::Hevc) {
+        car_info.hevc_info.clone()
+    } else {
+        fallback
+    }
+}
+
 /// Keeps only the main display while preserving the car's complete HID list.
 fn restrict_to_main_display(info: &mut InfoMessageResponse) {
     info.displays.truncate(1);
@@ -1906,6 +1954,104 @@ mod tests {
 
         assert_eq!(info.displays, vec![display(MAIN_UUID)]);
         assert_eq!(info.hid_devices, vec![main_hid, synthetic_hid]);
+    }
+
+    #[test]
+    fn experimental_negotiation_is_default_off_and_fails_closed_without_info_structures() {
+        let offered = ControllerFeature::ALL;
+        let car_features = ControllerFeature::ALL;
+
+        assert_eq!(
+            negotiate_bridge_features(&offered, &car_features, &InfoMessageResponse::default(), false),
+            vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas]
+        );
+        // H264Level51 is token-only, so it is the only experimental feature
+        // eligible when the car /info has no HEVC/corner-mask structures.
+        assert_eq!(
+            negotiate_bridge_features(&offered, &car_features, &InfoMessageResponse::default(), true),
+            vec![
+                ControllerFeature::AltScreen,
+                ControllerFeature::ViewAreas,
+                ControllerFeature::H264Level51,
+            ]
+        );
+    }
+
+    #[test]
+    fn experimental_negotiation_requires_both_sides_and_ready_car_info() {
+        let mut car_info = InfoMessageResponse {
+            hevc_info: Some(Default::default()),
+            displays: vec![Display {
+                corner_masks: Some(true.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let offered = [
+            ControllerFeature::AltScreen,
+            ControllerFeature::H264Level51,
+            ControllerFeature::Hevc,
+            ControllerFeature::CornerMasks,
+            ControllerFeature::VideoPlayback,
+            ControllerFeature::MainBuffered,
+        ];
+        let car_features = [
+            ControllerFeature::AltScreen,
+            ControllerFeature::H264Level51,
+            ControllerFeature::Hevc,
+            ControllerFeature::CornerMasks,
+            ControllerFeature::VideoPlayback,
+            ControllerFeature::MainBuffered,
+        ];
+        let expected = vec![
+            ControllerFeature::AltScreen,
+            ControllerFeature::H264Level51,
+            ControllerFeature::Hevc,
+            ControllerFeature::CornerMasks,
+        ];
+        assert_eq!(negotiate_bridge_features(&offered, &car_features, &car_info, true), expected);
+        // Same intersection when the phone did not offer one side.
+        assert_eq!(
+            negotiate_bridge_features(&[ControllerFeature::Hevc], &car_features, &car_info, true),
+            vec![ControllerFeature::Hevc]
+        );
+        assert_eq!(
+            negotiate_bridge_features(&offered, &[ControllerFeature::Hevc], &car_info, true),
+            vec![ControllerFeature::Hevc]
+        );
+        // Missing hevcInfo/display cornerMasks drops those features even if
+        // both peers echoed their tokens.
+        car_info.hevc_info = None;
+        car_info.displays.clear();
+        assert_eq!(
+            negotiate_bridge_features(&offered, &car_features, &car_info, true),
+            vec![ControllerFeature::AltScreen, ControllerFeature::H264Level51]
+        );
+    }
+
+    #[test]
+    fn hevc_info_is_forwarded_only_while_hevc_is_enabled() {
+        let car_info = InfoMessageResponse {
+            hevc_info: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proxied_hevc_info(&[ControllerFeature::AltScreen], &car_info, None),
+            None
+        );
+        assert_eq!(
+            proxied_hevc_info(&[ControllerFeature::AltScreen, ControllerFeature::Hevc], &car_info, None),
+            Some(Default::default())
+        );
+        assert_eq!(
+            proxied_hevc_info(
+                &[ControllerFeature::Hevc],
+                &InfoMessageResponse::default(),
+                Some(Default::default())
+            ),
+            None,
+            "missing car hevcInfo must not fabricate the key"
+        );
     }
 }
 
