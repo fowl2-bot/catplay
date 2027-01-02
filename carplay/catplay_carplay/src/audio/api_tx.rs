@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,7 +54,7 @@ pub(crate) struct RecorderSnapshot {
 pub struct AudioRecorderControl {
     state: Arc<Mutex<RecorderState>>,
     failed: Arc<AtomicBool>,
-    trimmed_samples: Arc<AtomicU64>,
+    trimmed_samples: Arc<Mutex<u64>>,
     pub(crate) notify: Notify,
 }
 
@@ -180,11 +183,12 @@ impl AudioRecorderControl {
     /// Interleaved samples dropped by the backlog trim. Counted separately
     /// from ring overflow, gap skips and pause/stop discards.
     pub fn trimmed_samples(&self) -> u64 {
-        self.trimmed_samples.load(Ordering::Relaxed)
+        *self.trimmed_samples.lock().unwrap()
     }
 
     pub(crate) fn add_trimmed_samples(&self, samples: usize) {
-        self.trimmed_samples.fetch_add(samples as u64, Ordering::Relaxed);
+        let mut trimmed = self.trimmed_samples.lock().unwrap();
+        *trimmed = trimmed.wrapping_add(samples as u64);
     }
 
     pub fn discard_queued_on_pause(&self) -> bool {
@@ -254,3 +258,48 @@ pub trait AudioRecorder: Send + 'static {
 }
 
 pub type AudioRecorderBox<S> = Box<dyn AudioRecorder<Sample = S>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_samples_accumulates_and_wraps_like_atomic_fetch_add() {
+        let control = AudioRecorderControl::default();
+        assert_eq!(control.trimmed_samples(), 0);
+        control.add_trimmed_samples(7);
+        control.add_trimmed_samples(5);
+        assert_eq!(control.trimmed_samples(), 12);
+
+        // Clones share the same counter.
+        let clone = control.clone();
+        clone.add_trimmed_samples(3);
+        assert_eq!(control.trimmed_samples(), 15);
+
+        // Preserve AtomicU64::fetch_add wrapping semantics at u64::MAX.
+        *control.trimmed_samples.lock().unwrap() = u64::MAX - 1;
+        control.add_trimmed_samples(4);
+        assert_eq!(control.trimmed_samples(), 2);
+    }
+
+    #[test]
+    fn trimmed_samples_is_safe_under_concurrent_updates() {
+        let control = AudioRecorderControl::default();
+        let threads = 4;
+        let per_thread = 1000;
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let control = control.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..per_thread {
+                        control.add_trimmed_samples(1);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(control.trimmed_samples(), (threads * per_thread) as u64);
+    }
+}
