@@ -117,8 +117,8 @@ impl ActiveLinks {
     }
 }
 
-/// Lock-free view of the durable bond keys for read-only callers. The
-/// controller updates it only after the exclusive store write succeeds.
+/// Shared read-only view of the durable bond keys. The controller updates it
+/// after the exclusive store write succeeds; readers never touch the store.
 #[derive(Clone)]
 struct BondSnapshot(Arc<RwLock<BTreeSet<[u8; 6]>>>);
 
@@ -189,6 +189,7 @@ impl LocalDisconnects {
 enum Command {
     OpenPairing(Instant, PairingMode, Option<Reply>),
     Disconnect(MacAddr6, Reply),
+    Forget(MacAddr6, Reply),
     Invite(MacAddr6, Admission, Reply),
 }
 
@@ -282,6 +283,9 @@ impl ControllerHandle {
     }
     pub async fn disconnect(&self, peer: MacAddr6) -> io::Result<()> {
         self.command(|reply| Command::Disconnect(peer, reply)).await
+    }
+    pub async fn forget(&self, peer: MacAddr6) -> io::Result<()> {
+        self.command(|reply| Command::Forget(peer, reply)).await
     }
     pub async fn invite(&self, peer: MacAddr6) -> io::Result<()> {
         self.invite_admitted(peer, Arc::new(|| true)).await
@@ -564,11 +568,14 @@ async fn forget(
     mode: PairingMode,
     local_disconnects: &mut LocalDisconnects,
 ) -> io::Result<()> {
-    trusted.write().unwrap().remove(&address);
-    if keys.remove(&address).is_some() {
-        store.write(mode.bond_mode(), keys)?;
+    if keys.contains_key(&address) {
+        let mut next = keys.clone();
+        next.remove(&address);
+        store.write(mode.bond_mode(), &next)?;
+        *keys = next;
         bonds.remove(address);
     }
+    trusted.write().unwrap().remove(&address);
     let mut payload = addr_payload(address).to_vec();
     payload.push(1); // disconnect
     local_disconnects.mark(address);
@@ -701,6 +708,21 @@ async fn run(
                     if result.is_err() {
                         local_disconnects.clear(address);
                     }
+                    let _ = reply.send(result);
+                }
+                Some(Command::Forget(peer, reply)) => {
+                    let address = socket::to_wire(peer);
+                    let result = forget(
+                        mgmt,
+                        store,
+                        &bonds,
+                        &mut keys,
+                        &trusted,
+                        address,
+                        mode,
+                        &mut local_disconnects,
+                    )
+                    .await;
                     let _ = reply.send(result);
                 }
                 Some(Command::Invite(peer, admission, mut reply)) => {
@@ -1974,6 +1996,179 @@ mod tests {
         assert!(handle.paired_devices().is_empty());
         assert!(Store::open(&dir, MacAddr6::new(1, 2, 3, 4, 5, 6)).is_err());
 
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        let store = Store::open(&dir, mac).unwrap();
+        assert!(store.read(BondMode::NumericComparison).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn bond_key(address: [u8; 6]) -> bonds::Key {
+        let mut key_bytes = [0u8; 25];
+        key_bytes[..6].copy_from_slice(&address);
+        key_bytes[6] = 0;
+        key_bytes[7] = 8;
+        key_bytes[8..24].fill(0x42);
+        bonds::Key::parse(&key_bytes, BondMode::NumericComparison).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn forget_removes_bond_from_non_empty_snapshot() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let adapter = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, adapter).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let mut run_keys = keys.clone();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let mut local_disconnects = LocalDisconnects::new();
+        let mut expected = addr_payload(address).to_vec();
+        expected.push(1);
+
+        let (result, ()) = tokio::join!(
+            forget(
+                &mut mgmt,
+                &store,
+                &bonds,
+                &mut run_keys,
+                &trusted,
+                address,
+                PairingMode::NumericComparison,
+                &mut local_disconnects,
+            ),
+            async {
+                expect_command(&peer, MgmtOp::UnpairDevice, &expected).await;
+                complete(&peer, MgmtOp::UnpairDevice).await;
+            }
+        );
+        result.unwrap();
+        assert!(bonds.list(&ActiveLinks::new()).is_empty());
+        assert!(run_keys.is_empty());
+        assert!(!trusted.read().unwrap().contains(&address));
+        assert!(store.read(BondMode::NumericComparison).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_store_write_leaves_snapshot_unchanged() {
+        let (local, _remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let adapter = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, adapter).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let mut run_keys = keys.clone();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let mut local_disconnects = LocalDisconnects::new();
+
+        // A directory at the temporary store path makes the atomic write fail
+        // before any bond is removed from memory.
+        std::fs::create_dir(dir.join("010203040506.keys.tmp")).unwrap();
+        let result = forget(
+            &mut mgmt,
+            &store,
+            &bonds,
+            &mut run_keys,
+            &trusted,
+            address,
+            PairingMode::NumericComparison,
+            &mut local_disconnects,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(bonds.list(&ActiveLinks::new()).len(), 1);
+        assert!(run_keys.contains_key(&address));
+        assert!(trusted.read().unwrap().contains(&address));
+        assert!(store.read(BondMode::NumericComparison).unwrap().contains_key(&address));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_forget_command_removes_bond_and_unpairs() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, mac).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let links = ActiveLinks::new();
+        let pairing = PairingStore::default();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let window = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: mac,
+            window: window.clone(),
+            mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: links.clone(),
+        };
+        let actor = tokio::spawn(async move {
+            run(
+                &mut mgmt,
+                &store,
+                bonds,
+                keys,
+                trusted,
+                pairing,
+                "hci1",
+                mac,
+                false,
+                PairingMode::NumericComparison,
+                Arc::new(|_| panic!("no radio transport expected")),
+                rx,
+                window,
+                links,
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(handle.paired_devices().len(), 1);
+        let mut expected = addr_payload(address).to_vec();
+        expected.push(1);
+        let forgetter = handle.clone();
+        let target = socket::from_wire(address);
+        let (result, ()) = tokio::join!(
+            forgetter.forget(target),
+            async {
+                expect_command(&peer, MgmtOp::UnpairDevice, &expected).await;
+                complete(&peer, MgmtOp::UnpairDevice).await;
+            }
+        );
+        result.unwrap();
+        assert!(handle.paired_devices().is_empty());
+
+        drop(forgetter);
         drop(handle);
         timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
         let store = Store::open(&dir, mac).unwrap();

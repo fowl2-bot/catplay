@@ -591,7 +591,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         self.user_disconnected
     }
 
-    /// Whether the Bluetooth manager exists, so that a forget can reach BlueZ.
+    /// Whether the Bluetooth manager exists, so that a forget can reach the
+    /// active Bluetooth backend.
     pub fn is_bluetooth_started(&self) -> bool {
         self.bluetooth.is_some()
     }
@@ -627,26 +628,28 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
     }
 
-    /// Linux only. Removes one phone from the priority list, the reconnect caches
-    /// and BlueZ. No re-pair window is opened. If it is the active phone, it is
-    /// disconnected first and connections stay held as for `disconnect_phone`.
+    /// Linux only. Removes one phone from its Bluetooth backend, then the
+    /// priority list and reconnect caches. Local records are only removed after
+    /// the backend forget succeeds. No re-pair window is opened. If it is the
+    /// active phone, it is disconnected first and connections stay held as for
+    /// `disconnect_phone`.
     #[cfg(target_os = "linux")]
     pub async fn forget_phone(&mut self, peer: MacAddr6) -> Result<(), CarPlayWirelessGadgetError> {
-        let mut first_error = None;
         if self.get_bt_last_connect().or(self.last_bt_peer) == Some(peer)
             && let Err(err) = self.disconnect_phone().await
         {
             // Bond removal below also drops the link.
             warn!("Failed to disconnect iPhone peer {peer}: {err}");
         }
+        if let Some(bt) = self.bluetooth.as_ref()
+            && let Err(err) = bt.forget_device(peer).await
+        {
+            return Err(LocalError::Bluetooth(ArcBox::new(err)));
+        }
         self.last_bt_peer_task.take();
+        let mut first_error = None;
         if let Err(err) = self.drop_remembered_peer(peer) {
             first_error = Some(err);
-        }
-        if let Some(bt) = self.bluetooth.as_ref()
-            && let Err(err) = bt.remove_bluez_device(peer).await
-        {
-            first_error.get_or_insert(LocalError::Bluetooth(ArcBox::new(err)));
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -1540,6 +1543,7 @@ mod phone_selection_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod forget_peer_records_tests {
     use super::*;
+    use catplay_util::EventReconciler;
 
     #[test]
     fn both_records_are_removed_independently() {
@@ -1574,6 +1578,53 @@ mod forget_peer_records_tests {
         ));
         assert!(!cache.exists());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct NullSink;
+    impl AsyncShutdown for NullSink {}
+    impl EventSleeper for NullSink {}
+    impl EventReconciler for NullSink { type Error = catplay_carplay::rtsp_frame::RtspError; }
+    #[async_trait::async_trait]
+    impl AirPlayReceiverSink for NullSink {}
+
+    #[tokio::test]
+    async fn failed_forget_preserves_local_peer_records() {
+        let peer = MacAddr6::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let other = MacAddr6::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x66);
+        let dir = std::env::temp_dir().join(format!("catplay-forget-preserve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("last_connect");
+        fs::write(&cache, format!("{peer}\n")).unwrap();
+
+        let mut rx = CarPlayWirelessGadget::<NullSink>::new(
+            catplay_hap::HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            "test",
+            "hci-test",
+            "iface-test",
+            "ssid",
+            None,
+            false,
+            None,
+            Some(cache.to_str().unwrap()),
+            || NullSink,
+        );
+        let gadget = rx.child_mut();
+        // A manager exists, but its backend is not active, so forget fails.
+        let route = catplay_iap2_bt::BluetoothPeerRoute::new(other, catplay_iap2_client::CsmSessionCallbacks::noop);
+        gadget.bluetooth = Some(BluetoothManager::new_routed(false, "hci-test", vec![route]).unwrap());
+        gadget.selection = Some(PhoneSelection { peer, before: None });
+        gadget.recorded_peer = Some(peer);
+        gadget.last_bt_peer = Some(other);
+
+        assert!(gadget.forget_phone(peer).await.is_err());
+        assert_eq!(gadget.selection.as_ref().map(|selection| selection.peer), Some(peer));
+        assert_eq!(gadget.recorded_peer, Some(peer));
+        assert_eq!(gadget.last_bt_peer, Some(other));
+        assert_eq!(fs::read_to_string(&cache).unwrap(), format!("{peer}\n"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

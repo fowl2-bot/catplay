@@ -94,9 +94,6 @@ pub async fn disconnect_peer(adapter: &str, peer: MacAddr6) -> io::Result<()> {
     }
 }
 
-/// Paired devices with names and link state. The kernel backend answers
-/// read-only from the running controller's in-memory bond snapshot rather
-/// than opening the flock-exclusive bond store.
 pub(crate) async fn paired_devices_with_backend(
     backend: BluetoothBackend,
     adapter: &str,
@@ -111,6 +108,9 @@ pub(crate) async fn paired_devices_with_backend(
     }
 }
 
+/// Paired devices with names and link state. The kernel backend answers
+/// read-only from the running controller's in-memory bond snapshot rather
+/// than opening the flock-exclusive bond store.
 pub async fn paired_devices(adapter: &str) -> io::Result<Option<Vec<crate::PairedDevice>>> {
     paired_devices_with_backend(configured_backend()?, adapter).await
 }

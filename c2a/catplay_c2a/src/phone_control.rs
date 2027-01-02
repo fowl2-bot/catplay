@@ -58,7 +58,7 @@ enum Found {
 }
 
 /// The newest bond listing. Lookups run as their own task with a timeout, so a
-/// slow or hung BlueZ never stalls the caller; the caller only reads the cache.
+/// slow or hung bond lookup never stalls the caller; the caller only reads the cache.
 struct BondCache {
     lookup: BondLookup,
     timeout: Duration,
@@ -175,7 +175,7 @@ pub(crate) struct PhoneControlRunner {
     /// The confirmed active phone of the last published list. Disconnects and
     /// switches act on this phone only.
     active_peer: Option<MacAddr6>,
-    /// Tests stand in for BlueZ: `Some(list)` is what it reports.
+    /// Tests stand in for the bond lookup: `Some(list)` is what it reports.
     #[cfg(test)]
     bonded: Option<Option<Vec<catplay_bt::PairedDevice>>>,
     /// Tests stand in for the receiver's projection check.
@@ -193,7 +193,7 @@ pub(crate) struct PhoneControlRunner {
     disconnected: Vec<Option<MacAddr6>>,
 }
 
-/// One bonded phone as BlueZ reports it. Never printed.
+/// One bonded phone as the Bluetooth backend reports it. Never printed.
 #[derive(Clone)]
 struct Bonded {
     addr: MacAddr6,
@@ -449,7 +449,7 @@ impl PhoneControlRunner {
     ) -> Result<(), PhoneControlError> {
         #[cfg(test)]
         let peer = {
-            // No Bluetooth in tests: record the target instead of calling BlueZ.
+            // No Bluetooth in tests: record the target instead of calling the backend.
             self.disconnected.push(peer);
             let _ = peer;
             None
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(f.selected(), Some(mac(3)));
         assert_eq!(f.bytes(), before);
         assert_eq!(f.snapshot().list.switching, Some(PhoneId(mac(3))));
-        // BlueZ reports 3 connected, but no session of its own yet.
+        // The bond list reports 3 connected, but no session of its own yet.
         f.devices(vec![bonded(1, false), bonded(2, false), bonded(3, true)]);
         f.tick().await;
         assert!(f.runner.switch.is_some());
