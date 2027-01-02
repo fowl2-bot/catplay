@@ -340,3 +340,16 @@ test('panel script uses fixed endpoint and safe DOM without storage or logging',
   assert.match(source, /credentials: 'same-origin'/);
   assert.doesNotMatch(source, /innerHTML|\beval\s*\(|\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b|document\.cookie|\bconsole\s*\.|method:\s*'PUT'|method:\s*'POST'/);
 });
+
+test('re-rendering keeps an opened capture section open and starts collapsed', () => {
+  const doc = document();
+  const area = doc.getElementById('unknownProtocol');
+  unknownProtocol.render(withCapture(), doc);
+  const [first] = findTag(area, 'details');
+  assert.equal(first.open, false);
+  first.open = true;
+  unknownProtocol.render(withCapture(), doc);
+  const [second] = findTag(area, 'details');
+  assert.notEqual(second, first);
+  assert.equal(second.open, true);
+});

@@ -186,6 +186,8 @@
   }
   function render(d, doc) {
     const area = doc.getElementById('unknownProtocol');
+    // Polling rebuilds the panel; keep an opened capture section open.
+    const captureOpen = Array.from(area.children || []).some((child) => child.open === true);
     area.replaceChildren();
     const meta = doc.createElement('p');
     meta.className = 'micro';
@@ -199,7 +201,11 @@
       empty.textContent = 'No unknown-protocol observations.';
       area.append(empty);
     }
-    if (Object.hasOwn(d, 'capture')) area.append(renderCapture(doc, d.capture));
+    if (Object.hasOwn(d, 'capture')) {
+      const details = renderCapture(doc, d.capture);
+      details.open = captureOpen;
+      area.append(details);
+    }
   }
   function init(doc, transport = root.fetch, clocks = root) {
     const area = doc.getElementById('unknownProtocol');
