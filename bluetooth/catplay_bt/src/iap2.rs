@@ -113,6 +113,12 @@ pub(crate) fn take_outbound_admission_refused(peer: MacAddr6) -> bool {
     refusals.remove(&peer).is_some_and(|deadline| now <= deadline)
 }
 
+pub(crate) fn clear_outbound_admission_refused(addr: &str) {
+    if let Ok(peer) = addr.parse::<MacAddr6>() {
+        let _ = take_outbound_admission_refused(peer);
+    }
+}
+
 fn duplicate_fd(fd: RawFd) -> Option<OwnedFd> {
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) })

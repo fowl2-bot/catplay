@@ -260,6 +260,7 @@ impl Iap2Pager {
             let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn);
             // dbus::nonblock::Proxy::method_call dispatches synchronously
             // before returning its future. Serialize that with retirement.
+            crate::iap2::clear_outbound_admission_refused(addr);
             let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, started, true);
             let pending: dbus::nonblock::MethodReply<()> =
                 proxy.method_call("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),));
@@ -542,6 +543,7 @@ impl BluezManager {
 
         let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.replace(':', "_"));
         let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
+        crate::iap2::clear_outbound_admission_refused(addr);
         let attempt = ConnectAttemptGuard::new(BluetoothBackend::Bluez, started, true);
         let connect_profile: Result<(), dbus::Error> = proxy
             .method_call("org.bluez.Device1", "ConnectProfile", (IAP_CLIENT_UUID.to_string(),))

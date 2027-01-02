@@ -42,7 +42,7 @@ struct ActiveLinks(Arc<Mutex<ActiveLinkSet>>);
 
 struct ActiveLinkSet {
     next_id: u64,
-    tokens: BTreeMap<[u8; 6], u64>,
+    tokens: BTreeMap<[u8; 6], BTreeSet<u64>>,
 }
 
 impl ActiveLinkSet {
@@ -55,16 +55,20 @@ impl ActiveLinkSet {
 
     fn insert(&mut self, peer: [u8; 6]) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
-        self.tokens.insert(peer, self.next_id);
+        self.tokens.entry(peer).or_default().insert(self.next_id);
         self.next_id
     }
 
     fn remove(&mut self, peer: [u8; 6]) -> bool {
-        self.tokens.remove(&peer).is_some()
+        self.tokens.remove(&peer).is_some_and(|tokens| !tokens.is_empty())
     }
 
     fn remove_token(&mut self, peer: [u8; 6], token: u64) {
-        if self.tokens.get(&peer) == Some(&token) {
+        let Some(tokens) = self.tokens.get_mut(&peer) else {
+            return;
+        };
+        tokens.remove(&token);
+        if tokens.is_empty() {
             self.tokens.remove(&peer);
         }
     }
@@ -1712,6 +1716,37 @@ mod tests {
         assert_eq!(kernel.unexpected_drops, kernel_before.unexpected_drops + 1);
         assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
         drop(new_guard);
+
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_refused_second_connection_preserves_live_active_link() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (peer, handle, actor, dir, active_links) = start_metrics_run("second-refused");
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        let live_peer = [8, 7, 6, 5, 4, 10];
+
+        let live_guard = active_links.insert(live_peer);
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut refused = IapConnection::new(
+            false,
+            OwnedFd::from(socket),
+            socket::from_wire(live_peer),
+            MacAddr6::new(1, 2, 3, 4, 5, 6),
+        );
+        refused.set_link_guard(Box::new(active_links.insert(live_peer)));
+        drop(refused);
+
+        disconnect_event(&peer, live_peer, 0x03).await;
+        barrier_disconnect(&peer, &handle, [8, 7, 6, 5, 4, 11]).await;
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.unexpected_drops, kernel_before.unexpected_drops + 1);
+        assert_eq!(backend_metrics(BluetoothBackend::Bluez).snapshot(), bluez_before);
+        drop(live_guard);
 
         drop(handle);
         timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
