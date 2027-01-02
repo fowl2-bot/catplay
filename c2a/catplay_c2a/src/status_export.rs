@@ -13,10 +13,16 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use catplay_carplay::now_playing::MAX_JSON_BYTES;
+use catplay_bt::BtMetricsSnapshot;
+use catplay_carplay::{
+    now_playing::MAX_JSON_BYTES,
+    unknown_protocol::{self, UnknownProtocolCaptureSnapshot, UnknownProtocolEntry, UnknownProtocolSnapshot},
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
 
 use crate::now_playing_source::NowPlayingHub;
 use crate::status::{Freshness, StatusEncodeError, StatusReader};
@@ -27,10 +33,14 @@ pub const HEADUNIT_FILENAME: &str = "headunit-v1.json";
 pub const AUDIO_FILENAME: &str = "audio-v1.json";
 pub const AUDIO_PIPELINE_FILENAME: &str = "audio-pipeline-v1.json";
 pub const SYSTEM_FILENAME: &str = "system-v1.json";
+pub const BT_METRICS_FILENAME: &str = "bt-metrics-v1.json";
+pub const UNKNOWN_PROTOCOL_FILENAME: &str = "unknown-protocol-v1.json";
 /// Written only while `CATPLAY_NOW_PLAYING=1` supplies metadata. Holds private track text.
 pub const NOW_PLAYING_FILENAME: &str = "now-playing-v1.json";
 pub const MAX_AUDIO_BYTES: usize = 4096;
 pub const MAX_SYSTEM_BYTES: usize = 2048;
+pub const MAX_BT_METRICS_BYTES: usize = 4096;
+pub const MAX_UNKNOWN_PROTOCOL_BYTES: usize = 16 * 1024;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_HEADUNIT_BYTES: usize = 16 * 1024;
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(5);
@@ -324,6 +334,164 @@ impl SystemFileExporter {
     }
 }
 
+fn sampled_at() -> String {
+    DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Privacy-safe per-backend Bluetooth metrics snapshot. Only fixed backend
+/// discriminator strings and numeric counters/latencies are exported; no MAC
+/// addresses, device names, adapter paths or other identifiers.
+#[derive(Clone, Debug, Serialize)]
+pub struct BtMetricsV1 {
+    pub schema_version: u8,
+    pub sampled_at: String,
+    pub backends: [BtMetricsSnapshot; 2],
+}
+
+impl BtMetricsV1 {
+    pub fn collect() -> Self {
+        Self {
+            schema_version: 1,
+            sampled_at: sampled_at(),
+            backends: catplay_bt::bt_metrics_snapshots(),
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// Bounded unknown-protocol metadata snapshot with optional opt-in raw
+/// capture. The `capture` field is omitted entirely unless `collect` observes
+/// the explicit `CATPLAY_CAPTURE_UNKNOWNS=1` switch.
+#[derive(Clone, Debug, Serialize)]
+pub struct UnknownProtocolV1 {
+    pub schema_version: u8,
+    pub sampled_at: String,
+    pub entries: Vec<UnknownProtocolEntry>,
+    pub dropped_distinct: u64,
+    pub total_observations: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<UnknownProtocolCaptureSnapshot>,
+}
+
+impl UnknownProtocolV1 {
+    pub fn from_parts(snapshot: UnknownProtocolSnapshot, capture: Option<UnknownProtocolCaptureSnapshot>, sampled_at: String) -> Self {
+        Self {
+            schema_version: 1,
+            sampled_at,
+            entries: snapshot.entries,
+            dropped_distinct: snapshot.dropped_distinct,
+            total_observations: snapshot.total_observations,
+            capture,
+        }
+    }
+
+    pub fn collect() -> Self {
+        let snapshot = unknown_protocol::shared_snapshot();
+        let capture = unknown_protocol::capture_enabled_from_env().then(unknown_protocol::shared_capture_snapshot);
+        Self::from_parts(snapshot, capture, sampled_at())
+    }
+
+    /// Serialize within `limit` bytes. Metadata is already bounded by the
+    /// collector caps; if an opt-in capture snapshot would exceed the file
+    /// cap, drop trailing capture entries (marking capture as truncated), or
+    /// omit capture entirely if even an empty capture object does not fit.
+    pub fn to_bounded_json(&self, limit: usize) -> Result<Vec<u8>, StatusExportError> {
+        let encode = |doc: &Self| serde_json::to_vec(doc).map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)));
+        let body = encode(self)?;
+        if body.len() <= limit {
+            return Ok(body);
+        }
+        let Some(mut capture) = self.capture.clone() else {
+            return Err(StatusExportError::TooLarge);
+        };
+        let base_dropped = capture.dropped_entries;
+        let mut removed = 0usize;
+        capture.truncated = true;
+        while !capture.entries.is_empty() {
+            capture.entries.pop();
+            removed = removed.saturating_add(1);
+            capture.dropped_entries = base_dropped.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
+            let mut doc = self.clone();
+            doc.capture = Some(capture.clone());
+            let candidate = encode(&doc)?;
+            if candidate.len() <= limit {
+                return Ok(candidate);
+            }
+        }
+        let mut doc = self.clone();
+        doc.capture = None;
+        let candidate = encode(&doc)?;
+        if candidate.len() <= limit {
+            Ok(candidate)
+        } else {
+            Err(StatusExportError::TooLarge)
+        }
+    }
+}
+
+/// Explicit on-demand bounded Bluetooth metrics export.
+pub struct BtMetricsFileExporter {
+    dir: PathBuf,
+}
+
+impl BtMetricsFileExporter {
+    pub fn new(private_directory: impl AsRef<Path>) -> Result<Self, StatusExportError> {
+        let dir = private_directory.as_ref().to_path_buf();
+        private_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(BT_METRICS_FILENAME)
+    }
+
+    pub fn invalidate(&self) -> Result<(), StatusExportError> {
+        invalidate(&self.dir, BT_METRICS_FILENAME)
+    }
+
+    pub fn publish_once(&self) -> Result<usize, StatusExportError> {
+        private_dir(&self.dir)?;
+        let body = BtMetricsV1::collect()
+            .to_json()
+            .map_err(|e| StatusExportError::Encode(StatusEncodeError::Serialize(e)))?;
+        publish_bytes(&self.dir, BT_METRICS_FILENAME, body.as_bytes(), MAX_BT_METRICS_BYTES)
+    }
+}
+
+/// Explicit on-demand bounded unknown-protocol metadata/optional-capture export.
+pub struct UnknownProtocolFileExporter {
+    dir: PathBuf,
+}
+
+impl UnknownProtocolFileExporter {
+    pub fn new(private_directory: impl AsRef<Path>) -> Result<Self, StatusExportError> {
+        let dir = private_directory.as_ref().to_path_buf();
+        private_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(UNKNOWN_PROTOCOL_FILENAME)
+    }
+
+    pub fn invalidate(&self) -> Result<(), StatusExportError> {
+        invalidate(&self.dir, UNKNOWN_PROTOCOL_FILENAME)
+    }
+
+    fn publish_document(&self, doc: &UnknownProtocolV1) -> Result<usize, StatusExportError> {
+        private_dir(&self.dir)?;
+        let body = doc.to_bounded_json(MAX_UNKNOWN_PROTOCOL_BYTES)?;
+        publish_bytes(&self.dir, UNKNOWN_PROTOCOL_FILENAME, &body, MAX_UNKNOWN_PROTOCOL_BYTES)
+    }
+
+    pub fn publish_once(&self) -> Result<usize, StatusExportError> {
+        self.publish_document(&UnknownProtocolV1::collect())
+    }
+}
+
 /// Exports the current track, or removes the file when nothing is known.
 struct NowPlayingFileExporter {
     hub: NowPlayingHub,
@@ -356,6 +524,8 @@ pub struct RuntimeSnapshotPublisher {
     audio: AudioFileExporter,
     audio_pipeline: AudioPipelineFileExporter,
     system: SystemFileExporter,
+    bt_metrics: BtMetricsFileExporter,
+    unknown_protocol: UnknownProtocolFileExporter,
     _lock: File,
     next_due: Instant,
 }
@@ -390,6 +560,8 @@ impl RuntimeSnapshotPublisher {
             audio: AudioFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             audio_pipeline: AudioPipelineFileExporter::new(reader, dir, SNAPSHOT_PERIOD * 2)?,
             system: SystemFileExporter::new(dir)?,
+            bt_metrics: BtMetricsFileExporter::new(dir)?,
+            unknown_protocol: UnknownProtocolFileExporter::new(dir)?,
             _lock: file,
             next_due: now,
         };
@@ -407,6 +579,8 @@ impl RuntimeSnapshotPublisher {
         invalidate(&self.audio.dir, AUDIO_FILENAME)?;
         invalidate(&self.audio_pipeline.dir, AUDIO_PIPELINE_FILENAME)?;
         self.system.invalidate()?;
+        self.bt_metrics.invalidate()?;
+        self.unknown_protocol.invalidate()?;
         invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME)?;
         Ok(())
     }
@@ -450,6 +624,14 @@ impl RuntimeSnapshotPublisher {
         if let Err(err) = self.system.publish_once() {
             let _ = self.system.invalidate();
             log::warn!("CatPlay private system diagnostics export unavailable: {err}");
+        }
+        if let Err(err) = self.bt_metrics.publish_once() {
+            let _ = self.bt_metrics.invalidate();
+            log::warn!("CatPlay private Bluetooth metrics export unavailable: {err}");
+        }
+        if let Err(err) = self.unknown_protocol.publish_once() {
+            let _ = self.unknown_protocol.invalidate();
+            log::warn!("CatPlay private unknown-protocol export unavailable: {err}");
         }
         if let Err(err) = self.now_playing.publish_once() {
             let _ = invalidate(&self.now_playing.dir, NOW_PLAYING_FILENAME);
@@ -727,12 +909,16 @@ mod tests {
         let events = dir.0.join(EVENTS_FILENAME);
         let headunit = dir.0.join(HEADUNIT_FILENAME);
         let system = dir.0.join(SYSTEM_FILENAME);
+        let bt_metrics = dir.0.join(BT_METRICS_FILENAME);
+        let unknown_protocol = dir.0.join(UNKNOWN_PROTOCOL_FILENAME);
         assert!(!status.exists());
         assert!(!events.exists());
         assert!(!headunit.exists());
         assert!(!system.exists());
+        assert!(!bt_metrics.exists());
+        assert!(!unknown_protocol.exists());
         assert!(worker.tick(now));
-        for path in [&status, &events, &system] {
+        for path in [&status, &events, &system, &bt_metrics, &unknown_protocol] {
             assert!(path.exists());
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         }
@@ -749,19 +935,35 @@ mod tests {
         assert!(!events.exists());
         assert!(!headunit.exists());
         assert!(!system.exists());
+        assert!(!bt_metrics.exists());
+        assert!(!unknown_protocol.exists());
         assert!(dir.0.join(PUBLISHER_LOCK).exists(), "lock inode must persist");
     }
 
     #[test]
     fn publisher_owns_single_lease_and_invalidates_previous_run_files() {
         let dir = TestDir::new();
-        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME, SYSTEM_FILENAME] {
+        for name in [
+            STATUS_FILENAME,
+            EVENTS_FILENAME,
+            HEADUNIT_FILENAME,
+            SYSTEM_FILENAME,
+            BT_METRICS_FILENAME,
+            UNKNOWN_PROTOCOL_FILENAME,
+        ] {
             fs::write(dir.0.join(name), b"old source data").unwrap();
         }
         let source = RuntimeStatus::new();
         let now = Instant::now();
         let first = RuntimeSnapshotPublisher::new(source.reader(), &dir.0, now).unwrap();
-        for name in [STATUS_FILENAME, EVENTS_FILENAME, HEADUNIT_FILENAME, SYSTEM_FILENAME] {
+        for name in [
+            STATUS_FILENAME,
+            EVENTS_FILENAME,
+            HEADUNIT_FILENAME,
+            SYSTEM_FILENAME,
+            BT_METRICS_FILENAME,
+            UNKNOWN_PROTOCOL_FILENAME,
+        ] {
             assert!(!dir.0.join(name).exists(), "old process data must be cleared");
         }
         assert!(matches!(
@@ -1046,6 +1248,222 @@ mod tests {
         }
         assert!(publisher.tick(now));
         assert!(!system.exists(), "failed system export must invalidate old file");
+    }
+
+    #[test]
+    fn bt_metrics_export_is_private_bounded_and_exact_v1_schema() {
+        let dir = TestDir::new();
+        let exporter = BtMetricsFileExporter::new(&dir.0).unwrap();
+        assert_eq!(exporter.path(), dir.0.join("bt-metrics-v1.json"));
+        let bytes = exporter.publish_once().unwrap();
+        assert!(bytes > 0 && bytes <= MAX_BT_METRICS_BYTES);
+        let raw = fs::read(exporter.path()).unwrap();
+        assert_eq!(raw.len(), bytes);
+        assert!(raw.len() <= MAX_BT_METRICS_BYTES);
+        assert_eq!(fs::metadata(exporter.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(doc["schema_version"], 1);
+        assert!(doc["sampled_at"].as_str().is_some_and(|s| s.ends_with('Z')));
+        let backends = doc["backends"].as_array().unwrap();
+        assert_eq!(backends.len(), 2);
+        assert_eq!(backends[0]["backend"], "bluez");
+        assert_eq!(backends[1]["backend"], "kernel");
+        for backend in backends {
+            let object = backend.as_object().unwrap();
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "backend",
+                    "connect_attempts",
+                    "connect_failures",
+                    "connect_latency_ms",
+                    "connect_successes",
+                    "pairing_attempts",
+                    "pairing_failures",
+                    "pairing_latency_ms",
+                    "pairing_successes",
+                    "reconnect_attempts",
+                    "reconnect_failures",
+                    "reconnect_successes",
+                    "time_to_carplay_ms",
+                    "unexpected_drops",
+                ]
+            );
+            for counter in [
+                "connect_attempts",
+                "connect_failures",
+                "connect_successes",
+                "pairing_attempts",
+                "pairing_failures",
+                "pairing_successes",
+                "reconnect_attempts",
+                "reconnect_failures",
+                "reconnect_successes",
+                "unexpected_drops",
+            ] {
+                assert!(backend[counter].is_u64(), "{counter} must be a numeric counter");
+            }
+            for latency in ["connect_latency_ms", "pairing_latency_ms", "time_to_carplay_ms"] {
+                let summary = backend[latency].as_object().unwrap();
+                let mut latency_keys: Vec<&str> = summary.keys().map(String::as_str).collect();
+                latency_keys.sort_unstable();
+                assert_eq!(latency_keys, ["average_ms", "count", "last_ms", "max_ms", "min_ms", "sum_ms"]);
+                assert!(summary["count"].is_u64());
+                assert!(summary["sum_ms"].is_u64());
+                for optional in ["average_ms", "last_ms", "max_ms", "min_ms"] {
+                    assert!(summary[optional].is_null() || summary[optional].is_number());
+                }
+            }
+        }
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unknown_protocol_export_is_private_bounded_and_exact_v1_schema() {
+        let dir = TestDir::new();
+        let exporter = UnknownProtocolFileExporter::new(&dir.0).unwrap();
+        assert_eq!(exporter.path(), dir.0.join("unknown-protocol-v1.json"));
+        let snapshot = UnknownProtocolSnapshot {
+            schema_version: 1,
+            entries: vec![UnknownProtocolEntry {
+                channel: "iap2",
+                kind: "message_id",
+                key: "0x1234".into(),
+                count: 3,
+            }],
+            dropped_distinct: 2,
+            total_observations: 7,
+        };
+        let doc = UnknownProtocolV1::from_parts(snapshot, None, "2027-01-02T03:00:00.000Z".into());
+        let bytes = exporter.publish_document(&doc).unwrap();
+        assert!(bytes > 0 && bytes <= MAX_UNKNOWN_PROTOCOL_BYTES);
+        let raw = fs::read(exporter.path()).unwrap();
+        assert_eq!(raw.len(), bytes);
+        assert_eq!(fs::metadata(exporter.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["sampled_at"], "2027-01-02T03:00:00.000Z");
+        assert_eq!(parsed["dropped_distinct"], 2);
+        assert_eq!(parsed["total_observations"], 7);
+        assert!(parsed.get("capture").is_none());
+        let mut keys: Vec<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["dropped_distinct", "entries", "sampled_at", "schema_version", "total_observations",]
+        );
+        let entries = parsed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["channel"], "iap2");
+        assert_eq!(entries[0]["kind"], "message_id");
+        assert_eq!(entries[0]["key"], "0x1234");
+        assert_eq!(entries[0]["count"], 3);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unknown_protocol_capture_is_omitted_when_disabled_and_populated_when_enabled() {
+        let snapshot = UnknownProtocolSnapshot {
+            schema_version: 1,
+            entries: Vec::new(),
+            dropped_distinct: 0,
+            total_observations: 0,
+        };
+        let disabled = UnknownProtocolV1::from_parts(snapshot.clone(), None, "t".into());
+        let disabled_json: serde_json::Value = serde_json::from_slice(
+            &disabled
+                .to_bounded_json(MAX_UNKNOWN_PROTOCOL_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(disabled_json.get("capture").is_none());
+
+        let capture = UnknownProtocolCaptureSnapshot {
+            schema_version: 1,
+            enabled: true,
+            entries: vec![unknown_protocol::UnknownProtocolCaptureEntry {
+                channel: "iap2",
+                kind: "message_id",
+                key: "0x1234".into(),
+                count: 1,
+                redacted: false,
+                byte_len: 2,
+                hex: Some("abcd".into()),
+                truncated: false,
+            }],
+            dropped_bytes: 0,
+            dropped_entries: 0,
+            truncated: false,
+        };
+        let enabled = UnknownProtocolV1::from_parts(snapshot, Some(capture), "t".into());
+        let enabled_json: serde_json::Value =
+            serde_json::from_slice(&enabled.to_bounded_json(MAX_UNKNOWN_PROTOCOL_BYTES).unwrap()).unwrap();
+        let capture_json = enabled_json["capture"].as_object().unwrap();
+        assert_eq!(capture_json["enabled"], true);
+        assert_eq!(capture_json["entries"][0]["hex"], "abcd");
+        assert_eq!(capture_json["entries"][0]["byte_len"], 2);
+        assert_eq!(capture_json["truncated"], false);
+    }
+
+    #[test]
+    fn unknown_protocol_large_capture_is_safely_truncated_within_size_limit() {
+        let entries = (0..unknown_protocol::MAX_ENTRIES)
+            .map(|i| UnknownProtocolEntry {
+                channel: "airplay",
+                kind: "command",
+                key: format!("key-{i:0>44}"),
+                count: u64::from(i as u32) + 1,
+            })
+            .collect();
+        let snapshot = UnknownProtocolSnapshot {
+            schema_version: 1,
+            entries,
+            dropped_distinct: 5,
+            total_observations: 999,
+        };
+        let capture_entries = (0..unknown_protocol::MAX_CAPTURE_ENTRIES)
+            .map(|i| unknown_protocol::UnknownProtocolCaptureEntry {
+                channel: "iap2",
+                kind: "message_id",
+                key: format!("0x{i:x}"),
+                count: 1,
+                redacted: false,
+                byte_len: unknown_protocol::MAX_CAPTURE_BYTES,
+                hex: Some("ab".repeat(unknown_protocol::MAX_CAPTURE_BYTES)),
+                truncated: false,
+            })
+            .collect();
+        let capture = UnknownProtocolCaptureSnapshot {
+            schema_version: 1,
+            enabled: true,
+            entries: capture_entries,
+            dropped_bytes: 0,
+            dropped_entries: 0,
+            truncated: false,
+        };
+        let doc = UnknownProtocolV1::from_parts(snapshot, Some(capture), "t".into());
+        let body = doc.to_bounded_json(MAX_UNKNOWN_PROTOCOL_BYTES).unwrap();
+        assert!(body.len() <= MAX_UNKNOWN_PROTOCOL_BYTES);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), unknown_protocol::MAX_ENTRIES);
+        assert_eq!(parsed["dropped_distinct"], 5);
+        assert_eq!(parsed["total_observations"], 999);
+        let capture = parsed["capture"].as_object().unwrap();
+        assert_eq!(capture["truncated"], true);
+        let kept = capture["entries"].as_array().unwrap().len();
+        assert!(kept < unknown_protocol::MAX_CAPTURE_ENTRIES);
+        assert_eq!(
+            capture["dropped_entries"].as_u64().unwrap(),
+            (unknown_protocol::MAX_CAPTURE_ENTRIES - kept) as u64
+        );
     }
 }
 
