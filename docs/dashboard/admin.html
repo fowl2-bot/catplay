@@ -204,6 +204,12 @@
     .audio-hops { grid-template-columns:minmax(0,1fr); }
     .audio-columns { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
     .audio-card { min-width:0; display:grid; gap:4px; border:1px solid #43656b; border-radius:11px; padding:10px 12px; margin-bottom:8px; background:#1b363d; font-size:13px; overflow-wrap:anywhere; }
+    .now-playing-card { margin:12px 0 16px; }
+    .now-playing-track { display:grid; gap:7px; }
+    .now-playing-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+    .now-playing-title { font-size:17px; line-height:1.3; overflow-wrap:anywhere; }
+    .now-playing-meta { display:grid; gap:2px; }
+    .now-playing-meta span, .now-playing-time { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
     .audio-why { padding-left:18px; font-size:13px; overflow-wrap:anywhere; }
     @media(min-width:700px) { .session-strip { grid-template-columns:repeat(4,minmax(0,1fr)); } .audio-hops,.audio-columns { grid-template-columns:repeat(3,minmax(0,1fr)); } }
     .pcm-queues { display:grid; grid-template-columns:1fr; gap:12px; margin:14px 0; }
@@ -351,6 +357,11 @@
     </section>
     <section id="audio" class="panel" aria-labelledby="audioDeepTitle">
       <div class="section-head"><div><span class="eyebrow">03 / Media</span><h2 id="audioDeepTitle">Audio cockpit</h2></div><button id="reloadAudioDeep" type="button" class="ghost">Refresh audio</button></div>
+      <div class="section-head"><h3>Now Playing</h3><button id="reloadNowPlaying" type="button" class="ghost">Refresh now playing</button></div>
+      <div id="nowPlayingCard" class="audio-card now-playing-card" aria-label="Now Playing">
+        <p id="nowPlayingMessage" class="micro" role="status" aria-live="polite">Checking now playing…</p>
+        <div id="nowPlaying"></div>
+      </div>
       <div class="deep-headline"><p>See the observed stream state, playback and microphone routing, negotiated PCM format and configured buffer target.</p></div>
       <p id="audioDeepMessage" class="message" role="status" aria-live="polite">Checking audio stream…</p>
       <div id="audioDeepVisual" class="evidence-rail" role="group" aria-label="Current reported audio observations"></div>

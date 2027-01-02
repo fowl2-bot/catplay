@@ -104,6 +104,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         events_mode = ["unavailable"]
         deep_mode = ["unavailable"]
         pipeline_mode=['unavailable']
+        now_playing_mode = ["unavailable"]
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         writes = []
@@ -170,6 +171,14 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=503, content_type="application/json", body=b'{"error":"unavailable"}')
                 else:
                     route.fulfill(status=200, content_type="application/json", body=sample_status(status_mode[0]))
+            elif path == "/api/v1/media/now-playing":
+                if now_playing_mode[0] == "fresh":
+                    data = {"available": True, "title": "Night Drive", "artist": "Band Name",
+                            "album": "Album", "duration_ms": 180000, "elapsed_ms": 42000,
+                            "playback_status": "playing", "source": "iap2"}
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+                else:
+                    route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
             elif path == "/api/v1/diagnostics/audio/negotiation":
                 route.fulfill(status=404, content_type="application/json", body='{"error":"not installed"}')
             elif path == "/api/v1/diagnostics/audio/pipeline":
@@ -318,6 +327,8 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert 'Head-unit USB link: Connected' in page.locator('#usbDeepFallback').inner_text()
         assert 'Phone session: Connected' in page.locator('#phoneDeepFallback').inner_text()
         page.wait_for_function("() => document.querySelector('#audioPipelineMessage')?.textContent.includes('unavailable')")
+        page.wait_for_function("() => document.querySelector('#nowPlayingMessage')?.textContent.includes('unavailable')")
+        assert page.locator('#nowPlaying .now-playing-track').count()==0
         assert page.locator('#audioPipelineQueues .pcm-queue').count()==0
         assert page.locator('#wifiDetails .metric').count() == 0
         assert page.locator('#firmwareDetails .metric').count() == 0
@@ -415,6 +426,18 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#audioPipelineQueues [role="progressbar"]').count()==2
         assert page.locator('#audioPipelineQueues [role="progressbar"]').nth(1).get_attribute('aria-valuemax')=='42'
         assert 'not speaker latency' in page.locator('#audioPipelineMessage').inner_text()
+        now_playing_mode[0]='fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/media/now-playing'):
+            page.locator('#reloadNowPlaying').click()
+        page.wait_for_function("() => document.querySelector('#nowPlaying .now-playing-title')?.textContent === 'Night Drive'")
+        assert 'Band Name' in page.locator('#nowPlaying').inner_text()
+        assert page.locator('#nowPlaying progress').evaluate("e => e.value > 23 && e.value < 24")
+        assert '0:42 / 3:00' in page.locator('#nowPlaying .now-playing-time').inner_text()
+        now_playing_mode[0]='unavailable'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/media/now-playing'):
+            page.locator('#reloadNowPlaying').click()
+        page.wait_for_function("() => document.querySelector('#nowPlayingMessage')?.textContent.includes('unavailable')")
+        assert page.locator('#nowPlaying .now-playing-track').count()==0
         pipeline_mode[0]='unavailable'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/audio/pipeline'):
             page.locator('#reloadAudioPipeline').click()
@@ -739,6 +762,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
             "/api/v1/diagnostics/audio/pipeline", "/api/v1/diagnostics/audio/negotiation",
+            "/api/v1/media/now-playing",
             "/api/v1/phones", "/api/v1/phones/identifiers", "/api/v1/phones/control",
             "/api/v1/diagnostics/logs",
         }, seen

@@ -420,7 +420,7 @@
       void loadStatus();
       // The optional diagnostics modules own their own GET-only refreshes.
       for (const id of [
-        'reloadSystemDiagnostics','reloadHeadunitDiagnostics',
+        'reloadSystemDiagnostics','reloadHeadunitDiagnostics','reloadNowPlaying',
         'reloadWifi','reloadFirmware','reloadDeviceEvents','reloadActions',
         'reloadUsbDeep','reloadAudioDeep','reloadHealthDeep','reloadRecoveryDeep','reloadPhonesDeep',
       ]) {
