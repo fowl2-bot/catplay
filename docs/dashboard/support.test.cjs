@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { makeReport, init } = require('./support.js');
+const { makeReport, init, validateLogs } = require('./support.js');
 const status = require('./viewer.js');
 const diagnostics = require('./diagnostics.js');
 const shared = require('./device-response.js');
@@ -345,6 +345,25 @@ test('a 403 during the export never falls back to the retained observation', asy
   assert.equal(denied.status.engine, 'available', 'other sections are unaffected');
   const later = await exportWith(() => { throw new TypeError('offline'); });
   assert.equal(later.audio_negotiation, null);
+});
+
+test('log validation preserves a bounded long IdentificationInformation line and rejects over-cap lines', () => {
+  const stamp = '2026-11-23T08:00:00Z';
+  const longLine = '[  5.000s INFO  iap2] IdentificationInformation { messages_sent_by_accessory: ' +
+    Array.from({ length: 80 }, (_, i) => String(20995 + i)).join(', ') +
+    ' }';
+  assert.ok(new TextEncoder().encode(longLine).length > 512, 'fixture is longer than the old cap');
+  assert.ok(new TextEncoder().encode(longLine).length <= 4096, 'fixture stays within the new cap');
+  const payload = (line) => JSON.stringify({
+    schema_version: 1,
+    sampled_at: stamp,
+    catplay: { truncated: false, lines: [line] },
+    dmesg: { truncated: false, lines: ['[    5.123456] usb 1-1: USB disconnect, device number 2'] },
+  });
+  const parsed = validateLogs(payload(longLine), now, Infinity);
+  assert.equal(parsed.catplay.lines[0], longLine);
+  assert.equal(parsed.dmesg.lines[0], '[    5.123456] usb 1-1: USB disconnect, device number 2');
+  assert.throws(() => validateLogs(payload('x'.repeat(4097)), now, Infinity));
 });
 
 test('turning allow_log_export off evicts retained logs', () => {

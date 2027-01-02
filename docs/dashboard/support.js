@@ -7,7 +7,7 @@
   const MAX_BYTES = 16384;
   const MAX_LOG_BYTES = 1024 * 1024;
   const MAX_LOG_LINES = 1024;
-  const MAX_LOG_LINE = 512;
+  const MAX_LOG_LINE = 4096;
   function moduleApi(file, name) {
     // Bundled builds wrap each file in a CommonJS shim, so prefer the
     // browser global when present; Node tests fall back to require().
