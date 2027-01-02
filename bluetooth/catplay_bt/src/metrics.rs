@@ -169,13 +169,24 @@ impl BtMetrics {
     /// Record one pairing attempt and its latency in milliseconds.
     pub fn record_pairing(&self, success: bool, latency_ms: u64) {
         let mut state = self.lock();
+        Self::record_pairing_counts(&mut state, success);
+        state.pairing_latency_ms.record(latency_ms);
+    }
+
+    /// Record an immediate refused/legacy pairing outcome without adding a
+    /// meaningless near-zero sample to the pairing latency summary.
+    pub fn record_pairing_without_latency(&self, success: bool) {
+        let mut state = self.lock();
+        Self::record_pairing_counts(&mut state, success);
+    }
+
+    fn record_pairing_counts(state: &mut BtMetricsState, success: bool) {
         state.pairing_attempts = state.pairing_attempts.saturating_add(1);
         if success {
             state.pairing_successes = state.pairing_successes.saturating_add(1);
         } else {
             state.pairing_failures = state.pairing_failures.saturating_add(1);
         }
-        state.pairing_latency_ms.record(latency_ms);
     }
 
     /// Record the elapsed time from connection start to CarPlay readiness.
@@ -333,6 +344,17 @@ mod tests {
         assert_eq!(snapshot.connect_failures, 1);
         assert_eq!(snapshot.connect_latency_ms.count, 0);
         assert_eq!(snapshot.connect_latency_ms.min_ms, None);
+    }
+
+    #[test]
+    fn pairing_without_latency_records_outcome_only() {
+        let metrics = BtMetrics::new(BluetoothBackend::Kernel);
+        metrics.record_pairing_without_latency(false);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.pairing_attempts, 1);
+        assert_eq!(snapshot.pairing_failures, 1);
+        assert_eq!(snapshot.pairing_latency_ms.count, 0);
+        assert_eq!(snapshot.pairing_latency_ms.min_ms, None);
     }
 
     #[test]

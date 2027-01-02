@@ -3,6 +3,7 @@ use dbus_crossroads::Crossroads;
 use log::debug;
 use macaddr::MacAddr6;
 use std::{
+    any::Any,
     collections::HashMap,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
@@ -88,6 +89,28 @@ pub(crate) fn mark_local_disconnect(peer: MacAddr6) -> Option<u64> {
 
 pub(crate) fn clear_local_disconnect(peer: MacAddr6, id: u64) {
     tracker_lock().clear_local(peer, id);
+}
+
+static OUTBOUND_REFUSALS: OnceLock<Mutex<HashMap<MacAddr6, Instant>>> = OnceLock::new();
+
+fn outbound_refusals() -> &'static Mutex<HashMap<MacAddr6, Instant>> {
+    OUTBOUND_REFUSALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Mark an outbound BlueZ link attempt whose connection was refused by local
+/// admission. ConnectProfile then reports an error, but the RFCOMM link itself
+/// did connect; the outbound guard records the attempt as a success.
+pub(crate) fn mark_outbound_admission_refused(peer: MacAddr6) {
+    let now = Instant::now();
+    let mut refusals = outbound_refusals().lock().unwrap_or_else(PoisonError::into_inner);
+    refusals.retain(|_, deadline| *deadline > now);
+    refusals.insert(peer, now + LOCAL_DISCONNECT_GRACE);
+}
+
+pub(crate) fn take_outbound_admission_refused(peer: MacAddr6) -> bool {
+    let now = Instant::now();
+    let mut refusals = outbound_refusals().lock().unwrap_or_else(PoisonError::into_inner);
+    refusals.remove(&peer).is_some_and(|deadline| now <= deadline)
 }
 
 fn duplicate_fd(fd: RawFd) -> Option<OwnedFd> {
@@ -278,9 +301,15 @@ impl IapProfile {
         (self.release_callback.lock().unwrap())();
     }
 
-    fn record_connection_outcome(&self, success: bool) {
-        if !self.is_client_profile {
-            backend_metrics(BluetoothBackend::Bluez).record_connect_without_latency(success);
+    pub(crate) fn record_connection_outcome(&self, peer: MacAddr6, accepted: bool) {
+        if self.is_client_profile {
+            if accepted {
+                let _ = take_outbound_admission_refused(peer);
+            } else {
+                mark_outbound_admission_refused(peer);
+            }
+        } else if accepted {
+            backend_metrics(BluetoothBackend::Bluez).record_connect_without_latency(true);
         }
     }
 
@@ -290,7 +319,9 @@ impl IapProfile {
         let local = get_rfcomm_local_mac(raw_fd).ok();
         let (Some(peer), Some(local)) = (peer, local) else {
             debug!("invalid peer/local addresses, dropping connection");
-            self.record_connection_outcome(false);
+            if !self.is_client_profile {
+                backend_metrics(BluetoothBackend::Bluez).record_connect_without_latency(false);
+            }
             return false;
         };
 
@@ -301,13 +332,12 @@ impl IapProfile {
         let duplicate = duplicate_fd(raw_fd);
         let conn = IapConnection::new(self.is_client_profile, fd, peer, local);
         let accepted = (self.on_connection)(conn);
+        self.record_connection_outcome(peer, accepted);
         if accepted {
-            self.record_connection_outcome(true);
             if let Some(duplicate) = duplicate {
                 let _ = start_link_monitor(peer, raw_fd, duplicate);
             }
         }
-        // A rejected callback is an admission refusal, not a radio connect failure.
         accepted
     }
 
@@ -322,7 +352,6 @@ impl IapProfile {
 }
 
 /// Represents accepted iAP Bluetooth connection.
-#[derive(Debug)]
 pub struct IapConnection {
     /// If true this was an outgoing connection, else it was an incoming one.
     ///
@@ -338,6 +367,18 @@ pub struct IapConnection {
     ///
     /// Should always be available if system provides it.
     pub local: MacAddr6,
+    link_guard: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for IapConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IapConnection")
+            .field("is_client", &self.is_client)
+            .field("socket", &self.socket)
+            .field("peer", &self.peer)
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
 }
 
 impl IapConnection {
@@ -347,7 +388,16 @@ impl IapConnection {
             socket,
             peer,
             local,
+            link_guard: None,
         }
+    }
+
+    pub fn set_link_guard(&mut self, guard: Box<dyn Any + Send + Sync>) {
+        self.link_guard = Some(guard);
+    }
+
+    pub fn take_link_guard(&mut self) -> Option<Box<dyn Any + Send + Sync>> {
+        self.link_guard.take()
     }
 }
 
@@ -440,9 +490,10 @@ mod tests {
         let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
         let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
         let profile = IapProfile::new(true, "/org/bluez/iap_client", Arc::new(|_| true), || {});
+        let peer = MacAddr6::new(2, 0, 0, 0, 1, 9);
 
         let attempt = crate::metrics::ConnectAttemptGuard::new(BluetoothBackend::Bluez, Instant::now(), true);
-        profile.record_connection_outcome(true);
+        profile.record_connection_outcome(peer, true);
         attempt.finish(true);
 
         let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
@@ -459,8 +510,9 @@ mod tests {
         let _metrics = crate::metrics::lock_metrics_tests();
         let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
         let profile = IapProfile::new(false, "/org/bluez/iap_server", Arc::new(|_| true), || {});
+        let peer = MacAddr6::new(2, 0, 0, 0, 1, 10);
 
-        profile.record_connection_outcome(true);
+        profile.record_connection_outcome(peer, true);
 
         let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
         assert_eq!(bluez.connect_attempts, bluez_before.connect_attempts + 1);

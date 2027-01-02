@@ -272,13 +272,13 @@ impl PairingTracker {
         true
     }
 
-    fn fail(&self, device: &str, started: Instant) {
+    fn fail(&self, device: &str) {
         if let Some((token, _)) = self.current(device) {
             if self.finish(device, token, false) {
                 return;
             }
         }
-        backend_metrics(BluetoothBackend::Bluez).record_pairing(false, elapsed_ms(started));
+        backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
     }
 }
 
@@ -400,30 +400,26 @@ impl BluezPinAgent {
     }
 
     fn request_pin_code(&self, device: &str) -> Result<String, MethodErr> {
-        let started = Instant::now();
         debug!("RequestPinCode for device: {}", device);
-        self.pairings.fail(device, started);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn request_passkey(&self, device: &str) -> Result<u32, MethodErr> {
-        let started = Instant::now();
         debug!("RequestPasskey for device: {}", device);
-        self.pairings.fail(device, started);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn display_passkey(&self, device: &str, passkey: u32) -> Result<(), MethodErr> {
-        let started = Instant::now();
         debug!("DisplayPasskey for device {}: {}", device, passkey);
-        self.pairings.fail(device, started);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
     fn display_pin_code(&self, device: &str, pincode: &str) -> Result<(), MethodErr> {
-        let started = Instant::now();
         debug!("DisplayPinCode for device {}: {}", device, pincode);
-        self.pairings.fail(device, started);
+        self.pairings.fail(device);
         Err(MethodErr::failed("legacy pairing requested"))
     }
 
@@ -442,7 +438,6 @@ impl BluezPinAgent {
     }
 
     fn request_authorization(&self, device: &str) -> Result<(), MethodErr> {
-        let started = Instant::now();
         debug!("RequestAuthorization for device {}", device);
         let result = (|| {
             let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
@@ -458,7 +453,7 @@ impl BluezPinAgent {
             Ok(())
         })();
         if result.is_err() {
-            self.pairings.fail(device, started);
+            self.pairings.fail(device);
             return result;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -549,7 +544,6 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
             ("device", "passkey"),
             (),
             |mut ctx, cr, (device, passkey): (dbus::Path<'static>, u32)| {
-                let started = Instant::now();
                 let device_s = device.to_string();
                 let (rx, tracker, token) = match cr.data_mut::<BluezPinAgent>(ctx.path()) {
                     Some(agent) => {
@@ -575,7 +569,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
                                 if let Some(tracker) = tracker.as_ref() {
                                     tracker.finish(&device_s, token, false);
                                 } else {
-                                    backend_metrics(BluetoothBackend::Bluez).record_pairing(false, elapsed_ms(started));
+                                    backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
                                 }
                                 Err(MethodErr::failed("User rejected"))
                             }
@@ -583,7 +577,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
                                 if let Some(tracker) = tracker.as_ref() {
                                     tracker.finish(&device_s, token, false);
                                 } else {
-                                    backend_metrics(BluetoothBackend::Bluez).record_pairing(false, elapsed_ms(started));
+                                    backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
                                 }
                                 Err(MethodErr::failed("agent dropped"))
                             }
@@ -592,7 +586,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
                             if let Some(tracker) = tracker.as_ref() {
                                 tracker.finish(&device_s, token, false);
                             } else {
-                                backend_metrics(BluetoothBackend::Bluez).record_pairing(false, elapsed_ms(started));
+                                backend_metrics(BluetoothBackend::Bluez).record_pairing_without_latency(false);
                             }
                             Err(err)
                         }
@@ -753,7 +747,7 @@ mod pairing_identity_tests {
         assert_eq!(bluez.pairing_attempts, bluez_before.pairing_attempts + 2);
         assert_eq!(bluez.pairing_failures, bluez_before.pairing_failures + 2);
         assert_eq!(bluez.pairing_successes, bluez_before.pairing_successes);
-        assert_eq!(bluez.pairing_latency_ms.count, bluez_before.pairing_latency_ms.count + 2);
+        assert_eq!(bluez.pairing_latency_ms.count, bluez_before.pairing_latency_ms.count);
         assert_eq!(kernel, kernel_before);
     }
 }

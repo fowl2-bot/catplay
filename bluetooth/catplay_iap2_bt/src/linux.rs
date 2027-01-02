@@ -412,7 +412,7 @@ impl BluetoothManager {
         // Owner destruction (including radio failure) closes this channel.
         let lifetime = kernel.then(|| tokio::sync::watch::channel(()).0);
         let permits = Arc::new(tokio::sync::Semaphore::new(if routes.is_some() { MAX_ROUTED_PEERS } else { 8 }));
-        move |conn| {
+        move |mut conn| {
             if !registration_admitted(&registration, admission.as_ref()) { return false; }
             // Acquire the per-peer permit before scheduling any work.
             let (csm, route_obj, route, route_permit, last_connect) = if let Some(routes) = &routes {
@@ -431,6 +431,7 @@ impl BluetoothManager {
                 };
                 Some(permit)
             } else { None };
+            let link_guard = conn.take_link_guard();
             let socket = match prepare_rfcomm_socket(conn.socket) {
                 Ok(socket) => socket,
                 Err(err) => {
@@ -452,6 +453,7 @@ impl BluetoothManager {
             let admission = admission.clone();
             let mut stopped = lifetime.as_ref().map(|owner| owner.subscribe());
             handle.spawn(async move {
+                let _link_guard = link_guard;
                 let _permit = permit;
                 let _route_permit = route_permit;
                 if !registration_admitted(&registration, admission.as_ref()) || route.as_ref().is_some_and(|live| !*live.borrow()) { return; }
