@@ -21,5 +21,6 @@ import "./wifi-history.js";
 import "./audio-pipeline.js";
 import "./audio-negotiation.js";
 import "./now-playing.js";
+import "./video-bridge.js";
 import "./diagnostics.js";
 import "./admin.js";

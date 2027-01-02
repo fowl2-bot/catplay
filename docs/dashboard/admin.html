@@ -184,6 +184,18 @@
       gap:6px 12px; font-size:12px; margin:10px 0 0; }
     .identity-values dt { color:var(--muted); }
     .identity-values dd { margin:0; overflow-wrap:anywhere; color:#e6f7ef; font-weight:700; }
+    .video-bridge { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; margin-top:12px; }
+    .video-bridge-card { min-width:0; border:1px solid #43656b; border-radius:12px; padding:12px; background:#1b363d; }
+    .video-bridge-card h3 { margin-bottom:6px; }
+    .video-bridge-card code { color:var(--mint-dim); font-size:12px; overflow-wrap:anywhere; }
+    .video-bridge-controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:10px 0; }
+    .video-bridge-canvas { display:block; width:100%; max-width:640px; aspect-ratio:16 / 9; margin:10px 0; border:1px solid var(--line); border-radius:9px; background:#08181d; }
+    .video-bridge-inputs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:10px 0; }
+    .video-bridge-inputs label { display:grid; gap:4px; min-width:0; font-size:12px; font-weight:700; color:var(--muted); }
+    @media(min-width:700px) {
+      .video-bridge { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .video-bridge-inputs { grid-template-columns:repeat(4,minmax(0,1fr)); }
+    }
     [hidden] { display:none !important; }
 
     .diagnostic-insight { margin:6px 0 16px; border-left:3px solid var(--mint); padding:9px 12px;
@@ -577,6 +589,40 @@
       <div class="section-head"><div><span class="eyebrow">13 / Performance</span><h2 id="systemDiagnosticsTitle">System diagnostics</h2></div><button id="reloadSystemDiagnostics" type="button" class="ghost">Refresh</button></div>
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
+    </section>
+    <section id="video-bridge" class="panel" aria-labelledby="videoBridgeTitle">
+      <div class="section-head"><div><span class="eyebrow">14 / Experimental</span><h2 id="videoBridgeTitle">Experimental video bridge</h2></div><span class="feature-tag">Default off · click to start</span></div>
+      <details id="videoBridge" class="technical-details">
+        <summary class="details-label">Experimental video bridge</summary>
+        <p class="micro">Opt-in H.264 transport for testing. Nothing connects and no capture starts until you select a Start button. The firmware WebSocket video producer and ingest are not wired yet.</p>
+        <div class="video-bridge">
+          <article class="video-bridge-card" aria-labelledby="videoMirrorTitle">
+            <h3 id="videoMirrorTitle">Preview (Sink)</h3>
+            <p class="micro">Receives Annex-B H.264 from same-origin <code>/api/v1/video/mirror</code> and draws decoded frames on the canvas. Firmware <code>/api/v1/video/mirror</code> WebSocket is not wired yet.</p>
+            <div class="video-bridge-controls">
+              <button type="button" class="primary" id="videoMirrorStart">Start preview</button>
+              <button type="button" class="ghost" id="videoMirrorStop">Stop preview</button>
+            </div>
+            <canvas id="videoMirrorCanvas" class="video-bridge-canvas" width="640" height="360" aria-label="Live video preview canvas"></canvas>
+            <p id="videoMirrorStatus" class="micro" role="status" aria-live="polite">Live preview is stopped. Start it explicitly to connect; firmware /api/v1/video/mirror WebSocket is not wired yet.</p>
+          </article>
+          <article class="video-bridge-card" aria-labelledby="videoSourceTitle">
+            <h3 id="videoSourceTitle">Screen Share (Source)</h3>
+            <p class="micro">Captures the selected screen, encodes H.264 <code>avc1.42E01F</code> within level 3.1 safe limits (1280×720 up to 30 fps), and sends to same-origin <code>/api/v1/video/source</code>. Firmware <code>/api/v1/video/source</code> WebSocket is not wired yet.</p>
+            <div class="video-bridge-inputs">
+              <label for="videoSourceWidth">Width (px)<input id="videoSourceWidth" type="number" min="160" max="1280" step="2" value="1280" inputmode="numeric"></label>
+              <label for="videoSourceHeight">Height (px)<input id="videoSourceHeight" type="number" min="120" max="720" step="2" value="720" inputmode="numeric"></label>
+              <label for="videoSourceFps">FPS<input id="videoSourceFps" type="number" min="1" max="30" step="1" value="30" inputmode="numeric"></label>
+              <label for="videoSourceBitrate">Bitrate (bps)<input id="videoSourceBitrate" type="number" min="64000" max="8000000" step="1000" value="2000000" inputmode="numeric"></label>
+            </div>
+            <div class="video-bridge-controls">
+              <button type="button" class="primary" id="videoSourceStart">Start screen share</button>
+              <button type="button" class="ghost" id="videoSourceStop">Stop screen share</button>
+            </div>
+            <p id="videoSourceStatus" class="micro" role="status" aria-live="polite">Screen share is stopped. Start it explicitly to capture the screen; firmware /api/v1/video/source WebSocket is not wired yet.</p>
+          </article>
+        </div>
+      </details>
     </section>
     <footer>CatPlay device console · Local-first, no external services. Actual capabilities depend on the installed dongle firmware.</footer>
   </main>

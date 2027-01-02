@@ -23,6 +23,7 @@
   const MAX_PACKET_BYTES = 2 * 1024 * 1024;
   const MAX_PAYLOAD_BYTES = MAX_PACKET_BYTES - HEADER_BYTES;
   const DEFAULT_MAX_QUEUE = 3;
+  const DEFAULT_MAX_ENCODE_QUEUE = 3;
   const DEFAULT_MAX_BUFFERED_BYTES = 512 * 1024;
   const DEFAULT_KEYFRAME_INTERVAL = 60;
   const H264_CODEC = 'avc1.42E01F';
@@ -38,6 +39,7 @@
   const MAX_FPS = 60;
   const MIN_BITRATE_BPS = 64000;
   const MAX_BITRATE_BPS = 8000000;
+  const H264_LEVEL_31_MAX_MBPS = 108000;
   const DEFAULT_SOURCE_CONFIG = Object.freeze({
     width: 1280,
     height: 720,
@@ -130,6 +132,14 @@
     return n;
   }
 
+  function maxFpsForLevel31(width, height) {
+    const macroblocksPerFrame = Math.ceil(width / 16) * Math.ceil(height / 16);
+    if (macroblocksPerFrame <= 0) return MAX_FPS;
+    const cap = Math.floor(H264_LEVEL_31_MAX_MBPS / macroblocksPerFrame);
+    if (cap < MIN_FPS) return MIN_FPS;
+    return Math.min(MAX_FPS, cap);
+  }
+
   function clampSourceConfig(input) {
     const source = input && typeof input === 'object' ? input : {};
     const width = clampEven(source.width, DEFAULT_SOURCE_CONFIG.width, MIN_WIDTH, MAX_WIDTH);
@@ -137,6 +147,8 @@
     let fps = Math.round(finiteNumber(source.fps, DEFAULT_SOURCE_CONFIG.fps));
     if (fps < MIN_FPS) fps = MIN_FPS;
     if (fps > MAX_FPS) fps = MAX_FPS;
+    const level31Fps = maxFpsForLevel31(width, height);
+    if (fps > level31Fps) fps = level31Fps;
     let bitrateBps = Math.round(finiteNumber(source.bitrateBps, DEFAULT_SOURCE_CONFIG.bitrateBps));
     if (bitrateBps < MIN_BITRATE_BPS) bitrateBps = MIN_BITRATE_BPS;
     if (bitrateBps > MAX_BITRATE_BPS) bitrateBps = MAX_BITRATE_BPS;
@@ -393,7 +405,8 @@
       try { if (typeof current.close === 'function') current.close(1000, 'stopped'); } catch { /* ignore */ }
     }
 
-    function decoderFailed() {
+    function decoderFailed(token) {
+      if (token !== generation) return;
       if (state !== 'live' && state !== 'connecting') return;
       keepStatusOnClose = true;
       closeSocketWithoutStatus();
@@ -403,6 +416,15 @@
 
     function connect() {
       if (state === 'connecting' || state === 'live') return true;
+      // Clean stale resources before validation so a refused session cannot
+      // outlive a failed connect attempt or fire a late callback into it.
+      const token = ++generation;
+      intentionalClose = false;
+      keepStatusOnClose = false;
+      awaitingKeyframe = true;
+      closeSocketWithoutStatus();
+      closeDecoder();
+      context = null;
       const issue = initialSupportIssue();
       if (issue) {
         setStatus('unsupported', issue);
@@ -428,18 +450,11 @@
         setStatus('unavailable', 'Live preview canvas is unavailable.');
         return false;
       }
-      // A refused session can still hold its socket/decoder until onclose fires.
-      closeSocketWithoutStatus();
-      closeDecoder();
-      const token = ++generation;
-      intentionalClose = false;
-      keepStatusOnClose = false;
-      awaitingKeyframe = true;
       let newDecoder = null;
       try {
         newDecoder = new DecoderCtor({
           output: (frame) => drawFrame(frame),
-          error: () => decoderFailed(),
+          error: () => decoderFailed(token),
         });
         newDecoder.configure({
           codec,
@@ -503,7 +518,7 @@
     if (initialIssue) {
       setStatus('unsupported', initialIssue);
     } else {
-      setStatus('idle', 'Live preview is stopped. Start it explicitly to connect.');
+      setStatus('idle', 'Live preview is stopped. Start it explicitly to connect (firmware /api/v1/video/mirror WebSocket is not wired yet).');
     }
 
     return {
@@ -570,6 +585,9 @@
     const VideoFrameCtor = optionOrGlobal(options, 'VideoFrameImpl', 'VideoFrame');
     const codec = typeof options.codec === 'string' ? options.codec : H264_CODEC;
     const maxBufferedBytes = normalizeLimit(options.maxBufferedBytes, DEFAULT_MAX_BUFFERED_BYTES);
+    const maxEncodeQueue = normalizeMaxQueue(
+      Object.hasOwn(options, 'maxEncodeQueue') ? options.maxEncodeQueue : DEFAULT_MAX_ENCODE_QUEUE
+    );
     const keyframeInterval = normalizeKeyframeInterval(options.keyframeInterval);
 
     let state = 'idle';
@@ -587,6 +605,7 @@
     let awaitingKeyChunk = false;
     let generation = 0;
     let framesEncoded = 0;
+    let framesDropped = 0;
     let chunksSent = 0;
     let chunksDropped = 0;
 
@@ -664,6 +683,12 @@
       if (!active || !encoder) return;
       const ws = socket;
       if (!ws || ws.readyState !== WS_OPEN) {
+        pendingKeyframe = true;
+        return;
+      }
+      const encodeQueueSize = finiteNumber(Number(encoder.encodeQueueSize), 0);
+      if (encodeQueueSize > maxEncodeQueue) {
+        framesDropped += 1;
         pendingKeyframe = true;
         return;
       }
@@ -874,7 +899,8 @@
         setStatus('unavailable', 'Screen share refuses this endpoint: it must be same-origin.');
         return Promise.resolve(false);
       }
-      const config = clampSourceConfig(options.config);
+      const rawConfig = typeof options.getConfig === 'function' ? options.getConfig() : options.config;
+      const config = clampSourceConfig(rawConfig);
       const encodeConfig = {
         codec,
         width: config.width,
@@ -1038,7 +1064,7 @@
 
     const initialIssue = supportIssue();
     if (initialIssue) setStatus('unsupported', initialIssue);
-    else setStatus('idle', 'Screen share is stopped. Start it explicitly.');
+    else setStatus('idle', 'Screen share is stopped. Start it explicitly (firmware /api/v1/video/source WebSocket is not wired yet).');
 
     return {
       start,
@@ -1049,11 +1075,13 @@
       get stats() {
         return {
           framesEncoded,
+          framesDropped,
           chunksSent,
           chunksDropped,
           pendingKeyframe,
           frameCount,
           maxBufferedBytes,
+          maxEncodeQueue,
           keyframeInterval,
         };
       },
@@ -1107,12 +1135,70 @@
     return source;
   }
 
+  function initVideoBridge(doc, options = {}) {
+    if (!doc || typeof doc.getElementById !== 'function' || !doc.getElementById('videoBridge')) return null;
+    const readNumber = (id, fallback) => {
+      const el = doc.getElementById(id);
+      if (!el || el.value === undefined || el.value === null || el.value === '') return fallback;
+      return Number(el.value);
+    };
+    const readConfig = () => clampSourceConfig({
+      width: readNumber('videoSourceWidth', DEFAULT_SOURCE_CONFIG.width),
+      height: readNumber('videoSourceHeight', DEFAULT_SOURCE_CONFIG.height),
+      fps: readNumber('videoSourceFps', DEFAULT_SOURCE_CONFIG.fps),
+      bitrateBps: readNumber('videoSourceBitrate', DEFAULT_SOURCE_CONFIG.bitrateBps),
+    });
+    const sink = initSink(doc, options.sink || {});
+    const source = initSource(doc, {
+      ...(options.source || {}),
+      doc,
+      getConfig: readConfig,
+    });
+    const inputIds = [
+      ['videoSourceWidth', 'width'],
+      ['videoSourceHeight', 'height'],
+      ['videoSourceFps', 'fps'],
+      ['videoSourceBitrate', 'bitrateBps'],
+    ];
+    const inputListeners = [];
+    const syncInputs = () => {
+      const config = readConfig();
+      for (const [id, key] of inputIds) {
+        const el = doc.getElementById(id);
+        if (el) {
+          try { el.value = String(config[key]); } catch { /* ignore */ }
+        }
+      }
+    };
+    for (const [id] of inputIds) {
+      const el = doc.getElementById(id);
+      if (el && typeof el.addEventListener === 'function') {
+        const listener = () => syncInputs();
+        el.addEventListener('change', listener);
+        inputListeners.push([el, listener]);
+      }
+    }
+    return {
+      sink,
+      source,
+      readConfig,
+      dispose() {
+        for (const [el, listener] of inputListeners) {
+          if (typeof el.removeEventListener === 'function') el.removeEventListener('change', listener);
+        }
+        sink.dispose();
+        return source.dispose();
+      },
+    };
+  }
+
   const api = {
     HEADER_BYTES,
     FLAG_KEYFRAME,
     MAX_PACKET_BYTES,
     MAX_PAYLOAD_BYTES,
     DEFAULT_MAX_QUEUE,
+    DEFAULT_MAX_ENCODE_QUEUE,
     DEFAULT_MAX_BUFFERED_BYTES,
     DEFAULT_KEYFRAME_INTERVAL,
     H264_CODEC,
@@ -1128,17 +1214,21 @@
     MAX_FPS,
     MIN_BITRATE_BPS,
     MAX_BITRATE_BPS,
+    H264_LEVEL_31_MAX_MBPS,
     encodeFramePacket,
     decodeFramePacket,
     clampSourceConfig,
+    maxFpsForLevel31,
     shouldDropForBackpressure,
     resolveSameOriginSocketUrl,
     createSink,
     initSink,
     createSource,
     initSource,
+    initVideoBridge,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayVideoBridge = api;
+  if (typeof document !== 'undefined' && document.getElementById('videoBridge')) initVideoBridge(document);
 })(typeof globalThis !== 'undefined' ? globalThis : this);

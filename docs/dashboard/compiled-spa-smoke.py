@@ -311,6 +311,17 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#showPhoneIdentifiersNow').count() == 1 and page.locator('#hidePhoneIdentifiers').count() == 1
         assert not identity_posts and page.locator('#phoneIdentifiersData').inner_text() == ''
         assert not page.locator('#phoneIdentifiersData').is_visible()
+        # Experimental video bridge is mounted but collapsed and strictly click-to-start.
+        assert page.locator('#videoBridge').count() == 1
+        assert not page.locator('#videoBridge').evaluate("e => e.open"), "video bridge must start collapsed"
+        assert page.locator('#videoMirrorStart').count() == 1 and page.locator('#videoMirrorStop').count() == 1
+        assert page.locator('#videoMirrorCanvas').count() == 1
+        assert page.locator('#videoSourceStart').count() == 1 and page.locator('#videoSourceStop').count() == 1
+        assert page.locator('#videoSourceWidth').get_attribute('max') == '1280'
+        assert page.locator('#videoSourceHeight').get_attribute('max') == '720'
+        assert page.locator('#videoSourceFps').get_attribute('max') == '30'
+        assert page.locator('#videoSourceBitrate').get_attribute('max') == '8000000'
+        assert page.evaluate("() => document.getElementById('videoMirrorStatus').textContent.trim().length > 0")
         assert 'displayed' not in page.locator('#phoneIdentifiersMessage').inner_text()
         assert page.locator("#settings").locator("form").count() == 0, "locked settings exposed controls"
         assert page.locator("#settingsFilter").is_disabled(), "locked settings enabled filter"

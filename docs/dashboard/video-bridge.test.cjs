@@ -139,6 +139,7 @@ function makeEncoderClass() {
       this.state = 'unconfigured';
       this.config = null;
       this.encoded = [];
+      this.encodeQueueSize = 0;
       this.flushed = 0;
       this.closed = 0;
       FakeEncoder.instances.push(this);
@@ -325,8 +326,12 @@ test('clampSourceConfig enforces even dimensions and safe bounds', () => {
     width: bridge.MIN_WIDTH, height: bridge.MIN_HEIGHT, fps: 1, bitrateBps: bridge.MIN_BITRATE_BPS,
   });
   assert.deepEqual(bridge.clampSourceConfig({ width: 9999, height: 9999, fps: 999, bitrateBps: -5 }), {
-    width: bridge.MAX_WIDTH, height: bridge.MAX_HEIGHT, fps: 60, bitrateBps: bridge.MIN_BITRATE_BPS,
+    width: bridge.MAX_WIDTH, height: bridge.MAX_HEIGHT, fps: 30, bitrateBps: bridge.MIN_BITRATE_BPS,
   });
+  assert.equal(bridge.maxFpsForLevel31(1280, 720), 30);
+  assert.equal(bridge.clampSourceConfig({ width: 1280, height: 720, fps: 60 }).fps, 30);
+  assert.equal(bridge.clampSourceConfig({ width: 1280, height: 720, fps: 31 }).fps, 30);
+  assert.equal(bridge.clampSourceConfig({ width: 640, height: 360, fps: 60 }).fps, 60);
   assert.deepEqual(bridge.clampSourceConfig({ width: 159, height: 121, fps: NaN, bitrateBps: Infinity }), {
     width: 160, height: 120, fps: 30, bitrateBps: 2000000,
   });
@@ -818,4 +823,184 @@ test('sink reconnect after a refusal closes the previous decoder', () => {
   sink.connect();
   assert.equal(decoders[0].state, 'closed');
   sink.disconnect();
+});
+
+test('sink connect validation failure still closes stale socket and decoder', () => {
+  const decoders = [];
+  const sockets = [];
+  class Decoder {
+    constructor() { this.state = 'configured'; this.closed = 0; decoders.push(this); }
+    configure() {}
+    close() { this.closed += 1; this.state = 'closed'; }
+  }
+  class Socket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      sockets.push(this);
+    }
+    close() { this.closed += 1; }
+  }
+  const options = {
+    DecoderImpl: Decoder,
+    ChunkImpl: class {},
+    WebSocketImpl: Socket,
+    location: { href: 'http://device/' },
+    canvas: { getContext: () => ({ drawImage() {} }) },
+    endpoint: '/api/v1/video/mirror',
+  };
+  const sink = bridge.createSink(options);
+  assert.equal(sink.connect(), true);
+  const firstDecoder = decoders[0];
+  const firstSocket = sockets[0];
+  sink.handleSocketMessage('503');
+  assert.equal(sink.state, 'unavailable');
+  assert.equal(firstDecoder.closed, 0, 'fake close did not fire onclose, leaving a stale session');
+  options.endpoint = 'wss://evil.example/api/v1/video/mirror';
+  assert.equal(sink.connect(), false);
+  assert.equal(sink.state, 'unavailable');
+  assert.match(sink.statusMessage, /same-origin/i);
+  assert.equal(firstDecoder.closed, 1);
+  assert.ok(firstSocket.closed >= 1);
+  assert.equal(firstSocket.onclose, null);
+  assert.equal(decoders.length, 1);
+  assert.equal(sockets.length, 1);
+});
+
+test('sink ignores decoder errors from a retired decoder generation', () => {
+  const decoders = [];
+  const sockets = [];
+  class Decoder {
+    constructor(init) { this.init = init; this.state = 'configured'; this.closed = 0; decoders.push(this); }
+    configure() {}
+    close() { this.closed += 1; this.state = 'closed'; }
+  }
+  class Socket {
+    constructor() { this.readyState = 1; this.closed = 0; sockets.push(this); }
+    close() { this.closed += 1; }
+  }
+  const sink = bridge.createSink({
+    DecoderImpl: Decoder,
+    ChunkImpl: class {},
+    WebSocketImpl: Socket,
+    location: { href: 'http://device/' },
+    canvas: { getContext: () => ({ drawImage() {} }) },
+  });
+  assert.equal(sink.connect(), true);
+  sink.disconnect();
+  assert.equal(sink.connect(), true);
+  assert.equal(decoders.length, 2);
+  const statusBefore = sink.statusMessage;
+  decoders[0].init.error(new Error('late error from retired decoder'));
+  assert.equal(sink.state, 'connecting');
+  assert.equal(sink.statusMessage, statusBefore);
+  assert.equal(decoders[1].closed, 0);
+  assert.equal(sockets[1].closed, 0);
+  decoders[1].init.error(new Error('current decoder failed'));
+  assert.equal(sink.state, 'unavailable');
+  assert.equal(decoders[1].closed, 1);
+  sink.disconnect();
+});
+
+test('source drops frames when encoder.encodeQueueSize exceeds the safe queue', async () => {
+  const h = makeSourceHarness({ maxEncodeQueue: 2 });
+  const source = bridge.initSource(h.doc, h.options);
+  h.doc.getElementById('videoSourceStart').click();
+  await flush();
+  h.Socket.instances[0].emitOpen();
+  const encoder = h.Encoder.instances[0];
+  const reader = h.Processor.instances[0].reader;
+
+  encoder.encodeQueueSize = 3;
+  const dropped = { closed: 0, close() { this.closed += 1; } };
+  reader.push(dropped);
+  await flush(1);
+  assert.equal(encoder.encoded.length, 0);
+  assert.equal(dropped.closed, 1);
+  assert.equal(source.stats.framesDropped, 1);
+  assert.equal(source.stats.pendingKeyframe, true);
+
+  encoder.encodeQueueSize = 2;
+  const accepted = { closed: 0, close() { this.closed += 1; } };
+  reader.push(accepted);
+  await flush(1);
+  assert.equal(encoder.encoded.length, 1);
+  assert.equal(encoder.encoded[0].options.keyFrame, true);
+  assert.equal(accepted.closed, 1);
+  assert.equal(source.stats.framesDropped, 1);
+  await source.stop();
+});
+
+test('video bridge panel mounts click-to-start and clamps source inputs', async () => {
+  const h = makeSourceHarness();
+  h.doc.getElementById('videoBridge');
+  h.doc.getElementById('videoMirrorCanvas').getContext = () => ({ drawImage() {} });
+  const Decoder = makeDecoderClass();
+  const Socket = makeSocketClass();
+  const width = h.doc.getElementById('videoSourceWidth');
+  const height = h.doc.getElementById('videoSourceHeight');
+  const fps = h.doc.getElementById('videoSourceFps');
+  const bitrate = h.doc.getElementById('videoSourceBitrate');
+  width.value = '4000';
+  height.value = '2000';
+  fps.value = '120';
+  bitrate.value = '99999999';
+  const mounted = bridge.initVideoBridge(h.doc, {
+    sink: {
+      location: h.options.location,
+      WebSocketImpl: Socket,
+      DecoderImpl: Decoder,
+      ChunkImpl: FakeEncodedVideoChunk,
+    },
+    source: h.options,
+  });
+  assert.deepEqual(mounted.readConfig(), {
+    width: 1280, height: 720, fps: 30, bitrateBps: 8000000,
+  });
+  assert.equal(Decoder.instances.length, 0);
+  assert.equal(Socket.instances.length, 0);
+  assert.equal(h.Encoder.instances.length, 0);
+  assert.equal(h.Socket.instances.length, 0);
+  for (const fn of width.listeners.get('change')) fn({ type: 'change' });
+  assert.equal(width.value, '1280');
+  assert.equal(height.value, '720');
+  assert.equal(fps.value, '30');
+  assert.equal(bitrate.value, '8000000');
+
+  h.doc.getElementById('videoSourceStart').click();
+  await flush();
+  assert.equal(h.Encoder.instances.length, 1);
+  assert.equal(h.Encoder.instances[0].config.width, 1280);
+  assert.equal(h.Encoder.instances[0].config.height, 720);
+  assert.equal(h.Encoder.instances[0].config.framerate, 30);
+  assert.equal(h.Encoder.instances[0].config.bitrate, 8000000);
+  assert.equal(Decoder.instances.length, 0);
+  assert.equal(Socket.instances.length, 0);
+  await mounted.dispose();
+});
+
+test('admin page imports video-bridge and keeps the panel collapsed and default off', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+  const entry = fs.readFileSync(path.join(__dirname, 'spa-entry.ts'), 'utf8');
+  assert.match(entry, /import "\.\/video-bridge\.js";/);
+  assert.match(html, /<details id="videoBridge" class="technical-details">/);
+  assert.match(html, /<summary class="details-label">Experimental video bridge<\/summary>/);
+  for (const id of [
+    'videoMirrorStart', 'videoMirrorStop', 'videoMirrorCanvas', 'videoMirrorStatus',
+    'videoSourceStart', 'videoSourceStop', 'videoSourceStatus',
+    'videoSourceWidth', 'videoSourceHeight', 'videoSourceFps', 'videoSourceBitrate',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `missing ${id}`);
+  }
+  assert.match(html, /id="videoSourceWidth"[^>]*max="1280"/);
+  assert.match(html, /id="videoSourceHeight"[^>]*max="720"/);
+  assert.match(html, /id="videoSourceFps"[^>]*max="30"/);
+  assert.match(html, /id="videoSourceBitrate"[^>]*max="8000000"/);
+  assert.match(html, /\/api\/v1\/video\/mirror/);
+  assert.match(html, /\/api\/v1\/video\/source/);
 });
