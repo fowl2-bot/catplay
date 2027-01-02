@@ -1277,7 +1277,7 @@ mod native_dashboard_visual_tests {
         let contrast = (luminance([221, 226, 229]) + 0.05) / (luminance([26, 30, 33]) + 0.05);
         assert!(contrast >= 4.5, "wordmark contrast {contrast:.2}");
 
-        // Interior cat line art (nose/eyes/whiskers/mouth) stays dark, not keyed to Day bg.
+        // Interior cat line art (nose/eyes/whiskers/mouth/chin arc) stays dark, not keyed to Day bg.
         let mut ops = ASSET_OPS.to_vec();
         ops.push(RenderOp::SetBackground { rgba: THEME_BG });
         ops.push(logo_op(DirtyRect {
@@ -1299,8 +1299,8 @@ mod native_dashboard_visual_tests {
                 }
             }
         }
-        assert!(dark_line_art >= 1000, "cat dark line art eroded: {dark_line_art}");
-        for (x, y) in [(305usize, 215usize), (357, 181)] {
+        assert!(dark_line_art >= 2800, "cat dark line art eroded: {dark_line_art}");
+        for (x, y) in [(305usize, 215usize), (357, 181), (328, 243)] {
             let i = (y * 512 + x) * 4;
             assert!(pixels[i..i + 3].iter().all(|&c| c < 80), "dark line art at {x},{y}: {:?}", &pixels[i..i + 4]);
             assert_ne!(pixels[i..i + 4], [221, 226, 229, 255], "keyed to Day bg at {x},{y}");
