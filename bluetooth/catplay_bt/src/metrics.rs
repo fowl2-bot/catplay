@@ -9,7 +9,15 @@
 
 use crate::BluetoothBackend;
 use serde::Serialize;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Instant,
+};
+
+/// Convert a monotonic start instant to whole elapsed milliseconds for metrics.
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Latency summary in milliseconds. `min_ms`, `max_ms`, `average_ms` and
 /// `last_ms` are `None` until at least one sample has been recorded.
@@ -223,6 +231,15 @@ pub fn backend_metrics(backend: BluetoothBackend) -> &'static BtMetrics {
     }
 }
 
+/// Serialize tests that assert deltas on the process-wide metrics.
+#[cfg(test)]
+pub(crate) fn lock_metrics_tests() -> MutexGuard<'static, ()> {
+    static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+    METRICS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +283,11 @@ mod tests {
             assert_eq!(snapshot.pairing_successes, 0);
             assert_eq!(snapshot.pairing_failures, 0);
             assert_eq!(snapshot.unexpected_drops, 0);
-            for latency in [snapshot.connect_latency_ms, snapshot.time_to_carplay_ms, snapshot.pairing_latency_ms] {
+            for latency in [
+                snapshot.connect_latency_ms,
+                snapshot.time_to_carplay_ms,
+                snapshot.pairing_latency_ms,
+            ] {
                 assert_eq!(latency.count, 0);
                 assert_eq!(latency.sum_ms, 0);
                 assert_eq!(latency.min_ms, None);
@@ -430,7 +451,11 @@ mod tests {
             assert_eq!(snapshot.pairing_successes, u64::MAX);
             assert_eq!(snapshot.pairing_failures, u64::MAX);
             assert_eq!(snapshot.unexpected_drops, u64::MAX);
-            for latency in [snapshot.connect_latency_ms, snapshot.time_to_carplay_ms, snapshot.pairing_latency_ms] {
+            for latency in [
+                snapshot.connect_latency_ms,
+                snapshot.time_to_carplay_ms,
+                snapshot.pairing_latency_ms,
+            ] {
                 assert_eq!(latency.count, u64::MAX);
                 assert_eq!(latency.sum_ms, u64::MAX);
             }
@@ -537,7 +562,12 @@ mod tests {
         assert_eq!(value["connect_attempts"], 1);
         assert_eq!(value["connect_latency_ms"]["average_ms"], 42.0);
 
-        let top_level: BTreeSet<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        let top_level: BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         let expected_keys: BTreeSet<&str> = [
             "backend",
             "connect_attempts",

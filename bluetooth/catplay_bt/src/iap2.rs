@@ -6,9 +6,12 @@ use std::{
     collections::HashMap,
     os::fd::{AsFd, AsRawFd, OwnedFd},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
-use crate::{IAP_SERVER_UUID, IAP_CLIENT_UUID, get_rfcomm_local_mac, get_rfcomm_peer_mac};
+use crate::{
+    BluetoothBackend, IAP_CLIENT_UUID, IAP_SERVER_UUID, backend_metrics, get_rfcomm_local_mac, get_rfcomm_peer_mac, metrics::elapsed_ms,
+};
 
 // pub const IAP_UUID: &str = "02030302-1d19-415f-86f2-22a2106a0a77"; // 0000fef0-0000-1000-8000-00805f9b34fb";
 // iPhone exposes this UUID as "Wireless iAP v2". Doesn't seem to be used for anything.
@@ -106,11 +109,13 @@ impl IapProfile {
     }
 
     fn new_connection(&self, device: &str, fd: DbusOwnedFd, _opts: HashMap<String, DbusVariant>) -> bool {
+        let started = Instant::now();
         let raw_fd = fd.as_fd().as_raw_fd();
         let peer = get_rfcomm_peer_mac(raw_fd).ok();
         let local = get_rfcomm_local_mac(raw_fd).ok();
         let (Some(peer), Some(local)) = (peer, local) else {
             debug!("invalid peer/local addresses, dropping connection");
+            backend_metrics(BluetoothBackend::Bluez).record_connect(false, elapsed_ms(started));
             return false;
         };
 
@@ -119,11 +124,14 @@ impl IapProfile {
             device, peer, local, self.path
         );
         let conn = IapConnection::new(self.is_client_profile, fd, peer, local);
-        (self.on_connection)(conn)
+        let accepted = (self.on_connection)(conn);
+        backend_metrics(BluetoothBackend::Bluez).record_connect(accepted, elapsed_ms(started));
+        accepted
     }
 
     fn request_disconnection(&self, device: &str) {
         debug!("Request disconnection from {}", device);
+        backend_metrics(BluetoothBackend::Bluez).record_drop();
     }
 }
 
@@ -189,4 +197,24 @@ pub(crate) fn register_iap_profile_interface(cr: &mut Crossroads, path: &'static
     });
 
     cr.insert(path, &[iface], profile);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_disconnection_records_only_bluez_drop_metric() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let profile = IapProfile::new(false, "/org/bluez/iap_server", Arc::new(|_| true), || {});
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        profile.request_disconnection("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(bluez.unexpected_drops, bluez_before.unexpected_drops + 1);
+        assert_eq!(kernel, kernel_before);
+    }
 }

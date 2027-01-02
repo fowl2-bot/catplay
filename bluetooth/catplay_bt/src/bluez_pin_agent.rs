@@ -15,7 +15,7 @@ use log::{debug, warn};
 use tokio::sync::oneshot;
 use tokio::time;
 
-use crate::bluez_parse_path;
+use crate::{BluetoothBackend, backend_metrics, bluez_parse_path, metrics::elapsed_ms};
 
 type ArcMutexOption<T> = Arc<Mutex<Option<T>>>;
 type ArcMutex<T> = Arc<Mutex<T>>;
@@ -342,18 +342,23 @@ impl BluezPinAgent {
     }
 
     fn request_authorization(&self, device: &str) -> Result<(), MethodErr> {
+        let started = Instant::now();
         debug!("RequestAuthorization for device {}", device);
-        let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
-            return Err(MethodErr::failed("unparsable remote"));
-        };
-        if !self.pending.just_works_allowed(&adapter, &remote_mac) {
-            warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
-            return Err(MethodErr::from((
-                "org.bluez.Error.Rejected",
-                "Just Works pairing requires explicit bounded authorization",
-            )));
-        }
-        Ok(())
+        let result = (|| {
+            let Some((adapter, remote_mac)) = bluez_parse_path(device) else {
+                return Err(MethodErr::failed("unparsable remote"));
+            };
+            if !self.pending.just_works_allowed(&adapter, &remote_mac) {
+                warn!("Rejected Just Works authorization outside explicit pairing window for {remote_mac} on {adapter}");
+                return Err(MethodErr::from((
+                    "org.bluez.Error.Rejected",
+                    "Just Works pairing requires explicit bounded authorization",
+                )));
+            }
+            Ok(())
+        })();
+        backend_metrics(BluetoothBackend::Bluez).record_pairing(result.is_ok(), elapsed_ms(started));
+        result
     }
 
     fn cancel(&self) {
@@ -429,6 +434,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
             ("device", "passkey"),
             (),
             |mut ctx, cr, (device, passkey): (dbus::Path<'static>, u32)| {
+                let started = Instant::now();
                 let device_s = device.to_string();
                 let rx = match cr.data_mut::<BluezPinAgent>(ctx.path()) {
                     Some(agent) => agent.begin_request_confirmation(&device_s, passkey),
@@ -447,6 +453,7 @@ pub(crate) fn register_pin_agent_interface(cr: &mut Crossroads, path: &'static s
                         },
                         Err(err) => Err(err),
                     };
+                    backend_metrics(BluetoothBackend::Bluez).record_pairing(result.is_ok(), elapsed_ms(started));
 
                     ctx.reply(result);
                     PhantomData::<()>
@@ -556,6 +563,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn request_authorization_rejects_with_bluez_rejected_error() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let (agent, store) = BluezPinAgent::new(|| {});
         let err = agent
             .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
@@ -566,6 +574,7 @@ mod pairing_identity_tests {
 
     #[test]
     fn request_authorization_allows_only_bounded_repair_window() {
+        let _metrics = crate::metrics::lock_metrics_tests();
         let (agent, store) = BluezPinAgent::new(|| {});
         let window = JustWorksRepairWindow::default();
         window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(60));
@@ -578,5 +587,34 @@ mod pairing_identity_tests {
             .request_authorization("/org/bluez/hci0/dev_11_22_33_44_55_66")
             .unwrap_err();
         assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
+    }
+
+    #[test]
+    fn request_authorization_records_only_bluez_pairing_metrics() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (agent, store) = BluezPinAgent::new(|| {});
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+
+        let err = agent
+            .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            .unwrap_err();
+        assert_eq!(err.errorname(), "org.bluez.Error.Rejected");
+        let window = JustWorksRepairWindow::default();
+        window.open("AA:BB:CC:DD:EE:FF", Duration::from_secs(60));
+        store.set_just_works_gate(window.gate());
+        assert!(
+            agent
+                .request_authorization("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+                .is_ok()
+        );
+
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(bluez.pairing_attempts, bluez_before.pairing_attempts + 2);
+        assert_eq!(bluez.pairing_failures, bluez_before.pairing_failures + 1);
+        assert_eq!(bluez.pairing_successes, bluez_before.pairing_successes + 1);
+        assert_eq!(bluez.pairing_latency_ms.count, bluez_before.pairing_latency_ms.count + 2);
+        assert_eq!(kernel, kernel_before);
     }
 }
