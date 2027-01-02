@@ -1240,6 +1240,16 @@ fn day_theme_logo_background_matches_panel_and_night_keeps_charcoal() {
 }
 
 #[test]
+fn day_cache_hash_is_versioned_to_invalidate_old_logo_keyframes() {
+    use crate::ui::native_dashboard::theme::Theme;
+
+    let hash = "ui-v2:WaitingForConnection".to_string();
+    assert_eq!(Theme::Night.cache_hash(hash.clone()), hash);
+    assert_eq!(Theme::Day.cache_hash(hash.clone()), format!("day_v2:{hash}"));
+    assert!(!Theme::Day.cache_hash(hash).starts_with("day:"));
+}
+
+#[test]
 fn welcome_keyframe_cache_is_separate_per_theme() {
     use crate::ui::native_dashboard::theme::Theme;
 

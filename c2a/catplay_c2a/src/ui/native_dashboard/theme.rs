@@ -11,9 +11,9 @@ use catplay_fb::RenderOp;
 /// Day panel background (`#DDE2E5`). Also the matte behind the Day logo.
 pub const DAY_BACKGROUND: u32 = 0xDDE2E5FF;
 
-/// `logo.png` with every near-background pixel unmatted from Night charcoal
-/// and composited onto [`DAY_BACKGROUND`]. Generated from `logo.png`; Night
-/// keeps the original asset untouched.
+/// `logo_day.png`: rendered from `logo_hires.png` with the charcoal matte
+/// replaced by [`DAY_BACKGROUND`], edge noise removed, and the wordmark
+/// recoloured to dark ink. Night keeps the original `logo.png` untouched.
 const ASSET_LOGO_DAY: &[u8] = include_bytes!("../../../assets/logo_day.png");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,7 +58,8 @@ impl Theme {
     pub fn cache_hash(self, hash: String) -> String {
         match self {
             Self::Night => hash,
-            Self::Day => format!("day:{hash}"),
+            // v2 invalidates pre-fix Day keyframes whose logo showed a charcoal tile.
+            Self::Day => format!("day_v2:{hash}"),
         }
     }
 }
