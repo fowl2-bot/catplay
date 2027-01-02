@@ -135,13 +135,24 @@ impl BtMetrics {
     /// Record one connection attempt and its latency in milliseconds.
     pub fn record_connect(&self, success: bool, latency_ms: u64) {
         let mut state = self.lock();
+        Self::record_connect_counts(&mut state, success);
+        state.connect_latency_ms.record(latency_ms);
+    }
+
+    /// Record a passive inbound connection attempt without adding its
+    /// near-zero callback latency to the outbound connect latency summary.
+    pub fn record_connect_without_latency(&self, success: bool) {
+        let mut state = self.lock();
+        Self::record_connect_counts(&mut state, success);
+    }
+
+    fn record_connect_counts(state: &mut BtMetricsState, success: bool) {
         state.connect_attempts = state.connect_attempts.saturating_add(1);
         if success {
             state.connect_successes = state.connect_successes.saturating_add(1);
         } else {
             state.connect_failures = state.connect_failures.saturating_add(1);
         }
-        state.connect_latency_ms.record(latency_ms);
     }
 
     /// Record one reconnect attempt.
@@ -231,6 +242,48 @@ pub fn backend_metrics(backend: BluetoothBackend) -> &'static BtMetrics {
     }
 }
 
+/// Records one outbound connection attempt on completion, or as a failed
+/// attempt if the caller cancels/drops the future before it completes.
+pub(crate) struct ConnectAttemptGuard {
+    backend: BluetoothBackend,
+    started: Instant,
+    reconnect: bool,
+    finished: bool,
+}
+
+impl ConnectAttemptGuard {
+    pub(crate) fn new(backend: BluetoothBackend, started: Instant, reconnect: bool) -> Self {
+        Self {
+            backend,
+            started,
+            reconnect,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self, success: bool) {
+        self.finished = true;
+        let metrics = backend_metrics(self.backend);
+        metrics.record_connect(success, elapsed_ms(self.started));
+        if self.reconnect {
+            metrics.record_reconnect(success);
+        }
+    }
+}
+
+impl Drop for ConnectAttemptGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let metrics = backend_metrics(self.backend);
+        metrics.record_connect(false, elapsed_ms(self.started));
+        if self.reconnect {
+            metrics.record_reconnect(false);
+        }
+    }
+}
+
 /// Serialize tests that assert deltas on the process-wide metrics.
 #[cfg(test)]
 pub(crate) fn lock_metrics_tests() -> MutexGuard<'static, ()> {
@@ -267,6 +320,54 @@ mod tests {
         assert!(!std::ptr::eq(bluez, kernel));
         assert_eq!(bluez.backend(), BluetoothBackend::Bluez);
         assert_eq!(kernel.backend(), BluetoothBackend::Kernel);
+    }
+
+    #[test]
+    fn inbound_connect_without_latency_does_not_pollute_latency_summary() {
+        let metrics = BtMetrics::new(BluetoothBackend::Bluez);
+        metrics.record_connect_without_latency(true);
+        metrics.record_connect_without_latency(false);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.connect_attempts, 2);
+        assert_eq!(snapshot.connect_successes, 1);
+        assert_eq!(snapshot.connect_failures, 1);
+        assert_eq!(snapshot.connect_latency_ms.count, 0);
+        assert_eq!(snapshot.connect_latency_ms.min_ms, None);
+    }
+
+    #[test]
+    fn dropped_connect_guard_records_cancelled_attempt_only_for_own_backend() {
+        let _guard = lock_metrics_tests();
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        {
+            let _attempt = ConnectAttemptGuard::new(BluetoothBackend::Kernel, Instant::now(), true);
+        }
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(kernel.connect_attempts, kernel_before.connect_attempts + 1);
+        assert_eq!(kernel.connect_failures, kernel_before.connect_failures + 1);
+        assert_eq!(kernel.connect_successes, kernel_before.connect_successes);
+        assert_eq!(kernel.connect_latency_ms.count, kernel_before.connect_latency_ms.count + 1);
+        assert_eq!(kernel.reconnect_attempts, kernel_before.reconnect_attempts + 1);
+        assert_eq!(kernel.reconnect_failures, kernel_before.reconnect_failures + 1);
+        assert_eq!(bluez, bluez_before);
+    }
+
+    #[test]
+    fn finished_connect_guard_records_once() {
+        let _guard = lock_metrics_tests();
+        let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        ConnectAttemptGuard::new(BluetoothBackend::Bluez, Instant::now(), true).finish(true);
+        let bluez = backend_metrics(BluetoothBackend::Bluez).snapshot();
+        let kernel = backend_metrics(BluetoothBackend::Kernel).snapshot();
+        assert_eq!(bluez.connect_attempts, bluez_before.connect_attempts + 1);
+        assert_eq!(bluez.connect_successes, bluez_before.connect_successes + 1);
+        assert_eq!(bluez.connect_failures, bluez_before.connect_failures);
+        assert_eq!(bluez.reconnect_attempts, bluez_before.reconnect_attempts + 1);
+        assert_eq!(bluez.reconnect_successes, bluez_before.reconnect_successes + 1);
+        assert_eq!(kernel, kernel_before);
     }
 
     #[test]

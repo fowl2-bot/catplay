@@ -4,14 +4,14 @@ use std::{
     io,
     os::fd::{AsRawFd, OwnedFd},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use macaddr::MacAddr6;
 use tokio::{io::unix::AsyncFd, sync::Semaphore, task::JoinSet, time::timeout};
 
 use super::{sdp, socket};
-use crate::{BluetoothBackend, IAP_CHANNEL, IapConnection, backend_metrics, get_rfcomm_peer_mac, metrics::elapsed_ms};
+use crate::{BluetoothBackend, IAP_CHANNEL, IapConnection, backend_metrics, get_rfcomm_peer_mac};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,20 +86,22 @@ impl Listener {
                     }
                 }
                 fd = socket::accept(&self.rfcomm) => {
-                    let started = Instant::now();
                     let fd = match fd {
                         Ok(fd) => fd,
                         Err(error) => {
-                            backend_metrics(BluetoothBackend::Kernel).record_connect(false, elapsed_ms(started));
+                            backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(false);
                             return Err(error);
                         }
                     };
                     let Ok(peer) = get_rfcomm_peer_mac(fd.as_raw_fd()) else {
-                        backend_metrics(BluetoothBackend::Kernel).record_connect(false, elapsed_ms(started));
+                        backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(false);
                         continue;
                     };
-                    let success = admitted(peer) && on_connection(IapConnection::new(false, fd, peer, self.local));
-                    backend_metrics(BluetoothBackend::Kernel).record_connect(success, elapsed_ms(started));
+                    if admitted(peer) && on_connection(IapConnection::new(false, fd, peer, self.local)) {
+                        backend_metrics(BluetoothBackend::Kernel).record_connect_without_latency(true);
+                    }
+                    // Refused admissions did not complete an iAP2 session and are
+                    // not counted as connect failures.
                 }
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
             }

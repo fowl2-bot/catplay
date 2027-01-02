@@ -81,8 +81,9 @@ pub async fn kernel_address(adapter: &str) -> io::Result<MacAddr6> {
         .address)
 }
 
-/// Deliberately drop the link to `peer`. Observed unexpected drops are recorded
-/// by the BlueZ profile and kernel controller disconnect hooks, not twice here.
+/// Deliberately drop the link to `peer`. Local intent is marked so the BlueZ
+/// RFCOMM link monitor and kernel controller exclude this teardown from
+/// unexpected-drop counts.
 pub async fn disconnect_peer(adapter: &str, peer: MacAddr6) -> io::Result<()> {
     match configured_backend()? {
         BluetoothBackend::Bluez => BluezManager::new()
