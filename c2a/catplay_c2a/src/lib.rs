@@ -57,6 +57,7 @@ pub mod proxy_rpc;
 pub mod layout_config;
 pub mod split_screen;
 pub mod status;
+pub mod widget_cards;
 pub mod status_export;
 pub mod system_diagnostics;
 

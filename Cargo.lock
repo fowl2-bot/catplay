@@ -440,6 +440,7 @@ dependencies = [
  "catplay_iap2_usb_host",
  "catplay_mfi",
  "catplay_plist",
+ "catplay_raster",
  "catplay_tokio",
  "catplay_tracing",
  "catplay_tracing_macro",

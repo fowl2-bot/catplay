@@ -39,6 +39,7 @@ catplay_tracing = { path = "../../core/catplay_tracing" }
 catplay_tracing_macro = { path = "../../core/catplay_tracing_macro" }
 
 catplay_fb = { path = "../catplay_fb" }
+catplay_raster = { path = "../catplay_raster" }
 catplay_cache = { path = "../catplay_cache" }
 
 #####
