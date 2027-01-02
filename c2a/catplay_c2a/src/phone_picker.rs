@@ -94,7 +94,7 @@ pub struct PhoneList {
     /// The target of a switch in progress.
     pub switching: Option<PhoneId>,
     pub notice: Option<Notice>,
-    /// The bond database could not be read (kernel backend, BlueZ down). Then
+    /// The bond list could not be read (kernel controller or BlueZ down). Then
     /// `entries` is empty: a saved priority list may name phones that are no
     /// longer paired, so it is never offered in their place.
     pub bonds_unavailable: bool,

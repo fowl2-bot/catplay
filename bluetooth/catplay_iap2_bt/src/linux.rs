@@ -370,6 +370,21 @@ impl BluetoothManager {
         self.admission = Arc::new(admission);
     }
 
+    /// Removes a bonded phone from the active Bluetooth backend.
+    pub async fn forget_device(&self, addr: MacAddr6) -> BluetoothResult<()> {
+        if let Some(owner) = &self.kernel {
+            owner.handle().forget(addr).await?;
+            return Ok(());
+        }
+        if let Some(bluez) = &self.bluez {
+            bluez.remove_device(&self.adapter, addr).await?;
+            return Ok(());
+        }
+        Err(BluetoothError::Bluez(catplay_bt::BluezError::Task(
+            "Bluetooth backend not active".into(),
+        )))
+    }
+
     /// Removes a stale BlueZ device record/bond using documented BlueZ APIs.
     /// This is opt-in recovery; it does not run automatically on every startup.
     pub async fn remove_bluez_device(&self, addr: MacAddr6) -> BluetoothResult<()> {

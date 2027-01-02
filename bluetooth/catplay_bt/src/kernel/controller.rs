@@ -24,8 +24,8 @@ use super::{
 };
 use crate::{
     BluetoothBackend, CARPLAY_EIR_ACCESSORY, CARPLAY_EIR_PHONE, CARPLAY_HCI_CLASS_ACCESSORY_MGMT_BYTES, IAP_CLIENT_UUID, IAP_SERVER_UUID,
-    IapConnection, MgmtEv, MgmtOp, MgmtStatus, PairingRequest, PairingStore, backend_metrics,
-    metrics::{ConnectAttemptGuard, elapsed_ms},
+    IapConnection, MgmtEv, MgmtOp, MgmtStatus, PairedDevice, PairingRequest, PairingStore,
+    backend_metrics, metrics::{ConnectAttemptGuard, elapsed_ms},
     uuid_string_to_mgmt_le_bytes,
 };
 
@@ -107,6 +107,59 @@ impl ActiveLinks {
     fn remove(&self, peer: [u8; 6]) -> bool {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(peer)
     }
+
+    fn contains(&self, peer: [u8; 6]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tokens
+            .contains_key(&peer)
+    }
+}
+
+/// Shared read-only view of the durable bond keys. The controller updates it
+/// after the exclusive store write succeeds; readers never touch the store.
+#[derive(Clone)]
+struct BondSnapshot(Arc<RwLock<BTreeSet<[u8; 6]>>>);
+
+impl BondSnapshot {
+    fn from_keys(keys: &Keys) -> Self {
+        Self(Arc::new(RwLock::new(keys.keys().copied().collect())))
+    }
+
+    fn insert(&self, address: [u8; 6]) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address);
+    }
+
+    fn remove(&self, address: [u8; 6]) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&address);
+    }
+
+    fn list(&self, links: &ActiveLinks) -> Vec<PairedDevice> {
+        let addresses: Vec<[u8; 6]> = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let mut devices: Vec<PairedDevice> = addresses
+            .into_iter()
+            .map(|address| PairedDevice {
+                addr: socket::from_wire(address),
+                name: None,
+                connected: links.contains(address),
+            })
+            .collect();
+        devices.sort_by_key(|device| device.addr.into_array());
+        devices
+    }
 }
 
 struct LocalDisconnects(BTreeMap<[u8; 6], Instant>);
@@ -136,6 +189,7 @@ impl LocalDisconnects {
 enum Command {
     OpenPairing(Instant, PairingMode, Option<Reply>),
     Disconnect(MacAddr6, Reply),
+    Forget(MacAddr6, Reply),
     Invite(MacAddr6, Admission, Reply),
 }
 
@@ -146,6 +200,8 @@ pub struct ControllerHandle {
     address: MacAddr6,
     window: Arc<AtomicBool>,
     mode: PairingMode,
+    bonds: BondSnapshot,
+    links: ActiveLinks,
 }
 
 impl ControllerHandle {
@@ -168,6 +224,12 @@ impl ControllerHandle {
     }
     pub fn resolve_pairing(&self, expected: &PairingRequest, accept: bool) -> bool {
         self.active() && self.pairing.resolve_if_current(expected, accept)
+    }
+
+    /// Bonded peers as a read-only snapshot. Never opens or locks the bond
+    /// store; names are not tracked by the kernel backend.
+    pub fn paired_devices(&self) -> Vec<PairedDevice> {
+        self.bonds.list(&self.links)
     }
 
     async fn command(&self, make: impl FnOnce(Reply) -> Command) -> io::Result<()> {
@@ -221,6 +283,9 @@ impl ControllerHandle {
     }
     pub async fn disconnect(&self, peer: MacAddr6) -> io::Result<()> {
         self.command(|reply| Command::Disconnect(peer, reply)).await
+    }
+    pub async fn forget(&self, peer: MacAddr6) -> io::Result<()> {
+        self.command(|reply| Command::Forget(peer, reply)).await
     }
     pub async fn invite(&self, peer: MacAddr6) -> io::Result<()> {
         self.invite_admitted(peer, Arc::new(|| true)).await
@@ -405,23 +470,26 @@ impl Controller {
             return Err(err);
         }
         let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let bonds = BondSnapshot::from_keys(&keys);
         let pairing = PairingStore::default();
         let (tx, rx) = mpsc::channel(8);
         let (stop, stop_rx) = oneshot::channel();
         let window = Arc::new(AtomicBool::new(false));
+        let active_links = ActiveLinks::new();
         let handle = ControllerHandle {
             tx,
             pairing: pairing.clone(),
             address: info.address,
             window: window.clone(),
             mode,
+            bonds: bonds.clone(),
+            links: active_links.clone(),
         };
         let callback: Callback = Arc::new(on_connection);
         let adapter_for_registration = adapter.to_owned();
         let adapter = adapter.to_owned();
         let listener_trusted = trusted.clone();
         let listener_callback = callback.clone();
-        let active_links = ActiveLinks::new();
         let listener_active_links = active_links.clone();
         let task = tokio::spawn(async move {
             let result = tokio::select! {
@@ -431,7 +499,7 @@ impl Controller {
                 }, move |peer| {
                     listener_trusted.read().unwrap().contains(&socket::to_wire(peer))
                 }) => result,
-                result = run(&mut mgmt, &store, keys, trusted, pairing, &adapter, info.address, phone, mode, callback, rx, window.clone(), active_links) => result,
+                result = run(&mut mgmt, &store, bonds, keys, trusted, pairing, &adapter, info.address, phone, mode, callback, rx, window.clone(), active_links) => result,
                 _ = stop_rx => Ok(()),
             };
             window.store(false, Ordering::Release);
@@ -493,16 +561,21 @@ async fn response(pending: &mut Option<Pending>) -> bool {
 async fn forget(
     mgmt: &mut Management,
     store: &Store,
+    bonds: &BondSnapshot,
     keys: &mut Keys,
     trusted: &Trusted,
     address: [u8; 6],
     mode: PairingMode,
     local_disconnects: &mut LocalDisconnects,
 ) -> io::Result<()> {
-    trusted.write().unwrap().remove(&address);
-    if keys.remove(&address).is_some() {
-        store.write(mode.bond_mode(), keys)?;
+    if keys.contains_key(&address) {
+        let mut next = keys.clone();
+        next.remove(&address);
+        store.write(mode.bond_mode(), &next)?;
+        *keys = next;
+        bonds.remove(address);
     }
+    trusted.write().unwrap().remove(&address);
     let mut payload = addr_payload(address).to_vec();
     payload.push(1); // disconnect
     local_disconnects.mark(address);
@@ -522,6 +595,7 @@ async fn forget(
 async fn run(
     mgmt: &mut Management,
     store: &Store,
+    bonds: BondSnapshot,
     mut keys: Keys,
     trusted: Trusted,
     pairing: PairingStore,
@@ -552,7 +626,7 @@ async fn run(
                     if pending.take().is_some() {
                         pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                     } else {
-                        forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
+                        forget(mgmt, store, &bonds, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                     }
                 }
                 if window_active && !policy.is_open(now) {
@@ -573,7 +647,7 @@ async fn run(
                             backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
                         }
                     } else if !policy.confirm(&request, Instant::now()) {
-                        forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
+                        forget(mgmt, store, &bonds, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                         policy.cancel();
                         pairing_started = None;
                         if let Some(started) = started {
@@ -615,7 +689,7 @@ async fn run(
                             if pending.take().is_some() {
                                 pairing_reply(mgmt, MgmtOp::UserConfirmNegReply, address).await?;
                             } else {
-                                forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
+                                forget(mgmt, store, &bonds, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                             }
                         }
                         mgmt.command(MgmtOp::SetIoCapability, &[io_capability(mode)]).await?;
@@ -634,6 +708,21 @@ async fn run(
                     if result.is_err() {
                         local_disconnects.clear(address);
                     }
+                    let _ = reply.send(result);
+                }
+                Some(Command::Forget(peer, reply)) => {
+                    let address = socket::to_wire(peer);
+                    let result = forget(
+                        mgmt,
+                        store,
+                        &bonds,
+                        &mut keys,
+                        &trusted,
+                        address,
+                        mode,
+                        &mut local_disconnects,
+                    )
+                    .await;
                     let _ = reply.send(result);
                 }
                 Some(Command::Invite(peer, admission, mut reply)) => {
@@ -755,6 +844,7 @@ async fn run(
                                 // Persist before admitting RFCOMM connections.
                                 keys.insert(address, key);
                                 store.write(mode.bond_mode(), &keys)?;
+                                bonds.insert(address);
                                 trusted.write().unwrap().insert(address);
                                 close_pairing(mgmt).await?;
                                 window_active = false;
@@ -769,7 +859,7 @@ async fn run(
                                     policy.cancel();
                                     pending = None;
                                 }
-                                forget(mgmt, store, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
+                                forget(mgmt, store, &bonds, &mut keys, &trusted, address, mode, &mut local_disconnects).await?;
                                 if matched {
                                     if let Some(started) = pairing_started.take() {
                                         backend_metrics(BluetoothBackend::Kernel).record_pairing(false, elapsed_ms(started));
@@ -784,7 +874,10 @@ async fn run(
                         if typed[6] != 0 { continue; }
                         let address = event_address(data).ok_or_else(invalid)?;
                         trusted.write().unwrap().remove(&address);
-                        if keys.remove(&address).is_some() { store.write(mode.bond_mode(), &keys)?; }
+                        if keys.remove(&address).is_some() {
+                            store.write(mode.bond_mode(), &keys)?;
+                            bonds.remove(address);
+                        }
                     }
                     MgmtEv::DeviceConnected => {
                         if let Some(address) = event_address(data) {
@@ -1016,6 +1109,8 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
         let store = Store::open(&dir, mac).unwrap();
+        let bonds = BondSnapshot::from_keys(&Keys::new());
+        let links = ActiveLinks::new();
         let pairing = PairingStore::default();
         let trusted: Trusted = Arc::default();
         let window = Arc::new(AtomicBool::new(false));
@@ -1026,12 +1121,15 @@ mod tests {
             address: mac,
             window: window.clone(),
             mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: links.clone(),
         };
         let trusted_copy = trusted.clone();
         let actor = tokio::spawn(async move {
             run(
                 &mut mgmt,
                 &store,
+                bonds,
                 Keys::new(),
                 trusted_copy,
                 pairing,
@@ -1042,7 +1140,7 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
-                ActiveLinks::new(),
+                links,
             )
             .await
             .unwrap();
@@ -1228,6 +1326,8 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
         let store = Store::open(&dir, mac).unwrap();
+        let bonds = BondSnapshot::from_keys(&Keys::new());
+        let links = ActiveLinks::new();
         let pairing = PairingStore::default();
         let trusted: Trusted = Arc::default();
         let window = Arc::new(AtomicBool::new(false));
@@ -1238,12 +1338,15 @@ mod tests {
             address: mac,
             window: window.clone(),
             mode: PairingMode::JustWorks,
+            bonds: bonds.clone(),
+            links: links.clone(),
         };
         let trusted_copy = trusted.clone();
         let actor = tokio::spawn(async move {
             run(
                 &mut mgmt,
                 &store,
+                bonds,
                 Keys::new(),
                 trusted_copy,
                 pairing,
@@ -1254,7 +1357,7 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
-                ActiveLinks::new(),
+                links,
             )
             .await
             .unwrap();
@@ -1412,6 +1515,8 @@ mod tests {
 
         let pairing = PairingStore::default();
         let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let bonds = BondSnapshot::from_keys(&keys);
+        let links = ActiveLinks::new();
         let window = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel(8);
         let handle = ControllerHandle {
@@ -1420,12 +1525,15 @@ mod tests {
             address: mac,
             window: window.clone(),
             mode: PairingMode::JustWorks,
+            bonds: bonds.clone(),
+            links: links.clone(),
         };
         let trusted_copy = trusted.clone();
         let actor = tokio::spawn(async move {
             run(
                 &mut mgmt,
                 &store,
+                bonds,
                 keys,
                 trusted_copy,
                 pairing,
@@ -1436,7 +1544,7 @@ mod tests {
                 Arc::new(|_| panic!("no radio transport expected")),
                 rx,
                 window,
-                ActiveLinks::new(),
+                links,
             )
             .await
             .unwrap();
@@ -1458,6 +1566,8 @@ mod tests {
             address: MacAddr6::new(1, 2, 3, 4, 5, 6),
             window: Arc::new(AtomicBool::new(false)),
             mode: PairingMode::NumericComparison,
+            bonds: BondSnapshot::from_keys(&Keys::new()),
+            links: ActiveLinks::new(),
         };
         let bluez_before = backend_metrics(BluetoothBackend::Bluez).snapshot();
         let kernel_before = backend_metrics(BluetoothBackend::Kernel).snapshot();
@@ -1491,6 +1601,8 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
         let store = Store::open(&dir, mac).unwrap();
+        let bonds = BondSnapshot::from_keys(&Keys::new());
+        let active_links = ActiveLinks::new();
         let pairing = PairingStore::default();
         let trusted: Trusted = Arc::default();
         let window = Arc::new(AtomicBool::new(false));
@@ -1501,13 +1613,15 @@ mod tests {
             address: mac,
             window: window.clone(),
             mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: active_links.clone(),
         };
-        let active_links = ActiveLinks::new();
         let run_links = active_links.clone();
         let actor = tokio::spawn(async move {
             run(
                 &mut mgmt,
                 &store,
+                bonds,
                 Keys::new(),
                 trusted,
                 pairing,
@@ -1719,6 +1833,347 @@ mod tests {
 
         drop(handle);
         timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_bond_snapshot_lists_while_store_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!("catplay-controller-bonds-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let adapter = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let store = Store::open(&dir, adapter).unwrap();
+        let address = [8, 7, 6, 5, 4, 3];
+        let mut key_bytes = [0u8; 25];
+        key_bytes[..6].copy_from_slice(&address);
+        key_bytes[6] = 0;
+        key_bytes[7] = 8;
+        key_bytes[8..24].fill(0x42);
+        let key = bonds::Key::parse(&key_bytes, BondMode::NumericComparison).unwrap();
+        let keys = Keys::from([(address, key)]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let links = ActiveLinks::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let handle = ControllerHandle {
+            tx,
+            pairing: PairingStore::default(),
+            address: adapter,
+            window: Arc::new(AtomicBool::new(false)),
+            mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: links.clone(),
+        };
+        let owner_name = format!("hci-bonds-lock-{}", std::process::id());
+        crate::backend::register_kernel_owner(&owner_name, handle.clone()).unwrap();
+        // The exclusive directory lock remains held by `store` throughout.
+        assert!(Store::open(&dir, adapter).is_err());
+
+        let listed = crate::backend::paired_devices_with_backend(BluetoothBackend::Kernel, &owner_name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].addr.to_string(), "03:04:05:06:07:08");
+        assert!(listed[0].name.is_none());
+        assert!(!listed[0].connected);
+        assert!(!format!("{:?}", listed[0]).contains("03:04"), "address must not appear in Debug");
+
+        let guard = links.insert(address);
+        assert!(handle.paired_devices()[0].connected);
+        drop(guard);
+        assert!(!handle.paired_devices()[0].connected);
+
+        let empty = BondSnapshot::from_keys(&Keys::new());
+        assert!(empty.list(&links).is_empty());
+        assert!(Store::open(&dir, adapter).is_err());
+        drop(handle);
+        drop(_rx);
+        assert!(crate::backend::kernel_owner(&owner_name).is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kernel_bond_snapshot_tracks_controller_add_and_forget() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-bonds-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let store = Store::open(&dir, mac).unwrap();
+        let bonds = BondSnapshot::from_keys(&Keys::new());
+        let links = ActiveLinks::new();
+        let pairing = PairingStore::default();
+        let trusted: Trusted = Arc::default();
+        let window = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: mac,
+            window: window.clone(),
+            mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: links.clone(),
+        };
+        let actor = tokio::spawn(async move {
+            run(
+                &mut mgmt,
+                &store,
+                bonds,
+                Keys::new(),
+                trusted,
+                pairing,
+                "hci1",
+                mac,
+                false,
+                PairingMode::NumericComparison,
+                Arc::new(|_| panic!("no radio transport expected")),
+                rx,
+                window,
+                links,
+            )
+            .await
+            .unwrap();
+        });
+        assert!(handle.paired_devices().is_empty());
+
+        handle.try_open_pairing().unwrap();
+        expect_command(&peer, MgmtOp::SetIoCapability, &[1]).await;
+        complete(&peer, MgmtOp::SetIoCapability).await;
+        expect_command(&peer, MgmtOp::SetBondable, &[1]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[1, 120, 0]).await;
+        complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        let address = [9, 8, 7, 6, 5, 4];
+        let mut confirmation = addr_payload(address).to_vec();
+        confirmation.push(0);
+        confirmation.extend_from_slice(&123456u32.to_le_bytes());
+        packet(&peer, 0x000f, &confirmation).await;
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(request) = handle.pending_pairing() {
+                    break request;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(handle.resolve_pairing(&request, true));
+        expect_command(&peer, MgmtOp::UserConfirmReply, &addr_payload(address)).await;
+        complete(&peer, MgmtOp::UserConfirmReply).await;
+
+        let mut key = [0; 26];
+        key[0] = 1;
+        key[1..7].copy_from_slice(&address);
+        key[8] = 8;
+        key[9..25].fill(0x42);
+        packet(&peer, 0x0009, &key).await;
+        expect_command(&peer, MgmtOp::SetBondable, &[0]).await;
+        complete(&peer, MgmtOp::SetBondable).await;
+        expect_command(&peer, MgmtOp::ReadInfo, &[]).await;
+        info_complete(&peer, mgmt::POWERED | mgmt::CONNECTABLE | mgmt::DISCOVERABLE).await;
+        expect_command(&peer, MgmtOp::SetDiscoverable, &[0, 0, 0]).await;
+        complete(&peer, MgmtOp::SetDiscoverable).await;
+
+        let listed = handle.paired_devices();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].addr.to_string(), "04:05:06:07:08:09");
+        assert!(Store::open(&dir, MacAddr6::new(1, 2, 3, 4, 5, 6)).is_err());
+
+        // A classic DeviceUnpaired event removes the durable bond from both
+        // the snapshot and the store.
+        packet(&peer, 0x0016, &addr_payload(address)).await;
+        barrier_disconnect(&peer, &handle, [1, 1, 1, 1, 1, 1]).await;
+        assert!(handle.paired_devices().is_empty());
+        assert!(Store::open(&dir, MacAddr6::new(1, 2, 3, 4, 5, 6)).is_err());
+
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        let store = Store::open(&dir, mac).unwrap();
+        assert!(store.read(BondMode::NumericComparison).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn bond_key(address: [u8; 6]) -> bonds::Key {
+        let mut key_bytes = [0u8; 25];
+        key_bytes[..6].copy_from_slice(&address);
+        key_bytes[6] = 0;
+        key_bytes[7] = 8;
+        key_bytes[8..24].fill(0x42);
+        bonds::Key::parse(&key_bytes, BondMode::NumericComparison).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn forget_removes_bond_from_non_empty_snapshot() {
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let adapter = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, adapter).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let mut run_keys = keys.clone();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let mut local_disconnects = LocalDisconnects::new();
+        let mut expected = addr_payload(address).to_vec();
+        expected.push(1);
+
+        let (result, ()) = tokio::join!(
+            forget(
+                &mut mgmt,
+                &store,
+                &bonds,
+                &mut run_keys,
+                &trusted,
+                address,
+                PairingMode::NumericComparison,
+                &mut local_disconnects,
+            ),
+            async {
+                expect_command(&peer, MgmtOp::UnpairDevice, &expected).await;
+                complete(&peer, MgmtOp::UnpairDevice).await;
+            }
+        );
+        result.unwrap();
+        assert!(bonds.list(&ActiveLinks::new()).is_empty());
+        assert!(run_keys.is_empty());
+        assert!(!trusted.read().unwrap().contains(&address));
+        assert!(store.read(BondMode::NumericComparison).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_store_write_leaves_snapshot_unchanged() {
+        let (local, _remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let adapter = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, adapter).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let mut run_keys = keys.clone();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let mut local_disconnects = LocalDisconnects::new();
+
+        // A directory at the temporary store path makes the atomic write fail
+        // before any bond is removed from memory.
+        std::fs::create_dir(dir.join("010203040506.keys.tmp")).unwrap();
+        let result = forget(
+            &mut mgmt,
+            &store,
+            &bonds,
+            &mut run_keys,
+            &trusted,
+            address,
+            PairingMode::NumericComparison,
+            &mut local_disconnects,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(bonds.list(&ActiveLinks::new()).len(), 1);
+        assert!(run_keys.contains_key(&address));
+        assert!(trusted.read().unwrap().contains(&address));
+        assert!(store.read(BondMode::NumericComparison).unwrap().contains_key(&address));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_forget_command_removes_bond_and_unpairs() {
+        let _metrics = crate::metrics::lock_metrics_tests();
+        let (local, remote) = StdDatagram::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let peer = UnixDatagram::from_std(remote).unwrap();
+        let mut mgmt = Management::from_test_fd(1, OwnedFd::from(local)).unwrap();
+        let dir = std::env::temp_dir().join(format!("catplay-controller-forget-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mac = MacAddr6::new(1, 2, 3, 4, 5, 6);
+        let address = [8, 7, 6, 5, 4, 3];
+        let store = Store::open(&dir, mac).unwrap();
+        let keys = Keys::from([(address, bond_key(address))]);
+        store.write(BondMode::NumericComparison, &keys).unwrap();
+        let bonds = BondSnapshot::from_keys(&keys);
+        let links = ActiveLinks::new();
+        let pairing = PairingStore::default();
+        let trusted: Trusted = Arc::new(RwLock::new(keys.keys().copied().collect()));
+        let window = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let handle = ControllerHandle {
+            tx,
+            pairing: pairing.clone(),
+            address: mac,
+            window: window.clone(),
+            mode: PairingMode::NumericComparison,
+            bonds: bonds.clone(),
+            links: links.clone(),
+        };
+        let actor = tokio::spawn(async move {
+            run(
+                &mut mgmt,
+                &store,
+                bonds,
+                keys,
+                trusted,
+                pairing,
+                "hci1",
+                mac,
+                false,
+                PairingMode::NumericComparison,
+                Arc::new(|_| panic!("no radio transport expected")),
+                rx,
+                window,
+                links,
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(handle.paired_devices().len(), 1);
+        let mut expected = addr_payload(address).to_vec();
+        expected.push(1);
+        let forgetter = handle.clone();
+        let target = socket::from_wire(address);
+        let (result, ()) = tokio::join!(
+            forgetter.forget(target),
+            async {
+                expect_command(&peer, MgmtOp::UnpairDevice, &expected).await;
+                complete(&peer, MgmtOp::UnpairDevice).await;
+            }
+        );
+        result.unwrap();
+        assert!(handle.paired_devices().is_empty());
+
+        drop(forgetter);
+        drop(handle);
+        timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+        let store = Store::open(&dir, mac).unwrap();
+        assert!(store.read(BondMode::NumericComparison).unwrap().is_empty());
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
