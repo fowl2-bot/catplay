@@ -2,9 +2,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use catplay_csm::{
-    decoder::{
-        AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPayloadEncode, CsmPacked,
-    },
+    decoder::{AsCsmPacket, CsmFlag, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry, CsmPacketUtil, CsmPacked},
     files::FileTransferSetupMetaType,
     msg::*,
 };

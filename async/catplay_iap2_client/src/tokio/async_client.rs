@@ -7,14 +7,14 @@ use std::{
 use bytes::BytesMut;
 use catplay_csm::decoder::{AsCsmPacket, CsmPacket, CsmPacketBox, CsmPacketId, CsmPacketRegistry};
 use catplay_csm::msg::{
-    AccessoryBluetoothLowEnergyPairingData, AccessoryBluetoothLowEnergyPairingInformation,
-    AccessoryWiFiConfigurationInformation, AuthenticationCertificate, AuthenticationResponse, AvailableDigitalCarKeys,
-    BluetoothPairingAccessoryInformation, CallStateUpdate, CarPlayStartSession, CommunicationsUpdate, DestinationInformation,
-    DeviceBluetoothLowEnergyPairingData, DeviceBluetoothLowEnergyPairingInformation, DeviceInformationUpdate,
-    DeviceTransportIdentifierNotification, DeviceUUIDUpdate, IdentificationInformation, IdentificationInformationUpdate,
-    ListUpdate, LocationInformation, MatchedDigitalCarKeys, MediaLibraryInformation, MediaLibraryUpdate, NowPlayingUpdate,
-    OOBBTPairingLinkKeyInformation, PowerUpdate, RequestAuthenticationChallengeResponse, RouteGuidanceManeuverInformation,
-    RouteGuidanceUpdate, VehicleStatusUpdate, WiFiInformation,
+    AcceptCall, AccessoryAuthenticationSerialNumber, AccessoryBluetoothLowEnergyPairingData,
+    AccessoryBluetoothLowEnergyPairingInformation, AccessoryWiFiConfigurationInformation, AuthenticationCertificate,
+    AuthenticationResponse, AvailableDigitalCarKeys, BluetoothPairingAccessoryInformation, CallStateUpdate, CarPlayStartSession,
+    CommunicationsUpdate, DestinationInformation, DeviceBluetoothLowEnergyPairingData, DeviceBluetoothLowEnergyPairingInformation,
+    DeviceInformationUpdate, DeviceTransportIdentifierNotification, DeviceUUIDUpdate, EndCall, IdentificationInformation,
+    IdentificationInformationUpdate, InitiateCall, ListUpdate, LocationInformation, MatchedDigitalCarKeys, MediaLibraryInformation,
+    MediaLibraryUpdate, NowPlayingUpdate, OOBBTPairingLinkKeyInformation, PowerUpdate, RequestAuthenticationChallengeResponse,
+    RouteGuidanceManeuverInformation, RouteGuidanceUpdate, VehicleStatusUpdate, WiFiInformation,
 };
 use catplay_iap2_link::{
     LinkEvent, LinkLayer, LinkStatus, PacketCoder, PacketFrame, PacketOrDetect,
@@ -50,7 +50,11 @@ fn private_packet_id(packet: &dyn CsmPacket) -> Option<u16> {
             | CarPlayStartSession::PACKET_ID
             | AuthenticationCertificate::PACKET_ID
             | AuthenticationResponse::PACKET_ID
+            | AccessoryAuthenticationSerialNumber::PACKET_ID
             | RequestAuthenticationChallengeResponse::PACKET_ID
+            | InitiateCall::PACKET_ID
+            | AcceptCall::PACKET_ID
+            | EndCall::PACKET_ID
             | OOBBTPairingLinkKeyInformation::PACKET_ID
             | BluetoothPairingAccessoryInformation::PACKET_ID
             | AccessoryBluetoothLowEnergyPairingInformation::PACKET_ID
@@ -592,8 +596,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use catplay_csm::msg::{
-        AccessoryWiFiConfigurationInformation, AccessoryWiFiConfigurationSecurityType, CommunicationsUpdate, LocationInformation,
-        PowerUpdate, RouteGuidanceManeuverInformation, RouteGuidanceUpdate,
+        AccessoryWiFiConfigurationInformation, AccessoryWiFiConfigurationSecurityType, CommunicationsUpdate, InitiateCall,
+        InitiateCallService, InitiateCallType, LocationInformation, PowerUpdate, RouteGuidanceManeuverInformation,
+        RouteGuidanceUpdate,
     };
 
     use super::*;
@@ -740,5 +745,31 @@ mod tests {
             .any(|line| line.contains("Writing private CSM id=0x5703"));
         assert!(saw_redacted, "expected redacted Wi-Fi configuration log");
         assert_not_logged(&["Synthetic Secret Wi-Fi SSID", "Synthetic Secret Wi-Fi Passphrase"]);
+    }
+
+    #[tokio::test]
+    async fn outbound_initiate_call_never_logs_dialled_number() {
+        let _ = log::set_boxed_logger(Box::new(LogCapture));
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let session = CsmSessionCallbacks::new(async |_handle| Ok(()), async |_packet, _handle| Ok(()));
+        let (client, _drain) = AsyncClient::new(true, CsmRemote::airplay(), Box::new(session));
+
+        let initiate = InitiateCall {
+            type_: InitiateCallType::Destination,
+            destination_id: Some("+15551234567".into()),
+            service: Some(InitiateCallService::Telephony),
+            address_book_id: Some("Synthetic Secret Address Book".into()),
+        };
+        client.handle().send(&initiate).expect("send initiate call");
+        tokio::task::yield_now().await;
+
+        let saw_redacted = CAPTURED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|line| line.contains("Writing private CSM id=0x415a"));
+        assert!(saw_redacted, "expected redacted InitiateCall log");
+        assert_not_logged(&["+15551234567", "Synthetic Secret Address Book"]);
     }
 }
