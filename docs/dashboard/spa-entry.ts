@@ -25,4 +25,5 @@ import "./video-bridge.js";
 import "./diagnostics.js";
 import "./bt-metrics.js";
 import "./unknown-protocol.js";
+import "./firmware-update.js";
 import "./admin.js";

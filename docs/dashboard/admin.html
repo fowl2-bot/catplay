@@ -158,6 +158,13 @@
     .action-button { display:flex; align-items:center; justify-content:center; min-height:66px; white-space:normal; text-align:center; overflow-wrap:anywhere; }
     .action-button:disabled { color:#b2c6c3; opacity:.65; border-style:dashed; }
     .firmware-grid .summary-item strong { font-size:clamp(16px,4vw,23px); }
+    .firmware-update-card { border:1px solid #43656b; border-radius:12px; padding:12px; background:#1b363d; min-width:0; }
+    .firmware-update-form { display:grid; gap:8px; margin:12px 0; min-width:0; }
+    .firmware-update-form > label:not(.filter-toggle) { display:block; font-size:12px; font-weight:700; color:var(--muted); }
+    .firmware-update-form .filter-toggle { margin:0; }
+    .firmware-update-actions { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 0; }
+    .firmware-update-actions button { flex:1 1 150px; }
+    .firmware-update-card code { color:var(--mint-dim); font-size:12px; overflow-wrap:anywhere; }
     .feature-highlight { display:block; align-items:center; gap:18px; justify-content:space-between; margin:16px 0; padding:17px; background:#18343a; border-radius:14px; border:1px solid #385d63; }
     .feature-highlight strong { display:block; font-size:24px; font-weight:800; text-transform:capitalize; }
     .feature-highlight p { max-width:360px; font-size:12px; margin:8px 0 0; }
@@ -561,7 +568,28 @@
       </div>
       <p id="firmwareDetailsMessage" class="message" role="status" aria-live="polite">Checking for optional build information…</p>
       <div id="firmwareDetails" class="feature-grid"></div>
-      <p class="micro">Build marker, kernel and persist storage are reported by the device, not inferred from this page. Firmware flashing/update is not available on this firmware.</p>
+      <p class="micro">Build marker, kernel and persist storage are reported by the device, not inferred from this page.</p>
+      <details id="firmwareUpdateDetails" class="technical-details">
+        <summary class="details-label">Firmware update (A/B OTA)</summary>
+        <div class="firmware-update-card">
+          <p id="firmwareUpdateMessage" class="message" role="status" aria-live="polite">Checking firmware update status…</p>
+          <div id="firmwareUpdateStatus" class="feature-grid"></div>
+          <div class="firmware-update-form">
+            <label for="firmwareUpdateFile">FIT image (.itb, .fit or .bin, maximum 16 MiB)</label>
+            <input id="firmwareUpdateFile" type="file" accept=".itb,.fit,.bin,application/octet-stream" autocomplete="off">
+            <p id="firmwareUpdateFileMessage" class="micro" role="status" aria-live="polite">No image selected. Nothing is read until you choose a file.</p>
+            <label for="firmwareUpdateVersion">Firmware version label</label>
+            <input id="firmwareUpdateVersion" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. 2026.12.31">
+            <label class="filter-toggle" for="firmwareUpdateAllowDowngrade"><input id="firmwareUpdateAllowDowngrade" type="checkbox"> Allow downgrade (only if needed)</label>
+            <div class="firmware-update-actions">
+              <button id="firmwareUploadButton" type="button" class="primary" disabled>Upload firmware</button>
+              <button id="firmwareStatusRefresh" type="button" class="ghost">Refresh update status</button>
+              <button id="firmwareRebootButton" type="button" class="ghost" disabled>Reboot to New Slot</button>
+            </div>
+          </div>
+          <p class="micro">Nothing is uploaded until you select Upload firmware. The digest is computed locally in this browser. Writes require local provisioning (<code>ota_write_enabled</code>) and target only the inactive A/B slot; the device never reboots automatically.</p>
+        </div>
+      </details>
     </section>
     <section id="section-settings" class="panel" aria-labelledby="settingsTitle">
       <div class="section-head"><div><span class="eyebrow">12 / Configuration</span><h2 id="settingsTitle">Device settings</h2></div><button id="reloadSettings" type="button" class="ghost">Reload settings</button></div>

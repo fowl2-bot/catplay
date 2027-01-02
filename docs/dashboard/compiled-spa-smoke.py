@@ -111,6 +111,9 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         now_playing_mode = ["unavailable"]
         bt_metrics_mode = ["unavailable"]
         unknown_protocol_mode = ["unavailable"]
+        firmware_update_mode = ["unavailable"]
+        firmware_update_posts = []
+        reboot_posts = []
         deep_reads = {'usb':0,'audio':0,'health':0}
         wifi_samples = [0]
         writes = []
@@ -165,6 +168,25 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
                 else:
                     route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
+            elif request.method == "POST" and path == "/api/v1/firmware/update":
+                manifest_header = request.headers.get("x-catplay-firmware-manifest")
+                firmware_update_posts.append((request.headers.get("x-catplay-action"),
+                    request.headers.get("content-type"), manifest_header))
+                assert request.headers.get("x-catplay-action") == "1"
+                assert request.headers.get("content-type") == "application/octet-stream"
+                manifest = json.loads(manifest_header or "null")
+                assert manifest and manifest.get("schema_version") == 1
+                assert manifest.get("board") == "catplay,v851se-yunlian"
+                assert isinstance(manifest.get("byte_len"), int) and manifest["byte_len"] <= 16 * 1024 * 1024
+                route.fulfill(status=202, content_type="application/json",
+                    body=json.dumps({"status":"pending_reboot","slot":"fit_b","boot_attempts":0}))
+            elif request.method == "POST" and path == "/api/v1/firmware/reboot":
+                reboot_posts.append((request.headers.get("x-catplay-action"), request.post_data))
+                if firmware_update_mode[0] == "pending_reboot" and request.headers.get("x-catplay-action") == "1":
+                    firmware_update_mode[0] = "rebooted"
+                    route.fulfill(status=202, content_type="application/json", body='{"status":"reboot_requested"}')
+                else:
+                    route.fulfill(status=409, content_type="application/json", body='{"error":"no_pending_update"}')
             elif request.method != "GET":
                 errors.append((request.method, request.url))
                 route.fulfill(status=403, content_type="text/plain", body="blocked by test")
@@ -269,6 +291,18 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
                     route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
                 else:
                     route.fulfill(status=404,content_type='text/plain',body='unavailable')
+            elif path == "/api/v1/firmware/update/status":
+                if firmware_update_mode[0] in ("fresh", "pending_reboot", "active"):
+                    state = "pending_reboot" if firmware_update_mode[0] == "pending_reboot" else (
+                        "uploading" if firmware_update_mode[0] == "active" else "idle")
+                    data = {"schema_version":1,"state":state,"ota_enabled":True,
+                        "active_slot":"fit_a","target_slot":"fit_b",
+                        "boot_attempts":0,"error":None}
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+                elif firmware_update_mode[0] == "disabled":
+                    route.fulfill(status=503,content_type='application/json',body='{"error":"ota_disabled"}')
+                else:
+                    route.fulfill(status=404,content_type='application/json',body='{"error":"not_installed"}')
             elif path == "/props":
                 if settings_mode[0] == "editable":
                     route.fulfill(status=200, content_type="application/json", body=json.dumps(demo_properties).encode("utf8"))
@@ -391,6 +425,16 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         assert page.locator('#audioPipelineQueues .pcm-queue').count()==0
         assert page.locator('#wifiDetails .metric').count() == 0
         assert page.locator('#firmwareDetails .metric').count() == 0
+        # Firmware update panel starts collapsed and calm when the status route is absent.
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('not reported')")
+        assert page.locator('#firmwareUpdateDetails').count() == 1
+        assert not page.locator('#firmwareUpdateDetails').evaluate("e => e.open"), "firmware update must start collapsed"
+        assert page.locator('#firmwareUpdateFile').get_attribute('accept') == '.itb,.fit,.bin,application/octet-stream'
+        assert not page.locator('#firmwareUpdateAllowDowngrade').is_checked()
+        assert page.locator('#firmwareUploadButton').is_disabled()
+        assert page.locator('#firmwareRebootButton').is_disabled()
+        assert page.locator('#firmwareUpdateStatus .metric').count() == 6
+        assert 'Unknown' in page.locator('#firmwareUpdateStatus').inner_text()
         assert page.locator('#wifiLinkState').inner_text().lower() in ('unknown','connected','disconnected','connecting','unavailable')
         # Refresh All must include the newer optional panels yet never send
         # an action or edit settings without an explicit user confirmation.
@@ -565,6 +609,37 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware'):
             page.locator('#reloadFirmware').click()
         page.wait_for_function("() => document.querySelector('#firmwareDetails')?.textContent.includes('5.4.0')")
+        # Firmware update: explicit refresh, then reboot requires pending_reboot
+        # and a second explicit click; 503 ota_disabled is stated calmly.
+        page.locator('#firmwareUpdateDetails summary').click()
+        assert page.locator('#firmwareUpdateDetails').evaluate("e => e.open")
+        firmware_update_mode[0] = 'fresh'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/update/status'):
+            page.locator('#firmwareStatusRefresh').click()
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateStatus')?.textContent.includes('fit_a')")
+        assert 'idle' in page.locator('#firmwareUpdateStatus').inner_text()
+        assert page.locator('#firmwareRebootButton').is_disabled()
+        assert page.locator('#firmwareUploadButton').is_disabled()
+        firmware_update_mode[0] = 'pending_reboot'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/update/status'):
+            page.locator('#firmwareStatusRefresh').click()
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('pending_reboot')")
+        assert not page.locator('#firmwareRebootButton').is_disabled()
+        assert not reboot_posts
+        page.locator('#firmwareRebootButton').click()
+        assert not reboot_posts, 'first reboot click must only arm confirmation'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/reboot'):
+            page.locator('#firmwareRebootButton').click()
+        assert reboot_posts == [('1', '{"confirm":true}')], reboot_posts
+        assert page.locator('#firmwareRebootButton').is_disabled()
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('Reboot request accepted')")
+        firmware_update_mode[0] = 'disabled'
+        with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/firmware/update/status'):
+            page.locator('#firmwareStatusRefresh').click()
+        page.wait_for_function("() => document.querySelector('#firmwareUpdateMessage')?.textContent.includes('ota_disabled')")
+        assert page.locator('#firmwareUploadButton').is_disabled()
+        assert page.locator('#firmwareRebootButton').is_disabled()
+        assert not firmware_update_posts
         wifi_mode[0] = 'unavailable'; firmware_mode[0] = 'unavailable'
         with page.expect_response(lambda r: urlsplit(r.url).path == '/api/v1/diagnostics/wifi'):
             page.locator('#reloadWifi').click()
@@ -862,6 +937,7 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/system", "/api/v1/diagnostics/headunit",
             "/api/v1/diagnostics/bt-metrics", "/api/v1/diagnostics/unknown-protocol",
             "/api/v1/diagnostics/wifi", "/api/v1/firmware", "/api/v1/actions",
+            "/api/v1/firmware/update/status", "/api/v1/firmware/reboot",
             "/api/v1/events",
             "/api/v1/diagnostics/usb", "/api/v1/diagnostics/audio",
             "/api/v1/diagnostics/health", "/api/v1/diagnostics/recovery",
@@ -871,8 +947,10 @@ def test_browser(browser, files: dict[str, bytes], screenshot_dir: Path | None, 
             "/api/v1/diagnostics/logs",
         }, seen
         assert sum(method == "PUT" for method, _, _ in seen) == 5, seen
-        assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) == 3, seen
-        assert all(path == '/api/v1/phones/identifiers' for method, path, _ in seen if method == 'POST'), seen
+        assert sum(method == 'POST' for method,_,_ in seen) == len(identity_posts) + len(reboot_posts) == 4, seen
+        assert all(path in ('/api/v1/phones/identifiers', '/api/v1/firmware/reboot')
+            for method, path, _ in seen if method == 'POST'), seen
+        assert not firmware_update_posts
         print(f"PASS {engine} SPA {width}x{height}: redacted download, explicit one-PUT settings, 403 lock, stale-marked status/recovery, no overflow/unknown URLs")
         context.close()
 
