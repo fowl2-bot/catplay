@@ -61,4 +61,7 @@ pub mod system_diagnostics;
 
 pub mod audio_diagnostics;
 
+/// Experimental offline-only H.264 bottom-strip bitstream splicing diagnostics.
+pub mod bitstream_splice;
+
 pub mod audio_pipeline;
