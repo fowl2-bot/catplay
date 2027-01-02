@@ -1,3 +1,4 @@
+pub mod album_art;
 pub mod audio;
 pub mod call_state;
 pub mod cipher;
