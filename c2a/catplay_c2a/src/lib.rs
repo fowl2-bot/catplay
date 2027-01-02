@@ -34,6 +34,7 @@ pub mod event_history;
 pub mod headunit_diagnostics;
 pub mod headunit_inventory;
 pub mod headunit_video_profile;
+pub mod idle_gap;
 pub mod idr_gate;
 pub mod input_tester;
 pub mod media_api;
