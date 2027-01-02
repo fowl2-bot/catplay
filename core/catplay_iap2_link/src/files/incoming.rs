@@ -31,6 +31,15 @@ impl FileTransferReceiver {
         }
     }
 
+    /// Drops an in-progress incoming transfer and reports whether one was active.
+    /// The caller is responsible for sending the Cancel notification.
+    pub fn cancel_incoming(&mut self, file_id: u8) -> bool {
+        self.incoming
+            .get_mut(file_id as usize)
+            .and_then(Option::take)
+            .is_some()
+    }
+
     pub fn feed(&mut self, dg: FileTransferPayload) -> (Option<FileTransferPayload>, Option<FileTransferEvent>) {
         let file_id = dg.file_id;
         let Some(ev) = FileTransferEvent::try_from(&dg).ok() else {

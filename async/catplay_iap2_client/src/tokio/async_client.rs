@@ -29,7 +29,7 @@ use log::{debug, trace, warn};
 
 use crate::{
     CsmClient, CsmClientHandle, CsmClientHandleRef, CsmFileTransferEvent, CsmRemote, CsmSession, CsmSessionBox, CsmSessionError,
-    CsmSessionResult, CsmSessionStatus,
+    CsmSessionResult, CsmSessionStatus, MAX_FILE_TRANSFER_BYTES,
 };
 
 /// Message IDs carrying private telemetry, personal metadata, device identifiers or
@@ -399,8 +399,14 @@ impl AsyncClient {
                 file_type,
                 setup_data,
             } => {
-                if size > isize::MAX as u64 {
-                    // Not valid for buffer allocation at all.
+                if size > MAX_FILE_TRANSFER_BYTES as u64 {
+                    // Reject before allocating anything; cancel the incoming
+                    // transfer at the link layer and keep the iAP2 session up.
+                    self.files.remove(&id);
+                    self.link.lock().unwrap().files().cancel_incoming(id);
+                    warn!(
+                        "Rejected oversized file transfer @ {id}: {size} bytes exceeds {MAX_FILE_TRANSFER_BYTES}"
+                    );
                     return None;
                 }
 
@@ -414,8 +420,6 @@ impl AsyncClient {
                         data: Vec::with_capacity(size as _),
                     },
                 );
-
-                // TODO: don't blindly accept file transfers as this could cause uncontrolled memory usage
 
                 Some((
                     id,
@@ -554,7 +558,10 @@ impl AsyncClient {
                                 size,
                                 file_type,
                                 setup_data,
-                            } => debug!("File offer @ {id}: size={size} file_type={file_type} setup_data={setup_data:?}"),
+                            } => debug!(
+                                "File offer @ {id}: size={size} file_type={file_type} setup_data_len={}",
+                                setup_data.len()
+                            ),
                             CsmFileTransferEvent::Completed { size, file_type, .. } => {
                                 debug!("File completed @ {id}: size={size} file_type={file_type}")
                             }
@@ -719,6 +726,89 @@ mod tests {
             "Synthetic Secret Destination",
             "Synthetic Secret Maneuver",
         ]);
+    }
+
+    #[tokio::test]
+    async fn oversized_file_offer_is_rejected_before_allocation_without_breaking_session() {
+        let session = CsmSessionCallbacks::new(async |_handle| Ok(()), async |_packet, _handle| Ok(()));
+        let (mut client, _drain) = AsyncClient::new(false, CsmRemote::airplay(), Box::new(session));
+
+        for size in [MAX_FILE_TRANSFER_BYTES as u64 + 1, u64::MAX] {
+            let event = FileTransferEvent::Setup {
+                size,
+                file_type: 0x1234,
+                setup_data: vec![0xaa, 0xbb],
+            };
+            assert!(client.on_file_event(129, event).is_none());
+            assert!(!client.files.contains_key(&129), "oversized offer must not allocate");
+        }
+
+        // Data for a rejected transfer is dropped without ever being buffered.
+        let data = FileTransferEvent::Data {
+            data: vec![0xff; 32],
+            is_final_chunk: true,
+        };
+        assert!(client.on_file_event(129, data).is_none());
+        assert!(client.files.is_empty());
+
+        // The session still accepts a normal transfer at the exact cap boundary.
+        let offer = client
+            .on_file_event(
+                130,
+                FileTransferEvent::Setup {
+                    size: MAX_FILE_TRANSFER_BYTES as u64,
+                    file_type: 0x1234,
+                    setup_data: Vec::new(),
+                },
+            )
+            .expect("bounded offer accepted");
+        assert!(matches!(offer.1, CsmFileTransferEvent::Offer { .. }));
+        let bytes = vec![0x42; MAX_FILE_TRANSFER_BYTES];
+        let completed = client
+            .on_file_event(
+                130,
+                FileTransferEvent::Data {
+                    data: bytes.clone(),
+                    is_final_chunk: true,
+                },
+            )
+            .expect("completion");
+        match completed.1 {
+            CsmFileTransferEvent::Completed { data, size, .. } => {
+                assert_eq!(data, bytes);
+                assert_eq!(size, MAX_FILE_TRANSFER_BYTES as u64);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(client.files.is_empty());
+    }
+
+    #[test]
+    fn file_transfer_debug_redacts_payload_bytes() {
+        let setup = FileTransferEvent::Setup {
+            size: 4,
+            file_type: 1,
+            setup_data: vec![0xde, 0xad, 0xbe, 0xef],
+        };
+        let data = FileTransferEvent::Data {
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            is_final_chunk: true,
+        };
+        for debug in [format!("{setup:?}"), format!("{data:?}")] {
+            assert!(!debug.contains("222"), "{debug}");
+            assert!(!debug.contains("173"), "{debug}");
+            assert!(!debug.contains("190"), "{debug}");
+            assert!(!debug.contains("239"), "{debug}");
+        }
+        let completed = CsmFileTransferEvent::Completed {
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            size: 4,
+            file_type: 1,
+            setup_data: Vec::new(),
+        };
+        let debug = format!("{completed:?}");
+        assert!(!debug.contains("222"), "{debug}");
+        assert!(debug.contains("data_len: 4"), "{debug}");
     }
 
     #[tokio::test]

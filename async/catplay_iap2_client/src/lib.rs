@@ -8,6 +8,11 @@ mod csm_session_status;
 
 pub mod tokio;
 
+/// Maximum accepted incoming file transfer payload (256 KiB), matching
+/// `catplay_carplay::album_art::MAX_ARTWORK_BYTES`. Larger offers are rejected
+/// before any buffer is allocated.
+pub const MAX_FILE_TRANSFER_BYTES: usize = 256 * 1024;
+
 pub use csm_client::*;
 pub use csm_client_handle::*;
 pub use csm_files::*;

@@ -43,6 +43,16 @@ impl FileSession {
         self.queue_tx.push_back(ret.1);
     }
 
+    pub fn cancel_incoming(&mut self, file_id: u8) {
+        if self.rx.cancel_incoming(file_id) {
+            self.queue_tx.push_back(FileTransferPayload {
+                file_id,
+                op: crate::FileTransferOp::Cancel,
+                payload: Vec::new(),
+            });
+        }
+    }
+
     pub fn dequeue_local_event(&mut self) -> Option<(u8, FileTransferEvent)> {
         self.local_events.pop_front()
     }

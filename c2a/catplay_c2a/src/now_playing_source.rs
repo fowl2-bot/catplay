@@ -21,10 +21,11 @@ use std::{
 };
 
 use catplay_csm::msg::{
-    CommunicationsUpdate, DeviceTimeUpdate, LocationInformation, PowerUpdate, RouteGuidanceManeuverInformation,
-    RouteGuidanceUpdate,
+    CommunicationsUpdate, DeviceTimeUpdate, LocationInformation, NowPlayingUpdate, PowerUpdate,
+    RouteGuidanceManeuverInformation, RouteGuidanceUpdate,
 };
 
+use catplay_carplay::album_art::{AlbumArtReader, AlbumArtSnapshot, AlbumArtStore};
 use catplay_carplay::call_state::CallStateStore;
 use catplay_carplay::comms_status::{CommsStatusReader, CommsStatusSnapshot, CommsStatusStore};
 use catplay_carplay::device_time::{DeviceTimeReader, DeviceTimeSnapshot, DeviceTimeStore};
@@ -64,6 +65,13 @@ pub fn now_playing_snapshot() -> NowPlayingSnapshot {
     } else {
         NowPlayingSnapshot::default()
     }
+}
+
+/// The current session's bounded album artwork, or `None` while
+/// `CATPLAY_NOW_PLAYING=1` is off, no artwork has arrived, or the session ended.
+/// Raw artwork bytes are never logged or persisted.
+pub fn album_art_snapshot() -> Option<AlbumArtSnapshot> {
+    AlbumArtHub::shared().snapshot()
 }
 
 /// The paired phone's clock, or `None` until the current session has sent one.
@@ -228,6 +236,162 @@ impl NowPlayingHub {
     }
 }
 
+/// Points readers at the newest session's album artwork store. Empty until one exists.
+#[derive(Clone, Default)]
+pub(crate) struct AlbumArtHub {
+    current: Arc<Mutex<Option<AlbumArtReader>>>,
+}
+
+impl AlbumArtHub {
+    fn shared() -> Self {
+        static SHARED: LazyLock<AlbumArtHub> = LazyLock::new(AlbumArtHub::default);
+        SHARED.clone()
+    }
+
+    fn attach(&self, reader: AlbumArtReader) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(reader);
+    }
+
+    fn snapshot(&self) -> Option<AlbumArtSnapshot> {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.as_ref().and_then(AlbumArtReader::snapshot)
+    }
+}
+
+#[derive(Default)]
+struct TrackIdentity {
+    persistent_id: Option<u64>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+impl TrackIdentity {
+    fn is_empty(&self) -> bool {
+        self.persistent_id.is_none()
+            && self.title.is_none()
+            && self.artist.is_none()
+            && self.album.is_none()
+    }
+}
+
+fn update_identity_field<T: Clone + PartialEq>(
+    current: &mut Option<T>,
+    incoming: Option<&T>,
+    changed: &mut bool,
+    arrived: &mut bool,
+) {
+    let Some(value) = incoming else {
+        return;
+    };
+    *arrived = true;
+    match current {
+        Some(existing) if existing != value => {
+            *changed = true;
+            *existing = value.clone();
+        }
+        Some(_) => {}
+        None => *current = Some(value.clone()),
+    }
+}
+
+/// Per-session ingestion of iAP2 artwork events into the bounded store.
+///
+/// `NowPlayingUpdate` arrives as partial deltas, so a track generation is only
+/// begun when a known track identity field actually changes or the advertised
+/// artwork transfer identifier changes. The generation is captured at offer
+/// time, not when the file transfer later completes.
+struct AlbumArtIngest {
+    store: AlbumArtStore,
+    track: TrackIdentity,
+    artwork_transfer_id: Option<u8>,
+    generation: Option<u64>,
+}
+
+impl AlbumArtIngest {
+    fn new(store: AlbumArtStore) -> Self {
+        Self {
+            store,
+            track: TrackIdentity::default(),
+            artwork_transfer_id: None,
+            generation: None,
+        }
+    }
+
+    fn on_now_playing(&mut self, update: &NowPlayingUpdate) {
+        let Some(attrs) = update.media_item_attributes.as_ref() else {
+            return;
+        };
+        let had_identity = !self.track.is_empty();
+        let mut track_changed = false;
+        let mut arrived = false;
+        update_identity_field(
+            &mut self.track.persistent_id,
+            attrs.media_item_persistent_identifier.as_ref(),
+            &mut track_changed,
+            &mut arrived,
+        );
+        update_identity_field(
+            &mut self.track.title,
+            attrs.media_item_title.as_ref(),
+            &mut track_changed,
+            &mut arrived,
+        );
+        update_identity_field(
+            &mut self.track.artist,
+            attrs.media_item_artist.as_ref(),
+            &mut track_changed,
+            &mut arrived,
+        );
+        update_identity_field(
+            &mut self.track.album,
+            attrs.media_item_album_title.as_ref(),
+            &mut track_changed,
+            &mut arrived,
+        );
+        if !had_identity && arrived && self.generation.is_none() {
+            track_changed = true;
+        }
+
+        let mut next_artwork = self.artwork_transfer_id;
+        let mut artwork_changed = false;
+        if let Some(transfer_id) = attrs.media_item_artwork_file_transfer_identifier {
+            if next_artwork != Some(transfer_id) {
+                artwork_changed = true;
+            }
+            next_artwork = Some(transfer_id);
+        } else if track_changed {
+            if next_artwork.is_some() {
+                artwork_changed = true;
+            }
+            next_artwork = None;
+        }
+
+        if track_changed || artwork_changed {
+            self.artwork_transfer_id = next_artwork;
+            self.generation = Some(self.store.begin_track(next_artwork));
+        }
+    }
+
+    fn on_cover_art_invalidated(&mut self) {
+        self.store.invalidate_artwork();
+    }
+
+    fn on_cover_art_failure(&mut self) {
+        self.store.clear();
+        self.generation = None;
+    }
+
+    fn on_cover_art(&mut self, bytes: &[u8]) {
+        let (Some(transfer_id), Some(generation)) = (self.artwork_transfer_id, self.generation) else {
+            return;
+        };
+        if let Err(err) = self.store.accept_artwork(transfer_id, generation, bytes) {
+            log::debug!("Rejected cover art transfer {transfer_id}: {err:?}");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NowPlayingSource {
     mfi: MfiDeficeRef,
@@ -275,8 +439,10 @@ impl NowPlayingSource {
         // car-side producer (issue #1189), so the location store stays empty unless one feeds it.
         let (session, _nmea_commands, events) = CarPlayServerSession::new(Some(self.mfi.clone()), identity);
         let store = NowPlayingStore::new();
+        let album_art = AlbumArtStore::new();
         if self.metadata {
             self.hub.attach(store.reader());
+            AlbumArtHub::shared().attach(album_art.reader());
         }
         let clock = ClockSink {
             store: DeviceTimeStore::new(),
@@ -290,6 +456,7 @@ impl NowPlayingSource {
         spawn(feed(
             events,
             store,
+            album_art,
             clock,
             CallStateStore::new(),
             CallEndSignal::shared(),
@@ -304,17 +471,25 @@ impl NowPlayingSource {
 async fn feed(
     mut events: mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>,
     store: NowPlayingStore,
+    album_art: AlbumArtStore,
     clock: ClockSink,
     calls: CallStateStore,
     call_end: CallEndSignal,
     telemetry: TelemetryStores,
 ) {
+    let mut album_art = AlbumArtIngest::new(album_art);
     // The phone is silent while paused; an open channel means its session is still up.
     let mut confirm = tokio::time::interval(CONFIRM_PERIOD);
     loop {
         tokio::select! {
             event = events.next() => match event {
-                Some(CarPlayServerSessionEventTx::NowPlayingDelta(update)) => store.apply(&update),
+                Some(CarPlayServerSessionEventTx::NowPlayingDelta(update)) => {
+                    album_art.on_now_playing(&update);
+                    store.apply(&update);
+                }
+                Some(CarPlayServerSessionEventTx::CoverArtInvalidated) => album_art.on_cover_art_invalidated(),
+                Some(CarPlayServerSessionEventTx::CoverArtFailure) => album_art.on_cover_art_failure(),
+                Some(CarPlayServerSessionEventTx::CoverArt(bytes)) => album_art.on_cover_art(&bytes),
                 Some(CarPlayServerSessionEventTx::DeviceTimeUpdate(update)) => sync_clock(&clock, &update),
                 Some(CarPlayServerSessionEventTx::CallStateUpdate(update)) => {
                     if calls.apply(&update).is_some() {
@@ -408,6 +583,157 @@ mod tests {
         })
     }
 
+    fn track_update(title: &str, artwork_id: Option<u8>) -> NowPlayingUpdate {
+        NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_title: Some(title.into()),
+                media_item_artwork_file_transfer_identifier: artwork_id,
+                ..Default::default()
+            }),
+            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
+                playback_status: Some(PlaybackStatus::Playing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn jpeg(secret: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+        bytes.extend_from_slice(secret);
+        bytes
+    }
+
+    #[test]
+    fn partial_now_playing_updates_preserve_existing_artwork() {
+        let mut ingest = AlbumArtIngest::new(AlbumArtStore::new());
+        ingest.on_now_playing(&track_update("Synthetic A", Some(129)));
+        ingest.on_cover_art(&jpeg(b"art-a"));
+        let art = ingest.store.reader().snapshot().expect("artwork accepted");
+        assert_eq!(art.transfer_id(), 129);
+
+        // Playback-only delta and a repeated media item delta are not track changes.
+        ingest.on_now_playing(&NowPlayingUpdate {
+            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
+                playback_status: Some(PlaybackStatus::Paused),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        ingest.on_now_playing(&NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_title: Some("Synthetic A".into()),
+                media_item_artwork_file_transfer_identifier: Some(129),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let preserved = ingest.store.reader().snapshot().expect("artwork preserved");
+        assert_eq!(preserved.generation(), art.generation());
+        assert_eq!(preserved.bytes(), art.bytes());
+    }
+
+    #[test]
+    fn new_artwork_id_or_track_change_advances_generation_and_rejects_stale_completion() {
+        let mut ingest = AlbumArtIngest::new(AlbumArtStore::new());
+        ingest.on_now_playing(&track_update("Synthetic A", Some(1)));
+        ingest.on_cover_art(&jpeg(b"art-a"));
+        let first = ingest.store.reader().snapshot().expect("first art");
+        let old_generation = first.generation();
+
+        // Same track, new artwork transfer id.
+        ingest.on_now_playing(&track_update("Synthetic A", Some(2)));
+        assert!(ingest.store.reader().snapshot().is_none());
+        let second_generation = ingest.generation.expect("generation captured at offer");
+        assert!(second_generation > old_generation);
+        assert_eq!(
+            ingest.store.accept_artwork(1, old_generation, &jpeg(b"stale")),
+            Err(catplay_carplay::album_art::AlbumArtError::StaleGeneration)
+        );
+        assert!(ingest.store.reader().snapshot().is_none());
+        ingest.on_cover_art(&jpeg(b"art-b"));
+        let second = ingest.store.reader().snapshot().expect("second art");
+        assert_eq!(second.transfer_id(), 2);
+        assert_eq!(second.generation(), second_generation);
+
+        // Track change with the reused artwork id starts another generation.
+        ingest.on_now_playing(&track_update("Synthetic B", Some(2)));
+        assert!(ingest.store.reader().snapshot().is_none());
+        let third_generation = ingest.generation.expect("generation at track change");
+        assert!(third_generation > second_generation);
+        assert_eq!(
+            ingest.store.accept_artwork(2, second_generation, &jpeg(b"stale-b")),
+            Err(catplay_carplay::album_art::AlbumArtError::StaleGeneration)
+        );
+        ingest.on_cover_art(&jpeg(b"art-c"));
+        assert_eq!(
+            ingest.store.reader().snapshot().expect("third art").generation(),
+            third_generation
+        );
+    }
+
+    #[test]
+    fn cover_art_failure_and_invalidation_do_not_leave_stale_artwork() {
+        let mut ingest = AlbumArtIngest::new(AlbumArtStore::new());
+        ingest.on_now_playing(&track_update("Synthetic A", Some(7)));
+        ingest.on_cover_art(&jpeg(b"art"));
+        let generation = ingest.generation.expect("generation");
+        ingest.on_cover_art_invalidated();
+        assert!(ingest.store.reader().snapshot().is_none());
+        // Invalidation keeps the offer generation for this transfer.
+        ingest.on_cover_art(&jpeg(b"art-2"));
+        assert!(ingest.store.reader().snapshot().is_some());
+
+        ingest.on_now_playing(&track_update("Synthetic A", Some(8)));
+        ingest.on_cover_art_failure();
+        assert!(ingest.store.reader().snapshot().is_none());
+        assert_eq!(
+            ingest.store.accept_artwork(8, generation, &jpeg(b"late")),
+            Err(catplay_carplay::album_art::AlbumArtError::StaleGeneration)
+        );
+        ingest.on_cover_art(&jpeg(b"late"));
+        assert!(ingest.store.reader().snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn album_art_snapshot_clears_when_the_session_ends() {
+        let hub = AlbumArtHub::default();
+        let (events, receiver) = mpsc::unbounded();
+        let store = AlbumArtStore::new();
+        hub.attach(store.reader());
+        let task = tokio::spawn(feed(
+            receiver,
+            NowPlayingStore::new(),
+            store,
+            no_clock(),
+            CallStateStore::new(),
+            CallEndSignal::default(),
+            no_telemetry(),
+        ));
+        assert!(hub.snapshot().is_none());
+
+        events
+            .unbounded_send(CarPlayServerSessionEventTx::NowPlayingDelta(track_update(
+                "Synthetic A",
+                Some(129),
+            )))
+            .unwrap();
+        events
+            .unbounded_send(CarPlayServerSessionEventTx::CoverArtInvalidated)
+            .unwrap();
+        events
+            .unbounded_send(CarPlayServerSessionEventTx::CoverArt(jpeg(b"art")))
+            .unwrap();
+        tokio::task::yield_now().await;
+        let art = hub.snapshot().expect("artwork reached snapshot");
+        assert_eq!(art.transfer_id(), 129);
+        assert_eq!(art.mime(), "image/jpeg");
+
+        drop(events);
+        task.await.unwrap();
+        assert!(hub.snapshot().is_none());
+    }
+
     #[tokio::test]
     async fn applies_updates_and_clears_when_the_session_ends() {
         let hub = NowPlayingHub::default();
@@ -419,6 +745,7 @@ mod tests {
         let task = tokio::spawn(feed(
             receiver,
             store,
+            AlbumArtStore::new(),
             no_clock(),
             CallStateStore::new(),
             CallEndSignal::default(),
@@ -448,6 +775,7 @@ mod tests {
                 tokio::spawn(feed(
                     receiver,
                     store,
+                    AlbumArtStore::new(),
                     no_clock(),
                     CallStateStore::new(),
                     CallEndSignal::default(),
@@ -480,6 +808,7 @@ mod tests {
             let task = tokio::spawn(feed(
                 receiver,
                 NowPlayingStore::new(),
+                AlbumArtStore::new(),
                 clock,
                 CallStateStore::new(),
                 CallEndSignal::default(),
@@ -567,6 +896,7 @@ mod tests {
         let task = tokio::spawn(feed(
             receiver,
             NowPlayingStore::new(),
+            AlbumArtStore::new(),
             no_clock(),
             CallStateStore::new(),
             CallEndSignal::default(),
@@ -684,6 +1014,7 @@ mod tests {
         let task = tokio::spawn(feed(
             events,
             NowPlayingStore::new(),
+            AlbumArtStore::new(),
             no_clock(),
             CallStateStore::new(),
             CallEndSignal::default(),
@@ -728,6 +1059,7 @@ mod tests {
                 tokio::spawn(feed(
                     receiver,
                     NowPlayingStore::new(),
+                    AlbumArtStore::new(),
                     no_clock(),
                     CallStateStore::new(),
                     CallEndSignal::default(),
@@ -765,6 +1097,7 @@ mod tests {
             let task = tokio::spawn(feed(
                 receiver,
                 NowPlayingStore::new(),
+                AlbumArtStore::new(),
                 no_clock(),
                 CallStateStore::new(),
                 signal.clone(),
