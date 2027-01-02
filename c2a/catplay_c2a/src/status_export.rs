@@ -586,25 +586,70 @@ fn album_art_export_enabled() -> bool {
     env_flag_is_one("CATPLAY_PRIVATE_SNAPSHOT_EXPORT") && crate::now_playing_source::enabled()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AlbumArtIdentity {
+    generation: u64,
+    transfer_id: u8,
+    byte_len: usize,
+    mime: &'static str,
+}
+
+impl AlbumArtIdentity {
+    fn from_snapshot(snapshot: &AlbumArtSnapshot) -> Self {
+        Self {
+            generation: snapshot.generation(),
+            transfer_id: snapshot.transfer_id(),
+            byte_len: snapshot.bytes().len(),
+            mime: snapshot.mime(),
+        }
+    }
+}
+
 /// Exports validated album artwork as a private metadata/binary pair, or
 /// removes both files when no artwork is current or publication fails.
 struct AlbumArtFileExporter {
     hub: AlbumArtHub,
     dir: PathBuf,
+    last_published: Mutex<Option<AlbumArtIdentity>>,
 }
 
 impl AlbumArtFileExporter {
+    fn last_published(&self) -> Option<AlbumArtIdentity> {
+        *self
+            .last_published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_last_published(&self, identity: Option<AlbumArtIdentity>) {
+        *self
+            .last_published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = identity;
+    }
+
     fn publish_once(&self) -> Result<(), StatusExportError> {
         if !album_art_export_enabled() {
             return Ok(());
         }
-        private_dir(&self.dir)?;
+        if let Err(err) = private_dir(&self.dir) {
+            self.set_last_published(None);
+            return Err(err);
+        }
         let Some(snapshot) = self.hub.snapshot() else {
+            self.set_last_published(None);
             return invalidate_album_art(&self.dir);
         };
+        let identity = AlbumArtIdentity::from_snapshot(&snapshot);
+        if self.last_published() == Some(identity) {
+            return Ok(());
+        }
         let result = self.publish_snapshot(&snapshot);
         if result.is_err() {
             let _ = invalidate_album_art(&self.dir);
+            self.set_last_published(None);
+        } else {
+            self.set_last_published(Some(identity));
         }
         result
     }
@@ -612,8 +657,10 @@ impl AlbumArtFileExporter {
     fn publish_snapshot(&self, snapshot: &AlbumArtSnapshot) -> Result<(), StatusExportError> {
         let document = AlbumArtV1::from_snapshot(snapshot)?;
         let body = document.to_json()?;
-        // Bin first, metadata second: the metadata file only appears after the
-        // complete binary inode is already in place.
+        // Drop old metadata before replacing the binary so a reader or crash
+        // can never pair old metadata with new bytes. The new metadata appears
+        // only after the complete new binary inode is in place.
+        invalidate(&self.dir, ALBUM_ART_METADATA_FILENAME)?;
         publish_bytes(&self.dir, ALBUM_ART_BIN_FILENAME, snapshot.bytes(), MAX_ALBUM_ART_BYTES)?;
         publish_bytes(&self.dir, ALBUM_ART_METADATA_FILENAME, &body, MAX_ALBUM_ART_METADATA_BYTES).map(drop)
     }
@@ -666,6 +713,7 @@ impl RuntimeSnapshotPublisher {
             album_art: AlbumArtFileExporter {
                 hub: AlbumArtHub::shared(),
                 dir: dir.to_path_buf(),
+                last_published: Mutex::new(None),
             },
             status: StatusFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
             events: EventsFileExporter::new(reader.clone(), dir, SNAPSHOT_PERIOD * 2)?,
@@ -1637,7 +1685,7 @@ mod now_playing_export_tests {
 mod album_art_export_tests {
     use std::{
         ffi::OsString,
-        os::unix::fs::PermissionsExt,
+        os::unix::fs::{MetadataExt, PermissionsExt},
         sync::{Mutex, PoisonError},
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -1738,7 +1786,11 @@ mod album_art_export_tests {
     }
 
     fn exporter(hub: AlbumArtHub, dir: &TestDir) -> AlbumArtFileExporter {
-        AlbumArtFileExporter { hub, dir: dir.0.clone() }
+        AlbumArtFileExporter {
+            hub,
+            dir: dir.0.clone(),
+            last_published: Mutex::new(None),
+        }
     }
 
     fn assert_exported_pair(dir: &TestDir, bytes: &[u8], transfer_id: u8, generation: u64, expected_mime: &str) {
@@ -1788,6 +1840,44 @@ mod album_art_export_tests {
             let (_store, hub, generation) = store_with_art(&bytes, 7);
             exporter(hub, &dir).publish_once().unwrap();
             assert_exported_pair(&dir, &bytes, 7, generation, "image/png");
+        });
+    }
+
+    #[test]
+    fn replacement_publishes_clean_b_pair_and_unchanged_art_skips_rewrite() {
+        with_env(Some("1"), Some("1"), || {
+            let dir = TestDir::new();
+            let store = AlbumArtStore::new();
+            let hub = AlbumArtHub::default();
+            hub.attach(store.reader());
+            let exporter = exporter(hub, &dir);
+            let metadata_path = dir.0.join(ALBUM_ART_METADATA_FILENAME);
+            let binary_path = dir.0.join(ALBUM_ART_BIN_FILENAME);
+
+            let art_a = jpeg();
+            let generation_a = store.begin_track(Some(1));
+            store.accept_artwork(1, generation_a, &art_a).unwrap();
+            exporter.publish_once().unwrap();
+            assert_exported_pair(&dir, &art_a, 1, generation_a, "image/jpeg");
+
+            let metadata_inode = fs::metadata(&metadata_path).unwrap().ino();
+            let binary_inode = fs::metadata(&binary_path).unwrap().ino();
+            let metadata_bytes = fs::read(&metadata_path).unwrap();
+            exporter.publish_once().unwrap();
+            assert_eq!(fs::metadata(&metadata_path).unwrap().ino(), metadata_inode);
+            assert_eq!(fs::metadata(&binary_path).unwrap().ino(), binary_inode);
+            assert_eq!(fs::read(&metadata_path).unwrap(), metadata_bytes);
+            assert_eq!(fs::read(&binary_path).unwrap(), art_a);
+
+            let art_b = png();
+            let generation_b = store.begin_track(Some(2));
+            store.accept_artwork(2, generation_b, &art_b).unwrap();
+            exporter.publish_once().unwrap();
+            assert!(generation_b > generation_a);
+            assert_exported_pair(&dir, &art_b, 2, generation_b, "image/png");
+            let metadata: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+            assert_eq!(metadata["transfer_id"].as_u64(), Some(2));
+            assert_eq!(metadata["generation"].as_u64(), Some(generation_b));
         });
     }
 
