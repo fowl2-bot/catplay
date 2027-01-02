@@ -222,6 +222,9 @@ pub struct Controller {
     layout_designer: bool,
     /// Last applied layout, handed to the live overlay split runtime on Apply.
     layout: SplitConfig,
+    /// Initial layout loaded from `layout_config`, handed once to the overlay
+    /// runtime at startup.
+    initial_layout: Option<SplitConfig>,
     /// Where Apply saves the layout. `None` keeps it in memory only.
     layout_config: Option<PathBuf>,
     /// Why the last Apply was not saved, shown on the About page.
@@ -425,6 +428,7 @@ impl Controller {
             phones: None,
             layout_designer: false,
             layout: SplitConfig::default(),
+            initial_layout: None,
             layout_config: None,
             layout_error: None,
             applied_layout: None,
@@ -438,6 +442,7 @@ impl Controller {
     /// Start from the layout in `path` and save each Apply there.
     pub fn set_layout_config(&mut self, path: PathBuf) {
         self.layout = layout_config::load(&path).unwrap_or_default();
+        self.initial_layout = Some(self.layout);
         self.layout_config = Some(path);
     }
 
@@ -458,6 +463,11 @@ impl Controller {
     /// The validated config from the last Apply. Single use.
     pub fn take_applied_layout(&mut self) -> Option<SplitConfig> {
         self.applied_layout.take()
+    }
+
+    /// The layout loaded from `layout_config` at startup. Single use.
+    pub fn take_initial_layout(&mut self) -> Option<SplitConfig> {
+        self.initial_layout.take()
     }
     /// The negotiated input device's uuid, only when it is a supported touch
     /// device (its descriptor decodes as touch). A knob, or a touch device that
@@ -2414,6 +2424,21 @@ mod layout_designer_tests {
         }
         assert!(r.c.designer_view().is_none());
         r.present();
+    }
+
+    #[test]
+    fn loaded_layout_is_handed_to_overlay_once() {
+        let config = Config::new("startup");
+        std::fs::write(
+            &config.0,
+            "[split_screen]\nsplit_mode = \"side\"\nsplit_widgets = \"clock,audio\"\n",
+        )
+        .unwrap();
+        let mut r = config.rig();
+        assert_eq!(r.c.take_initial_layout(), layout_config::load(&config.0));
+        assert_eq!(r.c.take_initial_layout(), None);
+        assert_eq!(r.c.take_applied_layout(), None);
+        assert_eq!(r.designer_row(), Some("Widgets right"));
     }
 
     #[test]
