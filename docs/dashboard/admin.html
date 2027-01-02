@@ -240,6 +240,11 @@
     .sample-ledger th { color:var(--mint-dim); font-size:11px; }
     .sample-ledger td { color:#d5e8e3; }
     .sample-ledger td:last-child { color:var(--muted); }
+    #btMetrics, #unknownProtocol { overflow-x:auto; }
+    .diagnostic-table { width:100%; min-width:360px; border-collapse:collapse; text-align:left; font-size:12px; }
+    .diagnostic-table th, .diagnostic-table td { padding:8px 7px; border-bottom:1px solid #34535b; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+    .diagnostic-table th { color:var(--mint-dim); font-weight:750; }
+    .diagnostic-table td { color:#d5e8e3; }
     @media(min-width:680px) { .evidence-rail { grid-template-columns:repeat(4,minmax(0,1fr)); } }
 
     .phone-slot span { grid-column:1; grid-row:2; }
@@ -308,6 +313,8 @@
       <a href="#firmware">Firmware</a>
       <a href="#section-settings">Settings</a>
       <a href="#system">System</a>
+      <a href="#bt-metrics">Bluetooth</a>
+      <a href="#unknown-protocol">Unknown protocol</a>
     </nav>
     <section id="status" class="panel hero-panel" aria-labelledby="statusTitle">
       <div class="section-head"><div><span class="eyebrow">01 / Device</span><h2 id="statusTitle">Connection overview</h2></div><button id="reloadStatus" type="button" class="ghost">Refresh status</button></div>
@@ -590,8 +597,20 @@
       <p id="systemDiagnosticsMessage" class="message" role="status" aria-live="polite">Loading system diagnostics…</p>
       <div id="systemDiagnostics" class="panels"></div>
     </section>
+    <section id="bt-metrics" class="panel" aria-labelledby="btMetricsTitle">
+      <div class="section-head"><div><span class="eyebrow">14 / Bluetooth</span><h2 id="btMetricsTitle">Bluetooth backend metrics</h2></div><button id="reloadBtMetrics" type="button" class="ghost">Refresh Bluetooth metrics</button></div>
+      <p id="btMetricsMessage" class="message" role="status" aria-live="polite">Loading Bluetooth metrics…</p>
+      <div id="btMetrics"></div>
+      <p class="micro">Fixed per-backend counters from the current boot, compared side by side for bluez and kernel. Unknown means no sample was recorded; 0 means measured zero. No phone names or addresses are shown.</p>
+    </section>
+    <section id="unknown-protocol" class="panel" aria-labelledby="unknownProtocolTitle">
+      <div class="section-head"><div><span class="eyebrow">15 / Diagnostics</span><h2 id="unknownProtocolTitle">Unknown protocol observations</h2></div><button id="reloadUnknownProtocol" type="button" class="ghost">Refresh unknown protocol</button></div>
+      <p id="unknownProtocolMessage" class="message" role="status" aria-live="polite">Loading unknown-protocol diagnostics…</p>
+      <div id="unknownProtocol"></div>
+      <p class="micro">Bounded distinct unknown protocol elements with dropped counts. Optional raw capture appears in a collapsed section only when explicitly enabled on the device; sensitive entries are redacted by the firmware.</p>
+    </section>
     <section id="video-bridge" class="panel" aria-labelledby="videoBridgeTitle">
-      <div class="section-head"><div><span class="eyebrow">14 / Experimental</span><h2 id="videoBridgeTitle">Experimental video bridge</h2></div><span class="feature-tag">Default off · click to start</span></div>
+      <div class="section-head"><div><span class="eyebrow">16 / Experimental</span><h2 id="videoBridgeTitle">Experimental video bridge</h2></div><span class="feature-tag">Default off · click to start</span></div>
       <details id="videoBridge" class="technical-details">
         <summary class="details-label">Experimental video bridge</summary>
         <p class="micro">Opt-in H.264 transport for testing. Nothing connects and no capture starts until you select a Start button. The firmware WebSocket video producer and ingest are not wired yet.</p>

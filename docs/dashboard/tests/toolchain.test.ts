@@ -29,6 +29,8 @@ test("build entry remains a framework-free static SPA", () => {
     "./now-playing.js",
     "./video-bridge.js",
     "./diagnostics.js",
+    "./bt-metrics.js",
+    "./unknown-protocol.js",
     "./admin.js",
   ]);
   expect(entry).not.toMatch(/react|angular|vue|preact|svelte/i);
