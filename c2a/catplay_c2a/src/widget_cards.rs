@@ -89,7 +89,7 @@ impl fmt::Debug for WidgetCardContent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redact = |value: &str| (!value.is_empty()).then_some("<redacted>");
         f.debug_struct("WidgetCardContent")
-            .field("title", &self.title)
+            .field("title", &redact(&self.title))
             .field("primary", &redact(&self.primary))
             .field("secondary", &redact(&self.secondary))
             .field("badge", &redact(&self.badge))
@@ -819,13 +819,13 @@ fn sanitize_call_label(raw: &str) -> Option<String> {
     if sanitized.is_empty() {
         return None;
     }
-    let digits = sanitized.chars().filter(|c| c.is_ascii_digit()).count();
+    let digits = sanitized.chars().filter(|c| c.is_numeric()).count();
     if digits >= 4 {
         let keep_from = digits.saturating_sub(2);
         let mut seen = 0usize;
         let mut masked = String::with_capacity(sanitized.len());
         for c in sanitized.chars() {
-            if c.is_ascii_digit() {
+            if c.is_numeric() {
                 if seen < keep_from {
                     masked.push('*');
                 } else {
@@ -925,7 +925,11 @@ pub fn comms_card(snapshot: Option<&CommsStatusSnapshot>) -> WidgetCardContent {
         parts.push("Muted".to_owned());
     }
     if let Some(count) = snapshot.current_call_count().filter(|count| *count > 0) {
-        parts.push(format!("{count} calls"));
+        parts.push(if count == 1 {
+            "1 call".to_owned()
+        } else {
+            format!("{count} calls")
+        });
     }
     if let Some(count) = snapshot.new_voicemail_count().filter(|count| *count > 0) {
         parts.push(format!("{count} voicemail"));
@@ -1341,6 +1345,70 @@ mod tests {
         assert!(comms.primary.starts_with("Private Carrier"), "{}", comms.primary);
         assert!(!comms.primary.contains('\u{202E}'));
         assert!(!format!("{comms:?}").contains("Private Carrier"));
+    }
+
+    #[test]
+    fn widget_cards_mask_unicode_numeric_call_labels_and_short_labels() {
+        assert_eq!(sanitize_call_label("０１２３４５６７８").as_deref(), Some("*******７８"));
+        assert_eq!(sanitize_call_label("٠١٢٣٤٥").as_deref(), Some("****٤٥"));
+        assert_eq!(sanitize_call_label("+1 (555) 010-0100").as_deref(), Some("+* (***) ***-**00"));
+        assert_eq!(sanitize_call_label("１２３-４５６").as_deref(), Some("***-*５６"));
+        assert_eq!(sanitize_call_label("📞 １２３４").as_deref(), Some("📞 **３４"));
+
+        for short in ["1", "12", "123", "１２３", "٠١٢"] {
+            assert_eq!(sanitize_call_label(short).as_deref(), Some(short));
+        }
+
+        let long = "１".repeat(100);
+        let masked = sanitize_call_label(&long).unwrap();
+        assert!(masked.len() <= MAX_PRIMARY_BYTES);
+        assert_eq!(masked.chars().count(), 21);
+        assert!(masked.starts_with(&"*".repeat(19)), "{masked}");
+        assert!(masked.ends_with("１１"), "{masked}");
+
+        // The card path uses the same Unicode masking and keeps Debug redacted.
+        let store = CallStateStore::new();
+        let _ = store.apply(&CallStateUpdate {
+            call_uuid: Some("unicode-call".into()),
+            status: CallStateUpdateStatus::Active,
+            direction: Some(CallStateUpdateDirection::Incoming),
+            display_name: Some("٠١٢٣٤٥".into()),
+            start_timestamp: Some(1_700_000_000),
+            ..Default::default()
+        });
+        let card = call_card(Some(&store.reader().snapshot()), Some(1_700_000_001));
+        assert_eq!(card.primary, "****٤٥");
+        assert_eq!(card.secondary, "Incoming · Active · 00:01");
+        let debug = format!("{card:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains('٠'), "{debug}");
+        assert!(!debug.contains('٤'), "{debug}");
+    }
+
+    #[test]
+    fn widget_cards_redact_title_and_pluralize_calls() {
+        let card = WidgetCardContent::new("Private Title", "primary", "secondary", "badge", None);
+        let debug = format!("{card:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("Private Title"), "{debug}");
+
+        let store = CommsStatusStore::new();
+        store.apply(&CommunicationsUpdate {
+            signal_strength: Some(CommunicationsUpdateSignalStrength::Value3Bars),
+            carrier_name: Some("Test Carrier".into()),
+            current_call_count: Some(1),
+            ..Default::default()
+        });
+        let one = comms_card(Some(&store.reader().snapshot()));
+        assert!(one.secondary.contains("1 call"), "{}", one.secondary);
+        assert!(!one.secondary.contains("1 calls"), "{}", one.secondary);
+
+        store.apply(&CommunicationsUpdate {
+            current_call_count: Some(2),
+            ..Default::default()
+        });
+        let two = comms_card(Some(&store.reader().snapshot()));
+        assert!(two.secondary.contains("2 calls"), "{}", two.secondary);
     }
 
     #[test]
