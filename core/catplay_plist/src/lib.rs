@@ -278,32 +278,54 @@ pub mod u64_as_i64 {
 #[cfg(feature = "codec")]
 pub mod downcast_enum_to_legacy_u64 {
     use bitflags::Flags;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     const MAX_WARNED_HIGH_MASKS: usize = 16;
-    static WARNED_HIGH_MASKS: [AtomicU64; MAX_WARNED_HIGH_MASKS] = [const { AtomicU64::new(0) }; MAX_WARNED_HIGH_MASKS];
+    // 32-bit atomics are available on 32-bit MIPS, unlike AtomicU64.
+    static WARNED_HIGH_MASKS_LO: [AtomicU32; MAX_WARNED_HIGH_MASKS] = [const { AtomicU32::new(0) }; MAX_WARNED_HIGH_MASKS];
+    static WARNED_HIGH_MASKS_HI: [AtomicU32; MAX_WARNED_HIGH_MASKS] = [const { AtomicU32::new(0) }; MAX_WARNED_HIGH_MASKS];
+    static WARNED_HIGH_MASK_LOCK: AtomicBool = AtomicBool::new(false);
     static SUPPRESSED_HIGH_MASK_WARNING: AtomicBool = AtomicBool::new(false);
+
+    struct WarningLock;
+
+    impl WarningLock {
+        fn try_acquire() -> Option<Self> {
+            WARNED_HIGH_MASK_LOCK
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .ok()
+                .map(|_| Self)
+        }
+    }
+
+    impl Drop for WarningLock {
+        fn drop(&mut self) {
+            WARNED_HIGH_MASK_LOCK.store(false, Ordering::Release);
+        }
+    }
 
     fn warn_high_bits_dropped(bits: u128, low: u64, high: u64) {
         if high == 0 {
             return;
         }
-        for slot in &WARNED_HIGH_MASKS {
-            let stored = slot.load(Ordering::Relaxed);
-            if stored == high {
+        let Some(_lock) = WarningLock::try_acquire() else {
+            return;
+        };
+        let high_hi = (high >> 32) as u32;
+        let high_lo = high as u32;
+        for index in 0..MAX_WARNED_HIGH_MASKS {
+            let stored_hi = WARNED_HIGH_MASKS_HI[index].load(Ordering::Relaxed);
+            let stored_lo = WARNED_HIGH_MASKS_LO[index].load(Ordering::Relaxed);
+            if stored_hi == high_hi && stored_lo == high_lo {
                 return;
             }
-            if stored == 0 {
-                match slot.compare_exchange(0, high, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => {
-                        log::warn!(
-                            "truncating u128 bitflags mask 0x{bits:032x} to 64-bit wire integer 0x{low:016x}; dropping upper 64 bits 0x{high:016x}"
-                        );
-                        return;
-                    }
-                    Err(stored) if stored == high => return,
-                    Err(_) => continue,
-                }
+            if stored_hi == 0 && stored_lo == 0 {
+                WARNED_HIGH_MASKS_HI[index].store(high_hi, Ordering::Relaxed);
+                WARNED_HIGH_MASKS_LO[index].store(high_lo, Ordering::Relaxed);
+                log::warn!(
+                    "truncating u128 bitflags mask 0x{bits:032x} to 64-bit wire integer 0x{low:016x}; dropping upper 64 bits 0x{high:016x}"
+                );
+                return;
             }
         }
         if !SUPPRESSED_HIGH_MASK_WARNING.swap(true, Ordering::Relaxed) {
@@ -328,6 +350,81 @@ pub mod downcast_enum_to_legacy_u64 {
         }
         pub fn encode<T: Flags<Bits = u128>>(x: &Option<T>) -> Option<u64> {
             x.as_ref().map(super::encode)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_warning_state_for_test() {
+        let Some(_lock) = WarningLock::try_acquire() else {
+            return;
+        };
+        for index in 0..MAX_WARNED_HIGH_MASKS {
+            WARNED_HIGH_MASKS_HI[index].store(0, Ordering::Relaxed);
+            WARNED_HIGH_MASKS_LO[index].store(0, Ordering::Relaxed);
+        }
+        SUPPRESSED_HIGH_MASK_WARNING.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    mod warning_tests {
+        use super::*;
+        use log::{Level, LevelFilter, Log, Metadata, Record};
+        use std::sync::Mutex;
+
+        plist_bitflags! {
+            struct TestMask: u128 {
+                const LOW = 1 << 4;
+                const BIT63 = 1 << 63;
+            }
+        }
+
+        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        struct CaptureLogger;
+
+        impl Log for CaptureLogger {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.level() <= Level::Warn
+            }
+
+            fn log(&self, record: &Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    WARNINGS.lock().unwrap().push(format!("{}", record.args()));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        static LOGGER: CaptureLogger = CaptureLogger;
+
+        #[test]
+        fn truncation_warning_is_deduplicated_and_bounded() {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+            reset_warning_state_for_test();
+            WARNINGS.lock().unwrap().clear();
+
+            // Low-bit masks, including bit 63, stay fully representable and emit no warning.
+            assert_eq!(encode(&TestMask::BIT63), 1u64 << 63);
+            assert_eq!(encode(&(TestMask::LOW | TestMask::BIT63)), (1u64 << 4) | (1u64 << 63));
+            assert!(WARNINGS.lock().unwrap().is_empty());
+
+            // 60 encodes across 20 distinct upper-bit masks: 16 first-seen warnings
+            // plus one suppression notice once the 16-mask table is full.
+            let mut encodes = 0;
+            for _ in 0..3 {
+                for bit in 64..84 {
+                    let mask = TestMask::from_bits_retain(1u128 << bit);
+                    assert_eq!(encode(&mask), 0);
+                    encodes += 1;
+                }
+            }
+            assert_eq!(encodes, 60);
+
+            let warnings = WARNINGS.lock().unwrap().clone();
+            assert_eq!(warnings.len(), 17, "unexpected warnings: {warnings:#?}");
+            assert!(warnings.last().unwrap().contains("suppressing further"));
         }
     }
 }
