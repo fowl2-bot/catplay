@@ -36,9 +36,10 @@ pub enum CodecError {
 /// supported. [`Self::layout`] maps the surface onto the allocation-free
 /// [`crate::nv12_composition`] layout with `uv_offset = y_stride * height`.
 ///
-/// The total backing length is `y_stride * height + uv_stride * (height / 2)`.
-/// Extra trailing bytes supplied through [`Self::from_vec`] are retained but
-/// never exposed by [`Self::y`] or [`Self::uv`].
+/// The total backing length is `y_stride * height + uv_stride * (height / 2)`
+/// and must not exceed `isize::MAX`. Extra trailing bytes supplied through
+/// [`Self::from_vec`] are discarded, so [`Self::data`] and equality always
+/// cover exactly the two active planes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Nv12Surface {
     width: usize,
@@ -57,7 +58,8 @@ impl Nv12Surface {
     /// Creates a zero-initialized NV12 surface.
     ///
     /// Dimensions must be non-zero and even. Strides must be at least `width`,
-    /// `uv_stride` must be even, and the backing plane sizes must not overflow.
+    /// `uv_stride` must be even, the backing plane sizes must not overflow,
+    /// and the total length must not exceed `isize::MAX`.
     pub fn new(width: usize, height: usize, y_stride: usize, uv_stride: usize) -> Result<Self, CodecError> {
         let (y_len, uv_len) = validate_geometry(width, height, y_stride, uv_stride)?;
         let total = y_len
@@ -103,9 +105,9 @@ impl Nv12Surface {
     /// Wraps an owned contiguous buffer containing luma followed by interleaved UV.
     ///
     /// The buffer must be at least `y_stride * height + uv_stride * (height / 2)`
-    /// bytes long. Extra trailing bytes are preserved but not part of either
-    /// active plane.
-    pub fn from_vec(width: usize, height: usize, y_stride: usize, uv_stride: usize, data: Vec<u8>) -> Result<Self, CodecError> {
+    /// bytes long. Any extra trailing bytes are discarded so [`Self::data`] and
+    /// equality cover exactly the two active planes.
+    pub fn from_vec(width: usize, height: usize, y_stride: usize, uv_stride: usize, mut data: Vec<u8>) -> Result<Self, CodecError> {
         let (y_len, uv_len) = validate_geometry(width, height, y_stride, uv_stride)?;
         let total = y_len
             .checked_add(uv_len)
@@ -113,6 +115,7 @@ impl Nv12Surface {
         if data.len() < total {
             return Err(CodecError::InvalidBuffer);
         }
+        data.truncate(total);
         Ok(Self {
             width,
             height,
@@ -215,9 +218,12 @@ fn validate_geometry(width: usize, height: usize, y_stride: usize, uv_stride: us
     let uv_len = uv_stride
         .checked_mul(height / 2)
         .ok_or(CodecError::InvalidDimensions)?;
-    y_len
+    let total = y_len
         .checked_add(uv_len)
         .ok_or(CodecError::InvalidDimensions)?;
+    if total > isize::MAX as usize {
+        return Err(CodecError::InvalidDimensions);
+    }
     Ok((y_len, uv_len))
 }
 
@@ -388,6 +394,8 @@ mod tests {
             (4, 4, usize::MAX, 4),
             (4, 4, 4, usize::MAX),
             (4, 4, usize::MAX / 2, 4),
+            // Total length fits usize but exceeds isize::MAX.
+            (2, 2, (isize::MAX as usize / 2) + 1, 2),
         ];
         for (width, height, y_stride, uv_stride) in invalid {
             assert_eq!(
@@ -396,6 +404,15 @@ mod tests {
                 "dimensions {width}x{height}, strides {y_stride}/{uv_stride}"
             );
         }
+        let (width, height, y_stride, uv_stride) = (2, 2, (isize::MAX as usize / 2) + 1, 2);
+        assert_eq!(
+            Nv12Surface::from_vec(width, height, y_stride, uv_stride, Vec::new()).unwrap_err(),
+            CodecError::InvalidDimensions
+        );
+        assert_eq!(
+            Nv12Surface::from_planes(width, height, y_stride, uv_stride, &[], &[]).unwrap_err(),
+            CodecError::InvalidDimensions
+        );
     }
 
     #[test]
@@ -428,11 +445,15 @@ mod tests {
         assert_eq!(surface.y()[3], 0xaa);
         assert_eq!(surface.uv()[1], 0xbb);
 
-        // Extra source bytes are allowed but do not leak into the planes.
-        let larger = Nv12Surface::from_vec(4, 4, 6, 6, vec![0x33; 40]).unwrap();
-        assert_eq!(larger.data().len(), 40);
+        // Extra trailing bytes from_vec are trimmed to the two active planes.
+        let mut padded = vec![0x33; 36];
+        padded.extend_from_slice(&[0x99; 4]);
+        let larger = Nv12Surface::from_vec(4, 4, 6, 6, padded).unwrap();
+        let exact = Nv12Surface::from_planes(4, 4, 6, 6, &[0x33; 36], &[0x33; 12]).unwrap();
+        assert_eq!(larger.data().len(), 36);
         assert_eq!(larger.y(), &[0x33; 24]);
         assert_eq!(larger.uv(), &[0x33; 12]);
+        assert_eq!(larger, exact);
 
         // Extra trailing bytes in from_planes are ignored and copied planes are exact.
         let mut padded_y = y.clone();
@@ -609,6 +630,26 @@ mod tests {
         // After reset the encoder starts a fresh stream with a keyframe.
         assert!(encoder.encode(&surface, false).unwrap().is_keyframe);
         assert_eq!(encoder.encoded, 1);
+    }
+
+    #[test]
+    fn decoder_and_encoder_are_object_safe() {
+        let surface = Nv12Surface::new(4, 2, 4, 4).unwrap();
+        let mut decoder: Box<dyn VideoDecoder> = Box::new(MockDecoder::new());
+        let mut encoder: Box<dyn VideoEncoder> = Box::new(MockEncoder::new());
+
+        let keyframe = encoder.encode(&surface, false).unwrap();
+        assert!(keyframe.is_keyframe);
+        assert_eq!(decoder.decode(&keyframe.bytes).unwrap(), Some(surface.clone()));
+
+        let delta = encoder.encode(&surface, false).unwrap();
+        assert!(!delta.is_keyframe);
+        decoder.reset();
+        assert_eq!(decoder.decode(&delta.bytes), Err(CodecError::NeedsKeyframe));
+        assert_eq!(decoder.decode(&keyframe.bytes).unwrap(), Some(surface.clone()));
+
+        encoder.reset();
+        assert!(encoder.encode(&surface, false).unwrap().is_keyframe);
     }
 
     #[test]

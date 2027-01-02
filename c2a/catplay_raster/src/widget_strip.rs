@@ -65,6 +65,10 @@ impl WidgetKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
+        // Saved `[split_screen]` configs name this widget "connection".
+        if value == "connection" {
+            return Some(Self::Link);
+        }
         Self::ALL.into_iter().find(|kind| kind.as_str() == value)
     }
 }
@@ -266,8 +270,10 @@ impl WidgetStripPager {
         self.move_focus(false)
     }
 
-    /// Route a strip-local coordinate. Anything outside the strip, including
-    /// the CarPlay viewport, is [`StripHit::Outside`].
+    /// Route an absolute display coordinate. `x` and `y` are in the same
+    /// display coordinate space as [`Self::strip_rect`] and the card/control
+    /// rectangles, not strip-local offsets. Anything outside the strip,
+    /// including the CarPlay viewport, is [`StripHit::Outside`].
     pub fn hit_test(&self, x: u32, y: u32) -> StripHit {
         if !self.strip.contains(x, y) {
             return StripHit::Outside;

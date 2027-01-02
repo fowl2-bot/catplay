@@ -469,10 +469,25 @@ fn swept_strip_sizes_stay_bounded_and_non_overlapping() {
 }
 
 #[test]
+fn hit_test_uses_absolute_display_coordinates() {
+    let strip = rect(600, 40, 200, 480);
+    let pager = WidgetStripPager::new(SplitMode::Side, strip, &[WidgetKind::Clock, WidgetKind::Link]);
+
+    let card = pager.card_rects()[0];
+    assert_eq!(card.rect, rect(600, 40, 200, 240));
+    assert_eq!(pager.hit_test(700, 160), StripHit::Card(WidgetKind::Clock));
+    assert_eq!(pager.hit_test(700, 400), StripHit::Card(WidgetKind::Link));
+    // Strip-local coordinates are outside because the strip starts at (600, 40).
+    assert_eq!(pager.hit_test(100, 120), StripHit::Outside);
+    assert_eq!(pager.hit_test(100, 360), StripHit::Outside);
+}
+
+#[test]
 fn widget_kind_strings_round_trip() {
     assert_eq!(WidgetKind::ALL.len(), MAX_WIDGET_KINDS);
     for kind in WidgetKind::ALL {
         assert_eq!(WidgetKind::parse(kind.as_str()), Some(kind));
     }
+    assert_eq!(WidgetKind::parse("connection"), Some(WidgetKind::Link));
     assert_eq!(WidgetKind::parse("unknown"), None);
 }
