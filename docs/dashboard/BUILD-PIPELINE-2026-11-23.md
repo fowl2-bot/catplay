@@ -27,7 +27,7 @@ From `docs/dashboard` on a **development/build host** with Node 22.18+:
 ```bash
 pnpm install --frozen-lockfile
 pnpm run check
-npm test
+pnpm test
 pnpm run build
 pnpm run verify:assets
 pnpm run benchmark:wire
