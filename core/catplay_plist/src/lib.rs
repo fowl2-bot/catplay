@@ -278,11 +278,48 @@ pub mod u64_as_i64 {
 #[cfg(feature = "codec")]
 pub mod downcast_enum_to_legacy_u64 {
     use bitflags::Flags;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const MAX_WARNED_HIGH_MASKS: usize = 16;
+    static WARNED_HIGH_MASKS: [AtomicU64; MAX_WARNED_HIGH_MASKS] = [const { AtomicU64::new(0) }; MAX_WARNED_HIGH_MASKS];
+    static SUPPRESSED_HIGH_MASK_WARNING: AtomicBool = AtomicBool::new(false);
+
+    fn warn_high_bits_dropped(bits: u128, low: u64, high: u64) {
+        if high == 0 {
+            return;
+        }
+        for slot in &WARNED_HIGH_MASKS {
+            let stored = slot.load(Ordering::Relaxed);
+            if stored == high {
+                return;
+            }
+            if stored == 0 {
+                match slot.compare_exchange(0, high, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        log::warn!(
+                            "truncating u128 bitflags mask 0x{bits:032x} to 64-bit wire integer 0x{low:016x}; dropping upper 64 bits 0x{high:016x}"
+                        );
+                        return;
+                    }
+                    Err(stored) if stored == high => return,
+                    Err(_) => continue,
+                }
+            }
+        }
+        if !SUPPRESSED_HIGH_MASK_WARNING.swap(true, Ordering::Relaxed) {
+            log::warn!("suppressing further u128 bitflags truncation warnings after {MAX_WARNED_HIGH_MASKS} distinct upper-bit masks");
+        }
+    }
+
     pub fn decode<T: Flags<Bits = u128>>(input: crate::Input<'_>) -> Result<T, crate::codec::Error> {
         Ok(T::from_bits_truncate(u128::from(*input.decode::<crate::FlexU64>()?)))
     }
     pub fn encode<T: Flags<Bits = u128>>(x: &T) -> u64 {
-        x.bits() as u64
+        let bits = x.bits();
+        let low = bits as u64;
+        let high = (bits >> 64) as u64;
+        warn_high_bits_dropped(bits, low, high);
+        low
     }
     pub mod option {
         use super::*;
