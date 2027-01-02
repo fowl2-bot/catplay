@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use catplay_csm::msg::{AccessoryPowerModes, BatteryChargingState, PowerUpdate};
 use serde::Serialize;
 
+use crate::fingerprint::Fingerprint;
+
 /// Upper bound of the reported battery percentage.
 pub const MAX_BATTERY_PERCENT: u8 = 100;
 
@@ -137,6 +139,42 @@ impl PowerStatusSnapshot {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Lightweight change fingerprint covering every scalar power field.
+    pub fn fingerprint(&self) -> u64 {
+        let mut fp = Fingerprint::new();
+        fp.option(self.battery_percent, |fp, value| fp.u8(value));
+        fp.option(self.charging_state.map(charging_state_code), |fp, value| fp.u8(value));
+        fp.option(self.external_charger_connected, |fp, value| fp.bool(value));
+        fp.option(self.battery_will_charge_if_power_is_present, |fp, value| fp.bool(value));
+        fp.option(self.accessory_power_mode.map(accessory_power_mode_code), |fp, value| fp.u8(value));
+        fp.option(self.charger_voltage, |fp, value| fp.u16(value));
+        fp.option(self.charger_current, |fp, value| fp.u16(value));
+        fp.option(self.maximum_current_drawn_from_accessory, |fp, value| fp.u16(value));
+        fp.option(self.maximum_current_drawn_from_device, |fp, value| fp.u16(value));
+        fp.option(self.available_siphoning_current, |fp, value| fp.u16(value));
+        fp.option(self.reserve_current, |fp, value| fp.u16(value));
+        fp.option(self.min_siphoning_current, |fp, value| fp.u16(value));
+        fp.option(self.max_non_siphoning_current, |fp, value| fp.u16(value));
+        fp.finish()
+    }
+}
+
+fn charging_state_code(state: ChargingState) -> u8 {
+    match state {
+        ChargingState::Disabled => 0,
+        ChargingState::Charging => 1,
+        ChargingState::Charged => 2,
+    }
+}
+
+fn accessory_power_mode_code(mode: AccessoryPowerMode) -> u8 {
+    match mode {
+        AccessoryPowerMode::Reserved => 0,
+        AccessoryPowerMode::LowPower => 1,
+        AccessoryPowerMode::IntermittentHighPower => 2,
+        AccessoryPowerMode::UltraHighPower => 3,
+    }
 }
 
 fn lock(state: &Mutex<PowerStatusSnapshot>) -> MutexGuard<'_, PowerStatusSnapshot> {
@@ -224,6 +262,11 @@ pub struct PowerStatusReader {
 impl PowerStatusReader {
     pub fn snapshot(&self) -> PowerStatusSnapshot {
         *lock(&self.state)
+    }
+
+    /// Lightweight change fingerprint; nothing is allocated.
+    pub fn fingerprint(&self) -> u64 {
+        lock(&self.state).fingerprint()
     }
 }
 

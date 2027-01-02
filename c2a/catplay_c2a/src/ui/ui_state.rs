@@ -71,6 +71,16 @@ impl UiState {
         format!("{CACHE_VERSION}:{self}")
     }
 
+    /// Whether the split-screen widget strip may be painted over this screen.
+    ///
+    /// Full-screen modal and interactive views (pairing PIN, dashboard menu,
+    /// phone picker, session pages and the layout designer) lay out and
+    /// hit-test against the full display, so the strip would cover their
+    /// controls. Only the non-interactive status screens allow it.
+    pub fn allows_split_widget_strip(&self) -> bool {
+        matches!(self, UiState::WaitingForConnection | UiState::Connecting { .. })
+    }
+
     pub fn as_ops(&self, width: i32, height: i32, dpi: f32) -> Vec<RenderOp> {
         if let Self::NativeDashboard(view) = self {
             return dashboard_ops(view, width, height, dpi);

@@ -354,6 +354,7 @@ fn jpeg_sampling_supported(payload: &[u8]) -> bool {
     (luma == (1, 1) || luma == (2, 2)) && (1..components).all(|index| sampling(index) == (1, 1))
 }
 
+#[cfg(test)]
 fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     jpeg_info(bytes).map(|info| (info.width, info.height))
 }

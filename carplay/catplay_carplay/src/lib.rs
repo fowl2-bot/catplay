@@ -8,6 +8,7 @@ pub mod common;
 pub mod ctrl;
 pub mod device_time;
 pub mod events;
+mod fingerprint;
 pub mod keep_alive;
 pub mod location_nmea;
 pub mod modes;

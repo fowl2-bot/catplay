@@ -56,6 +56,16 @@ struct Playback {
     due: Instant,
 }
 
+/// Render-policy view key: theme, screen, effective split strip config and live
+/// widget content fingerprint. Any visible change schedules a repaint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayRenderView {
+    theme: Theme,
+    state: UiState,
+    split: Option<SplitConfig>,
+    widget_fingerprint: u64,
+}
+
 pub struct OverlayManager {
     width: u32,
     height: u32,
@@ -68,7 +78,7 @@ pub struct OverlayManager {
 
     // Never drop a running blocking encoder just to cancel presentation.
     overlay_render_queue: FuturesOrdered<BoxFuture<'static, (Ticket, UiResult<EncodedVideoFrame>)>>,
-    render_policy: RenderPolicy<(Theme, UiState)>,
+    render_policy: RenderPolicy<OverlayRenderView>,
     theme: Theme,
     #[cfg(test)]
     delivered_theme: Option<Theme>,
@@ -322,7 +332,7 @@ impl OverlayManager {
         let _ = self.split.set_config(config, |_, _, _| {});
         self.split_config = config;
         self.reconcile_split_state();
-        self.sync_renderer_split_widgets();
+        self.request_overlay_repaint();
     }
 
     /// Switch split mode programmatically, keeping the current widgets/strip.
@@ -341,21 +351,21 @@ impl OverlayManager {
     pub fn set_split_backend(&mut self, backend: Option<Box<dyn SplitVideoBackend>>) {
         self.split_backend = backend;
         self.reconcile_split_state();
-        self.sync_renderer_split_widgets();
+        self.request_overlay_repaint();
     }
 
     /// Record a runtime backend fault; any split falls back to fullscreen.
     pub fn report_split_fault(&mut self) {
         self.split_faulted = true;
         self.reconcile_split_state();
-        self.sync_renderer_split_widgets();
+        self.request_overlay_repaint();
     }
 
     /// Clear a previously reported split fault and re-evaluate capabilities.
     pub fn clear_split_fault(&mut self) {
         self.split_faulted = false;
         self.reconcile_split_state();
-        self.sync_renderer_split_widgets();
+        self.request_overlay_repaint();
     }
 
     pub fn split_status(&self) -> SplitRuntimeStatus {
@@ -382,12 +392,34 @@ impl OverlayManager {
         self.split.layout()
     }
 
-    fn sync_renderer_split_widgets(&mut self) {
-        let config = (self.split_effective != SplitMode::Off).then_some(self.split_config);
-        if let Some(renderer) = self.renderer.as_ref()
-            && let Ok(mut renderer) = renderer.lock()
-        {
-            renderer.set_split_widget_config(config);
+    fn effective_split_widget_config(&self) -> Option<SplitConfig> {
+        (self.split_effective != SplitMode::Off)
+            .then_some(self.split_config)
+            .filter(|config| config.mode != SplitMode::Off && !config.widgets.as_slice().is_empty())
+    }
+
+    fn render_view(&self, state: UiState) -> OverlayRenderView {
+        let split = self.effective_split_widget_config();
+        let widget_fingerprint = if split.is_some() && state.allows_split_widget_strip() {
+            crate::live_widget_fingerprint()
+        } else {
+            0
+        };
+        OverlayRenderView {
+            theme: self.theme,
+            state,
+            split,
+            widget_fingerprint,
+        }
+    }
+
+    /// Queue a repaint for the current screen after a split/backend change.
+    /// The split config reaches the worker through the render job; the async
+    /// loop never blocks on the renderer mutex.
+    fn request_overlay_repaint(&mut self) {
+        if let Some(state) = self.overlay_current.clone() {
+            let view = self.render_view(state);
+            self.render_policy.request(self.render_epoch, view);
         }
     }
 
@@ -1228,7 +1260,8 @@ impl OverlayManager {
             self.retry_after = Instant::now();
             match next.as_ref() {
                 Some(state) => {
-                    self.render_policy.request(self.render_epoch, (self.theme, state.clone()));
+                    let view = self.render_view(state.clone());
+                    self.render_policy.request(self.render_epoch, view);
                 }
                 None => {
                     self.render_policy.hide(self.render_epoch);
@@ -1237,8 +1270,10 @@ impl OverlayManager {
             }
             self.overlay_current = next;
         } else if let Some(state) = next {
-            // No-op unless the theme changed. The old frame stays on screen until replaced.
-            self.render_policy.request(self.render_epoch, (self.theme, state));
+            // No-op unless the theme, split layout or live widget content changed.
+            // The old frame stays on screen until replaced.
+            let view = self.render_view(state);
+            self.render_policy.request(self.render_epoch, view);
         }
     }
 
@@ -1258,21 +1293,21 @@ impl OverlayManager {
             return;
         };
         let renderer = self.init_renderer();
-        let split_widget_config = (self.split_effective != SplitMode::Off).then_some(self.split_config);
+        let ticket = job.ticket;
+        let view = job.view;
         let latency = Duration::from_millis(25);
         let task = async move {
             let result = spawn_blocking(move || {
                 let mut renderer = renderer
                     .lock()
                     .map_err(|_| std::io::Error::other("overlay renderer poisoned"))?;
-                let (theme, state) = job.view;
-                renderer.set_theme(theme);
-                renderer.set_split_widget_config(split_widget_config);
-                renderer.render_and_encode_frame(state, latency, false)
+                renderer.set_theme(view.theme);
+                renderer.set_split_widget_config(view.split);
+                renderer.render_and_encode_frame(view.state, latency, false)
             })
             .await
             .unwrap_or_else(|err| Err(std::io::Error::other(err).into()));
-            (job.ticket, result)
+            (ticket, result)
         };
         self.overlay_render_queue.push_back(task.boxed());
     }
@@ -1428,6 +1463,15 @@ pub(super) mod tests {
         collections::VecDeque,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    fn test_view(state: UiState) -> OverlayRenderView {
+        OverlayRenderView {
+            theme: Theme::Night,
+            state,
+            split: None,
+            widget_fingerprint: 0,
+        }
+    }
 
     /// Phone handle that only records keyframe requests.
     pub(in crate::proxy_rpc) struct Phone {
@@ -1683,13 +1727,15 @@ pub(super) mod tests {
         };
         overlay
             .render_policy
-            .request(overlay.render_epoch, (Theme::Night, state.clone()));
+            .request(overlay.render_epoch, test_view(state.clone()));
         overlay.overlay_current = Some(state.clone());
         let old = overlay.render_policy.next().unwrap();
         assert!(overlay.drop_car_peer().is_none());
         assert!(overlay.overlay_current.is_none());
         assert!(overlay.overlay_last_keyframe.is_none());
-        overlay.render_policy.request(overlay.render_epoch, (Theme::Night, state));
+        overlay
+            .render_policy
+            .request(overlay.render_epoch, test_view(state));
         assert!(overlay.render_policy.next().is_none());
         assert_eq!(overlay.render_policy.complete(old.ticket, true), Completion::Discard);
         assert!(overlay.render_policy.next().is_some());
@@ -1709,7 +1755,7 @@ pub(super) mod tests {
         let state = UiState::WaitingForConnection;
         overlay
             .render_policy
-            .request(overlay.render_epoch, (Theme::Night, state.clone()));
+            .request(overlay.render_epoch, test_view(state.clone()));
         overlay.overlay_current = Some(state.clone());
         let old = overlay.render_policy.next().unwrap();
         assert!(overlay.reserve_mirror(eligible(1)).unwrap().is_none());
@@ -1722,7 +1768,9 @@ pub(super) mod tests {
         assert!(!overlay.normal_screen_allowed());
         overlay.acknowledge_mirror_restored(1).unwrap();
         assert!(overlay.normal_screen_allowed());
-        overlay.render_policy.request(overlay.render_epoch, (Theme::Night, state));
+        overlay
+            .render_policy
+            .request(overlay.render_epoch, test_view(state));
         // Even after restoration the old encoder has to finish before the
         // new generation gets a ticket.
         assert!(overlay.render_policy.next().is_none());
@@ -2021,6 +2069,63 @@ pub(super) mod tests {
         }
 
         #[test]
+        fn split_to_fullscreen_schedules_a_repaint() {
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+
+            let side = SplitConfig::parse("side", "clock,audio");
+            overlay.set_split_config(side);
+            let first = overlay
+                .render_policy
+                .next()
+                .expect("split enable schedules a render");
+            assert_eq!(first.view.split, Some(side));
+            assert_eq!(first.view.state, UiState::WaitingForConnection);
+            assert_eq!(overlay.render_policy.complete(first.ticket, true), Completion::Present);
+            assert!(overlay.render_policy.delivered(first.ticket));
+            assert!(overlay.render_policy.cached().is_some());
+
+            overlay.set_split_config(SplitConfig::default());
+            assert_eq!(overlay.effective_mode(), SplitMode::Off);
+            assert!(
+                overlay.render_policy.cached().is_none(),
+                "returning to fullscreen must invalidate the strip frame"
+            );
+            let second = overlay
+                .render_policy
+                .next()
+                .expect("Split -> Fullscreen must schedule a repaint");
+            assert_eq!(second.view.split, None);
+            assert_eq!(second.view.state, UiState::WaitingForConnection);
+        }
+
+        #[test]
+        fn live_widget_fingerprint_change_schedules_a_repaint() {
+            let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
+            overlay.set_split_backend(Some(Box::new(MockBackend::compositor())));
+            overlay.overlay_current = Some(UiState::WaitingForConnection);
+            overlay.set_split_config(SplitConfig::parse("side", "clock"));
+
+            let first = overlay
+                .render_policy
+                .next()
+                .expect("split enable schedules a render");
+            assert_ne!(first.view.widget_fingerprint, 0);
+            assert_eq!(overlay.render_policy.complete(first.ticket, true), Completion::Present);
+            assert!(overlay.render_policy.delivered(first.ticket));
+
+            let mut changed = first.view.clone();
+            changed.widget_fingerprint = changed.widget_fingerprint.wrapping_add(1);
+            assert!(overlay.render_policy.request(overlay.render_epoch, changed));
+            assert!(overlay.render_policy.cached().is_none());
+            assert!(
+                overlay.render_policy.next().is_some(),
+                "a widget content fingerprint change must schedule a repaint"
+            );
+        }
+
+        #[test]
         fn bottom_strip_splice_backend_supports_only_bottom_mode() {
             let mut overlay = OverlayManager::new(800, 480, 30, 160.0, None, "unused");
             overlay.set_split_backend(Some(Box::new(MockBackend::bottom_splice())));
@@ -2051,17 +2156,19 @@ pub(super) mod tests {
         let epoch = overlay.render_epoch;
         overlay
             .render_policy
-            .request(epoch, (Theme::Night, UiState::WaitingForConnection));
+            .request(epoch, test_view(UiState::WaitingForConnection));
         let welcome = overlay.render_policy.next().unwrap();
         let pairing = UiState::Pairing {
             device: "fixture".into(),
             pin: "123456".into(),
             car_confirms: true,
         };
-        overlay.render_policy.request(epoch, (Theme::Night, pairing.clone()));
+        overlay
+            .render_policy
+            .request(epoch, test_view(pairing.clone()));
         assert_eq!(overlay.render_policy.complete(welcome.ticket, true), Completion::Discard);
         let next = overlay.render_policy.next().unwrap();
-        assert_eq!(next.view, (Theme::Night, pairing));
+        assert_eq!(next.view, test_view(pairing));
         assert_eq!(overlay.render_policy.complete(next.ticket, true), Completion::Present);
         overlay.set_iphone_peer(None);
         assert!(!overlay.render_policy.can_present(next.ticket));
