@@ -428,6 +428,9 @@
         setStatus('unavailable', 'Live preview canvas is unavailable.');
         return false;
       }
+      // A refused session can still hold its socket/decoder until onclose fires.
+      closeSocketWithoutStatus();
+      closeDecoder();
       const token = ++generation;
       intentionalClose = false;
       keepStatusOnClose = false;
@@ -581,6 +584,7 @@
     let stopFrames = null;
     let frameCount = 0;
     let pendingKeyframe = true;
+    let awaitingKeyChunk = false;
     let generation = 0;
     let framesEncoded = 0;
     let chunksSent = 0;
@@ -615,36 +619,44 @@
       return null;
     }
 
+    function dropChunk() {
+      chunksDropped += 1;
+      pendingKeyframe = true;
+      awaitingKeyChunk = true;
+    }
+
     function sendChunk(chunk) {
       if (!chunk) return;
+      // Deltas already queued in the encoder reference the dropped chunk.
+      if (awaitingKeyChunk && chunk.type !== 'key') {
+        chunksDropped += 1;
+        return;
+      }
       let packet;
       try {
         const payload = new Uint8Array(chunk.byteLength);
         chunk.copyTo(payload);
         packet = encodeFramePacket(chunk.type === 'key', chunk.timestamp, payload);
       } catch {
-        chunksDropped += 1;
-        pendingKeyframe = true;
+        dropChunk();
         return;
       }
       const ws = socket;
       if (!ws || ws.readyState !== WS_OPEN) {
-        chunksDropped += 1;
-        pendingKeyframe = true;
+        dropChunk();
         return;
       }
       const buffered = finiteNumber(Number(ws.bufferedAmount), 0);
       if (buffered > maxBufferedBytes) {
-        chunksDropped += 1;
-        pendingKeyframe = true;
+        dropChunk();
         return;
       }
       try {
         ws.send(packet);
+        awaitingKeyChunk = false;
         chunksSent += 1;
       } catch {
-        chunksDropped += 1;
-        pendingKeyframe = true;
+        dropChunk();
       }
     }
 
@@ -769,13 +781,15 @@
     }
 
     function stop(reason = 'stopped', message = null, finalState = 'idle') {
-      if (stopInFlight) return stopInFlight;
+      // Coalesce repeated stops, but never skip a session started during a flush.
+      if (stopInFlight && !active && !starting) return stopInFlight;
       const run = (async () => {
         const hadSession = active || starting || encoder !== null || socket !== null ||
           stream !== null || track !== null || stopFrames !== null;
         active = false;
         starting = false;
         generation += 1;
+        const stopGeneration = generation;
         const localStop = stopFrames;
         stopFrames = null;
         const localTrack = track;
@@ -838,7 +852,8 @@
             text = 'Screen share stopped after a capture or encoder error.';
           } else text = 'Screen share stopped.';
         }
-        if (hadSession || message !== null) setStatus(finalState, text);
+        // A newer session owns the status if one started during the flush.
+        if (generation === stopGeneration && (hadSession || message !== null)) setStatus(finalState, text);
         return true;
       })();
       stopInFlight = run;
@@ -969,7 +984,7 @@
             }
           }
           localEncoder = new EncoderCtor({
-            output: (chunk) => sendChunk(chunk),
+            output: (chunk) => { if (socket === localSocket) sendChunk(chunk); },
             error: () => { void stop('encoder-error', 'Screen share encoder failed.', 'unavailable'); },
           });
           encoder = localEncoder;
@@ -993,6 +1008,7 @@
           };
           frameCount = 0;
           pendingKeyframe = true;
+          awaitingKeyChunk = false;
           const pump = startFramePump(localMedia, localTrack, config);
           localStop = pump.stop;
           stopFrames = pump.stop;

@@ -718,3 +718,104 @@ test('module source stays dependency-free and excludes unsafe DOM or storage API
   }
   assert.match(source, /not wired yet/i);
 });
+
+test('source withholds queued deltas after a drop until a keyframe is sent', async () => {
+  const sockets = [];
+  const encoders = [];
+  class Socket {
+    constructor() { this.readyState = 1; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }
+    send(packet) { this.sent.push(packet); }
+    close() {}
+  }
+  class Encoder {
+    constructor(init) { this.init = init; encoders.push(this); }
+    configure() {}
+    encode() {}
+    close() {}
+  }
+  const track = { stop() {} };
+  const source = require('./video-bridge.js').createSource({
+    EncoderImpl: Encoder,
+    WebSocketImpl: Socket,
+    location: { href: 'http://device/' },
+    mediaDevices: { getDisplayMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) },
+    MediaStreamTrackProcessor: class {
+      constructor() {
+        this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) };
+      }
+    },
+  });
+  await source.start();
+  const emit = (type) => encoders[0].init.output({ type, timestamp: 1, byteLength: 1, copyTo: (out) => { out[0] = 1; } });
+  sockets[0].bufferedAmount = 600 * 1024;
+  emit('delta');
+  sockets[0].bufferedAmount = 0;
+  emit('delta');
+  assert.equal(sockets[0].sent.length, 0);
+  emit('key');
+  emit('delta');
+  assert.equal(sockets[0].sent.length, 2);
+  await source.stop();
+});
+
+test('stop during an earlier flush still stops the newer source session', async () => {
+  const encoders = [];
+  const tracks = [];
+  class Socket {
+    constructor() { this.readyState = 1; }
+    close() {}
+  }
+  class Encoder {
+    constructor() { this.state = 'configured'; encoders.push(this); }
+    configure() {}
+    flush() { return new Promise((resolve) => { this.finishFlush = resolve; }); }
+    close() { this.state = 'closed'; }
+  }
+  const source = require('./video-bridge.js').createSource({
+    EncoderImpl: Encoder,
+    WebSocketImpl: Socket,
+    location: { href: 'http://device/' },
+    mediaDevices: {
+      getDisplayMedia: async () => {
+        const track = { stopped: false, stop() { this.stopped = true; } };
+        tracks.push(track);
+        return { getVideoTracks: () => [track], getTracks: () => [track] };
+      },
+    },
+    MediaStreamTrackProcessor: class {
+      constructor() {
+        this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) };
+      }
+    },
+  });
+  await source.start();
+  const first = source.stop();
+  await source.start();
+  const second = source.stop('hidden');
+  assert.equal(tracks[1].stopped, true);
+  encoders[0].finishFlush();
+  encoders[1].finishFlush();
+  await Promise.all([first, second]);
+  assert.match(source.statusMessage, /page was hidden/);
+});
+
+test('sink reconnect after a refusal closes the previous decoder', () => {
+  const decoders = [];
+  class Decoder {
+    constructor() { this.state = 'configured'; decoders.push(this); }
+    configure() {}
+    close() { this.state = 'closed'; }
+  }
+  const sink = require('./video-bridge.js').createSink({
+    DecoderImpl: Decoder,
+    ChunkImpl: class {},
+    WebSocketImpl: class { close() {} },
+    location: { href: 'http://device/' },
+    canvas: { getContext: () => ({ drawImage() {} }) },
+  });
+  sink.connect();
+  sink.handleSocketMessage('503');
+  sink.connect();
+  assert.equal(decoders[0].state, 'closed');
+  sink.disconnect();
+});
