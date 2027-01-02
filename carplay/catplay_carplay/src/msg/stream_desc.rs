@@ -258,6 +258,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_audio_format_preserves_low_64_bits_and_drops_high_bits_on_wire() {
+        let desc = StreamDescriptionAudio {
+            stream_connection_id: 7,
+            stream_type: StreamType::MainAudio,
+            audio_format: AudioFormat::PCM_48000_STEREO | AudioFormat::QC3_48000_5_1 | AudioFormat::APAC_48000_STEREO,
+            audio_latency_ms: 250,
+            ..Default::default()
+        };
+
+        let value = catplay_plist::to_value(&desc).unwrap();
+        let catplay_plist::Value::Dictionary(fields) = value else {
+            panic!("expected dictionary");
+        };
+        let expected_low = (AudioFormat::PCM_48000_STEREO | AudioFormat::QC3_48000_5_1).bits() as u64;
+        assert_eq!(fields.get("audioFormat"), Some(&catplay_plist::Value::from(expected_low)));
+
+        let mut binary = Vec::new();
+        catplay_plist::to_writer_binary(&mut binary, &desc).unwrap();
+        let decoded: StreamDescriptionAudio = catplay_plist::from_bytes(&binary).unwrap();
+        assert_eq!(decoded.audio_format, AudioFormat::PCM_48000_STEREO | AudioFormat::QC3_48000_5_1);
+    }
+
+    #[test]
     fn response_without_stream_connection_id_deserializes_as_audio() {
         let response: StreamDescriptionResponse =
             catplay_plist::from_xml_bytes(b"<dict><key>dataPort</key><integer>65526</integer><key>type</key><integer>100</integer></dict>")

@@ -784,7 +784,29 @@ impl Display {
 #[cfg(test)]
 mod audio_format_tests {
     use super::*;
-    use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+    use catplay_plist::{Dictionary, Value, from_bytes, from_value, from_xml_bytes, to_value, to_writer_binary, to_writer_xml};
+
+    fn formats(input: Option<AudioFormat>, output: Option<AudioFormat>) -> AudioFormatStruct {
+        AudioFormatStruct {
+            audio_input_formats: input,
+            audio_output_formats: output,
+            stream_type: StreamType::MainAudio,
+            audio_type: Some(AudioType::Default),
+        }
+    }
+
+    fn round_trip(formats: &AudioFormatStruct) -> (AudioFormatStruct, AudioFormatStruct, AudioFormatStruct) {
+        let mut binary = Vec::new();
+        to_writer_binary(&mut binary, formats).unwrap();
+        let from_binary: AudioFormatStruct = from_bytes(&binary).unwrap();
+
+        let mut xml = Vec::new();
+        to_writer_xml(&mut xml, formats).unwrap();
+        let from_xml: AudioFormatStruct = from_xml_bytes(&xml).unwrap();
+
+        let from_owned_value = from_value::<AudioFormatStruct>(&to_value(formats).unwrap()).unwrap();
+        (from_binary, from_xml, from_owned_value)
+    }
 
     #[test]
     fn honda_pilot_sdk_210_81_string_audio_numbers() {
@@ -823,18 +845,24 @@ mod audio_format_tests {
     }
 
     #[test]
-    fn info_audio_formats_keep_only_low_64_bits_on_wire() {
-        let formats = AudioFormatStruct {
-            audio_input_formats: Some(AudioFormat::PCM_48000_STEREO | AudioFormat::APAC_48000_STEREO),
-            audio_output_formats: Some(AudioFormat::APAC_48000_STEREO),
-            stream_type: StreamType::MainAudio,
-            audio_type: Some(AudioType::Default),
+    fn info_audio_formats_round_trip_all_low_64_bits() {
+        // Include bit 63 so the unsigned 64-bit wire value exceeds i64::MAX.
+        let input = AudioFormat::PCM_48000_STEREO | AudioFormat::QC3_48000_5_1;
+        let output = AudioFormat::PCM_44100_STEREO | AudioFormat::AAC_LC_48000_STEREO;
+        let original = formats(Some(input), Some(output));
+
+        let value = to_value(&original).unwrap();
+        let Value::Dictionary(fields) = value else {
+            panic!("expected dictionary");
         };
-        let mut binary = Vec::new();
-        to_writer_binary(&mut binary, &formats).unwrap();
-        let decoded: AudioFormatStruct = from_bytes(&binary).unwrap();
-        assert_eq!(decoded.audio_input_formats, Some(AudioFormat::PCM_48000_STEREO));
-        assert_eq!(decoded.audio_output_formats, Some(AudioFormat::empty()));
+        assert_eq!(fields.get("audioInputFormats"), Some(&Value::from(input.bits() as u64)));
+        assert_eq!(fields.get("audioOutputFormats"), Some(&Value::from(output.bits() as u64)));
+
+        let (binary, xml, decoded_value) = round_trip(&original);
+        for decoded in [binary, xml, decoded_value] {
+            assert_eq!(decoded.audio_input_formats, Some(input));
+            assert_eq!(decoded.audio_output_formats, Some(output));
+        }
 
         // Values observed in the accessory's /info response.
         let response_entry = Value::Dictionary(Dictionary::from_iter([
@@ -842,12 +870,52 @@ mod audio_format_tests {
             ("audioOutputFormats", Value::from(34_900u64)),
             ("type", Value::from(100u64)),
         ]));
-        binary.clear();
-        to_writer_binary(&mut binary, &response_entry).unwrap();
-        let decoded: AudioFormatStruct = from_bytes(&binary).unwrap();
+        let decoded = from_value::<AudioFormatStruct>(&response_entry).unwrap();
         assert_eq!(decoded.audio_input_formats.unwrap().bits(), 84);
         assert_eq!(decoded.audio_output_formats.unwrap().bits(), 34_900);
         assert_eq!(decoded.stream_type, StreamType::MainAudio);
+    }
+
+    #[test]
+    fn info_audio_formats_high_bits_emit_only_64_bit_wire_integer() {
+        let high_only = AudioFormat::APAC_48000_STEREO;
+        let original = formats(Some(high_only), Some(high_only));
+
+        let value = to_value(&original).unwrap();
+        let Value::Dictionary(fields) = value else {
+            panic!("expected dictionary");
+        };
+        assert_eq!(fields.get("audioInputFormats"), Some(&Value::from(0u64)));
+        assert_eq!(fields.get("audioOutputFormats"), Some(&Value::from(0u64)));
+
+        let (binary, xml, decoded_value) = round_trip(&original);
+        for decoded in [binary, xml, decoded_value] {
+            assert_eq!(decoded.audio_input_formats, Some(AudioFormat::empty()));
+            assert_eq!(decoded.audio_output_formats, Some(AudioFormat::empty()));
+        }
+    }
+
+    #[test]
+    fn info_audio_formats_combined_masks_preserve_low_bits_only() {
+        let low = AudioFormat::PCM_48000_STEREO | AudioFormat::QC3_48000_5_1;
+        let high = AudioFormat::APAC_48000_STEREO | AudioFormat::MP3_48000_STEREO | AudioFormat::APAC_48000_9_1_6;
+        let original = formats(Some(low | high), Some(high | AudioFormat::PCM_44100_STEREO));
+
+        let value = to_value(&original).unwrap();
+        let Value::Dictionary(fields) = value else {
+            panic!("expected dictionary");
+        };
+        assert_eq!(fields.get("audioInputFormats"), Some(&Value::from(low.bits() as u64)));
+        assert_eq!(
+            fields.get("audioOutputFormats"),
+            Some(&Value::from(AudioFormat::PCM_44100_STEREO.bits() as u64))
+        );
+
+        let (binary, xml, decoded_value) = round_trip(&original);
+        for decoded in [binary, xml, decoded_value] {
+            assert_eq!(decoded.audio_input_formats, Some(low));
+            assert_eq!(decoded.audio_output_formats, Some(AudioFormat::PCM_44100_STEREO));
+        }
     }
 }
 

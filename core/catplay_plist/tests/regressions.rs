@@ -170,3 +170,47 @@ fn legacy_u64_audio_format_adapter_truncates_wide_flags() {
     };
     assert_eq!(from_value::<AudioFormatFields>(&to_value(&missing).unwrap()).unwrap(), missing);
 }
+
+#[test]
+fn legacy_u64_audio_format_adapter_preserves_all_64_wire_bits() {
+    plist_bitflags! {
+        struct WideAudioFormat: u128 {
+            const LOW = 1 << 4;
+            const SIGN = 1 << 63;
+            const HIGH = 1 << 64;
+        }
+    }
+
+    #[derive(Debug, PartialEq, Default, Plist)]
+    struct WideAudioFormatField {
+        #[plist(with = "catplay_plist::downcast_enum_to_legacy_u64")]
+        audio_format: WideAudioFormat,
+    }
+
+    let field = WideAudioFormatField {
+        audio_format: WideAudioFormat::LOW | WideAudioFormat::SIGN | WideAudioFormat::HIGH,
+    };
+    let expected_value = (WideAudioFormat::LOW | WideAudioFormat::SIGN).bits() as u64;
+    let expected = Value::Dictionary(Dictionary::from_iter([("audioFormat", Value::from(expected_value))]));
+    assert_eq!(to_value(&field).unwrap(), expected);
+
+    let mut binary = Vec::new();
+    to_writer_binary(&mut binary, &field).unwrap();
+    assert_eq!(from_bytes::<Value>(&binary).unwrap(), expected);
+    assert_eq!(
+        from_bytes::<WideAudioFormatField>(&binary)
+            .unwrap()
+            .audio_format,
+        WideAudioFormat::LOW | WideAudioFormat::SIGN
+    );
+
+    let mut xml = Vec::new();
+    to_writer_xml(&mut xml, &field).unwrap();
+    assert_eq!(from_xml_bytes::<Value>(&xml).unwrap(), expected);
+    assert_eq!(
+        from_xml_bytes::<WideAudioFormatField>(&xml)
+            .unwrap()
+            .audio_format,
+        WideAudioFormat::LOW | WideAudioFormat::SIGN
+    );
+}
