@@ -1209,24 +1209,105 @@ mod native_dashboard_visual_tests {
 
     #[test]
     fn logo_border_matches_theme_background() {
+        use super::super::native_dashboard::theme::{DAY_BACKGROUND, Theme};
+
+        for (theme, background) in [(Theme::Night, THEME_BG), (Theme::Day, DAY_BACKGROUND)] {
+            let mut ops = ASSET_OPS.to_vec();
+            ops.push(RenderOp::SetBackground { rgba: THEME_BG });
+            ops.push(logo_op(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 512,
+                h: 512,
+            }));
+            theme.apply(&mut ops);
+            let mut r = Renderer::new(512, 512, 160.0);
+            r.execute(&ops).unwrap();
+            let pixels = r.framebuffer().rgba();
+            for y in 0..512 {
+                for x in 0..512 {
+                    if x < 16 || y < 16 || x >= 496 || y >= 496 {
+                        let i = (y * 512 + x) * 4;
+                        assert_eq!(
+                            pixels[i..i + 4],
+                            background.to_be_bytes(),
+                            "{theme:?} logo box visible at {x},{y}"
+                        );
+                    }
+                }
+            }
+            // The logo itself is still drawn over the clear background.
+            let center = (256 * 512 + 256) * 4;
+            assert_ne!(pixels[center..center + 4], background.to_be_bytes(), "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn day_logo_wordmark_is_dark_ink() {
+        use super::super::native_dashboard::theme::Theme;
+
+        let pixel = |theme: Theme| {
+            let mut ops = ASSET_OPS.to_vec();
+            ops.push(RenderOp::SetBackground { rgba: THEME_BG });
+            ops.push(logo_op(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 512,
+                h: 512,
+            }));
+            theme.apply(&mut ops);
+            let mut r = Renderer::new(512, 512, 160.0);
+            r.execute(&ops).unwrap();
+            let i = (349 * 512 + 141) * 4;
+            r.framebuffer().rgba()[i..i + 4].to_vec()
+        };
+        // Day wordmark ink is #1A1E21; Night keeps the original light wordmark.
+        let day_ink = pixel(Theme::Day);
+        assert_eq!(day_ink, [26, 30, 33, 255]);
+        let night = pixel(Theme::Night);
+        assert!(night[0] > 180 && night[1] > 180 && night[2] > 180, "{night:?}");
+        // Dark ink on the Day panel clears 4.5:1 contrast.
+        let luminance = |rgb: [u8; 3]| {
+            let channel = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+        };
+        let contrast = (luminance([221, 226, 229]) + 0.05) / (luminance([26, 30, 33]) + 0.05);
+        assert!(contrast >= 4.5, "wordmark contrast {contrast:.2}");
+
+        // Interior cat line art (nose/eyes/whiskers/mouth/chin arc) stays dark, not keyed to Day bg.
         let mut ops = ASSET_OPS.to_vec();
+        ops.push(RenderOp::SetBackground { rgba: THEME_BG });
         ops.push(logo_op(DirtyRect {
             x: 0,
             y: 0,
             w: 512,
             h: 512,
         }));
+        Theme::Day.apply(&mut ops);
         let mut r = Renderer::new(512, 512, 160.0);
         r.execute(&ops).unwrap();
         let pixels = r.framebuffer().rgba();
-        for y in 0..512 {
-            for x in 0..512 {
-                if x < 16 || y < 16 || x >= 496 || y >= 496 {
-                    let i = (y * 512 + x) * 4;
-                    assert_eq!(pixels[i..i + 4], THEME_BG.to_be_bytes(), "logo box visible at {x},{y}");
+        let mut dark_line_art = 0;
+        for y in 120..330 {
+            for x in 240..420 {
+                let i = (y * 512 + x) * 4;
+                if pixels[i..i + 3].iter().all(|&c| c < 80) {
+                    dark_line_art += 1;
                 }
             }
         }
+        assert!(dark_line_art >= 2800, "cat dark line art eroded: {dark_line_art}");
+        for (x, y) in [(305usize, 215usize), (357, 181), (328, 243)] {
+            let i = (y * 512 + x) * 4;
+            assert!(pixels[i..i + 3].iter().all(|&c| c < 80), "dark line art at {x},{y}: {:?}", &pixels[i..i + 4]);
+            assert_ne!(pixels[i..i + 4], [221, 226, 229, 255], "keyed to Day bg at {x},{y}");
+        }
+        // Open space beside the cat blends into the Day background (not dark matte).
+        let i = (180 * 512 + 445) * 4;
+        assert_eq!(pixels[i..i + 4], [221, 226, 229, 255]);
     }
 
     #[test]

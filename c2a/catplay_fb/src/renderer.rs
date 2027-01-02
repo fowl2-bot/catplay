@@ -155,6 +155,12 @@ impl Renderer {
         self.fb = Surface::new(width, height);
     }
 
+    /// Drop cached decoded assets so a subsequent `LoadAssetConst` can replace
+    /// one with the same id (for example a theme-specific logo).
+    pub fn clear_assets(&mut self) {
+        self.assets.clear();
+    }
+
     #[cfg(feature = "export")]
     pub fn export_to_disk(&self, path: PathBuf) -> Result<(), RenderError> {
         self.fb.save_surface(path)?;

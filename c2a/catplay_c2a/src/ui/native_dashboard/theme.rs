@@ -3,9 +3,18 @@
 //! The screens are written in the Night (charcoal) palette. Day recolours the
 //! finished render operations, so layout and hit geometry cannot differ between
 //! themes. Every Night colour needs a Day entry here; a test enforces it.
-//! The logo keeps its charcoal tile, which reads as an app icon on Day.
+//! Day also swaps the logo for a copy matted onto the Day panel colour, so its
+//! background blends into the light surface instead of showing a charcoal box.
 
 use catplay_fb::RenderOp;
+
+/// Day panel background (`#DDE2E5`). Also the matte behind the Day logo.
+pub const DAY_BACKGROUND: u32 = 0xDDE2E5FF;
+
+/// `logo_day.png`: rendered from `logo_hires.png` with the charcoal matte
+/// replaced by [`DAY_BACKGROUND`], edge noise removed, and the wordmark
+/// recoloured to dark ink. Night keeps the original `logo.png` untouched.
+const ASSET_LOGO_DAY: &[u8] = include_bytes!("../../../assets/logo_day.png");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -32,6 +41,7 @@ impl Theme {
                 RenderOp::DrawText { color, .. } => {
                     *color = day_text(color.swap_bytes() | 0xFF).swap_bytes() & 0x00FF_FFFF;
                 }
+                RenderOp::LoadAssetConst { id, buf, .. } if *id == "logo" => *buf = ASSET_LOGO_DAY,
                 _ => {}
             }
         }
@@ -48,14 +58,15 @@ impl Theme {
     pub fn cache_hash(self, hash: String) -> String {
         match self {
             Self::Night => hash,
-            Self::Day => format!("day:{hash}"),
+            // v2 invalidates pre-fix Day keyframes whose logo showed a charcoal tile.
+            Self::Day => format!("day_v2:{hash}"),
         }
     }
 }
 
 fn day_fill(rgba: u32) -> u32 {
     match rgba {
-        0x0E1112FF => 0xDDE2E5FF, // background
+        0x0E1112FF => DAY_BACKGROUND, // background
         0x1A1F21FF => 0xF6F8F9FF, // card
         0x214B4BFF => 0x9FDDD2FF, // focused card, Pair, CarPlay viewport
         0x80E3D5FF => 0x00594EFF, // focus stripe, selected preset

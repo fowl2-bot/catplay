@@ -68,6 +68,8 @@ impl UiRenderer {
     pub fn set_theme(&mut self, theme: Theme) {
         if self.theme != theme {
             self.theme = theme;
+            // The Day ops load a differently matted logo under the same id.
+            self.fb.clear_assets();
             self.last_state = UiState::Hidden;
         }
     }
@@ -1179,6 +1181,72 @@ fn theme_switch_repaints_the_same_state_and_captures_both() {
         assert_ne!(shots[0], shots[1], "{name}");
         assert_eq!(shots[0], shots[2], "{name}");
     }
+}
+
+#[test]
+fn day_theme_logo_background_matches_panel_and_night_keeps_charcoal() {
+    use crate::ui::native_dashboard::{
+        controller::{SessionButton, SessionView},
+        menu::Page,
+        presentation::{PhoneState, Status, View},
+        theme::{DAY_BACKGROUND, Theme},
+    };
+    use catplay_fb::{RenderOp, resolve_rect};
+
+    let states = [
+        ("dashboard", UiState::NativeDashboard(View::new(Page::Home, 0, Status::default()))),
+        (
+            "session-home",
+            UiState::NativeSessionHome(SessionView {
+                focus: SessionButton::Resume,
+                phone: PhoneState::Connected,
+            }),
+        ),
+    ];
+    let mut renderer = UiRenderer::new(800, 480, 30, 160.0, None).unwrap();
+    for (name, state) in states {
+        for (theme, background) in [(Theme::Night, 0x0E1112FF), (Theme::Day, DAY_BACKGROUND), (Theme::Night, 0x0E1112FF)] {
+            renderer.set_theme(theme);
+            renderer.update(state.clone()).unwrap();
+            let rect = state
+                .as_ops(800, 480, 160.0)
+                .into_iter()
+                .find_map(|op| match op {
+                    RenderOp::BlitAsset { id, rect } if id == "logo" => Some(resolve_rect(rect, 800, 480, 160.0)),
+                    _ => None,
+                })
+                .unwrap();
+            let pixels = renderer.fb.framebuffer().rgba();
+            let sample = |x: u32, y: u32| {
+                let i = ((y as usize) * 800 + x as usize) * 4;
+                pixels[i..i + 4].to_vec()
+            };
+            for (x, y) in [
+                (rect.x, rect.y),
+                (rect.x + rect.w - 1, rect.y),
+                (rect.x, rect.y + rect.h - 1),
+                (rect.x + rect.w - 1, rect.y + rect.h - 1),
+                (rect.x + rect.w / 2, rect.y + 1),
+            ] {
+                assert_eq!(sample(x, y), background.to_be_bytes(), "{name} {theme:?} logo background at {x},{y}");
+            }
+            assert_ne!(
+                sample(rect.x + rect.w / 2, rect.y + rect.h / 2),
+                background.to_be_bytes(),
+                "{name} {theme:?} logo must be drawn"
+            );
+        }
+    }
+}
+
+#[test]
+fn day_cache_hash_is_versioned_to_invalidate_old_logo_keyframes() {
+    use crate::ui::native_dashboard::theme::Theme;
+
+    let hash = "ui-v2:WaitingForConnection".to_string();
+    assert_eq!(Theme::Night.cache_hash(hash.clone()), hash);
+    assert_eq!(Theme::Day.cache_hash(hash.clone()), format!("day_v2:{hash}"));
+    assert!(!Theme::Day.cache_hash(hash).starts_with("day:"));
 }
 
 #[test]
