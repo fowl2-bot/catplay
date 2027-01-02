@@ -4,7 +4,10 @@ use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
     carplay_rx::AirPlayReceiverHandleRef,
     modes::AirPlayModeState,
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamDescriptionPlayback,
+        StreamDescriptionResponse, StreamType,
+    },
     rtsp_frame::{RtspError, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
 };
@@ -162,6 +165,14 @@ pub(crate) enum TxAdapterAction {
 
         response: oneshot::Sender<RtspResult<(AudioPlayerBox<i16>, Option<AudioRecorderBox<i16>>)>>,
     },
+    SetupPlayback {
+        request: StreamDescriptionPlayback,
+        response: oneshot::Sender<RtspResult<StreamDescriptionResponse>>,
+    },
+    TeardownPlayback {
+        stream_id: Option<u64>,
+        response: oneshot::Sender<RtspResult<()>>,
+    },
 }
 
 impl TxAdapter {
@@ -277,6 +288,24 @@ impl TxAdapter {
     pub async fn proxy_record(&mut self) -> RtspResult<()> {
         info!("iPhone has notified about RECORD (ignored for now)");
         Ok(())
+    }
+
+    pub async fn proxy_playback_setup(&mut self, request: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        let os = oneshot::channel();
+        self.send(TxAdapterAction::SetupPlayback {
+            request,
+            response: os.0,
+        });
+        os.1.await.map_err(|_| RtspError::Closed)?
+    }
+
+    pub async fn proxy_playback_teardown(&mut self, stream_id: Option<u64>) -> RtspResult<()> {
+        let os = oneshot::channel();
+        self.send(TxAdapterAction::TeardownPlayback {
+            stream_id,
+            response: os.0,
+        });
+        os.1.await.map_err(|_| RtspError::Closed)?
     }
 
     pub async fn proxy_info(&mut self, info: &mut InfoMessageResponse) {

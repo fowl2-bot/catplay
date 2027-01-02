@@ -18,7 +18,10 @@ use crate::{
     clock::{MediaClockBox, MediaClockProxy},
     events::CommandPending,
     modes::AirPlayModeState,
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamDescriptionPlayback,
+        StreamDescriptionResponse, StreamType,
+    },
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
     screen::tx::ScreenTransmitProxy,
 };
@@ -229,6 +232,28 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
             Err(_) => Err(RtspError::Closed),
             Ok(v) => v,
         }
+    }
+
+    async fn setup_playback(&self, request: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        let (tx, rx) = oneshot::channel();
+        self.schedule(move |t| {
+            Box::pin(async move {
+                let _ = tx.send(t.do_setup_playback(request).await);
+            })
+        })
+        .map_err(|_| RtspError::Closed)?;
+        rx.await.map_err(|_| RtspError::Closed)?
+    }
+
+    async fn teardown_playback(&self, stream_id: Option<u64>) -> RtspResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.schedule(move |t| {
+            Box::pin(async move {
+                let _ = tx.send(t.do_teardown_playback(stream_id).await);
+            })
+        })
+        .map_err(|_| RtspError::Closed)?;
+        rx.await.map_err(|_| RtspError::Closed)?
     }
 
     async fn setup_audio(

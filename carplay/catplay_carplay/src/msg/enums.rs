@@ -134,11 +134,13 @@ impl ControllerFeature {
     ///   SETUP and absent on the car's SETUP is explicitly legal (full-bleed).
     ///   Eligible only when the car's `/info` declares `cornerMasks` on at least
     ///   one display without a mutually-exclusive `safeArea`.
+    /// - `VideoPlayback`: requires the car's `/info videoPlaybackInfo`
+    ///   (relayed as an opaque plist value preserving unknown keys). RTSP
+    ///   stream type 130 SETUP/TEARDOWN and playback `/command` messages are
+    ///   proxied pass-through on the media/control path while negotiated.
     ///
     /// Explicitly deferred (not here) because CatPlay lacks the required wire
     /// consumers and advertising them would fail session activation or stall:
-    /// - `VideoPlayback`: needs `/info videoPlaybackInfo`, RTSP stream type 130
-    ///   playback objects and `/command` player/queue messages; none are modeled.
     /// - `MainBuffered`: needs `/info mainBufferedInfo`, stream type 103, APAP
     ///   framing and GETANCHOR/SETRATE/FLUSH BUFFERED methods.
     /// - `FocusTransfer`: needs `viewAreaSupportsFocusTransfer` structures that
@@ -148,15 +150,16 @@ impl ControllerFeature {
     /// - `UiContext`, `EnhancedSiri`, `SessionManagement`, `LogTransfer`,
     ///   `IApChannel`: each needs `/info` structures and/or commands/channels
     ///   not modeled by the proxy.
-    pub const EXPERIMENTAL_PROXIED: [ControllerFeature; 3] = [
+    pub const EXPERIMENTAL_PROXIED: [ControllerFeature; 4] = [
         ControllerFeature::H264Level51,
         ControllerFeature::Hevc,
         ControllerFeature::CornerMasks,
+        ControllerFeature::VideoPlayback,
     ];
 
     /// All protocol features intentionally not forwarded yet, kept explicit so
     /// adding a protocol variant forces a conscious decision.
-    pub const DEFERRED_FEATURES: [ControllerFeature; 9] = [
+    pub const DEFERRED_FEATURES: [ControllerFeature; 8] = [
         ControllerFeature::UiContext,
         ControllerFeature::FocusTransfer,
         ControllerFeature::MainBuffered,
@@ -165,7 +168,6 @@ impl ControllerFeature {
         ControllerFeature::LogTransfer,
         ControllerFeature::IApChannel,
         ControllerFeature::VehicleStateProtocol,
-        ControllerFeature::VideoPlayback,
     ];
 
     /// Exhaustive per-feature decision table.
@@ -178,9 +180,10 @@ impl ControllerFeature {
             ControllerFeature::AltScreen | ControllerFeature::ViewAreas => FeatureProxyDecision::Proxied,
 
             // Verified passthrough behind the single experimental opt-in.
-            ControllerFeature::H264Level51 | ControllerFeature::Hevc | ControllerFeature::CornerMasks => {
-                FeatureProxyDecision::Experimental
-            }
+            ControllerFeature::H264Level51
+            | ControllerFeature::Hevc
+            | ControllerFeature::CornerMasks
+            | ControllerFeature::VideoPlayback => FeatureProxyDecision::Experimental,
 
             // No consumer/structure relay yet: not forwarded, not advertised.
             ControllerFeature::UiContext
@@ -190,8 +193,7 @@ impl ControllerFeature {
             | ControllerFeature::SessionManagement
             | ControllerFeature::LogTransfer
             | ControllerFeature::IApChannel
-            | ControllerFeature::VehicleStateProtocol
-            | ControllerFeature::VideoPlayback => FeatureProxyDecision::Deferred,
+            | ControllerFeature::VehicleStateProtocol => FeatureProxyDecision::Deferred,
 
             // Serde catch-all for unknown features, never proxied.
             ControllerFeature::Invalid => FeatureProxyDecision::Deferred,
@@ -401,10 +403,11 @@ mod tests {
         }
     }
 
-    const EXPERIMENTAL_ALLOWED: [ControllerFeature; 3] = [
+    const EXPERIMENTAL_ALLOWED: [ControllerFeature; 4] = [
         ControllerFeature::H264Level51,
         ControllerFeature::Hevc,
         ControllerFeature::CornerMasks,
+        ControllerFeature::VideoPlayback,
     ];
 
     #[test]
@@ -454,8 +457,15 @@ mod tests {
         assert_eq!(offered_controller_features(false), ControllerFeature::PROXIED.to_vec());
         assert_eq!(
             offered_controller_features(true),
-            [ControllerFeature::AltScreen, ControllerFeature::ViewAreas, ControllerFeature::H264Level51, ControllerFeature::Hevc, ControllerFeature::CornerMasks]
-                .to_vec()
+            [
+                ControllerFeature::AltScreen,
+                ControllerFeature::ViewAreas,
+                ControllerFeature::H264Level51,
+                ControllerFeature::Hevc,
+                ControllerFeature::CornerMasks,
+                ControllerFeature::VideoPlayback,
+            ]
+            .to_vec()
         );
     }
 
@@ -475,6 +485,7 @@ mod tests {
                 ControllerFeature::H264Level51,
                 ControllerFeature::Hevc,
                 ControllerFeature::CornerMasks,
+                ControllerFeature::VideoPlayback,
             ]
         );
 
@@ -501,11 +512,15 @@ mod tests {
             negotiate_proxied_features_with(&[ControllerFeature::Invalid], &[ControllerFeature::Invalid], true),
             Vec::<ControllerFeature>::new()
         );
-        // VideoPlayback is explicitly deferred: it requires /info videoPlaybackInfo,
-        // stream type 130 and playback /command messages that CatPlay does not proxy.
+        // MainBuffered remains deferred: it requires /info mainBufferedInfo,
+        // stream type 103, APAP framing and extra RTSP rate/flush methods.
+        assert!(!ControllerFeature::MainBuffered.is_proxied());
+        assert!(!ControllerFeature::MainBuffered.is_experimental_proxied());
+        assert!(ControllerFeature::MainBuffered.is_deferred());
+        // VideoPlayback is opt-in only, never in the default-off allowlist.
         assert!(!ControllerFeature::VideoPlayback.is_proxied());
-        assert!(!ControllerFeature::VideoPlayback.is_experimental_proxied());
-        assert!(ControllerFeature::VideoPlayback.is_deferred());
+        assert!(ControllerFeature::VideoPlayback.is_experimental_proxied());
+        assert!(!ControllerFeature::VideoPlayback.is_deferred());
     }
 
     #[test]
@@ -520,6 +535,8 @@ mod tests {
 
         info.hevc_info = Some(HevcInfo::default());
         assert!(info.supports_experimental_feature(ControllerFeature::Hevc));
+        info.video_playback_info = Some(catplay_plist::Value::Dictionary(catplay_plist::Dictionary::new()));
+        assert!(info.supports_experimental_feature(ControllerFeature::VideoPlayback));
 
         let mut display = Display {
             corner_masks: Some(true.into()),

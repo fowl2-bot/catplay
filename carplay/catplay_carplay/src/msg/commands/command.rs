@@ -7,11 +7,12 @@ use crate::{
     modes::ChangeModes,
     msg::{
         CommandChangeMapZoomLevel, CommandDisableBluetooth, CommandDuckAudio, CommandForceKeyFrame, CommandHidSendReport,
-        CommandHidSetInputMode, CommandIApSendMessage, CommandModesChanged, CommandRequestSiri, CommandRequestUI, CommandRequestViewArea,
-        CommandSetLimitedUI, CommandSetNightMode, CommandShowUI, CommandSuggestUI, CommandType, CommandUnduckAudio, CommandUpdateViewArea,
+        CommandHidSetInputMode, CommandIApSendMessage, CommandModesChanged, CommandPlayback, CommandRequestSiri, CommandRequestUI,
+        CommandRequestViewArea, CommandSetLimitedUI, CommandSetNightMode, CommandShowUI, CommandSuggestUI, CommandType,
+        CommandUnduckAudio, CommandUpdateViewArea,
     },
 };
-use catplay_plist::{CachingSerializer, PlistError, PlistResult, to_writer_binary};
+use catplay_plist::{CachingSerializer, PlistError, PlistResult, Value, to_writer_binary};
 
 use super::command_registry::CommandError;
 
@@ -36,6 +37,10 @@ pub enum Command {
     RequestViewArea(CommandRequestViewArea),
 
     IApSendMessage(CommandIApSendMessage),
+
+    /// Pass-through playback-v2 / stream-130 command or event preserving all
+    /// keys (including unknown ones) as a raw plist dictionary.
+    Playback(CommandPlayback),
 }
 
 impl Command {
@@ -59,7 +64,24 @@ impl Command {
             Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
             Command::RequestViewArea(_) => CommandType::RequestViewArea,
             Command::IApSendMessage(_) => CommandType::IApSendMessage,
+            Command::Playback(playback) => playback.kind,
         }
+    }
+
+    /// RTSP `X-Apple-StreamID` header associated with a playback command.
+    pub fn stream_id(&self) -> Option<&str> {
+        match self {
+            Command::Playback(playback) => playback.stream_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Attach transport header metadata without changing the plist payload.
+    pub fn with_stream_id(mut self, stream_id: Option<String>) -> Self {
+        if let Command::Playback(playback) = &mut self {
+            playback.stream_id = stream_id;
+        }
+        self
     }
 
     pub fn serialize_caching(&self, serializer: &mut CachingSerializer) -> PlistResult<BytesMut> {
@@ -78,12 +100,16 @@ impl Command {
         }
         let doc = Parsed::parse(payload).map_err(invalid)?;
         let root = doc.root();
-        crate::unknown_protocol::observe_unknown_plist_keys_input(root, crate::msg::plist_keys::COMMAND_ROOT_KEYS);
         let name = root
             .required("type")
             .and_then(Input::decode::<String>)
             .map_err(invalid)?;
-        let Ok(kind) = CommandType::from_str(&name) else {
+        let kind = CommandType::from_str(&name);
+        // Opaque playback commands carry open-schema root keys.
+        if !kind.as_ref().is_ok_and(|kind| kind.is_playback()) {
+            crate::unknown_protocol::observe_unknown_plist_keys_input(root, crate::msg::plist_keys::COMMAND_ROOT_KEYS);
+        }
+        let Ok(kind) = kind else {
             crate::unknown_protocol::record_key("airplay", "command", &name);
             return Err(CommandError::UnknownCommand(name));
         };
@@ -102,6 +128,11 @@ impl Command {
         // The envelope validates a unique type. Body fields historically
         // passed through Dictionary, where later entries replace earlier ones.
         let root = root.last_key_wins();
+        if cmd_type.is_playback() {
+            let raw = Value::decode(root)?;
+            let playback = CommandPlayback::try_from(raw).map_err(Error::Message)?;
+            return Ok(Command::Playback(playback));
+        }
         let params = if cmd_type == CommandType::HidSendReport {
             root
         } else {
@@ -129,6 +160,22 @@ impl Command {
             CommandType::RequestViewArea => params.decode().map(Command::RequestViewArea),
             CommandType::IApSendMessage => params.decode().map(Command::IApSendMessage),
             CommandType::HidSendReport => params.decode().map(Command::HidSendReport),
+            CommandType::InsertPlayQueueItem
+            | CommandType::RemovePlayQueueItem
+            | CommandType::SetRate
+            | CommandType::Seek
+            | CommandType::Stop
+            | CommandType::PlaybackInfo
+            | CommandType::SetProperty
+            | CommandType::Property
+            | CommandType::UnhandledURL
+            | CommandType::StreamingKey
+            | CommandType::AuthorizeItem
+            | CommandType::PlaybackState
+            | CommandType::PlaybackError
+            | CommandType::SetVideoPlaybackAllowed
+            | CommandType::ChangeVideoPlaybackToAudioOnly
+            | CommandType::VideoPlayerBackButtonEvent => unreachable!("playback commands are decoded as opaque values"),
         }
     }
 }
@@ -153,6 +200,23 @@ fn command_param_keys(cmd_type: CommandType) -> &'static [&'static str] {
         CommandType::RequestViewArea => COMMAND_REQUEST_VIEW_AREA_KEYS,
         CommandType::IApSendMessage => COMMAND_IAP_SEND_MESSAGE_KEYS,
         CommandType::HidSendReport => COMMAND_ROOT_KEYS,
+        // Opaque playback payloads have an open schema and no known-key list.
+        CommandType::InsertPlayQueueItem
+        | CommandType::RemovePlayQueueItem
+        | CommandType::SetRate
+        | CommandType::Seek
+        | CommandType::Stop
+        | CommandType::PlaybackInfo
+        | CommandType::SetProperty
+        | CommandType::Property
+        | CommandType::UnhandledURL
+        | CommandType::StreamingKey
+        | CommandType::AuthorizeItem
+        | CommandType::PlaybackState
+        | CommandType::PlaybackError
+        | CommandType::SetVideoPlaybackAllowed
+        | CommandType::ChangeVideoPlaybackToAudioOnly
+        | CommandType::VideoPlayerBackButtonEvent => &[],
     }
 }
 
@@ -161,7 +225,10 @@ fn invalid(e: Error) -> CommandError {
 }
 
 impl Encode for Command {
-    fn encode<B: Builder>(&self, b: &mut B, _: Mode) -> Result<Option<B::Item>, EncodeError> {
+    fn encode<B: Builder>(&self, b: &mut B, mode: Mode) -> Result<Option<B::Item>, EncodeError> {
+        if let Command::Playback(playback) = self {
+            return playback.raw.encode(b, mode);
+        }
         let mut map = b.begin_dict()?;
         entry(b, &mut map, "type", self.get_type().as_str())?;
 
@@ -191,6 +258,7 @@ impl Encode for Command {
             Command::ChangeMapZoomLevel(data) => entry(b, &mut map, "params", data)?,
             Command::RequestViewArea(data) => entry(b, &mut map, "params", data)?,
             Command::IApSendMessage(data) => entry(b, &mut map, "params", data)?,
+            Command::Playback(_) => unreachable!("handled above"),
         }
 
         b.end(map).map(Some)
@@ -473,5 +541,139 @@ mod tests {
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_command_tests {
+    use super::*;
+    use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+    fn wire(fields: Dictionary) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        to_writer_binary(&mut bytes, &Value::Dictionary(fields)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn playback_commands_round_trip_and_preserve_unknown_keys() {
+        let cases = [
+            (
+                "insertPlayQueueItem",
+                Dictionary::from_iter([
+                    ("item", Value::Dictionary(Dictionary::from_iter([
+                        ("uuid", Value::from("item-uuid")),
+                        ("Content-Location", Value::from("https://example.invalid/movie.m3u8")),
+                        ("IsTLSEnabled", Value::from(true)),
+                        ("futureKey", Value::from("kept")),
+                    ]))),
+                    ("itemAfter", Value::from("after-uuid")),
+                    ("futureParam", Value::from(42u64)),
+                ]),
+                CommandType::InsertPlayQueueItem,
+            ),
+            (
+                "removePlayQueueItem",
+                Dictionary::from_iter([
+                    ("uuid", Value::from("item-uuid")),
+                    ("futureParam", Value::from(true)),
+                ]),
+                CommandType::RemovePlayQueueItem,
+            ),
+            (
+                "setRate",
+                Dictionary::from_iter([
+                    ("rate", Value::from(1.0)),
+                    ("futureParam", Value::from("kept")),
+                ]),
+                CommandType::SetRate,
+            ),
+            (
+                "playbackState",
+                Dictionary::from_iter([
+                    ("name", Value::from("playing")),
+                    ("item", Value::Dictionary(Dictionary::from_iter([("uuid", Value::from("item-uuid"))]))),
+                    ("futureEventField", Value::from("kept")),
+                ]),
+                CommandType::PlaybackState,
+            ),
+        ];
+
+        for (name, params, expected_kind) in cases {
+            let fields = Dictionary::from_iter([("type", Value::from(name)), ("params", Value::Dictionary(params.clone()))]);
+            let bytes = wire(fields.clone());
+            let parsed = Command::deserialize(&bytes).unwrap();
+            assert_eq!(parsed.get_type(), expected_kind);
+            let Command::Playback(playback) = &parsed else {
+                panic!("expected opaque playback command for {name}");
+            };
+            assert_eq!(playback.type_name(), name);
+            assert_eq!(playback.params(), Some(&params));
+            assert_eq!(playback.raw, Value::Dictionary(fields.clone()));
+
+            // Unknown keys survive a full encode/decode cycle.
+            let round_trip = from_bytes::<Value>(&parsed.serialize().unwrap()).unwrap();
+            assert_eq!(round_trip, Value::Dictionary(fields));
+            assert_eq!(Command::deserialize(&parsed.serialize().unwrap()).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn playback_command_preserves_non_dictionary_params_as_opaque_value() {
+        let fields = Dictionary::from_iter([
+            ("type", Value::from("playbackInfo")),
+            ("params", Value::from("future-scalar-payload")),
+        ]);
+        let parsed = Command::deserialize(&wire(fields.clone())).unwrap();
+        assert_eq!(parsed.get_type(), CommandType::PlaybackInfo);
+        assert!(matches!(&parsed, Command::Playback(p) if p.raw == Value::Dictionary(fields.clone())));
+        assert_eq!(from_bytes::<Value>(&parsed.serialize().unwrap()).unwrap(), Value::Dictionary(fields));
+    }
+
+    #[test]
+    fn playback_command_debug_redacts_sensitive_values() {
+        let secret_url = "https://media.invalid/private/movie.m3u8?token=SECRET_URL_TOKEN";
+        let secret_drm = "SECRET_DRM_CONTENT_KEY_0123456789";
+        let secret_auth = "Bearer SECRET_AUTH_TOKEN_abcdef";
+        let raw = Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from("insertPlayQueueItem")),
+            (
+                "params",
+                Value::Dictionary(Dictionary::from_iter([
+                    (
+                        "item",
+                        Value::Dictionary(Dictionary::from_iter([
+                            ("Content-Location", Value::from(secret_url)),
+                            ("streamingKey", Value::from(secret_drm)),
+                            ("Authorization", Value::from(secret_auth)),
+                            ("fpSessionID", Value::from(secret_drm)),
+                            ("authToken", Value::from(secret_auth)),
+                        ])),
+                    ),
+                ])),
+            ),
+        ]));
+        let playback = CommandPlayback::new(CommandType::InsertPlayQueueItem, raw);
+        let command = Command::Playback(playback.clone());
+        for rendered in [format!("{playback:?}"), format!("{command:?}")] {
+            for secret in [secret_url, secret_drm, secret_auth] {
+                assert!(!rendered.contains(secret), "secret leaked in Debug output: {rendered}");
+            }
+            assert!(rendered.contains("InsertPlayQueueItem") || rendered.contains("insertPlayQueueItem"));
+            assert!(rendered.contains("<redacted>"), "expected redacted marker: {rendered}");
+        }
+    }
+
+    #[test]
+    fn playback_command_stream_id_is_metadata_and_not_serialized() {
+        let fields = Dictionary::from_iter([
+            ("type", Value::from("setRate")),
+            ("params", Value::Dictionary(Dictionary::from_iter([("rate", Value::from(0.0))]))),
+        ]);
+        let parsed = Command::deserialize(&wire(fields.clone()))
+            .unwrap()
+            .with_stream_id(Some("21474836481".into()));
+        assert_eq!(parsed.stream_id(), Some("21474836481"));
+        assert_eq!(from_bytes::<Value>(&parsed.serialize().unwrap()).unwrap(), Value::Dictionary(fields));
     }
 }

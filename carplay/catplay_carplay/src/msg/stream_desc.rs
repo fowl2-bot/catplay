@@ -1,10 +1,14 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use crate::{
     common::AirPlayCompressionType,
     msg::{AudioFormat, AudioType, StreamType},
 };
-use catplay_plist::{plist_enum_untagged, plist_struct, u64_as_i64};
+use catplay_plist::{
+    Value,
+    codec::{Builder, Decode, Encode, EncodeError, Error, Input, Mode},
+    plist_enum_untagged, plist_struct, u64_as_i64,
+};
 
 plist_struct! {
     pub struct StreamDescriptionAudio {
@@ -109,8 +113,82 @@ plist_struct! {
     }
 }
 
+/// Opaque playback-v2 / remote-control stream descriptor (`type: 130`).
+///
+/// Apple's playback schema evolves independently of the base AirPlay stream
+/// descriptor and carries keys (`clientTypeUUID`, `clientUUID`, `channelID`,
+/// `wantsDedicatedSocket`, `sendMessageAsIs`, future additions) that are not
+/// all needed by the bridge. Preserve the complete plist dictionary so the
+/// SETUP is relayed to the car without dropping or rejecting any key.
+#[derive(Clone, PartialEq)]
+pub struct StreamDescriptionPlayback {
+    raw: Value,
+}
+
+impl fmt::Debug for StreamDescriptionPlayback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamDescriptionPlayback")
+            .field("stream_type", &self.stream_type())
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+impl StreamDescriptionPlayback {
+    pub fn from_value(raw: Value) -> Option<Self> {
+        let dict = raw.as_dictionary()?;
+        let is_playback = dict
+            .get("type")
+            .and_then(Value::as_unsigned_integer)
+            .is_some_and(|value| value == u64::from(StreamType::VideoPlayback as u8));
+        is_playback.then_some(Self { raw })
+    }
+
+    pub fn stream_type(&self) -> StreamType {
+        StreamType::VideoPlayback
+    }
+
+    pub fn raw(&self) -> &Value {
+        &self.raw
+    }
+
+    pub fn into_raw(self) -> Value {
+        self.raw
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.raw.as_dictionary()?.get(key)
+    }
+
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Value::as_string)
+    }
+
+    pub fn client_type_uuid(&self) -> Option<&str> {
+        self.string("clientTypeUUID")
+    }
+
+    pub fn client_uuid(&self) -> Option<&str> {
+        self.string("clientUUID")
+    }
+}
+
+impl Encode for StreamDescriptionPlayback {
+    fn encode<B: Builder>(&self, b: &mut B, mode: Mode) -> Result<Option<B::Item>, EncodeError> {
+        self.raw.encode(b, mode)
+    }
+}
+
+impl<'a> Decode<'a> for StreamDescriptionPlayback {
+    fn decode(input: Input<'a>) -> Result<Self, Error> {
+        let raw = Value::decode(input)?;
+        Self::from_value(raw).ok_or_else(|| Error::Message("expected playback stream type 130".into()))
+    }
+}
+
 plist_enum_untagged! {
     pub enum StreamDescription {
+        Playback(StreamDescriptionPlayback),
         AudioLegacy(StreamDescriptionAudioLegacy),
         Audio(StreamDescriptionAudio),
         Screen(StreamDescriptionScreen),
@@ -127,6 +205,8 @@ plist_struct! {
 
 plist_struct! {
     pub struct StreamDescriptionResponse {
+        /// Absent on playback-v2/remote-control streams (type 130).
+        #[plist(default)]
         pub data_port: u16,
         #[plist(rename = "type", deserialize_with = "crate::msg::streams::decode_stream_type")]
         pub stream_type: StreamType,
@@ -136,6 +216,9 @@ plist_struct! {
             default
         )]
         pub stream_connection_id: u64,
+        /// Playback-v2/remote-control stream identifier returned in SETUP response.
+        #[plist(rename = "streamID")]
+        pub stream_id: Option<u64>,
         pub control_port: Option<u16>,
 
         pub sample_time: Option<u64>,
@@ -240,6 +323,15 @@ impl StreamDescriptionResponse {
             ..Default::default()
         }
     }
+
+    pub fn new_playback(stream_id: u64) -> Self {
+        Self {
+            data_port: 0,
+            stream_type: StreamType::VideoPlayback,
+            stream_id: Some(stream_id),
+            ..Default::default()
+        }
+    }
 }
 
 impl From<StreamDescriptionAudio> for StreamDescription {
@@ -254,9 +346,16 @@ impl From<StreamDescriptionScreen> for StreamDescription {
     }
 }
 
+impl From<StreamDescriptionPlayback> for StreamDescription {
+    fn from(value: StreamDescriptionPlayback) -> Self {
+        Self::Playback(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::Setup;
 
     #[test]
     fn setup_audio_format_preserves_low_64_bits_and_drops_high_bits_on_wire() {
@@ -290,5 +389,82 @@ mod tests {
         assert_eq!(response.data_port, 65526);
         assert_eq!(response.stream_type, StreamType::MainAudio);
         assert_eq!(response.stream_connection_id, 0);
+        assert_eq!(response.stream_id, None);
+    }
+
+    #[test]
+    fn playback_v2_setup_preserves_unknown_keys_and_round_trips() {
+        use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+        let input = Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from(130u64)),
+            ("clientTypeUUID", Value::from("A6B27562-B43A-4F2D-B75F-82391E250194")),
+            ("clientUUID", Value::from("session-client")),
+            ("channelID", Value::from(7u64)),
+            ("wantsDedicatedSocket", Value::from(true)),
+            ("sendMessageAsIs", Value::from(false)),
+            ("futureNested", Value::Dictionary(Dictionary::from_iter([("v", Value::from("kept"))]))),
+        ]));
+        let parsed = StreamDescriptionPlayback::from_value(input.clone()).expect("type 130 descriptor");
+        assert_eq!(parsed.stream_type(), StreamType::VideoPlayback);
+        assert_eq!(parsed.client_type_uuid(), Some("A6B27562-B43A-4F2D-B75F-82391E250194"));
+        assert_eq!(parsed.client_uuid(), Some("session-client"));
+        assert_eq!(parsed.get("futureNested").and_then(|v| v.as_dictionary()).and_then(|d| d.get("v")).and_then(Value::as_string), Some("kept"));
+        let debug = format!("{parsed:?}");
+        assert!(debug.contains("VideoPlayback"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("session-client"));
+        assert!(!debug.contains("kept"));
+
+        let setup = Setup::new(&[parsed.into()]);
+        let mut wire = Vec::new();
+        to_writer_binary(&mut wire, &setup).unwrap();
+        let decoded: Setup = from_bytes(&wire).unwrap();
+        let [StreamDescription::Playback(playback)] = decoded.streams.as_slice() else {
+            panic!("expected one playback descriptor, got {:?}", decoded.streams);
+        };
+        assert_eq!(playback.raw(), &input);
+
+        let mut reserialized = Vec::new();
+        to_writer_binary(&mut reserialized, &decoded).unwrap();
+        assert_eq!(from_bytes::<Value>(&reserialized).unwrap(), from_bytes::<Value>(&wire).unwrap());
+    }
+
+    #[test]
+    fn playback_v2_setup_response_carries_stream_id_without_data_port() {
+        use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+        let response_value = Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from(130u64)),
+            ("streamID", Value::from(21474836481u64)),
+            ("futureKey", Value::from("opaque")),
+        ]));
+        let mut wire = Vec::new();
+        to_writer_binary(&mut wire, &response_value).unwrap();
+        let response: StreamDescriptionResponse = from_bytes(&wire).unwrap();
+        assert_eq!(response.stream_type, StreamType::VideoPlayback);
+        assert_eq!(response.data_port, 0);
+        assert_eq!(response.stream_id, Some(21474836481));
+
+        let encoded = StreamDescriptionResponse::new_playback(21474836481);
+        let mut out = Vec::new();
+        to_writer_binary(&mut out, &encoded).unwrap();
+        let decoded: StreamDescriptionResponse = from_bytes(&out).unwrap();
+        assert_eq!(decoded, encoded);
+    }
+
+    #[test]
+    fn type_130_is_not_misclassified_as_a_screen_stream() {
+        use catplay_plist::{Dictionary, Value, from_value};
+
+        // Even if a playback descriptor carries a streamConnectionID-like key,
+        // the type discriminator selects the opaque playback variant first.
+        let input = Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from(130u64)),
+            ("streamConnectionID", Value::from(9u64)),
+            ("clientUUID", Value::from("c")),
+        ]));
+        let stream: StreamDescription = from_value(&input).unwrap();
+        assert!(matches!(stream, StreamDescription::Playback(_)));
     }
 }

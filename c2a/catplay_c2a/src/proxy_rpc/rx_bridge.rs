@@ -5,7 +5,10 @@ use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::AirPlayModeState,
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamDescriptionPlayback,
+        StreamDescriptionResponse, StreamType,
+    },
     rtsp_frame::{RtspError, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
 };
@@ -144,6 +147,16 @@ impl AirPlayReceiverSink for CarPlayRxSession {
         self.tx().proxy_alt_screen(latency, uuid).await
     }
 
+    async fn open_playback(&mut self, request: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        self.reject_if_needed()?;
+        self.tx().proxy_playback_setup(request).await
+    }
+
+    async fn teardown_playback(&mut self, stream_id: Option<u64>) -> RtspResult<()> {
+        self.reject_if_needed()?;
+        self.tx().proxy_playback_teardown(stream_id).await
+    }
+
     async fn on_command_raw(&mut self, command: &Command) -> RtspResult<RtspResponse> {
         self.reject_if_needed()?;
         self.tx().proxy_cmd_and_spy(command).await
@@ -190,7 +203,8 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use catplay_carplay::msg::{CommandForceKeyFrame, Display};
+    use catplay_carplay::msg::{CommandForceKeyFrame, CommandPlayback, CommandType, Display};
+    use catplay_plist::{Dictionary, Value};
     use catplay_util::mpsc;
     use futures::{FutureExt, StreamExt};
 
@@ -257,6 +271,96 @@ mod tests {
         };
         let (result, ()) = tokio::join!(opening, responding);
         result
+    }
+
+    fn playback_request() -> StreamDescriptionPlayback {
+        StreamDescriptionPlayback::from_value(Value::Dictionary(Dictionary::from_iter([
+            ("type", Value::from(130u64)),
+            ("clientTypeUUID", Value::from("A6B27562-B43A-4F2D-B75F-82391E250194")),
+            ("clientUUID", Value::from("phone-client")),
+            ("channelID", Value::from(1u64)),
+            ("futureKey", Value::from("kept")),
+        ])))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn playback_setup_and_teardown_forward_to_car_without_losing_fields() {
+        let (mut session, mut ops) = session();
+        let request = playback_request();
+        let expected_raw = request.raw().clone();
+        let opening = session.open_playback(request.clone());
+        let responding = async {
+            match next_op(&mut ops).await {
+                TxAdapterAction::SetupPlayback { request, response } => {
+                    assert_eq!(request.raw(), &expected_raw);
+                    assert_eq!(request.client_uuid(), Some("phone-client"));
+                    let sent = response.send(Ok(StreamDescriptionResponse::new_playback(21474836481)));
+                    assert!(sent.is_ok(), "adapter dropped playback setup");
+                }
+                _ => panic!("expected SetupPlayback"),
+            }
+        };
+        let (result, ()) = tokio::join!(opening, responding);
+        let response = result.unwrap();
+        assert_eq!(response.stream_type, StreamType::VideoPlayback);
+        assert_eq!(response.stream_id, Some(21474836481));
+        assert_eq!(response.data_port, 0);
+
+        let teardown = session.teardown_playback(Some(21474836481));
+        let responding = async {
+            match next_op(&mut ops).await {
+                TxAdapterAction::TeardownPlayback { stream_id, response } => {
+                    assert_eq!(stream_id, Some(21474836481));
+                    response.send(Ok(())).unwrap();
+                }
+                _ => panic!("expected TeardownPlayback"),
+            }
+        };
+        let (result, ()) = tokio::join!(teardown, responding);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_command_and_stream_id_forward_to_car() {
+        let (mut session, mut ops) = session();
+        let command = Command::Playback(CommandPlayback::new(
+            CommandType::InsertPlayQueueItem,
+            Value::Dictionary(Dictionary::from_iter([
+                ("type", Value::from("insertPlayQueueItem")),
+                (
+                    "params",
+                    Value::Dictionary(Dictionary::from_iter([
+                        (
+                            "item",
+                            Value::Dictionary(Dictionary::from_iter([
+                                ("uuid", Value::from("item-uuid")),
+                                ("unknownFutureKey", Value::from("kept")),
+                            ])),
+                        ),
+                    ])),
+                ),
+            ])),
+        ))
+        .with_stream_id(Some("21474836481".into()));
+        let sending = session.on_command_raw(&command);
+        let responding = async {
+            match next_op(&mut ops).await {
+                TxAdapterAction::Command {
+                    command: forwarded,
+                    response,
+                } => {
+                    assert_eq!(forwarded, command);
+                    assert_eq!(forwarded.stream_id(), Some("21474836481"));
+                    response
+                        .send(RtspResponse::new(None, catplay_carplay::rtsp_frame::HttpStatus::Ok))
+                        .unwrap();
+                }
+                _ => panic!("expected Command"),
+            }
+        };
+        let (result, ()) = tokio::join!(sending, responding);
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

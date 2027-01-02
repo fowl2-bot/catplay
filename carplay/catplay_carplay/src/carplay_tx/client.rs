@@ -103,6 +103,9 @@ impl AirPlayRtspClient {
         let mut req = RtspRequest::with_payload(RtspMethod::Post, "/command", &ev[..]);
         req.set_header(HttpHeader::ContentType, "application/x-apple-binary-plist");
         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
+        if let Some(stream_id) = cmd.stream_id() {
+            req.set_header(HttpHeader::XAppleStreamID, stream_id.to_owned());
+        }
         let resp = self.rtsp.request_timeout(req, self.timeout);
 
         Ok(resp)

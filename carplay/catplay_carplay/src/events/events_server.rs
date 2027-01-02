@@ -15,7 +15,7 @@ use log::{debug, warn};
 use crate::{
     cipher::AirPlayCipherSaltType,
     msg::{Command, CommandError},
-    rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
+    rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspResponse, RtspResult},
     rtsp_transport::{AirPlayTransportCodec, RtspFrame},
 };
 
@@ -79,7 +79,12 @@ impl<T: EventServerCallback> EventsServer<T> {
 
     async fn handle_request(handler: Arc<T>, cmd: Command) -> RtspResponse {
         debug!("Received command: {cmd:?}");
-        handler.on_command(cmd).await
+        let sensitive = cmd.get_type().is_playback();
+        let mut resp = handler.on_command(cmd).await;
+        if sensitive {
+            resp.mark_sensitive();
+        }
+        resp
     }
 
     fn pump_inflight(&mut self) {
@@ -170,6 +175,7 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
 
             match Command::deserialize_caching(&request.payload, &mut self.serializer) {
                 Ok(cmd) => {
+                    let cmd = cmd.with_stream_id(request.get_header(&HttpHeader::XAppleStreamID).map(str::to_owned));
                     self.pending.push_back((id, cmd));
                     self.pump_inflight();
                 }

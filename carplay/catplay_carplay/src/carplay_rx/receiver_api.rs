@@ -17,7 +17,7 @@ use crate::{
     modes::{AirPlayModeState, AppState, ChangeModes, Resource, ResourceConstraint, ResourceID, ResourceTransferPriority},
     msg::{
         AudioFormat, AudioType, Command, CommandRequestViewArea, CommandUpdateViewArea, ControllerFeature, HidDevice,
-        InfoMessageResponse, StreamType,
+        InfoMessageResponse, StreamDescriptionPlayback, StreamDescriptionResponse, StreamType,
     },
     rtp::RtpReceiverError,
     rtsp_frame::{HttpStatus, RtspError, RtspFuture, RtspResponse, RtspResult},
@@ -266,6 +266,20 @@ pub trait AirPlayReceiverSink: AsyncShutdownDyn + EventReconcilerDyn<Error = Rts
         pcm_format: AudioStreamBasicDescription,
     ) -> RtspResult<AudioRecorderBox<i16>> {
         Err(RtspError::NotSupported)
+    }
+
+    /// Proxy a playback-v2 / remote-control stream (RTSP type 130) SETUP.
+    ///
+    /// Only called when `ControllerFeature::VideoPlayback` was negotiated.
+    /// The response carries `streamID` and no data port; the stream shares the
+    /// existing RTSP/event connections and `/command` messages.
+    async fn open_playback(&mut self, _request: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        Err(HttpStatus::NotAcceptable.into())
+    }
+
+    /// Proxy TEARDOWN of the playback-v2 / remote-control stream (type 130).
+    async fn teardown_playback(&mut self, _stream_id: Option<u64>) -> RtspResult<()> {
+        Ok(())
     }
 
     /// Initialize borrow status of system resources like screen and audio at session's start.

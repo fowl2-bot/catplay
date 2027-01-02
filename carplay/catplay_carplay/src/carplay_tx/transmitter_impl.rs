@@ -13,7 +13,10 @@ use crate::{
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
-    msg::{AudioFormat, AudioType, Command, Setup, StreamDescriptionAudio, StreamDescriptionScreen, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, ControllerFeature, Setup, StreamDescriptionAudio, StreamDescriptionPlayback,
+        StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
+    },
     rtp::RtpReceiver,
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
     screen::{
@@ -41,6 +44,7 @@ pub struct AirPlayTransmitterImpl {
     teardown_error: Option<RtspError>,
     exclusive_screen: Option<ExclusiveScreenState>,
     exclusive_audio: Option<ExclusiveAudioState>,
+    playback_stream_id: Option<u64>,
 
     last_feedback: Instant,
     #[sleep]
@@ -129,6 +133,7 @@ impl AirPlayTransmitterImpl {
             teardown_error: Default::default(),
             exclusive_screen: None,
             exclusive_audio: None,
+            playback_stream_id: None,
             last_feedback: now,
             next_feedback,
         }
@@ -716,6 +721,62 @@ impl AirPlayTransmitterImpl {
         self.schedule_active_feedback();
 
         Ok(guard)
+    }
+
+    /// Proxy playback-v2 / stream-130 SETUP to the car. Reuses the existing
+    /// RTSP control connection; the response carries `streamID` and no data port.
+    pub async fn do_setup_playback(&mut self, playback: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        if !self
+            .streams
+            .enabled_features
+            .contains(&ControllerFeature::VideoPlayback)
+        {
+            return Err(RtspError::NotSupported);
+        }
+        if let Some(stream_id) = self.playback_stream_id {
+            // Self-heal a stream left active by an interrupted phone/session
+            // teardown instead of stranding the next phone on StreamConflict.
+            self.do_teardown_playback(Some(stream_id)).await?;
+        }
+        let client = self
+            .streams
+            .client
+            .as_ref()
+            .ok_or(RtspError::ProtocolViolation("client missing"))?
+            .clone();
+        let setup = Setup::new(&[playback.into()]);
+        info!("Sending playback SETUP: stream_type={:?}", StreamType::VideoPlayback);
+        let response = client.setup(setup).await?;
+        let [stream] = response.streams.as_slice() else {
+            return Err(RtspError::ProtocolViolation("invalid playback SETUP response"));
+        };
+        if stream.stream_type != StreamType::VideoPlayback || stream.stream_id.is_none() {
+            return Err(RtspError::ProtocolViolation("invalid playback stream/streamID"));
+        }
+        info!(
+            "Car playback SETUP accepted: stream_type={:?} stream_id={:?}",
+            stream.stream_type, stream.stream_id
+        );
+        self.playback_stream_id = stream.stream_id;
+        Ok(stream.clone())
+    }
+
+    /// Proxy playback-v2 / stream-130 TEARDOWN to the car.
+    pub async fn do_teardown_playback(&mut self, stream_id: Option<u64>) -> RtspResult<()> {
+        if self.playback_stream_id.is_none() && stream_id.is_none() {
+            return Ok(());
+        }
+        let client = self
+            .streams
+            .client
+            .as_ref()
+            .ok_or(RtspError::ProtocolViolation("client missing"))?
+            .clone();
+        client
+            .teardown(TeardownPayload::playback(stream_id.or(self.playback_stream_id)))
+            .await?;
+        self.playback_stream_id = None;
+        Ok(())
     }
 
     fn schedule_active_feedback(&mut self) {

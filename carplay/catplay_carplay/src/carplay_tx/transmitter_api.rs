@@ -8,7 +8,10 @@ use crate::{
     clock::MediaClockBox,
     events::CommandPending,
     modes::AirPlayModeState,
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+    msg::{
+        AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamDescriptionPlayback,
+        StreamDescriptionResponse, StreamType,
+    },
     pairing::PairingErrorTx,
     rtp::RtpReceiverError,
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
@@ -151,6 +154,18 @@ pub trait AirPlayTransmitter: Send + 'static {
         // Recorder (required)
         recorder: AudioRecorderBox<i16>,
     ) -> RtspResult<TeardownGuard<StreamType>>;
+
+    /// Proxy a playback-v2 / remote-control stream (type 130) SETUP to the remote.
+    ///
+    /// Requires the [ControllerFeature::VideoPlayback] feature to be enabled by the remote.
+    async fn setup_playback(&self, _request: StreamDescriptionPlayback) -> RtspResult<StreamDescriptionResponse> {
+        Err(RtspError::NotSupported)
+    }
+
+    /// Proxy TEARDOWN of the playback-v2 stream (type 130).
+    async fn teardown_playback(&self, _stream_id: Option<u64>) -> RtspResult<()> {
+        Err(RtspError::NotSupported)
+    }
 
     /// Formally request session's RECORD after streams were setup.
     async fn record(&self) -> RtspResult<()>;
