@@ -1,19 +1,23 @@
 /* Optional read-only Now Playing card. Polls the same-origin
- * GET /api/v1/media/now-playing summary, validates the bounded response and
- * renders track text only through textContent. No storage, console logging,
- * writes, raw error bodies or HTML sinks. A 403 evicts the card and retained
- * page-memory observation, matching the other dashboard panels. */
+ * GET /api/v1/media/now-playing summary and GET /api/v1/media/album-art,
+ * validates both bounded responses and renders track text only through
+ * textContent and artwork only through a Blob object URL in an <img>. No
+ * storage, console logging, writes, raw error bodies or HTML sinks. A 403
+ * evicts the card and retained page-memory observation, matching the other
+ * dashboard panels. */
 (function (root) {
   'use strict';
   const { requireOk, responseNow, unavailable, holder, flag, remember, forget } = typeof module !== 'undefined' && module.exports
     ? require('./device-response.js') : root.CatPlayDeviceResponse;
-  const URL = '/api/v1/media/now-playing';
+  const NOW_PLAYING_URL = '/api/v1/media/now-playing';
+  const ALBUM_ART_URL = '/api/v1/media/album-art';
   const KEY = 'now_playing';
   const MAX_RESPONSE = 2048;
   const MAX_TEXT = 256;
   const MAX_AGE = 15000;
   const POLL_MS = 5000;
   const TIMEOUT_MS = 4000;
+  const MAX_ART_BYTES = 262144;
   const STATUSES = ['playing', 'paused', 'stopped', 'unknown'];
   const AVAILABLE_KEYS = [
     'available', 'title', 'artist', 'album',
@@ -100,6 +104,20 @@
     if (className) el.className = className;
     return el;
   }
+  function setHidden(img, hidden) {
+    img.hidden = hidden;
+    if (typeof img.setAttribute === 'function' && typeof img.removeAttribute === 'function') {
+      if (hidden) img.setAttribute('hidden', '');
+      else img.removeAttribute('hidden');
+    }
+  }
+  function artImage(doc) {
+    const img = create(doc, 'img', undefined, 'now-playing-art');
+    img.alt = '';
+    if (typeof img.setAttribute === 'function') img.setAttribute('alt', '');
+    setHidden(img, true);
+    return img;
+  }
   function render(d, doc) {
     const area = doc.getElementById('nowPlaying');
     area.replaceChildren();
@@ -126,7 +144,126 @@
       card.append(bar);
     }
     card.append(create(doc, 'span', progress.text, 'micro now-playing-time'));
+    card.append(artImage(doc));
     area.append(card);
+  }
+  function findArtImage(node) {
+    if (!node) return null;
+    if (String(node.tagName).toLowerCase() === 'img' &&
+        String(node.className || '').split(/\s+/).includes('now-playing-art')) return node;
+    for (const child of node.children || []) {
+      const found = findArtImage(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  function parseArtMime(headers) {
+    let value;
+    try { value = headers?.get?.('content-type'); } catch { value = null; }
+    if (typeof value !== 'string') return null;
+    const mime = value.split(';', 1)[0].trim().toLowerCase();
+    return mime === 'image/jpeg' || mime === 'image/png' ? mime : null;
+  }
+  function validArtMagic(mime, bytes) {
+    if (mime === 'image/jpeg') {
+      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    }
+    if (mime === 'image/png') {
+      return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 &&
+        bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d &&
+        bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+    }
+    return false;
+  }
+  function checkedBytes(buffer) {
+    const bytes = buffer instanceof Uint8Array ? buffer
+      : ArrayBuffer.isView(buffer)
+        ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        : new Uint8Array(buffer);
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_ART_BYTES) {
+      throw new Error('Invalid album art size');
+    }
+    return bytes;
+  }
+  function waitForImageLoad(url, signal) {
+    if (typeof root.Image !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const probe = new root.Image();
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        probe.onload = null;
+        probe.onerror = null;
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve(ok);
+      };
+      const onAbort = () => finish(false);
+      if (signal) {
+        if (signal.aborted) { finish(false); return; }
+        if (typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+      probe.onload = () => finish(true);
+      probe.onerror = () => finish(false);
+      probe.src = url;
+    });
+  }
+  async function readArtBytes(response) {
+    let declared;
+    try { declared = response.headers?.get?.('content-length'); } catch { declared = null; }
+    if (typeof declared === 'string' && /^\d+$/.test(declared.trim())) {
+      const size = Number(declared.trim());
+      if (!Number.isSafeInteger(size) || size === 0 || size > MAX_ART_BYTES) {
+        throw new Error('Invalid album art size');
+      }
+    }
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          const bytes = value instanceof Uint8Array ? value
+            : ArrayBuffer.isView(value)
+              ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+              : new Uint8Array(value);
+          total += bytes.byteLength;
+          if (total > MAX_ART_BYTES) throw new Error('Oversized album art');
+          chunks.push(bytes);
+        }
+      } catch (error) {
+        try { await reader.cancel(); } catch { /* ignore cancel failure */ }
+        throw error;
+      } finally {
+        try { reader.releaseLock?.(); } catch { /* ignore lock failure */ }
+      }
+      if (total === 0 || total > MAX_ART_BYTES) throw new Error('Invalid album art size');
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
+    }
+    if (typeof response.arrayBuffer === 'function') {
+      return checkedBytes(await response.arrayBuffer());
+    }
+    if (typeof response.blob === 'function') {
+      const blob = await response.blob();
+      if (typeof blob?.size === 'number' && (blob.size === 0 || blob.size > MAX_ART_BYTES)) {
+        throw new Error('Invalid album art size');
+      }
+      if (typeof blob?.arrayBuffer === 'function') return checkedBytes(await blob.arrayBuffer());
+    }
+    throw new Error('Invalid album art response');
   }
   function init(doc, transport = root.fetch, clocks = root) {
     const area = doc.getElementById('nowPlaying');
@@ -140,11 +277,61 @@
     let active = null;
     let stopped = false;
     let observed = 'Playback info live';
+    let artUrl = null;
+    let artImageEl = null;
+    const revokeArtUrl = (url) => {
+      if (typeof url !== 'string' || url.length === 0) return;
+      try {
+        if (root.URL && typeof root.URL.revokeObjectURL === 'function') {
+          root.URL.revokeObjectURL(url);
+        }
+      } catch { /* best effort teardown */ }
+    };
+    const clearArtImage = (img) => {
+      if (!img) return;
+      try { img.src = ''; } catch { /* ignore detached image */ }
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+      setHidden(img, true);
+    };
+    function clearArtwork() {
+      const previous = artUrl;
+      const img = artImageEl;
+      artUrl = null;
+      artImageEl = null;
+      if (img) clearArtImage(img);
+      revokeArtUrl(previous);
+    }
+    function restoreArtwork(img) {
+      if (!artUrl || !img) return;
+      img.alt = '';
+      if (typeof img.setAttribute === 'function') img.setAttribute('alt', '');
+      img.src = artUrl;
+      setHidden(img, false);
+    }
+    function abortArtworkFetch() {
+      if (!active) return;
+      timerApi.clearTimeout(active.artTimeout);
+      active.artTimeout = null;
+      if (!active.artController.signal.aborted) active.artController.abort();
+    }
+    function showArtwork(url, img) {
+      const previous = artUrl;
+      const oldImg = artImageEl;
+      artUrl = url;
+      artImageEl = img;
+      if (oldImg && oldImg !== img) clearArtImage(oldImg);
+      revokeArtUrl(previous);
+      img.alt = '';
+      if (typeof img.setAttribute === 'function') img.setAttribute('alt', '');
+      img.src = url;
+      setHidden(img, false);
+    }
     const held = holder(clock, timerApi, MAX_AGE, (stale) => {
       flag(card, stale);
       message.textContent = stale ?? observed;
     });
     function clearSurface() {
+      clearArtwork();
       area.replaceChildren();
       flag(card, null);
     }
@@ -162,6 +349,7 @@
     }
     function failed(error, aborted) {
       if (stopped) return;
+      clearArtwork();
       if (error?.httpStatus === 403) {
         // A refusal evicts the card, retained page memory and any timer.
         showUnavailable(error);
@@ -183,20 +371,79 @@
         message.textContent = text;
       }
     }
+    async function loadArtwork(request, current) {
+      const controller = request.artController;
+      const usable = () => !stopped && current() && !controller.signal.aborted;
+      try {
+        request.artTimeout = timerApi.setTimeout(() => controller.abort(), TIMEOUT_MS);
+        const response = await transport(ALBUM_ART_URL, {
+          method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
+        });
+        if (!usable()) return;
+        if (response?.status !== 200) {
+          clearArtwork();
+          return;
+        }
+        const mime = parseArtMime(response.headers);
+        if (!mime) {
+          clearArtwork();
+          return;
+        }
+        const bytes = await readArtBytes(response);
+        if (!usable()) return;
+        if (!validArtMagic(mime, bytes)) {
+          clearArtwork();
+          return;
+        }
+        const blob = new Blob([bytes], { type: mime });
+        const url = root.URL.createObjectURL(blob);
+        if (!usable()) {
+          revokeArtUrl(url);
+          return;
+        }
+        const loaded = await waitForImageLoad(url, controller.signal);
+        if (!usable()) {
+          revokeArtUrl(url);
+          return;
+        }
+        if (!loaded) {
+          revokeArtUrl(url);
+          clearArtwork();
+          return;
+        }
+        const img = artImageEl || findArtImage(area);
+        if (!img) {
+          revokeArtUrl(url);
+          clearArtwork();
+          return;
+        }
+        showArtwork(url, img);
+      } catch {
+        if (stopped) {
+          clearArtwork();
+          return;
+        }
+        if (!current()) return;
+        clearArtwork();
+      } finally {
+        timerApi.clearTimeout(request.artTimeout);
+      }
+    }
     async function refresh() {
       if (active || stopped) return;
       const controller = new AbortController();
-      const request = { controller, timeout: null };
+      const request = { controller, artController: new AbortController(), timeout: null, artTimeout: null };
       active = request;
       const current = () => active === request;
       try {
         request.timeout = timerApi.setTimeout(() => {
           controller.abort();
+          request.artController.abort();
           if (!current()) return;
           active = null;
           failed(Object.assign(new Error('Timed out'), { name: 'AbortError' }), true);
         }, TIMEOUT_MS);
-        const response = await transport(URL, {
+        const response = await transport(NOW_PLAYING_URL, {
           method: 'GET', redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
         });
         if (!current() || controller.signal.aborted || stopped) return;
@@ -212,15 +459,28 @@
         const now = responseNow(response, clock);
         remember(KEY, raw, now, now, clock());
         render(d, doc);
+        artImageEl = findArtImage(area);
+        restoreArtwork(artImageEl);
         held.live(now, now);
+        timerApi.clearTimeout(request.timeout);
+        request.timeout = null;
+        await loadArtwork(request, current);
       } catch (error) {
         if (!current()) return;
         failed(error, controller.signal.aborted);
       } finally {
         timerApi.clearTimeout(request.timeout);
+        timerApi.clearTimeout(request.artTimeout);
         if (current()) active = null;
       }
     }
+    const onPageHide = () => {
+      abortArtworkFetch();
+      clearArtwork();
+    };
+    const pagehideTarget = root && typeof root.addEventListener === 'function' ? root
+      : (doc && typeof doc.addEventListener === 'function' ? doc : null);
+    if (pagehideTarget) pagehideTarget.addEventListener('pagehide', onPageHide);
     doc.getElementById('reloadNowPlaying').addEventListener('click', () => { void refresh(); });
     if (typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', () => {
       if (doc.hidden === true) {
@@ -228,7 +488,9 @@
           const request = active;
           active = null;
           timerApi.clearTimeout(request.timeout);
+          timerApi.clearTimeout(request.artTimeout);
           request.controller.abort();
+          request.artController.abort();
         }
         if (!held.mark('Playback info paused while the tab is not visible.')) {
           clearSurface();
@@ -247,16 +509,26 @@
       stop() {
         stopped = true;
         held.reset();
+        abortArtworkFetch();
+        clearArtwork();
         if (active) {
           timerApi.clearTimeout(active.timeout);
+          timerApi.clearTimeout(active.artTimeout);
           active.controller.abort();
+          active.artController.abort();
           active = null;
         }
         (typeof clocks.clearInterval === 'function' ? clocks : root).clearInterval(timer);
+        if (pagehideTarget && typeof pagehideTarget.removeEventListener === 'function') {
+          pagehideTarget.removeEventListener('pagehide', onPageHide);
+        }
       },
     };
   }
-  const api = { URL, validate, formatProgress, formatTime, render, init };
+  const api = {
+    URL: NOW_PLAYING_URL, ALBUM_ART_URL, MAX_ART_BYTES,
+    validate, formatProgress, formatTime, render, init,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CatPlayNowPlaying = api;
   if (typeof document !== 'undefined' && document.getElementById('nowPlaying')) init(document);
