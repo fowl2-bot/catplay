@@ -1,11 +1,12 @@
 # CatPlay upstreaming status (offline snapshot)
 
-Snapshot refreshed 2027-01-02 from Orch issue #1181, based on `main` =
-`aa5f71a1b188dbcec78edf676d74465e361f84a3` and `catplay-firmware`
-`port/v851se-i2c` = `6edf2fe46e5a67effceeee751b184066006920dc`. Earlier
-snapshots: 2027-01-01 (#1167, `main` = `a1003f43`), 2027-01-01 (#1160,
-`main` = `360ccf28`), 2026-12-31 (#1128, `main` = `a75c8c5d`) and
-2026-12-23 (`main` = `3dd1c76c`).
+Snapshot refreshed 2027-01-02 from Orch issue #1204, based on `main` =
+`cbe31c1fef291e2730b666a678a0fb967ea30a1d` and `catplay-firmware`
+`port/v851se-i2c` = `ec2553ce383db4bd23a7216470b01969458c5470`. Earlier
+snapshots: 2027-01-02 (#1181, `main` = `aa5f71a1`), 2027-01-01 (#1167,
+`main` = `a1003f43`), 2027-01-01 (#1160, `main` = `360ccf28`),
+2026-12-31 (#1128, `main` = `a75c8c5d`) and 2026-12-23 (`main` =
+`3dd1c76c`).
 Tracking issue: Orch #1064 (continues #1050).
 
 Scope: offline preparation only. No shared-history rewrite, no upstream
@@ -14,13 +15,93 @@ upstream `catplay-labs/catplay` remote.
 
 ## Current state (2027-01-02)
 
-- **`main`:** `aa5f71a1b188dbcec78edf676d74465e361f84a3`, hub
+- **`main`:** `cbe31c1fef291e2730b666a678a0fb967ea30a1d`, hub
   `refs/heads/main` (this offline refresh did not push to GitHub).
 - **Firmware `port/v851se-i2c`:**
-  `6edf2fe46e5a67effceeee751b184066006920dc`, unchanged from the previous
-  snapshot and previously pushed to `fowl2-bot/catplay-firmware` on GitHub.
-  The firmware work below is host-verified offline only. BitBake FIT build,
-  flashing and Hyundai / Geely EX5 hardware checks are still pending.
+  `ec2553ce383db4bd23a7216470b01969458c5470`, already pushed to
+  `fowl2-bot/catplay-firmware` on GitHub. The firmware work below is
+  host-verified offline only; `jbit-agent` v851se `checks` are reported green
+  at 745/745 for the contract-test fixes, but the BitBake FIT build, flashing
+  and real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation are still
+  pending.
+
+Merged on `main` between `aa5f71a1` and `cbe31c1f`:
+
+- NV12 `VideoDecoder`/`VideoEncoder` trait seam for split-screen and
+  AltScreen (PR #1017, `d4826e2d`); not yet wired to live rendering.
+- Per-backend Bluetooth metrics store for BlueZ vs kernel (PR #1019,
+  `5bcdbf8c`), wired into both backends with read-only snapshots (#1183,
+  PR #1022, `22d6affe`).
+- `Nv12Surface` hardening (#1182, PR #1020, `0f12cf26`): `isize::MAX` guard,
+  `from_vec` trim, `hit_test` doc fix and `WidgetKind::parse("connection")` →
+  `Link`.
+- CarPlay receiver/transmitter conformance audit
+  `docs/PROTOCOL-CONFORMANCE-AUDIT-2026-12-06.md` (#630, PR #240, `7e07abaa`),
+  pinned at `1f0f14e8`.
+- Telemetry session wiring (#1184, PR #1024, `1bb95f1b`): `PowerUpdate`,
+  `CommunicationsUpdate`, `RouteGuidance` and honest `FeedGpsNmea` wiring into
+  the wireless iAP2 session behind `CATPLAY_TELEMETRY=1`; private telemetry
+  logs redacted. The location snapshot stays `None` on live tunnels until a
+  car-side NMEA producer exists (#1189).
+- Kernel Bluetooth bond listing for the phone picker (#1190, PR #1027,
+  `f2a7c7d6`): in-memory `BondSnapshot` and transactional `forget()`.
+- Day-theme logo fix (#1186, PR #1026, `98aca870`): `logo_day.png` derived
+  from `logo_hires.png`, border flood-fill preserving interior dark line art
+  and chin arc, `#1A1E21` wordmark and `day_v2:` cache key.
+- PA-07 `VehicleData` store, opt-in `VehicleDataEmulator`
+  (`CATPLAY_VEHICLE_EMULATOR=1`) and `WidgetKind::Vehicle` (#1196, PR #1028,
+  `07edbc9e`). The store is bounded/privacy-safe; the emulator is deterministic
+  and default off; car data always wins over emulated data.
+- `/api/v1/media/now-playing` route contract plus
+  `now_playing_telemetry_summary()` (#1193, PR #1031, `6f488d2d`). The live
+  HTTP server lives in `catplay-firmware` `carlinkit-otalib` PR #1039
+  (`ec2553ce`).
+- PA-10 format mask preservation (#1195, PR #1029, `7c14b387`): low 64 bits
+  (including bit 63) preserved across binary/XML/`Value`, with a bounded
+  MIPS32-safe warning when bits 64..127 are dropped.
+- Experimental default-off `IdleGapScheduler` behind
+  `CATPLAY_IDLE_GAP_OVERLAY=1` (#1198, PR #1033, `f948bea3`); pure state
+  machine, not wired into live passthrough.
+- Sensitive log redaction (#1192, PR #1030, `1bcdacdc`): Wi-Fi passphrase,
+  MFi/auth/pairing/call-data debug logs redacted and `trace_packet()`
+  cfg-gated.
+- `CATPLAY_EXPERIMENTAL_FEATURES=1` opt-in for `H264Level51`, `Hevc` and
+  `CornerMasks` (#1194, PR #1032, `5630f3b1`); corner masks are judged on
+  relayed displays.
+- Experimental default-off H.264 bottom-strip bitstream splicing and
+  diagnostics behind `CATPLAY_BITSTREAM_SPLICE` (#1197, PR #1034, `00046795`),
+  including an openh264 decoded 320×384 frame. Offline only; not wired into
+  the live proxy.
+- Bounded, deduplicated `UnknownProtocolObservations` collector plus
+  `CsmUnknownPacket` (#1191, PR #1037, `4e3385c9`): length-only `Debug` and
+  `unreachable!` removed.
+- All workspace `AtomicU64` sites replaced with `Mutex<u64>` for 32-bit MIPS
+  (#1199, PR #1038, `7fb9bdd0`; #1203, PR #1041, `801213b4`).
+- Opt-in `VideoPlayback` proxy behind `CATPLAY_EXPERIMENTAL_FEATURES=1`
+  (#1200, PR #1036, `d39242ce`): `videoPlaybackInfo`, stream type `130`,
+  16 playback `/command` messages, `X-Apple-StreamID`, redacted logging and
+  disconnect teardown.
+- Opt-in bounded fail-open raw hex capture behind `CATPLAY_CAPTURE_UNKNOWNS=1`
+  (#1201, PR #1040, `0edc6103` plus `cbe31c1f`): sensitive denylist,
+  `1024 B × 64` cap, zeroizing `clear()`, RTCP `200..=206` excluded;
+  `cbe31c1f` fails closed when the payload cannot be scanned for secrets.
+- `#1169` telemetry backlog: clock, call, NMEA, power/comms and route/EV
+  stores now have wireless iAP2 session wiring behind the opt-in flags; the
+  live car-side NMEA producer (#1189), UI integration and PII review remain
+  open.
+
+Merged on firmware `port/v851se-i2c` between `6edf2fe4` and `ec2553ce`:
+
+- `bt_backend` (`bluez` or `kernel`, default `bluez`) restart-required enum
+  prop and strict init-script validation (validates before `restart` stop)
+  (#1185, PR #1021, `881ccea8`).
+- Stale v851se boot/wireless contract assertions fixed and single-pass DTS
+  comment stripping added (#1187, PR #1023, `95c1ea3d`; #1188, PR #1025,
+  `7ab7f6b6`); `jbit-agent` v851se `checks` reported green at 745/745.
+- Real `GET /api/v1/media/now-playing` route in `carlinkit-otalib` reading
+  `/run/catplay/now-playing-v1.json` with strict schema validation verified
+  against `catplay` and the existing freshness plus 0600/0700 no-follow checks
+  (#1202, PR #1039, `ec2553ce`); already pushed to GitHub.
 
 Merged on `main` between `a1003f43` and `aa5f71a1`:
 
@@ -118,7 +199,8 @@ Merged on `main` between `a75c8c5d` and `360ccf28` (main items):
 - One session home with `Connections`, `Diagnostics`, `About`,
   `Resume CarPlay` and `Back to car` (#1159, PR #992, `360ccf28`).
 
-Packaged on firmware (recipe patches on runtime pin `8fba0bf4`):
+Packaged on firmware (recipe patches on runtime pin `8fba0bf4` through
+`6edf2fe4`; later config and WebUI commits through `ec2553ce`):
 
 | Commit | Issue | Content |
 | --- | --- | --- |
@@ -127,33 +209,48 @@ Packaged on firmware (recipe patches on runtime pin `8fba0bf4`):
 | `d89b3653` | #1157 | Native session home and pairing screen (`0019`, `0020`) |
 | `6b9607ac` | #1156, PR #993 | Phone picker, dismissible setup guidance and single session home (`0021`–`0023`) |
 | `6edf2fe4` | #1165, PR #1001 | Idle clip preview from #1149 (`0024`) and head-unit inventory from #1162/#1163 (`0025`); `0001`–`0025` apply with `patch -p1 -F0`, no fuzz or rejects |
+| `881ccea8` | #1185, PR #1021 | `bt_backend` (`bluez` or `kernel`, default `bluez`) restart-required prop and strict init-script validation (validates before `restart` stop) |
+| `95c1ea3d` + `7ab7f6b6` | #1187/#1188, PR #1023/#1025 | Stale v851se boot/wireless contract fixes and single-pass DTS comment stripping; `jbit-agent` v851se `checks` green 745/745 |
+| `ec2553ce` | #1202, PR #1039 | Real `GET /api/v1/media/now-playing` in `carlinkit-otalib` reading `/run/catplay/now-playing-v1.json`; schema verified against `catplay` |
 
 Also merged on firmware: Cedrus E230 no longer advertises `RGBA32`, so format
 negotiation falls back to `NV12` (#1133, PR #995, `56bf40e0`). This is a
 kernel patch change with no kernel build or hardware run. #889 stays open for a
 guarded hardware re-enable.
 
-The layout designer (#1164/#1171) and all `main`-only work merged after
-`a1003f43` are not packaged on firmware; firmware stays at `6edf2fe4`.
+The layout designer (#1164/#1171) and the `main` work merged after
+`aa5f71a1` (including newer slices #1180–#1203) are not packaged on firmware;
+firmware is at `ec2553ce` with the `bt_backend` init prop, contract-test fixes
+and the `now-playing` WebUI route beyond `6edf2fe4`. Porting those newer
+`catplay` slices (`0026+`) into `catplay-firmware` is pending.
 
 Open work:
 
+- **Pending hardware/porting:** BitBake FIT build, flashing and real Hyundai
+  i30 / Geely EX5 / iOS 26+ hardware validation; porting newer `catplay` slices
+  (#1180–#1203) into `catplay-firmware` (`0026+`); live car-side NMEA producer
+  (#1189); zero-copy Cedrus HW decode/encode wiring into live split-screen /
+  idle-gap / bitstream-splice paths.
 - #1148: WebUI live audio path (PR #991, changes requested). #1152 then embeds
   the reviewed dashboard in the firmware.
 - #889: guarded hardware check before re-enabling Cedrus `RGBA32`.
 - #1123: live wiring of single-phone split screen (decoder with NV12 output,
   live-rate encoder, viewport negotiation, touch routing and strip renderer;
   see `../SPLIT-SCREEN-OFFLINE-QUALIFICATION.md`). The proportional strip max
-  (#1166) and paged widget strip model (#1178) are on `main`, but rendering
-  and touch routing are still pending.
-- #1130: Now Playing bridge. The opt-in wireless producer is on `main`; album
+  (#1166), paged widget strip model (#1178), NV12 trait seam (#1017),
+  idle-gap scheduler (#1198) and bitstream-splice diagnostics (#1197) are on
+  `main`, but rendering, touch routing and zero-copy Cedrus HW decode/encode
+  wiring are still pending.
+- #1130: Now Playing bridge. The opt-in wireless producer,
+  `/api/v1/media/now-playing` contract and firmware route are in place; album
   art, transport controls and live UI integration remain, coordinated with
   #1169.
 - #1131: head-unit input tester (ring and synthetic events on `main`; not
   wired to live HID or HTTP).
 - #1169: master telemetry backlog. The clock, call, NMEA, power/comms and
-  route/EV stores are merged on `main`, but they still need live iAP2
-  subscription/UI wiring and PII review.
+  route/EV stores are wired into the wireless iAP2 session behind the opt-in
+  flags (`CATPLAY_TELEMETRY=1` etc.), but still need the live car-side NMEA
+  producer (#1189), UI wiring and PII review.
 
 Upstream HEAD note: `catplay-labs/catplay` HEAD is recorded as
 `e1cf6b04bc2ffba7033274e017ecca68106352ae`, 3 commits past v0.40.0
@@ -184,9 +281,11 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 | ref | object | commit |
 | --- | --- | --- |
-| `refs/heads/main` (hub, 2027-01-02) | commit | `aa5f71a1b188dbcec78edf676d74465e361f84a3` |
+| `refs/heads/main` (hub, 2027-01-02) | commit | `cbe31c1fef291e2730b666a678a0fb967ea30a1d` |
+| `refs/heads/main` (previous snapshot, 2027-01-02) | commit | `aa5f71a1b188dbcec78edf676d74465e361f84a3` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-02) | commit | `ec2553ce383db4bd23a7216470b01969458c5470` |
+| `catplay-firmware` `refs/heads/port/v851se-i2c` (previous snapshot, 2027-01-02) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
 | `refs/heads/main` (previous snapshot, 2027-01-01) | commit | `a1003f43850609d61381aae508a8e4cad2d8db2e` |
-| `catplay-firmware` `refs/heads/port/v851se-i2c` (hub and `fowl2-bot` GitHub, 2027-01-01; unchanged 2027-01-02) | commit | `6edf2fe46e5a67effceeee751b184066006920dc` |
 | `refs/heads/main` (origin, 2026-12-31) | commit | `a75c8c5d451a346035b75ea790d228b8f52e52de` |
 | upstream `catplay-labs/catplay` HEAD note | commit | `e1cf6b04bc2ffba7033274e017ecca68106352ae` (3 past v0.40.0) |
 | `refs/heads/main` (hub and local, 2026-12-23) | commit | `3dd1c76c4835208c0829b20e110c5afe8d0c06c5` |
@@ -222,10 +321,16 @@ No wave goes upstream without explicit approval (see Hard gates).
 
 - v0.40.0 is present locally and is an ancestor of `main`:
   `git merge-base main bcbc40e1` returns `bcbc40e1`.
-- At the 2027-01-02 snapshot, `main` (`aa5f71a1`) contains the first-parent
-  merges `d03582d1`, `c274dfe1`, `935f38d4`, `b1b68685`, `93523a34`,
-  `7a4c948a`, `1cf4c1a9`, `a42fd2d5`, `386edeae`, `9bd85bec`, `7e6e6432` and
-  `aa5f71a1` after `a1003f43`; `catplay-firmware` remains at `6edf2fe4`.
+- At the 2027-01-02 snapshot, `main` (`cbe31c1f`) contains the first-parent
+  commits/merges `d4826e2d`, `5bcdbf8c`, `0f12cf26`, `22d6affe`, `7e07abaa`,
+  `1bb95f1b`, `f2a7c7d6`, `98aca870`, `07edbc9e`, `6f488d2d`, `7c14b387`,
+  `f948bea3`, `1bcdacdc`, `5630f3b1`, `00046795`, `4e3385c9`, `7fb9bdd0`,
+  `801213b4`, `d39242ce`, `0edc6103` and `cbe31c1f` after `aa5f71a1`;
+  `catplay-firmware` is at `ec2553ce` (previously `6edf2fe4`). Earlier
+  first-parent merges in the `a1003f43..aa5f71a1` band are recorded above.
+- The protocol conformance audit document
+  `docs/PROTOCOL-CONFORMANCE-AUDIT-2026-12-06.md` is pinned at `1f0f14e8` and
+  was merged via PR #240 (`7e07abaa`) for #630.
 - The v0.38/v0.39 -> v0.40.0 band `f348f3d1..bcbc40e1` is
   `415 files changed, 69451 insertions(+), 41385 deletions(-)`.
 - Local delta `f348f3d1..46455a9e` (local tip): 957 files changed; the

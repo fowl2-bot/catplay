@@ -4,7 +4,7 @@
 >
 > Upstream `master` (`catplay-labs/catplay` mirror) is kept untouched for clean syncs. Active fork work lives on **`main`**. Companion firmware repo: [`fowl2-bot/catplay-firmware` (`port/v851se-i2c`)](https://github.com/fowl2-bot/catplay-firmware).
 >
-> Snapshot 2027-01-02: `main` = `aa5f71a1`, firmware `port/v851se-i2c` = `6edf2fe4`. Work listed below is verified on the host only: the BitBake FIT build, flashing and Hyundai / Geely EX5 hardware checks are still pending.
+> Snapshot 2027-01-02: `main` = `cbe31c1f`, firmware `port/v851se-i2c` = `ec2553ce` (firmware already pushed to GitHub). Work listed below is verified on the host only: the BitBake FIT build, flashing and real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation are still pending.
 >
 > | Area | Status | Notes |
 > | --- | --- | --- |
@@ -28,12 +28,32 @@
 > | **Day/night native UI theme** | `main` `93523a34` (`#1172`, PR #1009) | Driven by the car's `night_mode` / `SetNightMode`; Night charcoal default (also when unreported), Day light-grey. Recolours finished render ops so layout and hit areas cannot differ; live switch keeps focus and held touch |
 > | **In-app clock from phone** | `main` `7a4c948a` (`#1174`, PR #1011) | `DeviceTimeUpdate` (`0x4E0B`) feeds a bounded in-app clock with time zone/DST; producer via `CATPLAY_DEVICE_TIME=1`, opt-in system clock write via `CATPLAY_SYNC_OS_CLOCK=1` (`CAP_SYS_TIME`). No RTC needed |
 > | **Call state & hangup fade-in** | `main` `1cf4c1a9` (`#1170`, PR #1010) | Passive `CallStateUpdate` (`0x4155`) store on the `CATPLAY_NOW_PLAYING=1` session; bounded, redacted, no call-packet logs. Last call end triggers a 120 ms raised-cosine fade-in for resuming music |
-> | **NMEA location parser** | `main` `386edeae` (`#1175`, PR #1013) | Passive `LocationInformation` (`0xFFFB`) NMEA parser/store for GGA/RMC/HDT, bounded and checksummed, coordinates redacted in `Debug`. Not yet wired into the live session/UI |
-> | **Power & communications stores** | `main` `9bd85bec` (`#1176`, PR #1014) | Bounded `PowerUpdate` (`0xAE01`) and `CommunicationsUpdate` (`0x4158`) stores (battery/charging/USB current; signal/registration/airplane/mute/carrier/call and voicemail counts/call controls); carrier redacted. Not yet wired into the live session/UI |
+> | **NMEA location parser** | `main` `386edeae` (`#1175`, PR #1013) | Passive `LocationInformation` (`0xFFFB`) NMEA parser/store for GGA/RMC/HDT, bounded and checksummed, coordinates redacted in `Debug`. `FeedGpsNmea` path wired behind `CATPLAY_TELEMETRY=1`; live car-side NMEA producer still pending (`#1189`) |
+> | **Power & communications stores** | `main` `9bd85bec` (`#1176`, PR #1014) | Bounded `PowerUpdate` (`0xAE01`) and `CommunicationsUpdate` (`0x4158`) stores (battery/charging/USB current; signal/registration/airplane/mute/carrier/call and voicemail counts/call controls); carrier redacted. Wired into the wireless iAP2 session behind `CATPLAY_TELEMETRY=1` (`#1184`, PR #1024) |
 > | **Paged widget strip model** | `main` `7e6e6432` (`#1178`, PR #1015) | `catplay_raster::WidgetStripPager`: 8 widget kinds, up to 5 cards per page, bounded side/left/bottom strip, prev/next controls, touch hit-test and rotary paging. Not yet wired to rendering or the live path |
-> | **Route guidance & EV stores** | `main` `aa5f71a1` (`#1177`, PR #1016) | Bounded `RouteGuidanceUpdate` (`0x5201`) + `RouteGuidanceManeuverInformation` (`0x5202`) store: next maneuver, roads, lanes, ETA/distance, charging stations and arrival/departure/completed-trip battery levels; `NoRouteSet` clears route data. Not yet wired into the live session/UI |
+> | **Route guidance & EV stores** | `main` `aa5f71a1` (`#1177`, PR #1016) | Bounded `RouteGuidanceUpdate` (`0x5201`) + `RouteGuidanceManeuverInformation` (`0x5202`) store: next maneuver, roads, lanes, ETA/distance, charging stations and arrival/departure/completed-trip battery levels; `NoRouteSet` clears route data. Wired into the wireless iAP2 session behind `CATPLAY_TELEMETRY=1` (`#1184`, PR #1024) |
+> | **Video codec trait seam** | `main` `d4826e2d` (PR #1017) | `VideoDecoder`/`VideoEncoder` NV12 trait seam for split-screen and AltScreen; not yet wired to live rendering |
+> | **NV12 bounds & widget docs** | `main` `0f12cf26` (`#1182`, PR #1020) | `Nv12Surface` `isize::MAX` guard, `from_vec` trim, `hit_test` doc fix and `WidgetKind::parse("connection")` → `Link` |
+> | **Bluetooth metrics** | `main` `5bcdbf8c` (PR #1019) + `22d6affe` (`#1183`, PR #1022) | Per-backend `BtMetrics` for `BlueZ` and `Kernel` backends with read-only snapshots |
+> | **Telemetry session wiring** | `main` `1bb95f1b` (`#1184`, PR #1024) | `PowerUpdate`, `CommunicationsUpdate`, `RouteGuidance` and honest `FeedGpsNmea` wiring behind `CATPLAY_TELEMETRY=1`; private telemetry log redaction. Live car-side NMEA producer still pending (`#1189`) |
+> | **Protocol conformance audit** | `main` `7e07abaa` (`#630`, PR #240) | `docs/PROTOCOL-CONFORMANCE-AUDIT-2026-12-06.md` (document pinned at `1f0f14e8`) |
+> | **Kernel BT phone picker bonds** | `main` `f2a7c7d6` (`#1190`, PR #1027) | Kernel Bluetooth bond listing via in-memory `BondSnapshot` and transactional `forget()` |
+> | **Day-theme logo fix** | `main` `98aca870` (`#1186`, PR #1026) | `logo_day.png` derived from `logo_hires.png`; border flood-fill preserves interior dark line art and chin arc; `#1A1E21` wordmark; `day_v2:` cache key |
+> | **Vehicle data store & widget** | `main` `07edbc9e` (`#1196`, PR #1028) | PA-07 `VehicleData` store, opt-in `VehicleDataEmulator` (`CATPLAY_VEHICLE_EMULATOR=1`), `WidgetKind::Vehicle`; car source wins over emulated |
+> | **Now Playing API contract** | `main` `6f488d2d` (`#1193`, PR #1031); firmware `ec2553ce` (`#1202`, PR #1039) | `/api/v1/media/now-playing` route contract + `now_playing_telemetry_summary()` on `main`; real HTTP route in firmware `carlinkit-otalib` reads `/run/catplay/now-playing-v1.json` with schema verified against `catplay` |
+> | **PA-10 format mask preservation** | `main` `7c14b387` (`#1195`, PR #1029) | Preserves low 64 bits (including bit 63) across binary/XML/`Value` and emits a bounded MIPS32-safe warning when bits 64..127 are dropped |
+> | **Idle-gap scheduler** | `main` `f948bea3` (`#1198`, PR #1033) | Experimental default-off `IdleGapScheduler` behind `CATPLAY_IDLE_GAP_OVERLAY=1`; pure state machine, not wired into live passthrough |
+> | **Sensitive log redaction** | `main` `1bcdacdc` (`#1192`, PR #1030) | Wi-Fi passphrase, MFi/auth/pairing/call-data debug logs redacted; `trace_packet()` cfg-gated |
+> | **Experimental feature opt-in** | `main` `5630f3b1` (`#1194`, PR #1032) | `CATPLAY_EXPERIMENTAL_FEATURES=1` gates `H264Level51`, `Hevc` and `CornerMasks` (judged on relayed displays) |
+> | **Bitstream splicing diagnostics** | `main` `00046795` (`#1197`, PR #1034) | Experimental default-off H.264 bottom-strip bitstream splicing and diagnostics behind `CATPLAY_BITSTREAM_SPLICE`; openh264 decoded 320×384 frame; offline only, not wired to live path |
+> | **Unknown protocol observations** | `main` `4e3385c9` (`#1191`, PR #1037) | Bounded, deduplicated `UnknownProtocolObservations` collector + `CsmUnknownPacket`; length-only `Debug`; `unreachable!` removed |
+> | **32-bit MIPS atomics** | `main` `7fb9bdd0` (`#1199`, PR #1038) + `801213b4` (`#1203`, PR #1041) | All workspace `AtomicU64` sites replaced with `Mutex<u64>` for 32-bit MIPS |
+> | **VideoPlayback proxy** | `main` `d39242ce` (`#1200`, PR #1036) | Opt-in `VideoPlayback` behind `CATPLAY_EXPERIMENTAL_FEATURES=1`: `videoPlaybackInfo`, stream type `130`, 16 playback `/command` messages, `X-Apple-StreamID`, redacted logging and disconnect teardown |
+> | **Raw unknown capture** | `main` `0edc6103` + `cbe31c1f` (`#1201`, PR #1040) | Opt-in bounded fail-open raw hex capture behind `CATPLAY_CAPTURE_UNKNOWNS=1`: sensitive denylist, `1024 B × 64` cap, zeroizing `clear()`, RTCP `200..=206` excluded; `cbe31c1f` fails closed when payload cannot be scanned |
+> | **Firmware Bluetooth backend prop** | Firmware `881ccea8` (`#1185`, PR #1021) | `bt_backend` (`bluez` or `kernel`, default `bluez`) restart-required enum prop and strict init-script validation (validates before `restart` stop) |
+> | **Firmware contract test fixes** | Firmware `95c1ea3d` (`#1187`, PR #1023) + `7ab7f6b6` (`#1188`, PR #1025) | Stale v851se boot/wireless contract assertions fixed + single-pass DTS comment stripping; `jbit-agent` v851se `checks` green 745/745 |
 > | **Cedrus E230 RGBA input** | Firmware `56bf40e0` (`#1133`, PR #995) | `RGBA32` no longer advertised; format negotiation falls back to `NV12`. `#889` stays open for a guarded hardware re-enable |
-> | **Firmware recipe patches** | Firmware `6edf2fe4` (`#1165`, PR #1001) | Adds `0024` (`#1149`) and `0025` (`#1162`/`#1163`); `0001`–`0025` apply with `patch -p1 -F0` (no fuzz or rejects) |
+> | **Firmware recipe patches** | Firmware `6edf2fe4` (`#1165`, PR #1001); firmware HEAD `ec2553ce` | Adds `0024` (`#1149`) and `0025` (`#1162`/`#1163`); `0001`–`0025` apply with `patch -p1 -F0` (no fuzz or rejects). Newer `catplay` slices (`#1180`–`#1203`, `0026+`) are not ported to firmware |
 > | **WebUI Audio Cockpit** | Merged on `main` (`37368f69`) | Live hop diagram, bitmask decoder for `/api/v1/diagnostics/audio/negotiation`, collapsible `<details>` protocol notes, session strip, settings catalog |
 > | **Phone priority & control IPC** | Merged on `main` (`6b464ae5`) | Upstream PR #88 (`/persist/phone_priority.txt`), disconnect/forget/resume file IPC (`phone_control.txt`, 16-id replay protection), `device_name.txt`, anti-lockout radio validator |
 > | **Single-phone split screen** | Helpers `main` `6b464ae5`; offline qualification `dbdb7f67` (`#1150`, PR #997) | `catplay_raster::split_screen`, `SplitScreenRuntime`, `compose_split_nv12`; end-to-end host replay at `800x480` and `1920x720`. No dual phone; live video proxy not wired ([gaps](docs/SPLIT-SCREEN-OFFLINE-QUALIFICATION.md)) |
@@ -41,10 +61,11 @@
 > **Open work**
 > - `#1148`: WebUI live audio path (PR #991, changes requested)
 > - `#889`: guarded hardware check before re-enabling Cedrus `RGBA32`
-> - `#1123`: wire split screen into the live video and touch path (strip max and widget strip model are on `main`; renderer and touch routing still pending)
-> - `#1130`: Now Playing bridge (opt-in producer is on `main`; album art, transport controls and UI integration still open with `#1169`)
+> - `#1123`: wire split screen into the live video and touch path (strip max, widget strip model and NV12 trait seam are on `main`; renderer and touch routing still pending)
+> - `#1130`: Now Playing bridge (opt-in producer, endpoint contract and firmware route are in place; album art, transport controls and UI integration still open with `#1169`)
 > - `#1131`: head-unit input tester (ring and synthetic events on `main`; not wired to live HID or HTTP)
-> - `#1169`: master telemetry backlog; clock, call, NMEA, power/comms and route/EV stores are on `main` but still need live subscription/UI wiring and PII review
+> - `#1169`: master telemetry backlog; clock, call, NMEA, power/comms and route/EV stores are wired into the wireless iAP2 session behind `CATPLAY_TELEMETRY=1`, but still need live car-side NMEA producer (`#1189`), UI wiring and PII review
+> - **Pending:** BitBake FIT build, flashing and real Hyundai i30 / Geely EX5 / iOS 26+ hardware validation; porting newer `catplay` slices (`#1180`–`#1203`) into `catplay-firmware` (`0026+`); live car-side NMEA producer (`#1189`); zero-copy Cedrus HW decode/encode wiring into live split-screen / idle-gap / bitstream-splice paths
 >
 > **Upstreaming Index (4-wave plan, see [`docs/upstreaming/STATUS.md`](docs/upstreaming/STATUS.md))**
 > - **Wave 1 (tiny fixes):** `audio-discontinuity-reset`, `iap2-packet-length`, `iap2-ident-retry`, `iap2-client-shutdown`, `hap-pairing-revocation`, `iap2-transport-tests`, `annexb`, `hid-multi`, `ncm-ntb`, `nv12-compose`, plus test results for upstream audio v2 (`#84`/`#77`) and PR #44/#86
