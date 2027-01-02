@@ -55,6 +55,17 @@ pub(crate) fn telemetry_enabled() -> bool {
     std::env::var_os("CATPLAY_TELEMETRY").is_some_and(|value| value == "1")
 }
 
+/// The current session's Now Playing metadata, or an empty snapshot while
+/// `CATPLAY_NOW_PLAYING=1` is off or no metadata is known. Safe for the Web UI
+/// telemetry summary; track text is never logged.
+pub fn now_playing_snapshot() -> NowPlayingSnapshot {
+    if enabled() {
+        NowPlayingHub::shared().snapshot()
+    } else {
+        NowPlayingSnapshot::default()
+    }
+}
+
 /// The paired phone's clock, or `None` until the current session has sent one.
 pub fn device_time_snapshot() -> Option<DeviceTimeSnapshot> {
     DeviceTimeHub::shared().snapshot()
